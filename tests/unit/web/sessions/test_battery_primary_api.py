@@ -106,7 +106,7 @@ def test_real_primary_writer_stamps_only_applied_call(service):
         r["composition_state_id"] = state_ids[0]
     source_args = {"plugin": "csv", "on_success": "rows", "options": {"path": "source.csv"}}
     node_args = {"id": "summary", "node_type": "transform", "input": "rows", "plugin": "batch_stats", "options": {}}
-    captured_tools[0]["tool_calls"] = listed_tool_row("applied", "set_source", source_args, before=0, after=1)["tool_calls"]
+    captured_tools[0]["tool_calls"] = listed_tool_row("applied", "set_source", source_args, before=1, after=2)["tool_calls"]
     captured_tools[1]["tool_calls"] = listed_tool_row("pending", "upsert_node", node_args, before=1, after=1)["tool_calls"]
     del captured_tools[2]["tool_calls"]
     assert tool_outcomes(cap) == {"applied": "applied", "pending": "completed", "unknown": "unknown"}

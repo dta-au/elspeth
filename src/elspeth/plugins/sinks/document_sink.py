@@ -31,6 +31,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectCommitResult,
@@ -51,6 +52,7 @@ from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, b
 from elspeth.plugins.sinks._local_file_effects import (
     commit_local_effect,
     inspect_local_effect,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
@@ -94,13 +96,13 @@ class DocumentSinkConfig(LocalFileSinkConfig):
         return self
 
 
-class DocumentSink(BaseSink):
+class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
     """Write one configured field's whole value to a file, byte-for-byte."""
 
     name = "document"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:aa86d1beef9b9759"
+    source_file_hash: str | None = "sha256:5f1a0a852d3e4b34"
     config_model = DocumentSinkConfig
     supports_resume = False
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -161,9 +163,7 @@ class DocumentSink(BaseSink):
         *,
         purpose: SinkEffectExecutionPurpose,
     ) -> ResolvedSinkEffectMode | None:
-        # Unlike text and json, no purpose switches this sink to append:
-        # supports_resume is False, so configure_for_resume() never runs and
-        # the executed mode is "write" for every purpose.
+        # The executed mode is the configured one ("write") for every purpose.
         cfg = DocumentSinkConfig.from_dict(dict(config), plugin_name=cls.name)
         del purpose
         return ResolvedSinkEffectMode(cfg.mode)
@@ -340,7 +340,13 @@ class DocumentSink(BaseSink):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan)
+        return reconcile_local_effect(plan, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx

@@ -621,7 +621,7 @@ sinks:
 
 | Policy | When it applies | Choice |
 | --- | --- | --- |
-| Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. |
+| Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. A rejected row that does not fit the quarantine sink's own schema goes that sink's `on_write_failure` way, and the run goes on. |
 | Transform `on_error` | A row cannot be processed | Named sink, or `discard`; inside a bound region the appropriate closer can also be a valid structural destination. |
 | Gate `on_error` | A valid expression fails on a particular row | Named sink, `discard`, or omit to stop the run. Invalid expression syntax always fails configuration validation. |
 | Aggregation `on_error` | A batch flush fails | Named sink or `discard`, applied to every original batch input row. |
@@ -630,6 +630,12 @@ sinks:
 Routing a failed row to a file preserves the data for inspection; it does not
 turn that row into a successful result. Failure reasons remain in Landscape,
 so do not assume an error sink adds an `error` column to the original row.
+A row that an output refused goes to its failsink with its own fields and
+`__diversion_reason`, `__diverted_from` and `__diversion_timestamp`; a CSV
+failsink puts the columns it does not have yet at the right of its header and
+leaves them empty in all other records. A row that the failsink cannot write
+either, or that lacks a field the failsink requires, is dropped with audit
+evidence, and the run goes on.
 `discard` retains audit evidence but writes no recovery copy to an error sink.
 Sink contract violations and uncertain external effects can stop or refuse the
 run; `on_write_failure` is not a blanket exception handler.

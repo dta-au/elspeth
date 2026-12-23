@@ -65,6 +65,10 @@ if TYPE_CHECKING:
     )
 
 
+# Descriptor, payload hash, plan hash and the selected payload of each member.
+type _MemberMaterial = tuple[ArtifactDescriptor, str, str, tuple[dict[str, object], ...]]
+
+
 class _ResponseTooLarge(ResponseRefusedError, RuntimeError):
     """The configured response limit refuses the flow's reply; the caller still sees a RuntimeError."""
 
@@ -74,7 +78,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
 
     name = "power_automate"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8d6ff09d417d7354"
+    source_file_hash: str | None = "sha256:2f3095f1eb3f7b89"
     determinism = Determinism.EXTERNAL_CALL
     config_model = PowerAutomateSinkConfig
     idempotent = True
@@ -122,6 +126,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         self._schema_config = cfg.schema_config
         self.input_schema: type[PluginSchema] = create_schema_from_config(cfg.schema_config, "PowerAutomateSinkRow", allow_coercion=False)
         self.declared_required_fields = cfg.schema_config.get_effective_required_fields()
+        self._member_material_cache: tuple[str, SinkEffectPipelineMembersInput, _MemberMaterial] | None = None
         host = urlsplit(cfg.allowed_origin).netloc
         self._effect_target = f"power-automate://{host}/binding/{self._safe_config_fingerprint}"
 
@@ -220,9 +225,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
             raise TypeError("power_automate_pipeline_members_required")
         return SinkEffectInspection(SinkEffectInspectionMode.NO_INSPECTION_REQUIRED, "no-inspection-required:v1", {})
 
-    def _material(
-        self, effect_id: str, effect_input: SinkEffectPipelineMembersInput
-    ) -> tuple[ArtifactDescriptor, str, str, tuple[dict[str, object], ...]]:
+    def _material(self, effect_id: str, effect_input: SinkEffectPipelineMembersInput) -> _MemberMaterial:
         self._assert_configuration()
         payloads = tuple({name: deep_thaw(member.row[name]) for name in self._fields} for member in effect_input.members)
         bindings = []
@@ -286,7 +289,18 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
     def _validate_member(
         self, plan: SinkEffectPlan, member: SinkEffectMember, effect_input: SinkEffectPipelineMembersInput
     ) -> tuple[dict[str, object], ArtifactDescriptor]:
-        descriptor, payload_hash, plan_hash, payloads = self._material(plan.effect_id, effect_input)
+        # The checks below run for every member against one computation of the
+        # group's material: computing it again per member would cost the square
+        # of the rows. The input and its members are deep-frozen, so the same
+        # object (identity, not equality) cannot carry other content.
+        self._assert_configuration()
+        cached = self._member_material_cache
+        if cached is not None and cached[0] == plan.effect_id and cached[1] is effect_input:
+            material = cached[2]
+        else:
+            material = self._material(plan.effect_id, effect_input)
+            self._member_material_cache = (plan.effect_id, effect_input, material)
+        descriptor, payload_hash, plan_hash, payloads = material
         if (
             plan.protocol_version != SINK_EFFECT_PROTOCOL_VERSION
             or plan.input_kind is not SinkEffectInputKind.PIPELINE_MEMBERS
@@ -385,7 +399,9 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         result, response = self._post(operation="write", plan=plan, member=member, payload=payload, ctx=ctx)
         evidence = self._evidence(plan, result, response)
         if isinstance(result, PowerAutomateApplied):
-            return SinkEffectCommitResult(descriptor, evidence, tuple(item.ordinal for item in effect_input.members), ())
+            # One record is stored per row, so it names only its own row. The
+            # group's partition is read from the durable members.
+            return SinkEffectCommitResult(descriptor, evidence, (member.ordinal,), ())
         if isinstance(result, PowerAutomateRejected):
             reason = f"Power Automate rejected member: {result.reason_code}"
             row = deep_thaw(member.row)
@@ -393,12 +409,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
                 raise FrameworkBugError("power_automate_member_row_invalid")
             self._divert_row(row, row_index=member.ordinal, reason=reason)
             evidence["diversion_attribution"] = [build_diversion_attribution(ordinal=member.ordinal, reason=reason).as_mapping()]
-            return SinkEffectCommitResult(
-                descriptor,
-                evidence,
-                tuple(item.ordinal for item in effect_input.members if item.ordinal != member.ordinal),
-                (member.ordinal,),
-            )
+            return SinkEffectCommitResult(descriptor, evidence, (), (member.ordinal,))
         raise RuntimeError("power_automate_remote_outcome_unknown")
 
     def commit_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectCommitResult:
@@ -421,3 +432,4 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
 
     def close(self) -> None:
         """Transport resources belong to each coordinator-scoped attempt."""
+        self._member_material_cache = None

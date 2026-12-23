@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 
 import pytest
 from sqlalchemy import Connection, select
@@ -13,6 +14,7 @@ from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerErro
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_retirements_table as retirements
 from elspeth.core.landscape.schema import payload_work_table as work
+from elspeth.core.payload_ledger import closure
 from elspeth.core.payload_ledger.closure import DueCursor, WorkCursor, begin_closure_on
 from elspeth.core.payload_ledger.discovery import PurgeCursor, discover_on, dry_run_on, preview_purge
 from elspeth.core.payload_ledger.pins import close_grant_on, release_pin_on
@@ -70,6 +72,8 @@ class DiscoveryCases:
             assert owners(conn) == before
 
         monkeypatch.setattr(semantics, "require_complete_on", interleave)
+        # The writer started after the content was given up. Without the allowance for the clocks purge need not wait for it.
+        monkeypatch.setattr(closure, "CLOCK_MARGIN_SECONDS", 0)
         if reconcile:
             candidates = tuple(sorted((shared, control)))
             result = _reconcile(ledger_db, binding, candidates)
@@ -99,10 +103,14 @@ class DiscoveryCases:
         original = semantics.require_complete_on
         refused: list[str] = []
 
+        def once() -> None:
+            # One try: a run waits here, because the process that holds the removal is this one and lives.
+            writer.store._ledger._acquire({key: b"frozen"}, deadline=monotonic() + 20, deferred=False)
+
         def interleave(conn: Connection, selected: PayloadBinding) -> None:
             original(conn, selected)
             with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(PayloadProtectionError, match="frozen"):
-                pool.submit(writer.store.store, b"frozen").result(timeout=20)
+                pool.submit(once).result(timeout=20)
             refused.append(key)
 
         monkeypatch.setattr(semantics, "require_complete_on", interleave)

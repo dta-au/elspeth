@@ -29,7 +29,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.composer import tool_batch as tool_batch_module
 from elspeth.web.composer import turn_audit as turn_audit_module
-from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
+from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse, _AdmittedLLMCompletion
 from elspeth.web.composer.audit import ComposerToolFailure
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json
@@ -58,8 +58,10 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.protocol import ComposerSessionPreferencesRecord, CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.async_rendezvous import at_worker_gate, drain_after_failure
+from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context, seed_live_compose_context
 from tests.helpers.stage_entry import require_stage_entry
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
@@ -524,8 +526,11 @@ async def _capture_tool_batch_rejection(
     response: Any,
     current_state_id: str | None = None,
     model_feedback: list[dict[str, Any]] | None = None,
+    repeated: bool = False,
 ) -> BaseException | None:
-    responses = [response, _raw_text_response("Done.")]
+    # A response the loop cannot use is requested again twice, so a model that
+    # never repairs it sends the same response three times.
+    responses = [response] * 3 if repeated else [response, _raw_text_response("Done.")]
 
     async def _raw_completion(**_kwargs: Any) -> Any:
         if model_feedback is not None:
@@ -680,8 +685,13 @@ async def _blob_deletion_calls(
 def _assert_provider_tool_batch_rejection(caught: BaseException | None, expected_message: str) -> None:
     assert type(caught) is _MalformedLLMResponseError
     assert str(caught) == f"LLM tool batch failed admission: {expected_message}"
-    assert type(caught.__cause__) is AuditIntegrityError
+    assert type(caught.__cause__) is UnusableModelResponse
     assert str(caught.__cause__) == expected_message
+
+
+def _assert_reused_call_id_rejection(caught: BaseException | None) -> None:
+    assert type(caught) is _MalformedLLMResponseError
+    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
 
 
 def _private_evidence_for_call(service: ComposerServiceImpl, session_id: str, call_id: str) -> ComposerDiagnosticEvidence:
@@ -1237,24 +1247,26 @@ async def test_current_planner_persistence_rejects_malformed_bound_content_hash(
             "pipeline_content_hash": "RAW_CURRENT_PLANNER_HASH_/private/operator/path_sk-secret",
         }
     )
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_current_planner_hash_canary",
-        tool_name="set_pipeline",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
-        result_canonical=result_canonical,
-        result_hash=hashlib.sha256(result_canonical.encode()).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=0,
-        version_after=1,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
-        authority_arguments_canonical=authority_arguments_canonical,
-        authority_arguments_hash=hashlib.sha256(authority_arguments_canonical.encode()).hexdigest(),
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_current_planner_hash_canary",
+            tool_name="set_pipeline",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
+            result_canonical=result_canonical,
+            result_hash=hashlib.sha256(result_canonical.encode()).hexdigest(),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=0,
+            version_after=1,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+            authority_arguments_canonical=authority_arguments_canonical,
+            authority_arguments_hash=hashlib.sha256(authority_arguments_canonical.encode()).hexdigest(),
+        )
     )
 
     # P4-D6 family A2b: the planner-audit cohort is a fenced session write, so
@@ -1327,6 +1339,7 @@ async def test_tool_batch_rejects_duplicate_ids_before_real_handlers_or_blob_sta
     monkeypatch.setattr(tool_batch_module, "emit_progress", _record_batch_progress)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             (
@@ -1391,6 +1404,7 @@ async def test_tool_batch_rejects_duplicate_ids_before_durable_proposal_creation
     monkeypatch.setattr(sessions_service, "create_composition_proposal", _record_real_proposal)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             ("call_duplicate_proposal", "set_metadata", {"patch": {"name": "first"}}),
@@ -1481,11 +1495,11 @@ async def test_explicit_approval_batch_caps_after_first_ten_admitted_publication
     if proposal_count == 11:
         retry_caught = await _capture_tool_batch_rejection(
             composer_service_with_real_sessions,
+            repeated=True,
             session_id=result_session_id,
             response=response,
         )
-        assert type(retry_caught) is AuditIntegrityError
-        assert "reuses a provider tool-call ID" in str(retry_caught)
+        _assert_reused_call_id_rejection(retry_caught)
         assert proposal_calls == 10
         assert [event.model_dump(mode="json") for event in events] == [_REQUESTED_EDIT_PROGRESS]
         with sessions_service._engine.connect() as conn:  # type: ignore[attr-defined]
@@ -1787,6 +1801,7 @@ async def test_tool_batch_rejects_invalid_id_before_real_handler_or_blob_side_ef
     handler_calls = _record_real_tool_handlers(monkeypatch)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             (
@@ -1998,8 +2013,9 @@ async def test_tool_batch_rejects_session_reused_id_before_current_turn_proposal
                 ),
             )
         ),
-        _text_response("Done."),
     ]
+    # The model never repairs the reused ID, so both bounded re-requests see it again.
+    responses.extend([responses[-1]] * 2)
 
     async def _fake_llm(
         _messages: Any,
@@ -2057,8 +2073,7 @@ async def test_tool_batch_rejects_session_reused_id_before_current_turn_proposal
         session_id=result_session_id,
         tmp_path=tmp_path,
     )
-    assert type(caught) is AuditIntegrityError
-    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+    _assert_reused_call_id_rejection(caught)
 
 
 @pytest.mark.asyncio
@@ -2085,6 +2100,7 @@ async def test_tool_batch_rejects_id_reserved_by_prior_proposal_without_tool_row
 
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             (
@@ -2119,8 +2135,7 @@ async def test_tool_batch_rejects_id_reserved_by_prior_proposal_without_tool_row
         session_id=result_session_id,
         tmp_path=tmp_path,
     )
-    assert type(caught) is AuditIntegrityError
-    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+    _assert_reused_call_id_rejection(caught)
 
 
 @pytest.mark.parametrize(
@@ -2195,6 +2210,7 @@ async def test_tool_batch_rejects_id_owned_only_by_prior_interpretation_event(
     monkeypatch.setattr(tool_batch_module, "emit_progress", _record_progress)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         current_state_id=str(current_state_id),
         response=_tool_batch_response(
@@ -2237,8 +2253,7 @@ async def test_tool_batch_rejects_id_owned_only_by_prior_interpretation_event(
                 select(interpretation_events_table.c.tool_call_id).where(interpretation_events_table.c.session_id == result_session_id)
             ).scalars()
         ) == ["call_interpretation_orphan"]
-    assert type(caught) is AuditIntegrityError
-    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+    _assert_reused_call_id_rejection(caught)
 
 
 @pytest.mark.asyncio
@@ -2278,6 +2293,7 @@ async def test_tool_batch_rejects_non_string_or_unicode_whitespace_id(
     handler_calls = _record_real_tool_handlers(monkeypatch)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             (call_id, "get_pipeline_state", {}),
@@ -2314,6 +2330,7 @@ async def test_tool_batch_rejects_missing_id_with_leak_safe_audit_error(
     handler_calls = _record_real_tool_handlers(monkeypatch)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=response,
     )
@@ -2642,22 +2659,24 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
     persisted_call = persisted_calls[0]
     assert json.loads(persisted_call["function"]["arguments"]) == expected_arguments
     arguments_canonical = canonical_json(invalid_arguments)
-    durable_invocation = ComposerToolInvocation(
-        tool_call_id="call_invalid_read_plugin_crash",
-        tool_name="get_blob_content",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
-        result_canonical=None,
-        result_hash=None,
-        status=ComposerToolStatus.PLUGIN_CRASH,
-        error_class=error_class_canary,
-        error_message=error_class_canary,
-        version_before=1,
-        version_after=None,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    durable_invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_invalid_read_plugin_crash",
+            tool_name="get_blob_content",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
+            result_canonical=None,
+            result_hash=None,
+            status=ComposerToolStatus.PLUGIN_CRASH,
+            error_class=error_class_canary,
+            error_message=error_class_canary,
+            version_before=1,
+            version_after=None,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
     _content, audit_envelope = redacted_tool_invocation_content_and_envelope(durable_invocation)
     persisted_invocation = audit_envelope["invocation"]
@@ -3054,12 +3073,15 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
 
     assert len(result.persisted_assistant_tool_calls) == 1
     persisted_call = result.persisted_assistant_tool_calls[0]
-    assert json.loads(persisted_call["function"]["arguments"]) == {"_redaction_status": "unknown_tool"}
+    # The request did not offer the name, so the stored call has the one
+    # value-free marker in place of its arguments.
+    assert json.loads(persisted_call["function"]["arguments"]) == {"_redaction_status": "tool_not_offered"}
     persisted_content = json.loads(result.persisted_tool_row_content[0])
     assert persisted_content == {
-        "_redaction_status": "unknown_tool",
-        "success": False,
-        "data": {"error": "Unknown tool"},
+        "_redaction_status": "arg_error",
+        "error_category": "tool_not_offered",
+        "error_class": "ToolArgumentError",
+        "error_message": "<redacted-arg-error-message>",
     }
 
     sessions_service = composer_service_with_real_sessions._sessions_service  # type: ignore[attr-defined]
@@ -3086,7 +3108,7 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
     assert event.tool_call_id == "call_unknown_canary"
     evidence = json.loads(event.payload_json)
     assert json.loads(evidence["received_arguments"]) == {canary_key: canary_value}
-    assert json.loads(evidence["effective_arguments"]) == {"_redaction_status": "unknown_tool"}
+    assert json.loads(evidence["effective_arguments"]) == {"_redaction_status": "tool_not_offered"}
     display_rows = [
         {"role": row["role"], "content": row["content"], "tool_calls": row["tool_calls"] if row["role"] == "assistant" else None}
         for row in rows
@@ -3097,7 +3119,7 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
     assert canary_value not in durable_blob
     assert canary_key not in result_blob
     assert canary_value not in result_blob
-    assert "Unknown tool" in durable_blob
+    assert "tool_not_offered" in durable_blob
 
 
 @pytest.mark.asyncio
@@ -3413,8 +3435,9 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
     worker_finished = threading.Event()
     worker_invocations = 0
 
-    def _blocking_tool(*args: Any, **_kwargs: Any) -> ToolResult:
+    def _blocking_tool(*args: Any, **kwargs: Any) -> ToolResult:
         nonlocal worker_invocations
+        admit_stand_in(kwargs["admission"])
         worker_invocations += 1
         state = cast(Any, args[2])
         loop.call_soon_threadsafe(worker_started.set)

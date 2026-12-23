@@ -59,6 +59,9 @@ RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
 Effects targeting a replacing or append stream have a predecessor chain. A
 new effect is a **blocked successor** until its predecessor is `FINALIZED`;
 this prevents a later generation from overtaking uncertain earlier work.
+An output has one such chain in a run, also when it receives rows directly and
+as another output's fallback. A resumed run first finishes the writes that were
+left open and then writes its new rows.
 
 Inspection and reconciliation answer different questions. `inspect_effect`
 runs before a plan exists and describes the current target so preparation can
@@ -74,6 +77,16 @@ one of three closed results:
   coordinator stops. This is an operator boundary, not a retry hint.
 
 There is no safe speculative commit after `UNKNOWN`.
+
+One case is not a refusal. A local file output that replaces its file
+(`mode: write` without `collision_policy: fail_if_exists`) does so whatever the
+earlier file holds. When the earlier file was changed, removed or put back
+before the run's first write to it was swapped in, the coordinator records the
+reconciliation, returns the effect to `RESERVED`, inspects the file again,
+stores a new plan and replaces the file. All attempts stay on record: the
+earlier inspection, the reconciliation with the file it was planned for and the
+file it found, and the new inspection. A file that this run already swapped in
+is not written again.
 
 ## Diagnose
 
@@ -109,7 +122,7 @@ There is no safe speculative commit after `UNKNOWN`.
 | Commit outcome is `response-lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
 | Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
-| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked. Escalate with the target evidence; do not commit or manually finalize. |
+| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked. Escalate with the target evidence; do not commit or manually finalize. A resume does not ask again. |
 | `FINALIZED` | Reuse the durable finalization. Scheduler repair may close remaining pending-sink work without re-publication. |
 
 Lease takeover is a fencing operation, not permission to guess. The new owner
@@ -125,7 +138,8 @@ Local append and replacement recovery requires the supported filesystem
 semantics documented by the adapter. Preserve the target and any code-owned
 staging files until reconciliation completes. A divergent final file,
 unsupported filesystem, ambiguous rename result, or unverifiable tail is
-`UNKNOWN`; do not append or replace it again.
+`UNKNOWN`; do not append or replace it again. An earlier file that the run was
+about to replace is the exception described under "Mental model".
 
 Perform **staging cleanup** only after the owning effect is `FINALIZED`, or
 after code has proved that the candidate is unreferenced and outside the
@@ -159,6 +173,12 @@ claim must share the target transaction. Missing ledger DDL, insufficient
 permissions, or a transaction boundary that cannot prove the effect ID is a
 preflight failure; it is not a reason to fall back to legacy writes.
 
+A row with a field the target table has no column for is refused whole: none of
+its values are written. It is recorded with a reason that names the fields and
+follows the output's `on_write_failure`; the other rows are written. A field
+declared in the output's schema that the table does not have is a configuration
+error: it stops the write, and no row is refused for it.
+
 ### Dataverse
 
 This adapter reconciles durable member sub-effects. Recovery is per member;
@@ -172,12 +192,24 @@ write. After any recorded write attempt, a differing record remains `UNKNOWN`
 until resolved.
 
 A reconcile verdict already recorded as `UNKNOWN` is kept when the same run is
-resumed, including one recorded by an earlier release; resuming does not
-write. Start a new run of the pipeline to perform the upsert.
+resumed; resuming does not write. Start a new run of the pipeline to perform
+the upsert.
 
-Rows that share an alternate key within one batch are refused before any
-write. Rows that share an alternate key in different batches of one run are
-written in order, each write is recorded, and the last row's values remain.
+A row whose alternate key is missing, empty or not text, that lacks a mapped
+field, or whose lookup value is not a record reference is refused before any
+request. The reason names the field and never the value.
+
+When rows of one write share an alternate key, the first row is sent and each
+later one is refused before any request. A refused row is recorded with its
+reason and follows the output's `on_write_failure`, like any other refused row;
+the run continues. Keys are the text values of the row's key field and are
+compared exactly, without any case folding: two values that differ only in case
+are two keys here, and if the table treats them as one record the later row
+replaces the earlier one. The first row in the write's recorded order is always
+the one sent, so a resumed run refuses the same rows. If Dataverse then
+rejects the first row, the later ones stay refused. Rows that share an
+alternate key in two separate writes are written in order, each write is
+recorded, and the last row's values remain.
 
 ### Audit exports
 

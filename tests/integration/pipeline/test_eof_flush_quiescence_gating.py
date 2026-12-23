@@ -7,12 +7,9 @@ rows and zero non-pending-sink LEASED rows — otherwise a still-in-flight work
 item (a slice-4/5 slow follower's claim) could deposit a barrier arrival
 AFTER the "final" batch flushed, silently splitting it into two batches.
 
-When the peer exceeds the bounded wait, the run FAILS with
-``OrchestrationInvariantError`` and NOTHING flushes. When the simulated peer
-then completes into the barrier (its row goes LEASED→BLOCKED via the
-production ``mark_blocked``), the resume leader adopts the inherited arrival
-journal-first (§E.2 rehydration under resume provenance) and the §D step-3
-loop emits exactly ONE batch containing EVERY member, the late one included —
+The leader waits for the peer. A run that is stopped during that wait has
+flushed NOTHING; its resume recovers the peer's row and the §D step-3 loop
+emits exactly ONE batch containing EVERY member, the late one included —
 never two batches.
 
 Construction discipline: the simulated peer's rows are written by the
@@ -23,6 +20,7 @@ crafted from inside the source plugin at the exact EOF instant.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -32,7 +30,7 @@ from sqlalchemy import select
 from elspeth.contracts import PipelineRow, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import WorkerMembershipToken
-from elspeth.contracts.errors import OrchestrationInvariantError, RunMembershipLostError
+from elspeth.contracts.errors import GracefulShutdownError, RunMembershipLostError
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -51,7 +49,6 @@ from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
-from elspeth.engine.processor import RowProcessor
 from tests.fixtures.base_classes import _TestSourceBase
 from tests.fixtures.landscape import expire_lease, leader_token_for
 from tests.fixtures.plugins import CollectSink, ListSource
@@ -204,14 +201,14 @@ def _batches(db: LandscapeDB) -> list[dict[str, Any]]:
 
 @pytest.mark.timeout(120)
 class TestEofFlushQuiescenceGating:
-    def test_in_flight_peer_lease_at_eof_refuses_the_flush_then_single_batch_on_resume(
+    def test_in_flight_peer_lease_at_eof_holds_the_flush_back_then_single_batch_on_resume(
         self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The full §D story in one run+resume:
 
-        Phase 1 (step 2, refusal): a foreign LEASED row exists at EOF — the
-        flush is REFUSED before completing any batch or emitting any
-        PENDING_SINK from the barrier; the run fails loudly.
+        Phase 1 (step 2): a foreign LEASED row exists at EOF — the leader
+        waits for it and is stopped there, before completing any batch or
+        emitting any PENDING_SINK from the barrier.
 
         Phase 2 (the finalized run has evicted the peer + resume): the stale
         peer cannot mutate its claim. Once its lease expires, the resume
@@ -232,10 +229,11 @@ class TestEofFlushQuiescenceGating:
         config, graph = _build_eof_aggregation_pipeline(source, transform, sink)
         orchestrator = Orchestrator(db=db, checkpoint_manager=checkpoint_mgr, checkpoint_config=checkpoint_config)
 
+        stop = threading.Event()
         with monkeypatch.context() as patch:
-            patch.setattr(RowProcessor, "peer_lease_wait_budget_seconds", lambda self: 0.0)
-            with pytest.raises(OrchestrationInvariantError, match="End-of-input barrier flush refused"):
-                orchestrator.run(config, graph=graph, payload_store=payload_store)
+            patch.setattr("elspeth.engine.orchestrator.leader_drain.time.sleep", lambda _seconds: stop.set())
+            with pytest.raises(GracefulShutdownError):
+                orchestrator.run(config, graph=graph, payload_store=payload_store, shutdown_event=stop)
 
         # (1) The EOF flush did NOT run while the LEASED row existed: no
         # batch completed, no PENDING_SINK emitted from the barrier, the

@@ -5,6 +5,7 @@ from typing import Annotated
 from uuid import uuid4
 
 from elspeth.contracts import errors as contract_errors
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -15,6 +16,7 @@ from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError, ToolArgumentError
 from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
 from elspeth.web.composer.tools._common import _candidate_rejection_result
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
@@ -97,6 +99,7 @@ async def _reject_legacy_proposal_refusal(
     session_id: UUID,
     proposal_id: UUID,
     actor: str,
+    admission: AdmittedOperation | None,
     lease: SessionOperationLease,
     cancellations: _DeferredCancellationState,
 ) -> bool:
@@ -107,6 +110,7 @@ async def _reject_legacy_proposal_refusal(
                 session_id=session_id,
                 proposal_id=proposal_id,
                 actor=actor,
+                admission=admission,
                 session_operation_context=lease.context,
             ),
             state=cancellations,
@@ -560,6 +564,8 @@ async def accept_composition_proposal(
                         expected_current_state_id=current_record.id if current_record is not None else None,
                         state=accepted_state,
                         actor=f"user:{user.user_id}",
+                        # An earlier attempt already made the file change; nothing runs now.
+                        admission=None,
                         session_operation_context=lease.context,
                     )
                 )
@@ -575,6 +581,13 @@ async def accept_composition_proposal(
                     raise asyncio.CancelledError
                 return response
             legacy_cancellations = _DeferredCancellationState()
+            acceptance = AdmissionCapture.for_call(
+                proposal.tool_name,
+                current_state,
+                session_scope=f"session:{session.id}",
+                plugin_snapshot=plugin_snapshot,
+                expected=proposal_authority.admission,
+            )
             try:
                 result, was_cancelled = await _await_with_deferred_cancellation(
                     run_sync_in_worker(
@@ -600,6 +613,7 @@ async def accept_composition_proposal(
                         composer_skill_hash=proposal.composer_skill_hash,
                         tool_arguments_hash=proposal.tool_arguments_hash,
                         effect_origin=ProposalAcceptance(proposal.id),
+                        admission=acceptance,
                         validate_arguments=True,
                         require_data_dir_for_paths=True,
                         require_explicit_file_sink_policy=True,
@@ -612,6 +626,7 @@ async def accept_composition_proposal(
                     session_id=session.id,
                     proposal_id=proposal.id,
                     actor=f"system:argument-invalid:user:{user.user_id}",
+                    admission=acceptance.operation,
                     lease=lease,
                     cancellations=legacy_cancellations,
                 )
@@ -651,6 +666,7 @@ async def accept_composition_proposal(
                     session_id=session.id,
                     proposal_id=proposal.id,
                     actor=f"system:required-controls-changed:user:{user.user_id}",
+                    admission=acceptance.operation,
                     lease=lease,
                     cancellations=legacy_cancellations,
                 )
@@ -686,6 +702,7 @@ async def accept_composition_proposal(
                     session_id=session.id,
                     proposal_id=proposal.id,
                     actor=f"system:no-change:user:{user.user_id}",
+                    admission=acceptance.operation,
                     lease=lease,
                     cancellations=legacy_cancellations,
                 )
@@ -789,6 +806,7 @@ async def accept_composition_proposal(
                                 session_id=session.id,
                                 proposal_id=proposal.id,
                                 actor=f"system:auto_reject_validation_failed:user:{user.user_id}",
+                                admission=acceptance.operation,
                                 session_operation_context=lease.context,
                             )
                         )
@@ -880,6 +898,7 @@ async def accept_composition_proposal(
                         expected_current_state_id=current_record.id if current_record is not None else None,
                         state=accepted_state,
                         actor=f"user:{user.user_id}",
+                        admission=acceptance.operation,
                         session_operation_context=lease.context,
                         prepared_interpretations=prepared_interpretations,
                     )

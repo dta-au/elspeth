@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
@@ -29,6 +30,7 @@ from elspeth.plugins.infrastructure.config_base import (
     TextEncoding,
     TransformDataConfig,
 )
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
@@ -286,7 +288,7 @@ def _build_blob_csv_output_schema_config(schema_config: SchemaConfig, cfg: BlobC
     )
 
 
-class BlobCSVExpand(BaseTransform):
+class BlobCSVExpand(BaseTransform, TimeBoundedCall):
     """Parse a CSV blob and emit one output row per CSV data row."""
 
     # blob_ref_field is the INPUT column ("Input field containing a payload-store
@@ -295,7 +297,7 @@ class BlobCSVExpand(BaseTransform):
     name = "blob_csv_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:3220f35f03ae746b"
+    source_file_hash: str | None = "sha256:d3596c3023822ba6"
     config_model = BlobCSVExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a CSV blob and you need to "
@@ -485,6 +487,10 @@ class BlobCSVExpand(BaseTransform):
             if ctx.payload_store is None:
                 raise FrameworkBugError("BlobCSVExpand requires payload_store — orchestrator must configure it before on_start().")
             self._payload_store = ctx.payload_store
+
+    @property
+    def longest_call_seconds(self) -> float:
+        return local_call_seconds(input_bytes=self._max_blob_bytes, output_rows=self._max_output_rows)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         del ctx

@@ -93,17 +93,35 @@ class TestJSONSinkConfigureForResume:
 
 
 class TestJSONSinkResumeModeResolution:
-    """elspeth-fc9906e398: resolved effect mode must claim what resume executes."""
+    """elspeth-fc9906e398: resolved effect mode must claim what resume executes.
 
-    def test_resume_purpose_resolves_post_resume_append_mode(self) -> None:
-        """A write-configured JSONL sink resumes in append mode; the resolver must say so."""
+    Resume executes the configured mode.
+    """
+
+    @pytest.mark.parametrize(
+        ("mode", "collision_policy"),
+        [("write", None), ("write", "fail_if_exists"), ("write", "auto_increment"), ("append", "append_or_create")],
+    )
+    def test_resume_purpose_resolves_the_configured_mode(self, mode: str, collision_policy: str | None) -> None:
         from elspeth.contracts.sink_effects import ResolvedSinkEffectMode, SinkEffectExecutionPurpose
+        from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode
 
-        config = {"path": "/tmp/out.jsonl", "schema": {"mode": "observed"}, "format": "jsonl", "mode": "write"}
+        config = {
+            "path": "/tmp/out.jsonl",
+            "schema": {"mode": "observed"},
+            "format": "jsonl",
+            "mode": mode,
+            "collision_policy": collision_policy,
+        }
 
         resolved = JSONSink._resolve_sink_effect_mode(config, purpose=SinkEffectExecutionPurpose.RESUME)
+        with plugin_preflight_mode(True):
+            sink = JSONSink(dict(config))
+        sink.configure_for_resume()
 
-        assert resolved == ResolvedSinkEffectMode("append")
+        assert resolved == ResolvedSinkEffectMode(mode)
+        assert sink._mode == mode
+        assert sink._collision_policy == collision_policy
 
     def test_fresh_purpose_keeps_configured_mode(self) -> None:
         from elspeth.contracts.sink_effects import ResolvedSinkEffectMode, SinkEffectExecutionPurpose

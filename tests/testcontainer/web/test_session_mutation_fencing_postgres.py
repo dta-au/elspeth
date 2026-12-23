@@ -22,6 +22,7 @@ import structlog
 from sqlalchemy import Engine, event, func, insert, select, update
 from sqlalchemy.engine import Connection
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.proposal_admission import stand_in_admission
 from tests.helpers.stage_entry import require_stage_entry
 
 from elspeth.contracts.advisory_locks import ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, ELSPETH_SESSIONS_LOCK_CLASSID
@@ -214,6 +215,7 @@ async def test_postgres_composer_proposal_stale_predecessor_writes_nothing_befor
             arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             arguments_redacted_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             base_state_id=None,
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="composer-web:user-alice",
             session_operation_context=predecessor,
         )
@@ -273,6 +275,7 @@ async def test_postgres_composer_proposal_stale_predecessor_writes_nothing_befor
             arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             arguments_redacted_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             base_state_id=None,
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="composer-web:user-alice",
             session_operation_context=successor,
         )
@@ -323,6 +326,7 @@ async def test_postgres_composer_proposal_reject_stale_predecessor_writes_nothin
             arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             arguments_redacted_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             base_state_id=None,
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="composer-web:user-alice",
             session_operation_context=compose_context,
         )
@@ -452,6 +456,7 @@ async def test_postgres_composer_proposal_accept_stale_predecessor_writes_nothin
             arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             arguments_redacted_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             base_state_id=None,
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="composer-web:user-alice",
             session_operation_context=compose_context,
         )
@@ -494,6 +499,7 @@ async def test_postgres_composer_proposal_accept_stale_predecessor_writes_nothin
             proposal_id=proposal.id,
             expected_current_state_id=None,
             state=CompositionStateData(is_valid=True),
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="user:alice",
             session_operation_context=predecessor,
         )
@@ -556,6 +562,7 @@ async def test_postgres_composer_proposal_accept_stale_predecessor_writes_nothin
             proposal_id=proposal.id,
             expected_current_state_id=None,
             state=CompositionStateData(is_valid=True),
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="user:alice",
             session_operation_context=successor,
         )
@@ -577,7 +584,10 @@ async def test_postgres_composer_proposal_accept_stale_predecessor_writes_nothin
         accepted_event = accepted_events[0]
         assert committed.status == committed_row.status == "committed"
         assert committed_row.committed_state_id == state_id == str(committed.committed_state_id)
-        assert accepted_event.payload == {"committed_state_id": state_id}
+        assert accepted_event.payload == {
+            "committed_state_id": state_id,
+            "admission": stand_in_admission("set_pipeline", session_id).to_record(),
+        }
         assert committed_row.audit_event_id == accepted_event.id == str(committed.audit_event_id)
         assert committed_row.updated_at == accepted_event.created_at == states[0].created_at
     finally:

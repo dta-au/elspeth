@@ -48,10 +48,11 @@ from typing import Any, NoReturn, cast
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, insert, select, update
 
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -77,6 +78,7 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     runs_table,
     scheduler_events_table,
+    token_outcomes_table,
     token_parents_table,
     token_work_items_table,
 )
@@ -572,6 +574,79 @@ def test_recovery_drain_recovers_parked_pending_sinks_before_claiming_ready() ->
     assert by_token[ready_token.token_id].path is TerminalPath.FILTER_DROPPED
     status, _owner = _row_status(setup, ready_item_id)
     assert status == TokenWorkStatus.TERMINAL.value
+
+
+@pytest.mark.parametrize("waiting", [2, 6])
+def test_recovery_repairs_waiting_sink_rows_once_whatever_their_number(waiting: int) -> None:
+    """The repair reads every waiting row, so it must not run again for each claim."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    parked = [_park_pending_sink(setup, spy, clock, sequence=i)[1] for i in range(waiting)]
+
+    spy.calls.clear()
+    results = processor.drain_scheduled_work(_ctx(setup))
+
+    assert [result.token.token_id for result in results] == [token.token_id for token in parked]
+    assert len(spy.calls_for("claim_pending_sink")) == waiting + 1
+    assert len(spy.calls_for("terminalize_pending_sinks_with_terminal_outcomes")) == 1
+
+
+def test_recovery_repairs_a_written_row_whose_dead_worker_loses_its_lease_during_the_drain() -> None:
+    """The sink wrote the row and its worker died before the handoff mark. Its
+    lease expires after the first repair: the row is repaired, never written again."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    _waiting_id, waiting = _park_pending_sink(setup, spy, clock, sequence=0)
+    written_id, written = _park_pending_sink(setup, spy, clock, sequence=1)
+    setup.execution.record_completed_node_state(
+        token_id=written.token_id,
+        node_id=setup.source_node_id,
+        step_index=0,
+        input_data={"id": 1},
+        output_data={"id": 1},
+        duration_ms=0.0,
+        coordination_token=setup.coordination_token,
+    )
+    items = token_work_items_table.c
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            update(token_work_items_table)
+            .where(items.work_item_id == written_id)
+            .values(status=TokenWorkStatus.LEASED.value, lease_owner=CRASHED_OWNER, lease_expires_at=datetime.now(UTC) + timedelta(hours=1))
+        )
+        conn.execute(
+            insert(token_outcomes_table).values(
+                outcome_id="outcome-written",
+                run_id=setup.run_id,
+                token_id=written.token_id,
+                outcome=TerminalOutcome.SUCCESS.value,
+                path=TerminalPath.DEFAULT_FLOW.value,
+                completed=1,
+                recorded_at=datetime.now(UTC),
+                sink_name="default",
+            )
+        )
+    claim = spy.claim_pending_sink
+
+    def claim_then_lose_the_worker(**kwargs: Any) -> Any:
+        claimed = claim(**kwargs)
+        long_ago = datetime.now(UTC) - timedelta(days=1)
+        with setup.db.engine.begin() as conn:
+            conn.execute(
+                update(token_work_items_table)
+                .where(items.work_item_id == written_id, items.status == TokenWorkStatus.LEASED.value)
+                .values(lease_expires_at=long_ago)
+            )
+            conn.execute(
+                update(run_workers_table).where(run_workers_table.c.worker_id == CRASHED_OWNER).values(heartbeat_expires_at=long_ago)
+            )
+        return claimed
+
+    with patch.object(spy, "claim_pending_sink", new=claim_then_lose_the_worker):
+        results = processor.drain_scheduled_work(_ctx(setup))
+
+    assert [result.token.token_id for result in results] == [waiting.token_id]
+    assert _row_status(setup, written_id)[0] == TokenWorkStatus.TERMINAL.value
 
 
 def test_eof_claims_all_ready_continuations_without_recovering_pending_sinks() -> None:
@@ -1505,8 +1580,24 @@ def test_non_recovery_drains_run_maintenance_every_interval() -> None:
     processor._drain_scheduler_claims(ctx=ctx, pending_items={}, recover_pending_sinks=False)
     recoveries = spy.calls_for("recover_expired_leases")
     assert len(recoveries) == 1
-    assert set(recoveries[0]) == {"coordination_token"}
+    assert set(recoveries[0]) == {"coordination_token", "stall_budget_seconds"}
     assert recoveries[0]["coordination_token"].worker_id == LEADER_OWNER
+
+
+def test_every_reclaim_of_the_leader_spares_the_longest_stated_call() -> None:
+    """Maintenance and pending-sink recovery both pass the limit derived from the transforms."""
+
+    class _LongCall(PassTransform, TimeBoundedCall):
+        determinism = PassTransform.determinism
+        longest_call_seconds = 3600.0
+
+    processor, spy, setup, _clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True, transform=_LongCall())
+    spy.calls.clear()
+    processor.reap_expired_peer_leases()
+    processor.drain_scheduled_work(_ctx(setup))
+    recoveries = spy.calls_for("recover_expired_leases")
+    assert len(recoveries) >= 3
+    assert {call["stall_budget_seconds"] for call in recoveries} == {4200.0}
 
 
 def test_production_maintenance_evicts_only_stale_same_run_follower() -> None:

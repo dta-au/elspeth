@@ -19,7 +19,7 @@ from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, bindparam, func, select
+from sqlalchemy import CompoundSelect, and_, bindparam, func, select, union_all
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts import AggregationParentDisposition, CoalesceParentCompletion, CommittedChild, CommittedCollect, Row, Token
@@ -149,7 +149,8 @@ def _require_prior_on(conn: Connection, prepared: RunPayloadPublication | None, 
     table = receipt.owner_table
     publication_id = stable_hash((receipt.holder.holder_id, table, owner_key))
     expected = replace(receipt, owner_key=owner_key, publication_id=publication_id, operation_id=f"{table}:{publication_id}")
-    replace(prepared, receipt=expected).require_prior_on(conn)
+    rebound = replace(prepared, receipt=expected)
+    rebound.require_prior_on(conn)
 
 
 def _row_dependencies(
@@ -219,6 +220,19 @@ def _expected_child_frames(
 ) -> tuple[LineageFrame, ...]:
     """The child's expected persisted path: the parent's path plus one closer frame."""
     return (*parent_path, LineageFrame(kind=kind, group_id=group_id, member_key=member_key))
+
+
+def _committed_release_ids(*, run_id: str, representative_token_id: str, closed_group_id: str) -> CompoundSelect[tuple[str]]:
+    """The ids of the releases that this representative opened or that closed this group.
+
+    Each condition finds its groups in an index of its own. Joined by OR,
+    SQLite would visit every group of the run for each release.
+    """
+    groups = group_records_table.c
+    in_run = select(groups.group_id).where(groups.run_id == run_id)
+    return union_all(
+        in_run.where(groups.opener_token_id == representative_token_id), in_run.where(groups.closes_group_id == closed_group_id)
+    )
 
 
 def is_release_group(conn: Connection, *, run_id: str, group_id: str) -> bool:
@@ -2231,9 +2245,9 @@ class RowTokenRepository:
         if run_id != coordination_token.run_id:
             raise AuditIntegrityError("collect_tokens: members do not belong to the authority's run")
         groups = group_records_table.c
+        found = _committed_release_ids(run_id=run_id, representative_token_id=representative.token_id, closed_group_id=group_id)
         release = select(groups.group_id, groups.member_count, groups.opener_token_id, groups.closes_group_id, groups.kind).where(
-            groups.run_id == run_id,
-            (groups.opener_token_id == representative.token_id) | (groups.closes_group_id == group_id),
+            groups.run_id == run_id, groups.group_id.in_(found)
         )
         store = self._run_store(run_id, leader=coordination_token)
         replay = self._ops.execute_fetchone(release) is not None

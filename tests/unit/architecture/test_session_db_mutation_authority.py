@@ -1881,7 +1881,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="1cee5fc835f0f484",
+        fingerprint="63e1ddd365255e3e",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -1891,7 +1891,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="1cee5fc835f0f484",
+        fingerprint="63e1ddd365255e3e",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -3151,7 +3151,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="record_token_usage_on_connection",
         table="token_usage_ledger",
         operation="insert",
-        fingerprint="4ef5987a855f75de",
+        fingerprint="2faad7e40ef7977d",
         ordinal=1,
         authority="QuotaAuthority",
         connection_escape=False,
@@ -3381,7 +3381,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="insert_composer_effect_receipt",
         table="composer_tool_effect_receipts",
         operation="insert",
-        fingerprint="988bf3863482211f",
+        fingerprint="5de2930023b7a9a4",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
@@ -4504,7 +4504,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.accept_pending_ordinary_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="f381d823a069aec1",
+        fingerprint="e26027f7eed5234b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4524,7 +4524,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.create_composition_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="55c8854837524a3f",
+        fingerprint="30416797be493c70",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4564,7 +4564,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.reject_pending_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="4edca25f17ba8d46",
+        fingerprint="f545b4d36769ae3b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -5582,12 +5582,35 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
+    # Discovery locks each candidate's session and reads its rows; the second
+    # look reads one run's row and its start permit without a lock. None of
+    # them writes: claiming a run takes a fresh EXECUTE lease.
     WriterIdentity(
         path="src/elspeth/web/coordination/run_recovery_authority.py",
         symbol="RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1df9e28a3d44d4d9",
+        fingerprint="84518f8bd1a1dab5",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/run_recovery_authority.py",
+        symbol="RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="1755d9120a356216",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/run_recovery_authority.py",
+        symbol="RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="ff44a02955964c22",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6464,6 +6487,16 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
         connection_escape=True,
     ),
+    # One SELECT of the run's own seat key; it returns nothing and opens no transaction of its own.
+    WriterIdentity(
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.require_seat",
+        "<non-session-write-connection>",
+        "write_connection",
+        "97d1a4d0bad36eca",
+        1,
+        None,
+    ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_coordination_repository.py",
         "RunCoordinationRepository.dead_non_leader_workers",
@@ -6671,14 +6704,14 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
-    # The drain guard's progress measure: two read-only SELECTs over the journal
+    # The drain guard's progress measure: one read-only SELECT over the journal
     # under the same shared-connection lock. It exposes no connection.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.remaining_work",
         "<non-session-write-connection>",
         "write_connection",
-        "e4318ce8ee77c43d",
+        "03967b3b349f2fd8",
         1,
         None,
     ),
@@ -6878,8 +6911,10 @@ _PRAGMA_ASSIGNMENT = re.compile(r"PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z0
 # establishes its receiver. The limiter passes its SQLite connection into
 # the bucket, whose put and leak methods reserve the writer before counting.
 _REVIEWED_SQLITE_CONNECTION_CONTROLS: dict[str, tuple[str, frozenset[tuple[str, str]]]] = {
+    # A wait for the limiter renews the row's claim between its polls. The bucket, its
+    # connection and its transaction statements are unchanged.
     "src/elspeth/core/rate_limit/limiter.py": (
-        "276c3a1f1f596a31b4afeacabf2bc335a491ef331b395ef391eb91738dabf7b1",
+        "df7f48616402f55f66b04f8b4fec235707ff0b1444788566fa483e8e98455234",
         frozenset(
             {
                 ("RateLimiter.__init__", "self._conn.execute('PRAGMA synchronous=FULL')"),
@@ -14411,6 +14446,41 @@ def test_global_run_recovery_writer_is_exact_contained_and_replaces_direct_servi
     assert len(acquisitions) == len(reviewed_acquisitions) == 3
     assert not any(site.connection_escape for site in acquisitions)
     assert inventory_drift(acquisitions, reviewed_acquisitions) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("symbol", "read"),
+    [
+        (
+            "RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
+            "select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())",
+        ),
+        (
+            "RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
+            "select(runs_table)\n                    .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
+        ),
+        (
+            "RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+            "select(run_start_permits_table).where(run_start_permits_table.c.run_id == str(run.id))",
+        ),
+    ],
+)
+def test_global_run_recovery_readers_refuse_an_injected_write(tmp_path: Path, symbol: str, read: str) -> None:
+    path = "src/elspeth/web/coordination/run_recovery_authority.py"
+    source = (_repo_root() / path).read_text(encoding="utf-8")
+    copied = tmp_path / path
+    copied.parent.mkdir(parents=True)
+    copied.write_text(source, encoding="utf-8")
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == path and site.symbol == symbol]
+    baseline = [site for site in scan_production_writers([copied], anchor=tmp_path) if site.symbol == symbol]
+    assert len(baseline) == len(reviewed) == 1
+    assert subtract_reviewed_read_identities(baseline, reviewed) == ([], [])
+    assert source.count(read) == 1
+    copied.write_text(source.replace(read, 'update(runs_table).values(status="failed")'), encoding="utf-8")
+    mutated = [site for site in scan_production_writers([copied], anchor=tmp_path) if site.symbol == symbol]
+    remaining, stale = subtract_reviewed_read_identities(mutated, reviewed)
+    assert stale == reviewed
+    assert any(site.table == "runs" and site.operation == "update" for site in remaining)
 
 
 def test_web_instance_membership_writer_is_exact_contained_and_operation_exact() -> None:
@@ -22124,7 +22194,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 65
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 66
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

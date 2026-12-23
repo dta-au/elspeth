@@ -27,8 +27,10 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationEntry, ValidationSummary
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import ToolResult
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
@@ -127,10 +129,11 @@ async def test_failed_mutation_persists_unredacted_rejection_row(
     ) -> Any:
         return responses.pop(0)
 
-    with patch(
-        "elspeth.web.composer.tool_batch.execute_tool",
-        side_effect=lambda *a, **k: _failed_mutation_result(_empty_state()),
-    ):
+    def failed_mutation(*_args: Any, admission: AdmissionCapture, **_kwargs: Any) -> ToolResult:
+        admit_stand_in(admission)
+        return _failed_mutation_result(_empty_state())
+
+    with patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=failed_mutation):
         await _run_one_turn(service, llm=_fake_llm, session_id=result_session_id)
 
     rows = _rejection_rows(service, result_session_id)

@@ -33,6 +33,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.execution.discard_summary import _sqlite_database_file_missing
 from elspeth.web.execution.schemas import RunOutputArtifact, RunOutputArtifactStorageKind, RunOutputsResponse
 from elspeth.web.paths import allowed_sink_directories
+from elspeth.web.sessions.time_normalization import restore_utc
 
 _FILE_URI_PREFIX = "file://"
 
@@ -246,7 +247,7 @@ def load_run_outputs_from_db(
                     size_bytes=row.size_bytes,
                     publication_performed=row.publication_performed,
                     publication_evidence_kind=row.publication_evidence_kind,
-                    created_at=row.created_at,
+                    created_at=restore_utc(row.created_at),
                     exists_now=exists_now,
                     downloadable=downloadable,
                     storage_kind=storage_kind,

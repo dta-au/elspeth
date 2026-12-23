@@ -24,6 +24,7 @@ from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectAuditExportSnapshotInput,
@@ -62,6 +63,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     continuation_emission,
     inspect_local_effect,
     iter_path_chunks,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
@@ -115,7 +117,7 @@ class JSONSinkConfig(SinkPathConfig):
         return self
 
 
-class JSONSink(BaseSink):
+class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     """Write rows to a JSON file.
 
     Returns ArtifactDescriptor with SHA-256 content hash for audit integrity.
@@ -136,7 +138,7 @@ class JSONSink(BaseSink):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5a31a0126e1e0415"
+    source_file_hash: str | None = "sha256:60e6454dc5605521"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -175,13 +177,9 @@ class JSONSink(BaseSink):
         cfg = JSONSinkConfig.from_dict(dict(config), plugin_name=cls.name)
         if purpose is SinkEffectExecutionPurpose.AUDIT_EXPORT:
             cls._validate_audit_export_config(cfg)
-        if purpose is SinkEffectExecutionPurpose.RESUME:
-            # configure_for_resume() switches the live sink to canonical
-            # append before admission is issued; the resolved mode must claim
-            # the mode resume actually executes (elspeth-fc9906e398). A JSON
-            # array target never reaches admission under resume: its
-            # configure_for_resume() refusal aborts the flow first.
-            return ResolvedSinkEffectMode("append")
+        # Every purpose but the audit export runs the configured mode. A
+        # resumed run does too: the effect chain in the Landscape carries the
+        # rows this run already delivered, so resume never needs "append".
         return ResolvedSinkEffectMode(cfg.mode)
 
     @classmethod
@@ -203,19 +201,17 @@ class JSONSink(BaseSink):
     # determinism inherited from BaseSink (IO_WRITE)
 
     # Note: supports_resume is set per-instance in __init__ based on format.
-    # JSONL format supports resume (append), JSON array does not.
-    # JSON array format rewrites the entire file on each write (seek(0) + truncate),
-    # so it cannot append to existing output. JSONL writes line-by-line and can
-    # append to existing files.
+    # The command line resumes a JSONL output and refuses a JSON array output.
     _format: Literal["json", "jsonl"]
     _schema_config: SchemaConfig
     _collision_policy: OutputCollisionPolicy | None
 
     def configure_for_resume(self) -> None:
-        """Configure JSON sink for resume mode.
+        """Configure JSON sink for resume: nothing to switch for JSONL.
 
-        Only JSONL format supports resume. JSON array format rewrites the
-        entire file on each write and cannot append.
+        A resumed JSONL run keeps the configured mode and collision policy;
+        the rows this run already delivered come back from its effect chain.
+        The command line does not resume a JSON array output.
 
         Raises:
             NotImplementedError: If format is JSON array (not JSONL).
@@ -226,8 +222,6 @@ class JSONSink(BaseSink):
                 f"JSON array format rewrites the entire file and cannot append. "
                 f"Use format='jsonl' for resumable JSON output."
             )
-        self._mode = "append"
-        self._collision_policy = "append_or_create"
 
     def _scan_existing_jsonl(self) -> tuple[str | None, list[str] | None]:
         """Scan a non-empty JSONL baseline; return (refusal reason, first-line keys).
@@ -378,7 +372,7 @@ class JSONSink(BaseSink):
         self._format = fmt
 
         # Set resume capability based on format
-        # JSONL can append; JSON array rewrites entirely and cannot resume
+        # The command line resumes JSONL and refuses a JSON array output
         self.supports_resume = fmt == "jsonl"
 
         # Store schema config for audit trail
@@ -511,13 +505,13 @@ class JSONSink(BaseSink):
 
         def json_array_chunks() -> Iterator[bytes]:
             # A JSON array is always rebuilt from the full cumulative snapshot:
-            # the config refuses format=json with mode=append and
-            # configure_for_resume refuses every format but jsonl, so
-            # continuation_emission never asks an array to keep file bytes.
+            # the config refuses format=json with mode=append and resume keeps
+            # the configured mode, so continuation_emission never asks an
+            # array to keep file bytes.
             if include_baseline:
                 raise FrameworkBugError(
                     "JSONSink format='json' reached a baseline-append rebuild; JSON arrays never append "
-                    "(mode='append' is refused for format='json' and resume is jsonl-only)."
+                    "(mode='append' is refused for format='json')."
                 )
             encoder = codecs.getincrementalencoder(self._encoding)()
             iterator = iter(serialized_rows())
@@ -561,7 +555,13 @@ class JSONSink(BaseSink):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan)
+        return reconcile_local_effect(plan, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._mode != "append" and self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx

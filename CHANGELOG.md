@@ -17,7 +17,7 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge requires explicit enrollment. The session epoch moves to 83
+Payload purge requires explicit enrollment. The session epoch moves to 84
 and the Landscape epoch moves to 54. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
@@ -36,10 +36,14 @@ or an image.
   `landscape_commit_route`; update automation that expects an exact list of
   checks. A commit is durable on the primary only: after a failover to a
   standby, synchronous or not, recent commits can be missing. On PostgreSQL,
-  payload purge is refused while `synchronous_standby_names` is set. Finish a
-  pending purge before you set the names, because content it reserved refuses
-  the runs that write the same bytes. See
+  payload purge and `reconcile-payloads --delete` are refused while
+  `synchronous_standby_names` is set. Finish a pending purge before you set
+  the names: a run that writes content which it reserved waits for the purge,
+  and ends as failed when nothing finishes it. See
   [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
+- **Send the times of `PATCH /api/composer-preferences` with a zone.**
+  `freeform_intro_dismissed_at` and `tutorial_completed_at` need `Z` or an
+  offset. A time without one receives HTTP 422.
 - **Expect the Composer MCP server to keep running past a damaged session.**
   The server used to refuse every call after one session's stored data
   proved damaged. It now refuses that session alone, with the code
@@ -189,7 +193,23 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 83 and Landscape epoch 54.** Sessions epoch 83 records
+- **Sessions epoch 84 and Landscape epoch 54.** Sessions epoch 84 records
+  the operation that every completed web Composer tool call was admitted as.
+  Private tool records use `composer.private-tool-evidence.v2` and describe
+  that operation in `admission`. Stored tool records, pipeline dispatch
+  records and `composer_tool_effect_receipts` name it with the new
+  `admission_reference`. Every successful call has a reference. It is null
+  for a call that was refused before its arguments were read, or that never
+  completed. A stored call that only staged a proposal carries
+  `staged_proposal_id`.
+  A pending proposal keeps the admission of the call that made it
+  (`tool_proposal_created.v2`) or its reference
+  (`pipeline_proposal_created.v4`). Accepting an ordinary proposal runs only
+  that same change, and its accepted or automatically rejected record keeps
+  the operation the acceptance ran. The proposal events API omits this
+  evidence. Keep earlier private evidence with the application that recorded
+  it for reinspection.
+  Do not reconstruct admission from old arguments. Epoch 83 records
   the tools required by each post-call hint and omits hints from stored
   source and sink inventories. Epoch 82 records shared pipeline imports,
   their files and publication attempts in `shared_imports`,
@@ -198,9 +218,10 @@ or an image.
   (`composer_tool_effect_receipts`) introduced in epoch 80 and the two
   indexed keys for replaying private Composer evidence introduced in epoch 81.
   ELSPETH refuses Sessions stores from earlier releases on open. It also
-  refuses epoch-80, epoch-81 and epoch-82 stores from earlier 0.8.21 builds.
+  refuses epoch-80, epoch-81, epoch-82 and epoch-83 stores from earlier
+  0.8.21 builds.
   Preserve the old store with the application that recorded it and provision
-  a new epoch-83 Sessions store. There is no migration. Start new conversations
+  a new epoch-84 Sessions store. There is no migration. Start new conversations
   in the new store.
 - **Update Composer clients and custom plugins.** The `list_sources` and
   `list_sinks` tools omit `composer_hints`. Request hints for the chosen
@@ -230,7 +251,8 @@ or an image.
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52 and epoch-53 stores from earlier 0.8.21 builds. Adding
+  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds,
+  because the output write chains changed within epoch 54. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -282,6 +304,14 @@ or an image.
   identity cannot be used. Restore matching components together from a
   verified backup. Old share links stop working at upgrade and library
   entries do not carry over.
+- **Plan space for payloads on shared network storage.** On Amazon EFS and
+  Azure Files neither `elspeth --managed purge` nor
+  `elspeth --managed reconcile-payloads` removes a payload file in 0.8.21.
+  Each stops with exit code 1 and the message `A managed store needs local
+  ext4, XFS or Btrfs storage`, and changes nothing. The payload folder there
+  keeps growing: plan space for it and watch its use. Removal on shared
+  network storage is planned for 0.8.22. Local ext4, XFS and Btrfs stores
+  are not affected.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**
 - **Finish or abandon interrupted runs before upgrading.** Resuming a run across
@@ -477,7 +507,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 | Scope | Previous value | 0.8.21 value |
 |---|---|---|
 | Tool | `SCHEMA_VALIDATION` | `schema_validation` |
-| Tool and planner | `DISCOVERY_ONLY` | `discovery_only` |
+| Tool | `DISCOVERY_ONLY` | `discovery_only` |
 | Tool | `DUPLICATE_RESOLVED_INTERPRETATION` | `duplicate_resolved_interpretation` |
 | Tool | `RATE_CAP_PER_TERM` | `rate_cap_per_term` |
 | Tool | `RATE_CAP_PER_SESSION_DAY` | `rate_cap_per_session_day` |
@@ -505,8 +535,65 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 | Planner | `TOOL_CALLS_EXHAUSTED` | `tool_calls_exhausted` |
 | Planner | `VALIDATION_FAILED` | `validation_failed` |
 
+### Added
+
+- `elspeth --managed reconcile-payloads --settings settings.yaml` reports
+  payload files and temporary files in an enrolled local payload folder that
+  no ledger record accounts for. Such files can remain when a run stops
+  unexpectedly, and purge does not find them. The command changes nothing
+  unless `--delete` is given; removal asks for confirmation unless `--yes`
+  is added. It leaves any file changed within `--min-age-hours` (default 24),
+  any file that a run still live in the store may have written, any file a
+  run has recorded and any name it does not recognise. It never removes a
+  file whose time falls outside every period in which a run recorded in the
+  database was executing; it counts and explains such files. When any
+  unrecorded file is newer than every run recorded in the database, which is
+  how a folder looks to an older copy of its database, `--delete` removes
+  nothing and exits 1 unless `--database-is-current` is also given, and
+  `--yes` does not imply it. Known limit: on a restored or copied database,
+  payloads recorded by the newer copy in about the first 380 seconds after
+  the copy was made cannot be told from leftovers, so do not use `--delete`
+  there until the newer copy is given up. The
+  database and the payload folder must come from the same backup moment:
+  after a point-in-time recovery of the database alone, files recorded since
+  that point look unrecorded. Known limit: on shared network storage (Amazon
+  EFS, Azure Files) neither the managed purge nor this command removes
+  payload files yet, so expired and unrecorded files stay there. This is
+  planned for the next release. A run that stores the bytes of a file under
+  removal waits for as long as the command works on it, and then stores them
+  again. If the command was killed before it finished the removal, the run
+  stops after about 30 seconds with an error that names the command to run
+  again. Then resume the run if it had finished
+  reading its source (as with `snapshot_for_resume: true`); otherwise start
+  it again. The
+  command finishes the one file it has begun before it returns, also after
+  contention or a commit it could not confirm, and otherwise names the file.
+  `purge` and `reconcile-payloads` treat a lost terminal (SIGHUP) as a
+  request to stop at a safe boundary. Removals
+  are recorded in the audit as purge removals are. See
+  [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
+
 ### Changed
 
+- A running pipeline registers each payload in the same transaction as the
+  row or record that refers to it. On the pinned linear workload a row costs
+  173 statements and 21 commits on SQLite and 127 and 21 on PostgreSQL; on
+  the fork workload it costs 609 and 68 on SQLite and 441 and 68 on
+  PostgreSQL. A row late in a long run costs what an early one does. A
+  payload that the ledger holds for other runs only, as in a second run over
+  the same data, takes one short transaction of its own when the run stores
+  it, so that a purge leaves it in place until its row is recorded. The
+  attempt of a payload is recorded once, already sealed, in the commit that
+  records its row, and a new digest is recorded as active with one decision
+  event. A write whose transaction does not commit leaves no ledger record.
+  If the process stops after it has written a payload file and before that
+  commit, the file can stay in the payload directory with no ledger record;
+  no record refers to it, and `elspeth --managed reconcile-payloads` lists
+  and removes such files. Writers that store the same new payload at the
+  same time share one digest record, also on a payload directory that
+  several hosts mount. Preflight staging, operation-scoped writes and the
+  adoption of a payload that another process registered keep the two-step
+  registration.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
@@ -527,6 +614,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Scripts: `scripts/worktree-cleanup.sh --execute --delete-branches` now refuses to run (exit 2) unless `--branch` or `--path` names what to delete; an unfiltered dry run still previews worktree removals and notes that branch deletion needs a filter. An IGNORED worktree shows `-` under AHEAD and its item count on the holds line, and an ignored directory that contains only directories no longer holds a tree.
 - Scripts: `scripts/worktree-cleanup.sh` now counts a branch as landed only when its tip is reachable from the base and off the base's first-parent chain. A branch cut from the line with no commits of its own (or landed by fast-forward) now classifies FRESH and is kept; a fast-forward landing is removed only with a `--superseded` verdict. Merged local branches with no worktree are listed as LANDED-REF and are deleted only when named with `--branch` together with `--delete-branches --execute`.
 - Scripts: the contracts check refuses to run unless given a census base (`--census-base REF`) or told to skip the increase-reason ratchet (`--no-census-base`). The full-suite gate's contracts stage passes the merge base with `refs/remotes/origin/main`, as CI does, and fails if it cannot resolve it. The pre-commit hook skips the ratchet explicitly.
+- The 55 Composer tools are listed in `config/cicd/composer-tool-contracts/`, one file per tool, and CI refuses a tool
+  that is not in the list. No tool has a tested contract yet: all 55 are open in
+  `config/cicd/composer-tool-contract-backlog.yaml`.
+- A Composer tool call runs only when its tool was in the list sent with that provider request. A call to any other name, including a name that does not exist, is answered with `error_code: "tool_not_offered"` and the tools offered in that request; it is recorded as an argument error in the new `tool_not_offered` category, changes nothing, and the turn or the planning continues within its existing limits; for the planner, identical refused calls in one answer count once towards them. Its arguments are stored as the marker `tool_not_offered`. The planner code `DISCOVERY_ONLY` is removed. Update saved filters that look for such calls under the status `failed` or that planner code: the record is `arg_error` with that category on both paths.
 - Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
 - Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
 - **Read CLI diagnostics from stderr in JSON mode.** Standard output carries
@@ -564,6 +655,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   variable name.
 - Composer: a targeted plugin-schema read always returns the compact planner contract, and repair feedback no longer
   resends a contract already delivered in the same request.
+- A database output refuses only the row that has a field its table has no column for. The recorded reason names the
+  fields, and the row follows the output's `on_write_failure`.
+- A Dataverse output refuses only the row that cannot be sent, with a recorded reason, and the row follows the output's
+  `on_write_failure`: a row whose alternate key is missing, empty or not text, a row without a mapped field, a row with
+  an invalid lookup value, and each later row of one write with the same alternate key. The first row with a key is sent.
 
 ### Removed
 
@@ -571,6 +667,48 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A web run with thousands of LLM calls could finish its work and stay
+  `running`; the server then stopped and could not start again (measured at
+  6,000 calls, one millisecond from the database). Such a run now ends, and can
+  be resumed or recovered. Charging a call no longer gets slower as the run
+  gets longer.
+- `elspeth resume` writes each CSV, text and JSON Lines output in its configured
+  mode and with its configured collision policy, so the files are those of an
+  uninterrupted run.
+- An output that receives rows directly and as the `on_write_failure` output of
+  another now holds all of them in one file, in every mode. A CSV output adds
+  the columns of the diverted rows at the right.
+- A resumed run finishes the output writes that were left open before it writes
+  new rows to the same output. It no longer waits for its own open write and
+  then fails.
+- A row that neither an output nor its `on_write_failure` output can write, or
+  that lacks a field the latter requires, is discarded and counted as failed.
+  A row rejected by its source that does not fit the schema of its output goes
+  to the `on_write_failure` output of that output, or is discarded. Such rows no
+  longer end the run.
+- A run that was cut while it recorded discarded rows can be resumed.
+- `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
+  a SQLite audit database it was off by the machine's own offset from UTC.
+- A resumed run replaces the earlier file of a `mode: write` output also when
+  that file was changed, removed or put back after the run was cut. It no longer
+  refuses, and it no longer reports rows as written when an earlier file with
+  the same content was removed.
+- A payload that a run stored and never recorded, as a retried call leaves
+  one, is registered when the run ends, so retention removes it with the
+  run's other payloads.
+- When a payload write meets another writer, the one-second limit on checking
+  the payload file again starts at the first repeat, so the time of the first
+  check does not count against it.
+- A run that stores content which `purge` or `reconcile-payloads` is removing
+  logs one warning and waits for as long as that command works, then stores
+  the content again. It stops only when nothing works on the removal any
+  more, and the error names the command to run again and says that
+  `elspeth resume` then continues the run.
+  The same holds when the command takes a file that no record names while a run is about to use it: the run records
+  such a file before it relies on it, and the command leaves a recorded file.
+- `purge` leaves content that a start gave up before its run began, or that a closed share held, while a run or
+  other holder is live that started before that, because it may have stored the same content and not recorded it
+  yet. The first purge after that run has ended removes it.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
@@ -604,8 +742,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   PostgreSQL, a new session) until the operation's 30-second budget (was 10)
   ends. A PostgreSQL server that refuses the new session while it restarts,
   a host that does not answer the connect in time and a host name that does
-  not resolve count as such a wait; a refused password, role or database
-  does not. A connect that may not fit in what is left of the budget is not
+  not resolve count as such a wait; a refusal that follows the password
+  exchange does not. A connect that may not fit in what is left of the budget is not
   started. A failure at the commit itself is decided by
   a confirmation read, as before, and is never repeated. Once a claim has
   committed, its seal or abort has 5 seconds of its own, so a claim that
@@ -641,9 +779,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   refuses new sessions, a connect that times out or a host name that does not
   resolve, now count as a busy heartbeat, as other lock waits did. A connect
   times out after the `connect_timeout` of the database URL; without one,
-  `psycopg` waits 130 seconds. The run's seat still lapses 80 seconds after its
-  last saved heartbeat, and a replaced worker is still refused every write. A
-  broken store or a refused credential still ends the run.
+  `psycopg` waits 130 seconds and `psycopg2` as long as the operating system
+  does. The run's seat still lapses 80 seconds after its last saved heartbeat,
+  and a replaced worker is still refused every write. A broken store still
+  ends the run. A refusal that follows the password exchange still ends the
+  run.
 - Three smaller changes to the heartbeat: a serialization failure, or a session
   that PostgreSQL ended for being idle in a transaction, now counts as busy; a
   statement cancelled by a user ends the run only in the first 5 seconds of the
@@ -761,8 +901,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The LLM-audit messages view now shows stored END advisor review passes that made three provider attempts (a
   size resend after two ordinary attempts). The view's accepted values now come from the same definitions the
   pass record and response schema use.
-- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate call ID, invalid
-  arguments or an unusable control call), instead of ending the turn at once.
+- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate or already used
+  call ID, invalid arguments or an unusable control call), instead of ending the turn at once. This now covers
+  ordinary editing turns as well as the planner.
+- Composer: a pipeline proposed for approval can be accepted after the turn that proposed it was interrupted.
+  Accepting it used to fail with a server error each time.
+- Composer: a file named by a pending change is kept until the change is accepted or rejected, whichever tool
+  proposed the change.
 - Composer: on an escape-hatch turn, a refused admission (a credential in the model's reply, an invalid thinking
   state, or a refused chargeable admission) is reported as that refusal instead of as an exhausted repair budget.
 - Composer: persisted tool responses keep the error codes `connection_label_invalid` and `contract_probe_failed` in
@@ -778,6 +923,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
   row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
   recorded row error.
+- A run that other workers joined with `elspeth join` no longer fails when one of them takes a row on its way to a
+  coalesce or collector that writes straight to a sink.
+- Workers that join a run with `elspeth join` now apply `max_expand_group_width` as the first worker does.
 - The application and gateway images include a native dependency index and
   bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
   the installed files, references visible in the binaries and additional
@@ -821,6 +969,26 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
   cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
   again.
+- A database output needs INSERT and not SELECT on its target table, also when it inserts a single row.
+- Rows that an output receives from `on_validation_failure` or from a transform's `on_error` are written together,
+  whatever their error messages are. Each row keeps its own error reference in the audit trail, and within one route the
+  rows are in source order. Rows that reach one output by different routes are written route by route.
+- The number of rows in one write of an output is not limited by the size of the write's audit record. Each accepted and
+  each refused row is recorded.
+- A write of many rows to one output reserves its rows in pages of 100, with a fixed number of database statements per page.
+- A run can be resumed after one or more of its resumes were cut while they held rows rejected at the source, once the
+  item leases of the cut resume have expired. Each waiting row is written once and keeps its own error reference. The
+  first resume of a run with such rows also finishes when its source sets `snapshot_for_resume` and the run was cut
+  while it still read that source. Resume accepts the failed source state of a row only when the row's own record says
+  that the source rejected it and the error, its hash and the routing decision agree. Any other disagreement stops the
+  resume.
+- On SQLite stores, the Web API now gives the times of run outputs, run diagnostics, the audit story and Composer
+  preferences with their zone (UTC). They came without one, so a browser outside UTC showed the time of an output, or
+  the start of a run in the audit story, wrong by its own offset.
+- When a run starts again before its first step, the start event carries the stored start time in UTC. On SQLite stores
+  the Datadog exporter placed that event wrong by the machine's offset from UTC.
+- `PATCH /api/composer-preferences` stores a time that a client sends with an offset as the right instant on SQLite too.
+  A time without a zone is refused.
 - Replay and verify go on past a row that failed before it sent a request, for example because its host name did not
   resolve. This holds for `web_scrape` (also for a later page of a paginated row), `blob_fetch` and `azure_ai_search`,
   and for Azure rows without a managed identity token. Replay gives the row its recorded failure without a lookup.
@@ -828,14 +996,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   if the row could now send its request or fails for another reason. A row with neither a request nor such a failure
   on record still stops the run, and so does a row whose recorded pages do not agree with its recorded calls. For
   these Azure failures the recorded reason has `error_type: RetrievalNotSentError` and a fixed code in `cause`, such
-  as `blocked_range` or `token_unavailable`; the text stays in `error`. The same holds for a `web_scrape` or
-  `blob_fetch` row that failed while it followed a redirect: the target was refused or did not resolve, the connection
-  failed, or there were too many redirects. The recorded call error has the kind of refusal in `url_refusal`, and the
-  recorded call keeps every redirect. If verify can now follow a redirect that ended the row in the source run, the run
-  stops, because it has no recorded request to compare. The rule also holds for a `web_scrape` row that reached
-  `pagination.max_elapsed_seconds`. Replay and verify stop such a row at the page where the source run stopped it, and
-  never by their own clock. The recorded reason of a pagination limit names it in `cause`: `elapsed_time`, `body_size`
-  or `output_size`.
+  as `blocked_range` or `token_unavailable`; the text stays in `error`.
+- Replay repeats the failure of a `web_scrape` or `blob_fetch` row that failed while it followed a redirect: the target
+  was refused or did not resolve, the connection failed, or there were too many redirects. The recorded call error has
+  the kind of refusal in `url_refusal`, and the recorded call keeps every redirect. Verify follows the redirect again; it
+  stops the run if the refused target is allowed now or a target does not resolve now.
+- Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
+  run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
+  `elapsed_time`, `body_size` or `output_size`.
 
 ### Dependencies
 

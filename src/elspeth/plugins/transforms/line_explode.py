@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import PluginContractViolation
@@ -33,6 +34,7 @@ from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.canonical import canonical_json
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.field_normalization import is_normalized_field_name
 
@@ -334,7 +336,7 @@ def _splitlines_bounded(source_value: str, *, max_lines: int) -> tuple[list[str]
     return lines, len(lines)
 
 
-class LineExplode(BaseTransform):
+class LineExplode(BaseTransform, TimeBoundedCall):
     """Explode a string field into one output row per line."""
 
     # source_field is the INPUT column being split; the other two are emitted.
@@ -342,7 +344,7 @@ class LineExplode(BaseTransform):
     name = "line_explode"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:d3ee78457d2869af"
+    source_file_hash: str | None = "sha256:598d305dd948b1af"
     config_model = LineExplodeConfig
     usage_when_to_use: str = (
         "Use to split one newline-framed text field into rows while preserving the rest of the input "
@@ -497,6 +499,10 @@ class LineExplode(BaseTransform):
                 value="only-line",
             )
         ]
+
+    @property
+    def longest_call_seconds(self) -> float:
+        return local_call_seconds(input_bytes=self._max_output_bytes, output_rows=self._max_lines)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         """Explode a string field into multiple rows."""

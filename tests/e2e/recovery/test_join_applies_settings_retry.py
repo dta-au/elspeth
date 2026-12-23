@@ -51,6 +51,7 @@ retry:
   max_attempts: 4
   initial_delay_seconds: 0.01
   max_delay_seconds: 0.1
+max_expand_group_width: 7
 """
 
 _TRANSIENT_CALLS = 3
@@ -119,7 +120,10 @@ def test_elspeth_join_retries_a_transient_under_the_runs_retry_settings(tmp_path
 
     real_build = follower_module.build_follower_processor
 
+    joined: list[Any] = []
+
     def build_then_stop_after_idle(**kwargs: Any) -> Any:
+        joined.append(kwargs["config"])
         follower = real_build(**kwargs)
 
         def stop_after_idle(_seconds: float) -> None:
@@ -138,6 +142,7 @@ def test_elspeth_join_retries_a_transient_under_the_runs_retry_settings(tmp_path
 
         assert result.exit_code == 0, result.output
         assert len(calls) == _TRANSIENT_CALLS + 1
+        assert [config.max_expand_group_width for config in joined] == [7]
         with db.engine.connect() as conn:
             states = conn.execute(
                 select(node_states_table.c.attempt, node_states_table.c.status)

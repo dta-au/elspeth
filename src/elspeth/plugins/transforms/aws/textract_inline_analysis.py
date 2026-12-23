@@ -276,7 +276,7 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_inline_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:66c99fc4ded38826"
+    source_file_hash: str | None = "sha256:36e5edd84d27d82d"
     config_model = AWSTextractInlineAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -433,6 +433,10 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
                 read_timeout=self._request_timeout_seconds,
             )
 
+    @property
+    def longest_call_seconds(self) -> float:
+        return self._effective_batch_wait_timeout_seconds
+
     def connect_output(self, output: OutputPort, max_pending: int = 30) -> None:
         if self._batch_initialized:
             raise RuntimeError("connect_output() already called")
@@ -441,7 +445,7 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
             output=output,
             name=self.name,
             max_workers=max_pending,
-            batch_wait_timeout=self._effective_batch_wait_timeout_seconds,
+            batch_wait_timeout=self.longest_call_seconds,
         )
         self._batch_initialized = True
 

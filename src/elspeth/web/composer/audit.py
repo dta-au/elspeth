@@ -51,10 +51,12 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeIs, assert_never
+from uuid import UUID
 
 import rfc8785
 from pydantic import BaseModel, ValidationError
 
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_audit import (
     CanonicalValidationCode,
     CanonicalValidationDiagnostic,
@@ -71,10 +73,11 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCallStatus,
 )
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, ComposerPlannerAttemptRecorder
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, project_composer_authority_payload
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.composer.withheld_replies import WithheldReply, WithheldReplyOrigin
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -281,8 +284,16 @@ class PrivatePlannerCandidate:
     raw_arguments: str
     disposition: PrivateCandidateDisposition = PrivateCandidateWithoutResult(PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED)
     canonicalization_error_class: str | None = None
+    admission: AdmittedOperation | None = None
 
     def __post_init__(self) -> None:
+        if self.admission is not None and (
+            type(self.admission) is not AdmittedOperation
+            or self.admission.tool_name != self.tool_name
+            or self.canonicalization_error_class is not None
+            or self.disposition.status is PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED
+        ):
+            raise AuditIntegrityError("Planner candidate does not match its admission")
         if self.canonicalization_error_class is None:
             if type(self.authority_arguments_canonical) is not str:
                 raise AuditIntegrityError("Planner candidate requires canonical authority arguments")
@@ -397,6 +408,20 @@ class BufferingRecorder(
             if any(existing.evidence_id == candidate.evidence_id for existing in self._private_candidates):
                 raise AuditIntegrityError("planner private candidate identity repeats")
             self._private_candidates.append(candidate)
+
+    def admit_private_candidate(self, evidence_id: str, admission: AdmittedOperation) -> None:
+        """Bind a validated terminal proposal before making any domain decision."""
+        with self._lock:
+            for index, candidate in enumerate(self._private_candidates):
+                if candidate.evidence_id == evidence_id:
+                    if (
+                        candidate.admission is not None
+                        or candidate.disposition.status is not PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED
+                    ):
+                        raise AuditIntegrityError("Expected one admission for the started planner candidate")
+                    self._private_candidates[index] = replace(candidate, admission=admission)
+                    return
+            raise AuditIntegrityError("planner private candidate identity is absent")
 
     def settle_private_candidate(self, evidence_id: str, *, disposition: PrivateCandidateDisposition) -> None:
         """Advance one candidate along received -> started -> terminal; a terminal record never changes."""
@@ -739,6 +764,17 @@ class DispatchAudit:
     authority_arguments_hash: str | None = None
     strict_sent: bool | None = None
     wire_conformant: bool | None = None
+    admission: AdmissionCapture | None = None
+
+    @property
+    def operation(self) -> AdmittedOperation | None:
+        return self.admission.operation if self.admission is not None else None
+
+    @property
+    def retry_hash(self) -> str:
+        """Compare admitted meaning, retaining received evidence for pre-binding refusals."""
+        operation = self.operation
+        return operation.digest if operation is not None else self.arguments_hash
 
     @property
     def binding_arguments_hash(self) -> str:
@@ -755,6 +791,7 @@ def begin_dispatch(
     actor: str,
     strict_sent: bool | None = None,
     wire_conformant: bool | None = None,
+    admission: AdmissionCapture | None = None,
 ) -> DispatchAudit:
     """Open a per-call audit envelope.
 
@@ -795,6 +832,7 @@ def begin_dispatch(
         actor=actor,
         authority_arguments_canonical=authority_canon,
         authority_arguments_hash=authority_hash,
+        admission=admission,
         strict_sent=strict_sent,
         wire_conformant=wire_conformant,
     )
@@ -809,6 +847,7 @@ def begin_dispatch_or_arg_error(
     actor: str,
     strict_sent: bool | None = None,
     wire_conformant: bool | None = None,
+    admission: AdmissionCapture | None = None,
 ) -> tuple[DispatchAudit, BaseException | None]:
     """Open an audit envelope without letting malformed args bypass audit.
 
@@ -829,6 +868,7 @@ def begin_dispatch_or_arg_error(
                 actor=actor,
                 strict_sent=strict_sent,
                 wire_conformant=wire_conformant,
+                admission=admission,
             ),
             None,
         )
@@ -889,13 +929,27 @@ def finish_success(
     result_payload: Mapping[str, Any],
     version_after: int,
     cache_hit: bool = False,
+    staged_proposal_id: UUID | None = None,
+    refused_before_admission: bool = False,
 ) -> ComposerToolInvocation:
-    """Record a completed ToolResult, including a domain refusal."""
+    """Record a completed ToolResult, including a domain refusal.
+
+    ``refused_before_admission`` states that the caller refused the call
+    before it opened an attempt. Such a record has no admitted operation.
+    """
     success = result_payload["success"]
     if type(success) is not bool:
         raise TypeError("Completed tool result success must be a bool")
     status = ComposerToolStatus.SUCCESS if success else ComposerToolStatus.FAILED
-    return _finish_completed(audit, result_payload=result_payload, status=status, version_after=version_after, cache_hit=cache_hit)
+    return _finish_completed(
+        audit,
+        result_payload=result_payload,
+        status=status,
+        version_after=version_after,
+        cache_hit=cache_hit,
+        staged_proposal_id=staged_proposal_id,
+        refused_before_admission=refused_before_admission,
+    )
 
 
 def finish_advisor_disposition(
@@ -919,6 +973,8 @@ def _finish_completed(
     status: ComposerToolStatus,
     version_after: int,
     cache_hit: bool,
+    staged_proposal_id: UUID | None = None,
+    refused_before_admission: bool = False,
 ) -> ComposerToolInvocation:
     """Record a handler return with the completed operation's outcome.
 
@@ -958,6 +1014,10 @@ def _finish_completed(
     that is in fact legitimate — normalization keeps well-formed handler
     results canonicalizable so only genuine anomalies trip the crash.
     """
+    if audit.operation is None and (
+        status is ComposerToolStatus.SUCCESS or not (refused_before_admission or (audit.admission is not None and audit.admission.refused))
+    ):
+        raise FrameworkBugError("A completed tool call must record the operation it was admitted as")
     normalized = _normalize_audit_payload(result_payload)
     # ``result_payload`` is the completed output of a composer tool handler —
     # ``ToolResult.to_dict()`` (our own code building structured catalog/state
@@ -987,8 +1047,10 @@ def _finish_completed(
         latency_ms=(time.monotonic_ns() - audit.started_ns) // 1_000_000,
         actor=audit.actor,
         cache_hit=cache_hit,
+        staged_proposal_id=str(staged_proposal_id) if staged_proposal_id is not None else None,
         authority_arguments_canonical=audit.authority_arguments_canonical,
         authority_arguments_hash=audit.authority_arguments_hash,
+        admission=audit.operation,
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
     )
@@ -1045,6 +1107,7 @@ def finish_arg_error(
         actor=audit.actor,
         authority_arguments_canonical=audit.authority_arguments_canonical,
         authority_arguments_hash=audit.authority_arguments_hash,
+        admission=audit.operation,
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
         error_category=error_category,
@@ -1084,6 +1147,7 @@ def finish_cancelled(
         actor=audit.actor,
         authority_arguments_canonical=audit.authority_arguments_canonical,
         authority_arguments_hash=audit.authority_arguments_hash,
+        admission=audit.operation,
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
     )
@@ -1133,6 +1197,7 @@ def finish_plugin_crash(
         actor=audit.actor,
         authority_arguments_canonical=audit.authority_arguments_canonical,
         authority_arguments_hash=audit.authority_arguments_hash,
+        admission=audit.operation,
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
     )

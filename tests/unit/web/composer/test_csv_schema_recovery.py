@@ -19,12 +19,12 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.advisor_decision import AdvisorGateBlocked
 from elspeth.web.composer.service import ComposerAvailability
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.models import blobs_table, composition_rejection_events_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer._helpers import _composer_service_with_session, _make_llm_response, _make_settings
 
 

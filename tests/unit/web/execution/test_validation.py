@@ -1022,6 +1022,7 @@ class _FakeYamlGenerator:
 class _FakeSettings:
     gates: tuple[Any, ...] = ()
     coalesce: tuple[Any, ...] = ()
+    max_expand_group_width: int | None = None
     landscape: Any = field(default_factory=lambda: SimpleNamespace(export=SimpleNamespace(enabled=False, sink=None)))
 
     def model_dump(self, *, mode: str = "json") -> dict[str, Any]:

@@ -24,6 +24,7 @@ type _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _PREFIX = "elspeth.core.payload_ledger."
 _BUSINESS = "elspeth.core.landscape."
 _BRIDGE = "runtime.RunPayloadPublication.publish_on"
+_PRIOR = "runtime.RunPayloadPublication.require_prior_on"
 
 # Each named operation accepts the existing transaction's conn. All its
 # callees that may perform ledger writes are listed in lexical order. The
@@ -97,6 +98,9 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "discrepancy.observe_on": ("discrepancy._original_on",),
     "discrepancy.record_discrepancy_on": ("discrepancy._original_on",),
     "discrepancy.record_repair_on": ("discrepancy._link_on",),
+    "inline._record_on": ("inline._register_on", "publication.write_publications_on"),
+    "inline._register_on": ("transitions.transition_digest",),
+    "inline.record_on": ("inline._record_on", "inline._record_on"),
     "issuance._decision": (),
     "issuance._dispose": ("issuance._decision",),
     "issuance._new_permit": ("issuance._decision",),
@@ -129,11 +133,19 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "publication._publish_on": ("publication._write_on",),
     "publication._write_on": ("publication._connect_on",),
     "publication.publish_on": ("publication._publish_on",),
+    "publication.publish_receipt_page_on": ("publication._publish_on",),
     "publication.publish_staging_on": ("publication._publish_on",),
+    "publication.write_publications_on": ("publication._write_on",),
     "retirement._record_ownership": ("retirement._retire_claims",),
     "retirement._retire_claims": (),
     "retirement.retire_on": ("retirement._record_ownership", "protection.refresh_hints_on"),
-    _BRIDGE: ("publication.publish_on",),
+    # An executing RUN records its staged attempts with the publications of a page, of which one publication is the
+    # smallest. Every other authority, and an earlier publication of the page, takes the two-phase comparison.
+    _BRIDGE: ("runtime.publish_page_on", "publication.publish_on"),
+    # A retry that finds its publication keeps the attempt it staged for the comparison. It publishes nothing.
+    _PRIOR: ("inline.record_on",),
+    "runtime.publish_page_on": ("inline.record_on", "publication.publish_receipt_page_on"),
+    "runtime.require_prior_page_on": ("inline.record_on",),
     "seat.invalidate_displaced_on": ("attempts.end_attempt_protection_on", "protection.refresh_hints_on"),
     "transitions.transition_digest": (),
 }
@@ -147,6 +159,8 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "cleanup.reap_invalidated": ("ed4471ed8f49b685390c8a20", ("attempts.reap_on",)),
     "effects.PayloadIssuer.__init__": ("059e0363736498e932c3a3d4", ("issuance.open_epoch_on",)),
     "effects.PayloadIssuer._record": ("fdba5814d3c6cc3364e5fb40", ("issuance.issue_on", "issuance.retry_on")),
+    # A temp that no acquisition names: the decision commits before the unlink and the outcome after it.
+    "effects.cleanup_orphan_temp": ("2574e59556b7217a6837b7f2", ("discrepancy._insert_event_on", "discrepancy._insert_event_on")),
     # A page retains admitted members. Close confirms their bounded return
     # on the fresh reader or leaves the corresponding authority unresolved.
     "executor._Batch._close": ("34d0aa20784c1a43eb7bce72", ("issuance.close_epoch_on",)),
@@ -173,6 +187,9 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "grants.ShareGrants.close": ("60e9e3aadfdf5ab13c8b4295", ("pins.expire_grant_on", "pins.close_grant_on")),
     "grants.ShareGrants.create": ("08ce8244a5a03d616f160033", ("authority.reserve_holder_on", "pins.activate_share_on")),
     "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
+    # Staged attempts that must gain their claims before the owner publishes them register alone, under their own
+    # authority, as one bounded repeat: the phase form of the store's three, proven by ``_phase_owner``.
+    "inline._settle": ("9a67fb2bedfe17f0df1db887", ("inline._register_on",)),
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
@@ -194,7 +211,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
 # row-count checks together. An extra loop elsewhere is still refused.
 _PAGED = {
     "arbitration._reserve_on": "1104a905cb4ee0d65cdc89d3",
-    "attempts._acquire_page": "c9a394953389438d2fa4e2f4",
+    "attempts._acquire_page": "8162aa6b1e223a6c49e9e929",
     "attempts._link_quarantines": "b5778bafa35b738092731f6a",
     "attempts.abort_on": "3ce277821e9dfc9d4d744656",
     "attempts.claim_on": "f256e891f6c7ca90ea0244b5",
@@ -203,6 +220,7 @@ _PAGED = {
     "attempts.seal_on": "b9dc517b119460059aa7fab6",
     "authority.reserve_holder_on": "780b75dcc5afd679a442fc8b",
     "closure._discover": "ed98a65f629b50ea84b5b050",
+    "inline._register_on": "6bc85e087e452388e0819501",
     "closure._release_page": "584b57e907cdaca93410d109",
     "closure._settle_edge": "374588c95ad89409cb1f1fb1",
     "closure._settle_edges": "fc0c291223e7ff7fb4c6ef3f",
@@ -217,8 +235,10 @@ _PAGED = {
     "pins._release": "97216101c3ff263ccf7cc17e",
     "protection.refresh_hints_on": "24089a9a929765e013b25f78",
     "publication._connect_on": "f534e01f8fab85627db10a5c",
-    "publication._publish_on": "7658c3867cca4084bb968f2b",
-    "publication._write_on": "a35f612c5aa7a3f9b7f85f48",
+    "publication._publish_on": "48161542648b733404bb16d4",
+    "publication._write_on": "0f9fe3d5fb355c12e449f30c",
+    "runtime.publish_page_on": "f03e1611cd88e0a115222865",
+    "runtime.require_prior_page_on": "099edcaf7c80549b807c4be1",
     "retirement._record_ownership": "3144db6e14d9dcc99eaac4d9",
     "retirement._retire_claims": "8baa616b7b4f1958c77c57cf",
     "seat.invalidate_displaced_on": "7073ff348a519535583bcb94",
@@ -235,10 +255,12 @@ _UNCALLED = {
 # the existing business transaction are part of the same decision.
 _CALLBACKS = {
     "admission.admit_run_on": "961f26b42e0a8782f04ebabd",
-    _BRIDGE: "6c8468ae1e57c45040701238",
+    _BRIDGE: "3e6a7a81871020f6090a048b",
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
-    "attempts._member_evidence_on": "47bc3cf0199f506dd2a53db4",
+    "attempts._member_evidence_on": "d7a2ce94a06d6b0933ecd40e",
+    "attempts._attempts_evidence_on": "7159adfae5bfe56437575d05",
+    "attempts.require_seals_on": "11b8410f9a454f6b5bd19da4",
     # Both nomination and the locked recheck exclude runs and admissions.
     "cleanup._expired": "3191dc2139f53d3cf797771d",
     "cleanup._unadmitted": "7cc978f8641a701502c9ea38",
@@ -251,7 +273,17 @@ _CALLBACKS = {
     "grants.HeldShare._require_on": "5e6c4d8469a10109b4cacbc0",
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
+    # The locked authority proof and the one read that decides every staged seal of a publication.
+    "inline.decide_on": "299aef88770718c568502571",
+    "inline.prove_on": "7f3fadbb877a598593066b06",
+    "runtime.RunPayloadPublication._validated_on": "662e3502042c505740575ec7",
+    _PRIOR: "a21478585608b949e5bfa4da",
     "runtime.RunPayloadPublication._require_active_on": "8936d10ec0691b795d191723",
+    # One authority proof covers a page, so all of it comes from one writer.
+    "runtime._derived": "4836740a4dc82f12e6492ee9",
+    # A page is split only so that one read names a bounded number of payloads.
+    "runtime._read_pages": "056a0d2d57f8c94f718960de",
+    "runtime._decide_page_on": "e2dc8e9a96e36eb96a7d0251",
     "store.LedgerStore._authorize": "adfd265cd7667569f98ec172",
 }
 
@@ -259,31 +291,42 @@ _CALLBACKS = {
 # same name is not enough to confer a new route to a publication.
 _FORWARD = {
     "data_flow.tokens._PreparedChild.publish_child_on": ("self.publication.publish_on",),
+    "data_flow.tokens._require_prior_on": ("rebound.require_prior_on",),
+    "data_flow.tokens.RowTokenRepository._reconcile_expansion_replay": ("_require_prior_on",),
     "data_flow.tokens.RowTokenRepository.insert_row_with_token_on": ("publication.publish_on",),
     "execution.calls._CallPublication.publish_on": ("publication.publish_on", "self.pages.publish_on"),
     "execution.calls.CallAuditRepository._insert_allocated_call": ("publication.publish_on",),
     "execution.calls.CallAuditRepository._update_call_refs_on": ("materialized.publication.publish_on",),
-    "execution.node_payloads.RoutingPayload.publish_on": ("prepared.publish_on",),
+    "execution.node_payloads.RoutingPayload.publish_on": ("prepared.require_prior_on", "prepared.publish_on"),
     "execution.node_payloads.publish_fetch_on": ("prepared.publication.publish_on",),
     "execution.node_states.NodeStateRepository._completion_readback": ("publish_fetch_on",),
     "execution.node_states.NodeStateRepository._insert_or_load_routing_decision": ("payload.publish_on",) * 2,
     "execution.operation_payloads.OperationPayload.publish_on": ("self.publication.publish_on",),
-    "execution.result_payloads.SinkPayloads.publish_on": ("evidence.publish_on",),
+    "execution.result_payloads.SinkPayloads.publish_on": ("runtime.require_prior_page_on", "runtime.publish_page_on"),
     "execution.sink_effect_reservation.SinkEffectReservation._reserve_pipeline_locked": ("payloads.publish_on",) * 3,
     "scheduler.leases.SchedulerLeaseRepository._rotate_expired_leases": ("self._payloads.publish_rotations_on",),
     "scheduler.payloads.SchedulerPayloads.publish_batch_on": ("self.publish_on",),
     "scheduler.payloads.SchedulerPayloads.publish_rotations_on": ("self.publish_on", "self.publish_batch_on"),
-    "scheduler.payloads.SchedulerPayloads.publish_on": ("prepared.publish_on",),
+    "scheduler.payloads.SchedulerPayloads.publish_on": ("prepared.require_prior_on", "prepared.publish_on"),
     "scheduler.queue.SchedulerQueueRepository.enqueue_ready_claimed_on": ("self._payloads.publish_on",),
 }
 _FENCED = {
-    "data_flow.tokens.RowTokenRepository.coalesce_tokens": ("proposed.publish_child_on", "effect_publication.publish_on"),
-    "data_flow.tokens.RowTokenRepository.fork_token": ("proposed.publish_child_on",),
-    "data_flow.tokens.RowTokenRepository.expand_token": ("proposed.publish_child_on",),
-    "data_flow.tokens.RowTokenRepository.collect_tokens": ("proposed.publish_child_on",),
+    "data_flow.tokens.RowTokenRepository.coalesce_tokens": (
+        "_require_prior_on",
+        "_require_prior_on",
+        "proposed.publish_child_on",
+        "effect_publication.publish_on",
+    ),
+    "data_flow.tokens.RowTokenRepository.fork_token": ("_require_prior_on", "proposed.publish_child_on"),
+    "data_flow.tokens.RowTokenRepository.expand_token": (
+        "self._reconcile_expansion_replay",
+        "self._reconcile_expansion_replay",
+        "proposed.publish_child_on",
+    ),
+    "data_flow.tokens.RowTokenRepository.collect_tokens": ("_require_prior_on", "proposed.publish_child_on"),
     "execution.operations.OperationRepository.begin_operation": ("prepared.publish_on",),
     "execution.operations.OperationRepository.complete_operation": ("prepared.publish_on",),
-    "execution_repository.ExecutionRepository.complete_aggregation_result": ("publication.publish_on",),
+    "execution_repository.ExecutionRepository.complete_aggregation_result": ("publication.require_prior_on", "publication.publish_on"),
     "scheduler.barrier.BarrierJournalRepository.complete_barrier": ("self._payloads.publish_batch_on",),
     "scheduler.barrier.BarrierJournalRepository.adopt_blocked_barrier_item": ("self._payloads.publish_on",),
     "scheduler.dispositions.SchedulerDispositionRepository._transition": ("prepared.publish_on",),
@@ -302,7 +345,22 @@ _ESTABLISHMENT = {
 }
 
 
-_BRIDGE_METHODS = {"publish_on", "publish_batch_on", "publish_child_on", "publish_rotations_on", "publish_fetch_on"}
+# A prior-publication check registers the retrying writer's staged attempts, so its callers are routes as well.
+_BRIDGE_METHODS = {
+    "publish_on",
+    "publish_batch_on",
+    "publish_child_on",
+    "publish_rotations_on",
+    "publish_fetch_on",
+    "require_prior_on",
+    "_require_prior_on",
+    "_reconcile_expansion_replay",
+}
+# Module-level business relays, called by bare name.
+_RELAYS = {
+    "publish_fetch_on": (_BUSINESS + "execution.node_payloads.publish_fetch_on", "<unresolved fetch publication>"),
+    "_require_prior_on": (_BUSINESS + "data_flow.tokens._require_prior_on", "<unresolved prior publication>"),
+}
 _EXTERNAL = _FORWARD | _FENCED | _ESTABLISHMENT
 _CALLS = _OPERATIONS | {name: calls for name, (_, calls) in _OWNERS.items()}
 _ROUTES = _CALLS | _EXTERNAL
@@ -316,6 +374,7 @@ _FACTORIES = {
     "tuple_": "sqlalchemy.tuple_",
     "_coverage_on": _PREFIX + "attempts._coverage_on",
     "_member_evidence_on": _PREFIX + "attempts._member_evidence_on",
+    "_attempts_evidence_on": _PREFIX + "attempts._attempts_evidence_on",
     "_expired": _PREFIX + "cleanup._expired",
     "_unadmitted": _PREFIX + "cleanup._unadmitted",
     "read_landscape_decision_time": _BUSINESS + "database_clock.read_landscape_decision_time",
@@ -325,6 +384,7 @@ _FACTORIES = {
     "resolve_run_authority_on": _PREFIX + "admission.resolve_run_authority_on",
     "require_authority_on": _PREFIX + "authority.require_authority_on",
     "require_seal_on": _PREFIX + "attempts.require_seal_on",
+    "require_seals_on": _PREFIX + "attempts.require_seals_on",
     "lock_run_admission_on": _PREFIX + "authority.lock_run_admission_on",
     "recheck_payload_binding": _PREFIX + "binding.recheck_payload_binding",
     "durable_transaction": _PREFIX + "durability.durable_transaction",
@@ -464,8 +524,8 @@ def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fe
     if symbol in _FORWARD or symbol in _OPERATIONS:
         return True
     if _phase_owner(call, resolver) is function:
-        # Only an acquisition of the store repeats its phases.
-        return symbol.startswith("store.")
+        # Only an acquisition of the store and the registration of a staged attempt repeat their phases.
+        return symbol.startswith("store.") or symbol == "inline._settle"
     owners = [
         item.context_expr
         for ancestor in fence._ancestors(call)
@@ -492,10 +552,9 @@ def _caller_target(node: ast.Name | ast.Attribute, resolver: fence._Resolver) ->
         return _REFERENCES[qualified]
     if isinstance(node, ast.Attribute) and node.attr in _BRIDGE_METHODS:
         return fence._dotted_name(node) or "<unresolved publication>"
-    if isinstance(node, ast.Name) and node.id == "publish_fetch_on":
-        if qualified != _BUSINESS + "execution.node_payloads.publish_fetch_on":
-            return "<unresolved fetch publication>"
-        return node.id
+    if isinstance(node, ast.Name) and node.id in _RELAYS:
+        expected, unresolved = _RELAYS[node.id]
+        return node.id if qualified == expected else unresolved
     return None
 
 

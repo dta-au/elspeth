@@ -16,16 +16,17 @@ from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.errors import PipelineLoweringError
 from elspeth.core.config import AggregationSettings
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, dispatch_with_audit, finish_success
+from elspeth.web.composer.audit import BufferingRecorder, dispatch_with_audit, finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionOptionalNullError, CompositionState, NodeSpec
-from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, execute_tool, get_tool_definitions
+from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, get_tool_definitions
 from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.composer.tools import transforms as transforms_tools
 from elspeth.web.composer.yaml_generator import generate_public_yaml, generate_yaml
 from elspeth.web.composer.yaml_importer import RuntimeYamlImportError, composition_state_from_runtime_yaml
 from elspeth.web.sessions.engine import create_session_engine
+from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _trained_context
 
 CODE = "aggregation_expected_output_count_mode_invalid"

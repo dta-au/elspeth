@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import pytest
 from sqlalchemy import Connection, select
@@ -124,9 +124,24 @@ def test_a_reserved_orphan_can_be_written_by_a_run(ledger_db: LandscapeDB, tmp_p
     with _killed(effects.PayloadIssuer, "issue"):
         _reconcile(ledger_db, binding, (key,))
     assert _refused(ledger_db, binding) == _CLEAR
-    assert _states(ledger_db) == ({"WITHDRAWN"}, {"RELEASED"}, {"DELETED"})
+    # The file exists, so its digest does not say DELETED.
+    assert _states(ledger_db) == ({"WITHDRAWN"}, {"RELEASED"}, {"ACTIVE"})
     assert _file(binding, key).read_bytes() == b"content"
     _write(ledger_db, tmp_path, b"content")
+
+
+def test_a_file_without_a_record_is_given_back_again_without_being_verified(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    """Nothing relies on it, so a file that does not match its name must not hold its digest."""
+    binding = provision_payload_root(ledger_db, tmp_path / "payload")
+    key = _orphan(binding, b"content")
+    with _killed(effects.PayloadIssuer, "issue"):
+        _reconcile(ledger_db, binding, (key,))
+    assert _refused(ledger_db, binding) == _CLEAR
+    _tampered(_file(binding, key))
+    with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "blocked")):
+        assert _reconcile(ledger_db, binding, (key,)).dispositions[0].state == "FAILED"
+    assert _refused(ledger_db, binding) == _CLEAR
+    assert _states(ledger_db)[2] == {"ACTIVE"} and _file(binding, key).exists()
 
 
 def test_an_admitted_group_is_given_back_in_pages(ledger_db: LandscapeDB, tmp_path: Path) -> None:
@@ -189,6 +204,44 @@ def test_an_interrupted_return_can_only_continue(
     assert _execute(ledger_db, binding, cutoff=cutoff).physical_removals == len(keys)
 
 
+def test_a_quarantine_stops_a_return_that_has_begun(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    binding, keys, cutoff = _connected(ledger_db, tmp_path)
+    policy = replace(_policy(), page_size=1)
+    with _killed(effects.PayloadIssuer, "issue"):
+        _execute(ledger_db, binding, cutoff=cutoff)
+    change = closure.return_closure_on
+    with patch.object(closure, "return_closure_on", side_effect=[DEFAULT, effects.EffectStopped("stopped")], wraps=change):
+        _refused(ledger_db, binding, policy=policy)
+    assert _states(ledger_db)[:2] == ({"ADMITTED"}, {"RELEASED", "RESERVED"})
+    with purge(ledger_db, binding) as scope, scope.transaction() as conn:
+        (plan,) = closure.pending_closures_on(conn, binding)
+        held, *_ = issuance.held_reservations_on(conn, binding, work_id=plan.work_id, limit=1)
+        member = held.member
+        quarantine_on(
+            conn,
+            binding,
+            sha256=member.sha256,
+            incarnation=member.incarnation,
+            work_id=plan.work_id,
+            reason="closure_provenance",
+            actor_id="auditor",
+        )
+    before = _states(ledger_db)
+    with patch.object(os, "unlink", side_effect=AssertionError("A quarantined group lost a file")):
+        result = _execute(ledger_db, binding, cutoff=cutoff)
+    assert result.withdrawn == () and _states(ledger_db) == before
+    assert all(_file(binding, key).exists() for key in keys)
+
+
+def test_a_withdrawal_page_can_be_exactly_full(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    binding, keys, cutoff = _connected(ledger_db, tmp_path)
+    with _killed(closure, "admit_page_on"):
+        _execute(ledger_db, binding, cutoff=cutoff)
+    assert _states(ledger_db)[:2] == ({"APPROVED"}, {"VERIFIED"})
+    assert _refused(ledger_db, binding, policy=replace(_policy(), page_size=len(keys))) == _CLEAR
+    assert _states(ledger_db) == ({"WITHDRAWN"}, {"RELEASED"}, {"ACTIVE"})
+
+
 def test_a_partly_reserved_group_is_given_back(ledger_db: LandscapeDB, tmp_path: Path) -> None:
     binding, keys, cutoff = _connected(ledger_db, tmp_path)
     policy = replace(_policy(), arbitration=replace(limits(), batch_limit=1, fallback_batch_limit=1))
@@ -231,6 +284,44 @@ def test_content_with_an_earlier_permit_needs_its_verified_file(
     else:
         assert note.startswith("1 payload(s) stay held") and "Empty synchronous_standby_names, finish the purge" in note
         assert _states(ledger_db) == ({"ADMITTED"}, {"RESERVED"}, {"DELETING"})
+
+
+def _replaced(path: Path) -> None:
+    other = path.with_name("other")
+    other.write_bytes(b"changed")
+    other.replace(path)
+
+
+@pytest.mark.parametrize("change", [_replaced, _tampered])
+def test_a_file_changed_while_it_is_verified_is_not_given_back(
+    ledger_db: LandscapeDB, tmp_path: Path, change: Callable[[Path], None]
+) -> None:
+    binding, (key,) = _retired(ledger_db, tmp_path, b"content")
+    with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "blocked")):
+        assert _execute(ledger_db, binding).dispositions[0].state == "FAILED"
+    verify = effects._verify_bytes
+
+    def verified_then_changed(fd: int, sha256: str) -> None:
+        verify(fd, sha256)
+        change(_file(binding, key))
+
+    with patch.object(effects, "_verify_bytes", side_effect=verified_then_changed) as reads:
+        assert _refused(ledger_db, binding).startswith("1 payload(s) stay held")
+    reads.assert_called_once()
+    assert _states(ledger_db) == ({"ADMITTED"}, {"RESERVED"}, {"DELETING"})
+
+
+def test_a_group_too_large_to_verify_names_a_way_out_that_works(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    binding, (key,) = _retired(ledger_db, tmp_path, b"content")
+    with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "blocked")):
+        assert _execute(ledger_db, binding).dispositions[0].state == "FAILED"
+    with patch.object(effects, "file_verified", side_effect=PayloadDeadlineError("No time left")):
+        note = _refused(ledger_db, binding)
+    assert note.startswith("Unfinished removals were not all given back") and "empty synchronous_standby_names, finish the purge" in note
+    assert _states(ledger_db) == ({"ADMITTED"}, {"RESERVED"}, {"DELETING"})
+    # The names are empty again: the pending purge finishes.
+    assert _execute(ledger_db, binding).physical_removals == 1
+    assert not _file(binding, key).exists()
 
 
 @pytest.mark.parametrize("outstanding", [False, True])

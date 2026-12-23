@@ -1108,7 +1108,17 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # The CSV source digest appears in 15 node records and in the full history
 # of checkpoint-deterministic-resume. The recorded transform reason changes
 # four terminal error hashes. Restoring those four yields the prior registry.
-EXPECTED_CASE_REGISTRY_SHA256 = "ef409ba089c83aa78a229d10213a38ecbb25e7a03e1ed62c8bcd8866cfe5e1de"
+# Resume keeps each output's configured mode (0.8.21): the JSON sink source
+# digest moves in 15 node records and in the reopen-resume full-history
+# projection (fbe295fc... -> 2d9412da...). Captured from this file's parity
+# failure (previous pin ef409ba0...).
+# One stream per output (2026-12-23): 14 stream records lose their role and are
+# keyed "|stream", and the JSON sink source digest moves in its node records.
+# The full history of the reopen-resume case (2d9412da... -> e354cd08...) was
+# compared record by record with the previous tree: those are its only
+# differences. Previous registry pin 0e65357a...
+# The json_explode source digest appears once, in json-explode-parent-child.
+EXPECTED_CASE_REGISTRY_SHA256 = "1d7fea413af840c15c8948d298e5aac8e86d8a8ab2dfe0e384b70fbb33e9ce1c"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

@@ -60,6 +60,7 @@ from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.models import chat_messages_table, composition_proposals_table
 from elspeth.web.sessions.routes import _handle_convergence_error
 from tests.helpers.async_rendezvous import at_worker_gate
+from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
@@ -95,22 +96,24 @@ def _metadata_tool_response(call_id: str, name: str) -> Any:
 def _discovery_invocation(call_id: str) -> ComposerToolInvocation:
     arguments_canonical = canonical_json({})
     result_canonical = canonical_json({"status": "SUCCESS", "call": call_id})
-    return ComposerToolInvocation(
-        tool_call_id=call_id,
-        tool_name="get_pipeline_state",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
-        result_canonical=result_canonical,
-        result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=1,
-        version_after=1,
-        started_at=datetime(2026, 8, 16, tzinfo=UTC),
-        finished_at=datetime(2026, 8, 16, tzinfo=UTC),
-        latency_ms=3,
-        actor="composer-web:user-test",
+    return admitted(
+        ComposerToolInvocation(
+            tool_call_id=call_id,
+            tool_name="get_pipeline_state",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
+            result_canonical=result_canonical,
+            result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=1,
+            version_after=1,
+            started_at=datetime(2026, 8, 16, tzinfo=UTC),
+            finished_at=datetime(2026, 8, 16, tzinfo=UTC),
+            latency_ms=3,
+            actor="composer-web:user-test",
+        )
     )
 
 

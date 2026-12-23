@@ -444,7 +444,6 @@ class SinkEffectStreamExportRecord(TypedDict):
     run_id: str
     stream_id: str
     sink_node_id: str
-    role: str
     requested_target_hash: str
     next_sequence: int
     tail_effect_id: str | None

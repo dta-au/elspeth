@@ -104,6 +104,7 @@ from elspeth.core.landscape.database import (
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.fenced_proofs import open_fenced_proofs
 from elspeth.core.landscape.lease_deadlines import (
     DeadlineKey,
     DeadlineKind,
@@ -836,6 +837,7 @@ def verify_membership_fence(
             worker_id=member_token.worker_id,
             verb=verb,
         )
+    open_fenced_proofs(conn)
 
 
 @contextmanager
@@ -1801,6 +1803,16 @@ class RunCoordinationRepository:
             leader_heartbeat_expires_at=_utc(seat.leader_heartbeat_expires_at),
             seat_live=bool(seat.seat_live),
         )
+
+    def require_seat(self, *, run_id: str) -> None:
+        """Refuse a run without its coordination seat; every run is written with one.
+
+        Says nothing about the seat's holder and reads no clock.
+        """
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            seat = conn.execute(select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == run_id)).one_or_none()
+        if seat is None:
+            raise AuditIntegrityError("Landscape run has no coordination seat")
 
     def live_leader(self, *, run_id: str) -> LiveLeader | None:
         """The run's leader seat only while it is live; None when vacant or lapsed.

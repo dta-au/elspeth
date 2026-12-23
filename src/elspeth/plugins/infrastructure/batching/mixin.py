@@ -122,6 +122,11 @@ class BatchTransformMixin(BatchTransformRuntime):
         return self._pool_size
 
     @property
+    def longest_call_seconds(self) -> float:
+        """Upper bound of one row's call, readable before ``connect_output()``."""
+        return DEFAULT_BATCH_WAIT_TIMEOUT_SECONDS
+
+    @property
     def batch_wait_timeout(self) -> float:
         """Max seconds the engine should wait for one row result."""
         return self._batch_wait_timeout
@@ -164,8 +169,14 @@ class BatchTransformMixin(BatchTransformRuntime):
             name: Name for logging/metrics (default: class name)
             max_workers: Worker threads (default: max_pending)
             batch_wait_timeout: Max seconds for executor to wait for row result.
-                Should match max_capacity_retry_seconds from pool config (default 3600).
+                A transform that needs more than the default overrides
+                ``longest_call_seconds`` and passes that value here.
         """
+        if batch_wait_timeout > self.longest_call_seconds:
+            raise FrameworkBugError(
+                f"{self.__class__.__name__} waits {batch_wait_timeout:g} s for a row but states a longest call of "
+                f"{self.longest_call_seconds:g} s; another worker could take the row during the call."
+            )
         self._batch_name = name or self.__class__.__name__
         self._batch_output = output
         self._batch_shutdown = threading.Event()

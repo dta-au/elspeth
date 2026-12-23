@@ -30,14 +30,18 @@ from tests.fixtures.plugins import CollectSink
 from tests.integration.pipeline.orchestrator.test_quarantine_routing import QuarantineSource
 
 
-def _configuration(target: Path, *, error_only: bool = False, mixed: bool = False) -> tuple[PipelineConfig, CollectSink]:
+def _configuration(
+    target: Path, *, error_only: bool = False, mixed: bool = False, rejected: list[tuple[dict[str, object], str]] | None = None
+) -> tuple[PipelineConfig, CollectSink]:
     valid_rows = [{"id": "first", "accepted": False}, {"id": "second", "accepted": False}, {"id": "third", "accepted": True}]
     if mixed:
         valid_rows = [dict(row, items=[1]) for row in valid_rows]
         valid_rows.insert(0, {"id": "transform", "accepted": True, "items": "invalid"})
+    if rejected is not None:  # only source rejects reach the retention output
+        valid_rows = valid_rows[2:]
     source = QuarantineSource(
         valid_rows=valid_rows,
-        quarantine_rows=[({"id": "source"}, "The required amount is missing.")] if mixed else [],
+        quarantine_rows=[({"id": "source"}, "The required amount is missing.")] if mixed else rejected or [],
         quarantine_destination="retained",
         on_validation_failure="retained",
     )
@@ -198,6 +202,27 @@ def test_mixed_disposition_predecessors_retain_each_original_cause(tmp_path: Pat
         assert by_id["source"]["disposition_kind"] == by_id["transform"]["disposition_kind"] == "error"
         assert "wrong_type" in by_id["transform"]["disposition_reason"]
         assert by_id["first"]["error_hash"] == by_id["second"]["error_hash"] == ""
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(("error_only", "column"), [(True, "error_reason"), (False, "disposition_reason")])
+def test_rows_with_different_errors_in_one_write_keep_their_own_readable_reason(
+    tmp_path: Path, payload_store, error_only: bool, column: str
+) -> None:
+    target = tmp_path / "retained.csv"
+    reasons = {"a": "The required amount is missing.", "b": "The date is not a date.", "c": "The required amount is missing."}
+    config, _ordinary = _configuration(target, error_only=error_only, rejected=[({"id": name}, reason) for name, reason in reasons.items()])
+    graph = build_production_graph(config)
+    db = make_landscape_db()
+    try:
+        result = Orchestrator(db).run(config, graph=graph, payload_store=payload_store)
+        effects = make_factory(db, payload_store=payload_store).execution.sink_effects.get_effects_for_run(result.run_id)
+        assert [effect.sink_node_id for effect in effects].count(graph.get_sink_id_map()[SinkName("retained")]) == 1
+        with target.open(newline="") as stream:
+            records = list(csv.DictReader(stream))
+        assert {json.loads(record["row_json"])["id"]: record[column] for record in records} == reasons
+        assert len({record["error_hash"] for record in records}) == 2
     finally:
         db.close()
 

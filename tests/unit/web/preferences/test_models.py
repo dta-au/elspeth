@@ -258,3 +258,14 @@ def test_update_request_rejects_non_bool_show_advanced() -> None:
     # is the value shape lax mode still rejects.
     with pytest.raises(ValidationError):
         UpdateComposerPreferencesRequest.model_validate({"show_advanced": [1, 2]})
+
+
+@pytest.mark.parametrize("field", ["freeform_intro_dismissed_at", "tutorial_completed_at"])
+@pytest.mark.parametrize("value", ["2026-05-15T10:00:00", "9999-12-31T23:00:00-05:00"], ids=["no-zone", "no-utc-form"])
+def test_a_time_without_a_utc_instant_is_refused(field: str, value: str) -> None:
+    payload = {field: value}
+    if field == "tutorial_completed_at":
+        payload["tutorial_completed_via"] = "complete"
+    with pytest.raises(ValidationError) as refused:
+        UpdateComposerPreferencesRequest.model_validate(payload)
+    assert [error["loc"] for error in refused.value.errors()] == [(field,)]

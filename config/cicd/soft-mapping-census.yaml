@@ -13,8 +13,7 @@ files:
   src/elspeth/cli_plugins.py:
     dict[str, object]: 2
   src/elspeth/composer_mcp/server.py:
-    Mapping[str, object]: 1
-    dict[str, Any]: 8
+    dict[str, Any]: 6
   src/elspeth/config_loading.py:
     Mapping[str, object]: 2
     boundary: 2
@@ -125,7 +124,7 @@ files:
     Mapping[str, object]: 2
     dict[str, object]: 2
   src/elspeth/contracts/sink_effects.py:
-    Mapping[str, object]: 16
+    Mapping[str, object]: 20
     boundary: 1
     dict[str, object]: 4
   src/elspeth/contracts/transform_contract.py:
@@ -263,7 +262,7 @@ files:
   src/elspeth/engine/executors/batch_violation_outcomes.py:
     dict[str, object]: 1
   src/elspeth/engine/executors/sink.py:
-    dict[str, object]: 9
+    dict[str, object]: 8
   src/elspeth/engine/executors/sink_disposition_reason.py:
     Mapping[str, object]: 1
   src/elspeth/engine/executors/sink_effects.py:
@@ -390,12 +389,12 @@ files:
     dict[str, object]: 1
   src/elspeth/plugins/sinks/database_sink.py:
     Mapping[str, object]: 4
-    dict[str, Any]: 10
+    dict[str, Any]: 7
     dict[str, object]: 3
   src/elspeth/plugins/sinks/dataverse.py:
     Mapping[str, object]: 1
     dict[str, Any]: 5
-    dict[str, object]: 6
+    dict[str, object]: 4
   src/elspeth/plugins/sinks/document_sink.py:
     Mapping[str, object]: 1
     dict[str, Any]: 4
@@ -405,7 +404,7 @@ files:
   src/elspeth/plugins/sinks/power_automate.py:
     Mapping[str, object]: 1
     dict[str, Any]: 4
-    dict[str, object]: 6
+    dict[str, object]: 5
   src/elspeth/plugins/sinks/text_sink.py:
     Mapping[str, object]: 1
     dict[str, Any]: 3
@@ -778,8 +777,6 @@ files:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/control_messages.py:
     Mapping[str, Any]: 1
-  src/elspeth/web/composer/discovery_cache.py:
-    dict[str, Any]: 1
   src/elspeth/web/composer/implicit_decisions.py:
     Mapping[str, Any]: 3
     dict[str, object]: 2
@@ -830,7 +827,6 @@ files:
   src/elspeth/web/composer/reasoning.py:
     dict[str, object]: 1
   src/elspeth/web/composer/recovery_controls.py:
-    Mapping[str, Any]: 1
     dict[str, object]: 3
   src/elspeth/web/composer/redaction.py:
     Mapping[str, Any]: 1
@@ -861,7 +857,7 @@ files:
     dict[str, object]: 1
   src/elspeth/web/composer/tool_batch.py:
     Mapping[str, Any]: 8
-    dict[str, Any]: 4
+    dict[str, Any]: 3
   src/elspeth/web/composer/tools/_common.py:
     Mapping[str, Any]: 41
     Mapping[str, object]: 5
@@ -1064,10 +1060,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 731
-  Mapping[str, object]: 317
+  Mapping[str, Any]: 730
+  Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 889
-  dict[str, object]: 389
-  soft: 2335
+  dict[str, Any]: 882
+  dict[str, object]: 385
+  soft: 2326

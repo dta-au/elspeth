@@ -8,6 +8,7 @@ from inspect import signature
 
 import pytest
 
+from elspeth.contracts.composer_admission import AdmissionScope, AdmittedOperation
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import ToolResultMessage
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
@@ -93,11 +94,10 @@ def test_catalog_startup_rejects_unknown_required_tool() -> None:
 
 def test_discovery_cache_key_separates_offered_sets() -> None:
     assert "offered" in signature(make_cache_key).parameters
-    assert make_cache_key("list_sources", {}, frozenset({"inspect_source"})) != make_cache_key(
-        "list_sources", {}, frozenset({"list_sources"})
-    )
-    assert make_cache_key("list_sources", {}, frozenset({"inspect_source", "list_sources"})) == make_cache_key(
-        "list_sources", {}, frozenset({"list_sources", "inspect_source"})
+    operation = AdmittedOperation("list_sources", "1" * 64, AdmissionScope("2" * 64, 1, "3" * 64, "4" * 64, None))
+    assert make_cache_key(operation, frozenset({"inspect_source"})) != make_cache_key(operation, frozenset({"list_sources"}))
+    assert make_cache_key(operation, frozenset({"inspect_source", "list_sources"})) == make_cache_key(
+        operation, frozenset({"list_sources", "inspect_source"})
     )
 
 

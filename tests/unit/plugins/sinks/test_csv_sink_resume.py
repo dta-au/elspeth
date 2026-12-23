@@ -29,30 +29,43 @@ class TestCSVSinkResumeContract:
 
 
 class TestCSVSinkResumeModeResolution:
-    """elspeth-fc9906e398: resolved effect mode must claim what resume executes."""
+    """elspeth-fc9906e398: resolved effect mode must claim what resume executes.
 
-    def test_resume_purpose_resolves_post_resume_append_mode(self) -> None:
-        """A write-configured CSV sink resumes in append mode; the resolver must say so."""
+    Resume executes the configured mode.
+    """
+
+    @pytest.mark.parametrize(
+        ("mode", "collision_policy"),
+        [("write", None), ("write", "fail_if_exists"), ("write", "auto_increment"), ("append", "append_or_create")],
+    )
+    def test_resume_purpose_resolves_the_configured_mode(self, mode: str, collision_policy: str | None) -> None:
         from elspeth.contracts.sink_effects import ResolvedSinkEffectMode, SinkEffectExecutionPurpose
 
-        config = {"path": "/tmp/out.csv", "schema": STRICT_SCHEMA, "mode": "write"}
+        config = {"path": "/tmp/out.csv", "schema": STRICT_SCHEMA, "mode": mode, "collision_policy": collision_policy}
 
         resolved = CSVSink._resolve_sink_effect_mode(config, purpose=SinkEffectExecutionPurpose.RESUME)
 
-        assert resolved == ResolvedSinkEffectMode("append")
+        assert resolved == ResolvedSinkEffectMode(mode)
 
-    def test_resume_purpose_matches_configure_for_resume_live_mode(self) -> None:
-        """Resolver claim and configure_for_resume() mutation must agree exactly."""
+    @pytest.mark.parametrize(
+        ("mode", "collision_policy"),
+        [("write", None), ("write", "fail_if_exists"), ("write", "auto_increment"), ("append", "append_or_create")],
+    )
+    def test_configure_for_resume_keeps_mode_and_collision_policy(self, mode: str, collision_policy: str | None) -> None:
+        """Resolver claim and the live sink must agree, and neither may differ from the configuration."""
         from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
+        from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode
 
-        config = {"path": "/tmp/out.csv", "schema": STRICT_SCHEMA, "mode": "write"}
-        sink = inject_write_failure(CSVSink(dict(config)))
+        config = {"path": "/tmp/out.csv", "schema": STRICT_SCHEMA, "mode": mode, "collision_policy": collision_policy}
+        with plugin_preflight_mode(True):
+            sink = inject_write_failure(CSVSink(dict(config)))
         sink.configure_for_resume()
 
         resolved = CSVSink._resolve_sink_effect_mode(config, purpose=SinkEffectExecutionPurpose.RESUME)
 
         assert resolved is not None
-        assert resolved.value == sink._mode == "append"
+        assert resolved.value == sink._mode == mode
+        assert sink._collision_policy == collision_policy
 
     def test_fresh_purpose_keeps_configured_mode(self) -> None:
         from elspeth.contracts.sink_effects import ResolvedSinkEffectMode, SinkEffectExecutionPurpose

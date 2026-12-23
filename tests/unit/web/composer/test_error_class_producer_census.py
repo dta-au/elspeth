@@ -123,6 +123,10 @@ _REVIEWED_ORIGINS: dict[tuple[str, str, str], str] = {
     ("tool_batch.py", "run_tool_batch", "type(canonicalization_failed)"): (
         "unpacked from begin_dispatch_or_arg_error, which returns the ValueError/TypeError it caught (audit.py)"
     ),
+    ("tool_batch.py", "run_tool_batch", "type(offer_refusal)"): (
+        "ToolOffer.refusal returns the owned ToolArgumentError it builds (tool_offer.py). "
+        "test_loop_refuses_a_registered_tool_that_its_request_did_not_offer checks the recorded class."
+    ),
     ("tool_batch.py", "run_tool_batch", "type(first_party_exc)"): (
         "advisor_outcome.original_exc is the exception the advisor dispatch caught"
     ),
@@ -696,12 +700,12 @@ def test_non_text_provider_arguments_never_reach_the_wire_gate() -> None:
     """Why ``TypeError`` is not produced: admission refuses non-text arguments first."""
     from types import SimpleNamespace
 
-    from elspeth.contracts.errors import AuditIntegrityError
+    from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse
     from elspeth.web.composer.tool_batch import _admit_tool_batch
 
     text_call = SimpleNamespace(id="call_text", function=SimpleNamespace(name="get_pipeline_state", arguments="{}"))
     assert _admit_tool_batch([text_call]).calls[0].function.arguments == "{}"
     for non_text in (None, b"{}", {"a": 1}):
         call = SimpleNamespace(id="call_non_text", function=SimpleNamespace(name="get_pipeline_state", arguments=non_text))
-        with pytest.raises(AuditIntegrityError, match="malformed provider function metadata"):
+        with pytest.raises(UnusableModelResponse, match="malformed provider function metadata"):
             _admit_tool_batch([call])
