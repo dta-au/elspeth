@@ -93,11 +93,13 @@ describe("tutorial teaching moments — render at the right turn", () => {
         onBack={noop}
       />,
     );
-    await waitFor(() =>
-      expect(screen.getByText(TUTORIAL_ASSUMPTION_CALLOUT)).toBeInTheDocument(),
-    );
+    expect(screen.getByText(TUTORIAL_ASSUMPTION_CALLOUT)).toBeInTheDocument();
+    // The callout shows before the summary arrives; everything below is
+    // rendered with the summary, so wait for that text first.
+    expect(
+      await screen.findByText(/what it chose to include or leave out/i),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/received its score/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/what it chose to include or leave out/i)).toBeInTheDocument();
     // The Back button here really does return to the run-results view
     // (previousStep(audit) === "run", cache-backed re-view) — not the Build editor.
     const backButton = screen.getByRole("button", {
