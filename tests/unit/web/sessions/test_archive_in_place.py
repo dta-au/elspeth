@@ -201,8 +201,10 @@ def test_manifest_listing_never_depends_on_peer_sessions(staged_archive, monkeyp
                 peer_paths.session_dir.write_bytes(b"competitor")
         return iter(entries)
 
-    monkeypatch.setattr(Path, "iterdir", retire_peer_after_snapshot)
-    manifests = quarantine.list_archive_quarantine_manifests(archive.data_dir, archive.identity.session_id)
+    # Only this listing meets the change; the one below reads what it left.
+    with monkeypatch.context() as during_listing:
+        during_listing.setattr(Path, "iterdir", retire_peer_after_snapshot)
+        manifests = quarantine.list_archive_quarantine_manifests(archive.data_dir, archive.identity.session_id)
     assert tuple(manifest.identity for manifest in manifests) == (archive.identity,)
     if peer_state != "absent":
         # The entry in the peer's place refuses the peer, and nobody else.
@@ -228,8 +230,10 @@ def test_substituted_session_entries_are_listed_and_refused_by_their_own_session
                 archive.paths.session_dir.write_bytes(b"competitor")
         return iter(entries)
 
-    monkeypatch.setattr(Path, "iterdir", substitute_after_snapshot)
-    listing = quarantine.archive_quarantine_session_ids(archive.data_dir)
+    # Only this listing meets the change; the one below reads what it left.
+    with monkeypatch.context() as during_listing:
+        during_listing.setattr(Path, "iterdir", substitute_after_snapshot)
+        listing = quarantine.archive_quarantine_session_ids(archive.data_dir)
     assert listing == quarantine.ArchiveQuarantineListing((archive.identity.session_id,), 0)
     with pytest.raises(quarantine.ArchiveQuarantineCollisionError):
         quarantine.list_archive_quarantine_manifests(archive.data_dir, archive.identity.session_id)
