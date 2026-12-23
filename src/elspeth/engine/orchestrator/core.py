@@ -54,6 +54,7 @@ from elspeth.engine.orchestrator.run_modes import RunModeAdmissions, RuntimeRunM
 from elspeth.engine.orchestrator.run_state import (
     _RunFailedWithPartialResultError as _RunFailedWithPartialResultError,
 )
+from elspeth.engine.orchestrator.shutdown import refuse_cause_without_stop_signal
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceReadProgress
@@ -321,7 +322,9 @@ class Orchestrator:
             stop_cause: Names the cause of the stop in hand, for a caller that
                 sets ``shutdown_event`` for more than one reason (see
                 ``StopCause``). The engine asks it only after it has seen the
-                event set. Without it every stop is a user's stop.
+                event set. Without it every stop is a user's stop. It is
+                refused without ``shutdown_event``: the process's own signals
+                name their cause themselves.
             store_unanswered: What this leader does when the audit database
                 gives no answer. ``FAIL`` (the default) records the run as
                 failed, as any other error does. ``LEAVE`` records nothing and
@@ -334,6 +337,7 @@ class Orchestrator:
         Raises:
             OrchestrationInvariantError: If graph or payload_store is not provided
         """
+        refuse_cause_without_stop_signal(shutdown_event, stop_cause)
         run_id = resolve_new_run_id(run_id, run_start_permit, payload_admission, payload_context)
         runtime_mode, admitted_run = self._run_mode_admissions.admit(config, settings)
         if admitted_run is not None:
@@ -471,6 +475,7 @@ class Orchestrator:
         ``store_unanswered`` says what this leader does when the audit
         database gives no answer: see ``run``.
         """
+        refuse_cause_without_stop_signal(shutdown_event, stop_cause)
         runtime_mode = resolve_runtime_run_mode(config, settings)
         if runtime_mode.mode is not RunMode.LIVE:
             raise OrchestrationInvariantError(f"Resume requires live mode, received {runtime_mode.mode.value}")

@@ -24,7 +24,7 @@ from sqlalchemy import select
 from elspeth.contracts import Determinism, PipelineRow, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import StopCause
-from elspeth.contracts.errors import GracefulShutdownError, PluginContractViolation
+from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError, PluginContractViolation
 from elspeth.contracts.run_result import RunResult
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings, RetrySettings
@@ -113,6 +113,11 @@ def _stopped_result() -> TransformResult:
     return TransformResult.error({"reason": "shutdown_requested", "error": "stop seen while the call was out"}, retryable=False)
 
 
+def _own_error_result() -> TransformResult:
+    """What a step returns for an error of the row itself. It does not name the stop."""
+    return TransformResult.error({"reason": "api_error", "error": "the provider refused the call"}, retryable=False)
+
+
 @dataclass(frozen=True)
 class _Place:
     """Where in the stretch the stop is seen, and what the engine recorded there for a user's stop."""
@@ -143,6 +148,8 @@ _PLACES = {
     "with_the_rows_own_contract_violation": _Place(
         "second", then_raise=lambda: PluginContractViolation("the plugin broke its contract"), users_stop_records="contract_violation"
     ),
+    # The step returns an error of the row that does not name the stop. With the stop in hand it can still be the stop's doing.
+    "with_the_rows_own_error_result": _Place("second", then_return=_own_error_result, users_stop_records="api_error"),
 }
 
 
@@ -369,11 +376,40 @@ def test_a_users_stop_at_the_same_place_still_decides_the_row(
     assert host.asked == 0 or the_caller == "names_its_user"
 
 
+def _names_the_host() -> StopCause:
+    return StopCause.HOST
+
+
+@pytest.mark.parametrize("the_run_is", ["fresh", "resumed"])
+def test_a_cause_without_the_callers_own_stop_signal_is_refused_before_anything_is_done(run: _Run, the_run_is: str) -> None:
+    """Without a signal of the caller's the process's signals stop the run, and they name their cause themselves."""
+    if the_run_is == "resumed":
+        _started_and_stopped_with_no_row_in_work(run)
+        with pytest.raises(OrchestrationInvariantError, match="pass shutdown_event with it"):
+            run.work({}, stop_cause=_names_the_host)
+        assert run.status() is RunStatus.INTERRUPTED
+        return
+
+    config = run._pipeline({})
+    with pytest.raises(OrchestrationInvariantError, match="pass shutdown_event with it"):
+        run._orchestrator().run(config, graph=build_production_graph(config), payload_store=run.payload_store, stop_cause=_names_the_host)
+    assert RecorderFactory(run.db).run_lifecycle.list_runs() == []
+
+
 class _AuthorityLost(Exception):
     """What a caller raises from its authority check once the run is no longer its own."""
 
 
-@pytest.mark.parametrize("place_name", ["inside_the_second_nodes_call", "returned_by_the_second_node", "with_the_last_attempts_own_error"])
+@pytest.mark.parametrize(
+    "place_name",
+    [
+        "inside_the_second_nodes_call",
+        "returned_by_the_second_node",
+        "with_the_last_attempts_own_error",
+        "with_the_rows_own_contract_violation",
+        "with_the_rows_own_error_result",
+    ],
+)
 def test_a_caller_without_authority_is_refused_before_its_cause_counts(run: _Run, monkeypatch: pytest.MonkeyPatch, place_name: str) -> None:
     """A host that lost the run as well may not end it in order: the run stays with whoever holds it now."""
     place = _PLACES[place_name]

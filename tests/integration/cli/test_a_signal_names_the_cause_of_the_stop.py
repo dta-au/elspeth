@@ -55,6 +55,8 @@ class Pipeline:
         self.url = f"sqlite:///{root / 'audit.db'}"
         self.output = root / "output.jsonl"
         self.signal: signal.Signals | None = None
+        # The call of the row in work that the signal arrives in: its second call is its second step in a new run.
+        self.signal_in_call = 2
         self.first_step_fails_the_row_when_driven_again = False
         self.calls: Counter[int] = Counter()
         (root / "input.csv").write_text("id,amount\n1,10\n2,20\n3,30\n")
@@ -100,7 +102,7 @@ class Pipeline:
 
         def signal_and_process(plugin: PassThrough, row: Any, *args: Any) -> Any:
             self.calls[row["id"]] += 1
-            if self.signal is not None and row["id"] == _ROW_IN_WORK and self.calls[row["id"]] == 2:
+            if self.signal is not None and row["id"] == _ROW_IN_WORK and self.calls[row["id"]] == self.signal_in_call:
                 sent, self.signal = self.signal, None
                 # Without the run's own handler the signal would end the test process.
                 handler = signal.getsignal(sent)
@@ -162,7 +164,7 @@ def test_the_hosts_signal_hands_the_row_in_work_back_and_resume_finishes_it(pipe
 
     assert preview.exit_code == 0, preview.stdout
     assert "Scheduler work items (to re-drive): 1" in preview.stdout
-    assert "Rows waiting for resume: 1" in preview.stdout
+    assert "Rows in work, waiting for resume: 1" in preview.stdout
 
     finished = pipeline.command("resume", pipeline.run_id(), "--execute")
 
@@ -170,6 +172,27 @@ def test_the_hosts_signal_hands_the_row_in_work_back_and_resume_finishes_it(pipe
     assert (sorted(finished.written), finished.row_errors, finished.outcomes) == ([1, 2, 3], 0, 3)
     # Only the row that was in work is called again: twice before the signal, then once by each step.
     assert pipeline.calls == {1: 3, 2: 5, 3: 3}
+
+
+def test_the_hosts_signal_during_a_resume_hands_the_row_back_again(pipeline: Pipeline) -> None:
+    pipeline.signal = signal.SIGTERM
+    stopped = pipeline.command("run", "--execute")
+    assert (stopped.exit_code, stopped.status, stopped.row_errors) == (3, RunStatus.INTERRUPTED, 0), stopped.stdout
+
+    # The resume drives the row from its first step: its fourth call is its second step again.
+    pipeline.signal, pipeline.signal_in_call = signal.SIGTERM, 4
+    stopped_again = pipeline.command("resume", pipeline.run_id(), "--execute")
+
+    assert (stopped_again.exit_code, stopped_again.status) == (3, RunStatus.INTERRUPTED), stopped_again.stdout
+    assert (stopped_again.written, stopped_again.row_errors, stopped_again.outcomes) == ([1], 0, 1)
+    assert "Rows in work, waiting for resume: 1" in stopped_again.stdout
+    assert "Rows not completed" not in stopped_again.stdout
+
+    finished = pipeline.command("resume", pipeline.run_id(), "--execute")
+
+    assert (finished.exit_code, finished.status) == (0, RunStatus.COMPLETED), finished.stdout
+    assert (sorted(finished.written), finished.row_errors, finished.outcomes) == ([1, 2, 3], 0, 3)
+    assert pipeline.calls == {1: 3, 2: 7, 3: 3}
 
 
 def test_a_row_that_fails_when_resume_drives_it_again_is_listed_as_not_completed(pipeline: Pipeline) -> None:
@@ -206,7 +229,7 @@ def test_the_users_signal_still_decides_the_row_in_work(pipeline: Pipeline) -> N
     preview = pipeline.command("resume", pipeline.run_id())
 
     assert "Scheduler work items (to re-drive): 0" in preview.stdout
-    assert "Rows waiting for resume: 0" in preview.stdout
+    assert "Rows in work, waiting for resume: 0" in preview.stdout
 
     finished = pipeline.command("resume", pipeline.run_id(), "--execute")
 

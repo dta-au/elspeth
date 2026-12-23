@@ -17,10 +17,36 @@ from __future__ import annotations
 import signal
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import FrameType
 
 from elspeth.contracts.coordination import StopCause
+from elspeth.contracts.errors import OrchestrationInvariantError
+
+
+def refuse_cause_without_stop_signal(shutdown_event: threading.Event | None, stop_cause: Callable[[], StopCause] | None) -> None:
+    """A caller names the cause of its own stop signal, and of no other.
+
+    Without a signal of the caller's the process's signals stop the run, and
+    they name their cause themselves.
+    """
+    if shutdown_event is None and stop_cause is not None:
+        raise OrchestrationInvariantError("stop_cause names the cause of the caller's own stop signal: pass shutdown_event with it")
+
+
+def stop_signal_context(
+    shutdown_event: threading.Event | None, stop_cause: Callable[[], StopCause] | None
+) -> AbstractContextManager[tuple[threading.Event, Callable[[], StopCause] | None]]:
+    """The stop signal of one run, with whoever names the cause of a stop.
+
+    A caller that passes its own signal names the cause, or names none: then
+    every stop is a user's stop. Without a signal of the caller's the engine
+    handles the process's signals for the time of the run.
+    """
+    refuse_cause_without_stop_signal(shutdown_event, stop_cause)
+    if shutdown_event is not None:
+        return nullcontext((shutdown_event, stop_cause))
+    return shutdown_handler_context()
 
 
 @contextmanager

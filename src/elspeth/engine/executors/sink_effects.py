@@ -88,6 +88,7 @@ from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeli
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.clock import DEFAULT_CLOCK, SystemClock
 
 logger = logging.getLogger(__name__)
@@ -211,15 +212,25 @@ class _SinkEffectLeaseHeartbeat:
         When an error ends that work, a finding that the renewal stored is on
         no chain of it. The finding then leaves in the error's place, with the
         error as its context. A Tier-1 error or an exit request stays as it is.
+
+        A finding that already has a context of its own, other than its cause,
+        keeps it: it leaves with its own links, and a note names the kind of
+        error that ended the work.
         """
         self.stop()
         pending = sys.exception()
+        finding = self._error
         if (
-            isinstance(pending, Exception)
-            and not isinstance(pending, contract_errors.TIER_1_ERRORS)
-            and isinstance(self._error, contract_errors.TIER_1_ERRORS)
+            not isinstance(pending, Exception)
+            or isinstance(pending, contract_errors.TIER_1_ERRORS)
+            or not isinstance(finding, contract_errors.TIER_1_ERRORS)
         ):
-            raise self._error
+            return
+        own_context = finding.__context__
+        if own_context is None or own_context is finding.__cause__ or own_context is pending:
+            raise finding
+        finding.add_note(f"The work that this lease renewal covered had ended with {type(pending).__name__}.")
+        raise_keeping_own_links(finding)
 
     @property
     def failure_event(self) -> threading.Event:
