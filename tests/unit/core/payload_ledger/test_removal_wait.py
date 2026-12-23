@@ -193,7 +193,7 @@ def test_a_request_without_a_result_ends_the_wait_even_while_another_removal_wor
 
 def test_a_run_that_lost_its_seat_stops_waiting(ledger_db: LandscapeDB, tmp_path: Path) -> None:
     store, token = _leader(ledger_db, tmp_path)
-    being_removed(ledger_db, store, _DATA, executor_id=effects._current_local_executor(uuid4().hex))
+    ref = being_removed(ledger_db, store, _DATA, executor_id=effects._current_local_executor(uuid4().hex))
 
     def evict() -> None:
         with ledger_db.write_connection() as conn:
@@ -203,9 +203,14 @@ def test_a_run_that_lost_its_seat_stops_waiting(ledger_db: LandscapeDB, tmp_path
                 .values(status="evicted", evicted_at=datetime.now(UTC))
             )
 
-    with _after(_LONG, evict), pytest.raises(Exception) as refused:
-        _acquire(store)
+    # The removal ends much later, only so that a wait which ignores the lost seat ends too.
+    with _after(20 * _BUDGET, lambda: _finish(ledger_db, ref)), _after(_LONG, evict):
+        started = monotonic()
+        with pytest.raises(Exception) as refused:
+            _acquire(store)
+        waited = monotonic() - started
     assert not isinstance(refused.value, PayloadAttemptError), refused.value
+    assert waited < 20 * _BUDGET
 
 
 def test_a_short_database_outage_does_not_end_the_wait(ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
