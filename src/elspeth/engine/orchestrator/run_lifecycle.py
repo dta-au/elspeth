@@ -25,7 +25,7 @@ import json
 import sys
 import time
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -92,7 +92,7 @@ from elspeth.engine.orchestrator.run_status import (
     cli_completion_for,
     derive_terminal_status_from_audit,
 )
-from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
+from elspeth.engine.orchestrator.shutdown import stop_signal_context
 from elspeth.engine.orchestrator.source_compatibility import admit_source_configuration
 from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceReadProgress
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
@@ -844,12 +844,7 @@ class RunLifecycleCoordinator:
                     trace_started_at=run.started_at,
                 )
             )
-            # When shutdown_event is provided (testing), skip signal handler
-            # installation and use the caller's event directly.
-            # Without a stop signal of the caller's the engine handles the process's
-            # signals, and they name the cause of a stop unless the caller names it.
-            shutdown_ctx = nullcontext((shutdown_event, None)) if shutdown_event is not None else shutdown_handler_context()
-            with shutdown_ctx as (active_event, signals_cause):
+            with stop_signal_context(shutdown_event, stop_cause) as (active_event, active_cause):
                 result = execute_run(
                     factory,
                     run.run_id,
@@ -867,7 +862,7 @@ class RunLifecycleCoordinator:
                     # epoch/membership fences — both independently refuse the same
                     # writes — but the latch surfaces the condition proactively.
                     check_coordination_latch=_check_combined_coordination_latch,
-                    stop_cause=stop_cause if stop_cause is not None else signals_cause,
+                    stop_cause=active_cause,
                     before_plugin_effects=begin_plugin_effects,
                 )
 

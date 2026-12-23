@@ -30,6 +30,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import (
     HTTPCallRequest,
     MultipartMetadata,
@@ -87,6 +88,7 @@ from elspeth.plugins.infrastructure.clients.http import (
 )
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.web_scrape_auth import WebScrapeAuthConfig
@@ -849,7 +851,7 @@ def _page_error(reason: TransformErrorReason, pages: list[PageProvenance], *, st
     return TransformResult.error(reason)
 
 
-class WebScrapeTransform(BaseTransform):
+class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     """Fetch webpages, extract content, generate fingerprints.
 
     Designed for compliance monitoring use cases. Features:
@@ -907,7 +909,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:e5b2977183799872"
+    source_file_hash: str | None = "sha256:92c01df1cc7d4dcb"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1329,6 +1331,19 @@ class WebScrapeTransform(BaseTransform):
         self._payload_store = ctx.payload_store
         self._limiter = ctx.rate_limit_registry
         self._telemetry_emit = ctx.telemetry_emit
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """One request or the whole walk over the pages, then the work on the bodies.
+
+        ``timeout`` covers one request with its redirects and its body.
+        """
+        pages, body_bytes, records = 0.0, self._max_request_body_bytes + self._max_decoded_body_bytes, 0
+        if self._pagination is not None:
+            pages = self._pagination.max_elapsed_seconds
+            body_bytes += self._pagination.max_total_body_bytes
+            records = self._pagination.max_total_records
+        return self._timeout + pages + local_call_seconds(input_bytes=body_bytes, output_rows=records)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         """Fetch URL and enrich row with content and fingerprint.

@@ -1,4 +1,10 @@
-"""A stop between tail_b and tail_b2 must remain visible after a real CLI resume."""
+"""A user's cancel between tail_b and tail_b2 must remain visible after a real CLI resume.
+
+On the command line every stop is the host's and cuts no row: Ctrl-C and a
+termination signal pause the run. A row is cut by a user's cancel, which the
+Web gives. These tests give the run's stop that cause and use the command line
+to read what the cancel left.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +23,7 @@ from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.coordination import StopCause
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import (
     rows_table,
@@ -26,6 +33,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
     transform_errors_table,
 )
+from elspeth.engine.orchestrator import shutdown
 from elspeth.plugins.transforms.type_coerce import TypeCoerce
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from elspeth.web.execution.discard_summary import load_discard_summaries_from_db
@@ -33,6 +41,12 @@ from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
 
 _REASON = "cancelled_after_partial_work"
 _DOCS = [{"id": 1, "value": 10, "items": [1, 2], "more": [7, 8]}]
+
+
+@pytest.fixture(autouse=True)
+def _the_stop_is_a_users_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutdown, "_the_host_stops", lambda: StopCause.USER)
+
 
 _SETTINGS = """
 sources:

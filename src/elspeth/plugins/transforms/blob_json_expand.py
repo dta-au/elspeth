@@ -37,6 +37,7 @@ from typing import Any, Final, Literal, TypedDict
 from pydantic import Field, JsonValue, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
@@ -52,6 +53,7 @@ from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
 from elspeth.core.canonical import is_non_canonical_number
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import NormalizedFieldMappingOption, TextEncoding, TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
@@ -456,7 +458,7 @@ def _build_blob_json_output_schema_config(schema_config: SchemaConfig, cfg: Blob
     )
 
 
-class BlobJSONExpand(BaseTransform):
+class BlobJSONExpand(BaseTransform, TimeBoundedCall):
     """Parse a JSON document and emit one output row per record."""
 
     # blob_ref_field / content_type_field / text_field are INPUT columns;
@@ -471,7 +473,7 @@ class BlobJSONExpand(BaseTransform):
     name = "blob_json_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:917dee82d0bb758f"
+    source_file_hash: str | None = "sha256:e87baf0e0191ae14"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "
@@ -686,6 +688,10 @@ class BlobJSONExpand(BaseTransform):
         if ctx.payload_store is None:
             raise FrameworkBugError("BlobJSONExpand requires payload_store — orchestrator must configure it before on_start().")
         self._payload_store = ctx.payload_store
+
+    @property
+    def longest_call_seconds(self) -> float:
+        return local_call_seconds(input_bytes=self._max_blob_bytes, output_rows=self._max_output_rows)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         del ctx

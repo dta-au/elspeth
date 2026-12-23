@@ -6,7 +6,7 @@ import threading
 import pytest
 
 from elspeth.contracts.config import RuntimeRetryConfig
-from elspeth.contracts.errors import MaxRetriesExceeded
+from elspeth.contracts.errors import MaxRetriesExceeded, SchedulerLeaseLostError
 from elspeth.engine.admission import CallerLatch
 from elspeth.engine.retry import RetryManager
 
@@ -42,6 +42,41 @@ def test_rejected_generations_do_not_advance_capacity_wait(monkeypatch: pytest.M
     )
     assert retries == [0, 1, 2, 3]
     assert waits == [1.0, 2.0]
+
+
+def test_a_wait_for_the_next_attempt_renews_the_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pause has no upper limit, so it must not use up the time a worker may keep its row."""
+    seen: list[float | str] = []
+    monkeypatch.setattr("elspeth.engine.retry.time.sleep", seen.append)
+    manager = RetryManager(RuntimeRetryConfig(max_attempts=2, base_delay=12.0, max_delay=12.0, jitter=0.0, exponential_base=2.0))
+    outcomes = iter([ValueError("busy"), None])
+
+    def attempt() -> None:
+        seen.append("attempt")
+        if error := next(outcomes):
+            raise error
+
+    manager.execute_with_retry(
+        attempt, is_retryable=lambda _: True, check_coordination_latch=None, renew_claim=lambda: seen.append("renew")
+    )
+    assert seen == ["attempt", 5.0, "renew", 5.0, "renew", 2.0, "renew", "attempt"]
+
+
+def test_a_claim_lost_during_the_wait_starts_no_further_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("elspeth.engine.retry.time.sleep", lambda _: None)
+    manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=1.0, max_delay=1.0, jitter=0.0, exponential_base=2.0))
+    attempts: list[None] = []
+
+    def attempt() -> None:
+        attempts.append(None)
+        raise ValueError("busy")
+
+    def lost() -> None:
+        raise SchedulerLeaseLostError(work_item_id="item", lease_owner="worker", run_id="run")
+
+    with pytest.raises(SchedulerLeaseLostError):
+        manager.execute_with_retry(attempt, is_retryable=lambda _: True, check_coordination_latch=None, renew_claim=lost)
+    assert len(attempts) == 1
 
 
 class TestRetryManager:

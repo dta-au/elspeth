@@ -40,7 +40,7 @@ from elspeth.web.execution.service import WorkerRecoveryRefusalResult
 from elspeth.web.landscape_access import audit_store_did_not_answer
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table, sessions_table
-from elspeth.web.sessions.protocol import RunRecord
+from elspeth.web.sessions.protocol import DamagedRunRecordError, RunRecord
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -200,6 +200,31 @@ async def test_unanswered_audit_store_leaves_that_run_for_the_next_pass_and_the_
         retaken = await sessions.get_run(unanswered.id)
         assert retaken.saga_state is RunSagaState.RECOVERY_REQUIRED
         assert retaken.recovery_required_reason is RecoveryRequiredReason.MISSING_BASELINE
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_run_whose_audit_store_gives_no_answer_stays_listed_and_ends_no_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    """The visit is kept out by an operation in the run's session, so the pass takes its second look."""
+    engine, sessions = _sessions(tmp_path)
+    run = await _running_run_without_baseline(engine, sessions)
+    _order_candidates(monkeypatch, sessions, [])
+    landscape_path, landscape_url, audit_engine = _sqlite_audit_store(tmp_path)
+    execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    coordinator = RunRecoveryCoordinator(
+        sessions, execution, BlobServiceImpl(engine, tmp_path), landscape_url=landscape_url, create_tables=False, audit_engine=audit_engine
+    )
+    try:
+        coordinator._set_aside(DamagedRunRecordError(str(run.id), error_type="ValueError"))
+        with _held_exclusively(landscape_path), capture_logs() as logs:
+            assert await coordinator.recover() == {str(run.id)}
+        assert [(entry["event"], entry["run_id"]) for entry in logs if entry["event"].startswith("run_recovery")] == [
+            ("run_recovery_deferred", str(run.id))
+        ]
+        assert execution.get_damaged_run_ids() == {str(run.id)}
     finally:
         engine.dispose()
 

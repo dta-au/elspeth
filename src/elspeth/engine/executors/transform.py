@@ -47,7 +47,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
 from elspeth.contracts.field_spelling import DeclaredSpellings
-from elspeth.contracts.limiter_wait import exclude_limiter_waits
+from elspeth.contracts.limiter_wait import exclude_limiter_waits, renew_claim_during_limiter_waits
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -985,22 +985,24 @@ class TransformExecutor:
                     # Invocation-mode selection (sync process() vs batch-runtime
                     # accept()+wait) lives in _invoke_transform; timing, FAILED
                     # completion, and timeout eviction stay here with the guard.
-                    result = self._invoke_transform(
-                        permit=permit,
-                        transform=transform,
-                        batch_runtime=batch_runtime,
-                        token=token,
-                        ctx=ctx,
-                        state_id=guard.state_id,
-                    )
+                    with renew_claim_during_limiter_waits(self._before_terminal_audit):
+                        result = self._invoke_transform(
+                            permit=permit,
+                            transform=transform,
+                            batch_runtime=batch_runtime,
+                            token=token,
+                            ctx=ctx,
+                            state_id=guard.state_id,
+                        )
                     duration_ms = (time.perf_counter() - start) * 1000
-                except (
-                    SchedulerLeaseLostError,
-                    RunWorkerEvictedError,
-                    RunLeadershipLostError,
-                    RunMembershipLostError,
-                    LeaseDeadlineExpiredError,
-                ):
+                except SchedulerLeaseLostError:
+                    # A renewal during a limiter wait can find the claim gone.
+                    # This worker goes on with other rows then, and they must not
+                    # wait behind this row's FIFO slot.
+                    if batch_runtime is not None:
+                        batch_runtime.evict_submission(token.token_id, guard.state_id)
+                    raise
+                except (RunWorkerEvictedError, RunLeadershipLostError, RunMembershipLostError, LeaseDeadlineExpiredError):
                     raise
                 except contract_errors.TIER_1_ERRORS:
                     self._verify_ownership_before_terminal_audit()

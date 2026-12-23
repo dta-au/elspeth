@@ -144,9 +144,14 @@ def test_only_a_hosts_stop_hands_a_row_in_work_back() -> None:
         hand_back_on_host_stop(stop, stop_cause=lambda: StopCause.HOST)
 
 
+def _names_the_host() -> StopCause:
+    """The shape of a caller's answer about the cause, for the stand-ins below."""
+    return StopCause.HOST
+
+
 def test_the_cause_of_a_stop_is_asked_only_with_the_stop_in_hand() -> None:
     """The caller settles the cause before it sets the signal, so an answer read earlier would be about no stop at all."""
-    cause = Mock(return_value=StopCause.HOST)
+    cause = Mock(spec=_names_the_host, return_value=StopCause.HOST)
 
     hand_back_on_host_stop(None, stop_cause=cause)
     hand_back_on_host_stop(Event(), stop_cause=cause)
@@ -162,4 +167,4 @@ def test_a_cause_that_is_no_stop_cause_is_refused(answer: object) -> None:
     stop = Event()
     stop.set()
     with pytest.raises(OrchestrationInvariantError, match="not StopCause"):
-        hand_back_on_host_stop(stop, stop_cause=Mock(return_value=answer))
+        hand_back_on_host_stop(stop, stop_cause=Mock(spec=_names_the_host, return_value=answer))

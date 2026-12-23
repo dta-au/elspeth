@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 import pytest
 
-from elspeth.contracts import ExceptionResult, TokenInfo
-from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
-from elspeth.contracts.limiter_wait import exclude_limiter_waits, measuring_limiter_wait
+from elspeth.contracts import ExceptionResult, TokenInfo, TransformResult
+from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, SchedulerLeaseLostError
+from elspeth.contracts.limiter_wait import exclude_limiter_waits, measuring_limiter_wait, renew_claim_during_limiter_waits
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.engine.admission import admit_work
 from elspeth.engine.batch_adapter import SharedBatchAdapter
@@ -134,4 +134,47 @@ def test_shutdown_propagates_a_worker_audit_failure_during_drain() -> None:
         shutdown.set()
         with patch.object(waiter._event, "wait", fail_payload), pytest.raises(AuditIntegrityError, match="payload failed"):
             waiter.wait(shutdown_event=shutdown, waits=waits)
+    assert not adapter._entries
+
+
+def test_the_engine_renews_the_claim_only_while_a_worker_waits_for_the_limiter() -> None:
+    adapter = SharedBatchAdapter()
+    waiter = adapter.register("token", "attempt")
+    token = TokenInfo(row_id="row", token_id="token", row_data=_make_row())
+    seen: list[str] = []
+    admission = measuring_limiter_wait()
+
+    def poll(timeout: float) -> bool:
+        seen.append("poll")
+        if len(seen) == 1:
+            admission.__enter__()
+        elif seen.count("poll") == 3:
+            admission.__exit__(None, None, None)
+        elif seen.count("poll") == 5:
+            adapter.emit(token, TransformResult.success(_make_row(), success_reason={"action": "done"}), "attempt")
+        return False
+
+    with (
+        renew_claim_during_limiter_waits(lambda: seen.append("renew")),
+        exclude_limiter_waits() as waits,
+        patch.object(waiter._event, "wait", poll),
+    ):
+        assert waiter.wait(waits=waits).status == "success"
+    assert seen == ["poll", "renew", "poll", "renew", "poll", "poll", "poll"]
+
+
+def test_a_claim_lost_during_the_limiter_wait_leaves_no_waiter() -> None:
+    adapter = SharedBatchAdapter()
+    waiter = adapter.register("token", "attempt")
+
+    def lost() -> None:
+        raise SchedulerLeaseLostError(work_item_id="item", lease_owner="worker", run_id="run")
+
+    with (
+        renew_claim_during_limiter_waits(lost),
+        exclude_limiter_waits() as waits,
+        measuring_limiter_wait(),
+        pytest.raises(SchedulerLeaseLostError),
+    ):
+        waiter.wait(waits=waits)
     assert not adapter._entries

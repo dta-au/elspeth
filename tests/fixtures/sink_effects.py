@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 from types import MappingProxyType
+from typing import Any
+
+import pytest
 
 from elspeth.contracts import CallType
-from elspeth.contracts.diversion import RowDiversion
+from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
@@ -24,6 +27,16 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
 )
+from tests.fixtures.base_classes import _TestSinkBase
+
+
+def reach_the_check_at_the_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Take away the check of an output's declared fields, which comes first and finds the same rows.
+
+    The executor checks once more at the write itself. No row gets there while
+    the first check works, so its tests have to say that it did not.
+    """
+    monkeypatch.setattr("elspeth.engine.executors.sink.run_boundary_checks", lambda *, inputs, outputs: None)
 
 
 @dataclass(slots=True)
@@ -33,7 +46,7 @@ class DuplicateObservableTarget:
     descriptor: ArtifactDescriptor | None = None
 
 
-class DuplicateObservableSink:
+class DuplicateObservableSink(_TestSinkBase):
     """Naive publisher whose coordinator must prevent duplicate calls."""
 
     @property
@@ -45,8 +58,6 @@ class DuplicateObservableSink:
     needs_resume_field_resolution = False
     effect_call_type = CallType.FILESYSTEM
     declared_required_fields = frozenset()
-    _on_write_failure = None
-    effect_mode_remediation: str | None = None
 
     class input_schema:
         @classmethod
@@ -54,15 +65,12 @@ class DuplicateObservableSink:
             return value
 
     def __init__(self, target: DuplicateObservableTarget) -> None:
+        super().__init__()
         self.external_target = target
-        self.node_id: str | None = None
         self.config = {"path": "duplicate-observable.jsonl"}
 
-    def _reset_diversion_log(self) -> None:
-        return None
-
-    def _get_diversions(self) -> tuple[object, ...]:
-        return ()
+    def write(self, rows: list[dict[str, Any]], ctx: Any) -> SinkWriteResult:
+        raise AssertionError("this stand-in publishes through its effect only")
 
     def inspect_effect(
         self,
@@ -225,14 +233,7 @@ class PartitioningObservableSink(DuplicateObservableSink):
         self.name = name
         self._fail_prepare_once = fail_prepare_once
         self._divert_rows = divert_rows
-        self._diversions: tuple[RowDiversion, ...] = ()
         self.config = {"path": f"{name}.jsonl"}
-
-    def _reset_diversion_log(self) -> None:
-        self._diversions = ()
-
-    def _get_diversions(self) -> tuple[RowDiversion, ...]:
-        return self._diversions
 
     def prepare_effect(
         self,
@@ -248,9 +249,9 @@ class PartitioningObservableSink(DuplicateObservableSink):
         rows = [deep_thaw(member.row) for member in effect_input.members]  # type: ignore[union-attr]
         diverted = tuple(index for index, row in enumerate(rows) if self._divert_rows and bool(row.get("divert", False)))
         accepted = tuple(index for index in range(len(rows)) if index not in diverted)
-        self._diversions = tuple(
-            RowDiversion(row_index=index, reason="injected diversion", row_data=dict(rows[index])) for index in diverted
-        )
+        self._reset_diversion_log()
+        for index in diverted:
+            self._divert_row(dict(rows[index]), row_index=index, reason="injected diversion")
         accepted_rows = [rows[index] for index in accepted]
         if accepted:
             payload_hash = stable_hash(accepted_rows)
@@ -322,4 +323,5 @@ __all__ = [
     "DuplicateObservableTarget",
     "PartitioningObservableSink",
     "ReaffirmingObservableSink",
+    "reach_the_check_at_the_write",
 ]

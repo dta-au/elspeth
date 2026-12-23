@@ -1959,6 +1959,15 @@ class _RepositoryRunMutations:
         state._validate_uuid(run_id, field_name="run_id")
         return RepositoryRunStartPermitAuthority.observe_for_cleanup(state._connection_token, run_id=str(run_id), context=context)
 
+    def verify_start_permit_for_recovery(self, *, run_id: UUID) -> None:
+        state = self.__state
+        state._require_active()
+        self._require_execute()
+        run = state._require_run(run_id)
+        RepositoryRunStartPermitAuthority.verify_for_recovery(
+            state._connection_token, run_id=str(run_id), cancel_requested=run.cancel_requested_at is not None
+        )
+
     def complete_admission_refusal(self, *, run_id: UUID) -> None:
         state = self.__state
         state._require_active()

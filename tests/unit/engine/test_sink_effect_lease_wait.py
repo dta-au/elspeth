@@ -11,7 +11,7 @@ from sqlalchemy import update
 
 from elspeth.contracts.audit import SinkEffect
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.sink_effects import (
     RestrictedSinkEffectContext,
     SinkEffectFinalizationResult,
@@ -1416,6 +1416,67 @@ def test_a_finding_of_the_lease_renewal_leaves_in_place_of_the_error_that_ends_i
     assert len(heartbeats) >= 1
     if stored == "a_finding":
         assert finding.__context__ is ending
+
+
+def _a_sink_write_ends(
+    monkeypatch: pytest.MonkeyPatch, *, its_renewal_stores: BaseException, its_work_ends_with: BaseException, leaves: BaseException
+) -> None:
+    """Run one sink write whose lease renewal stores a finding and whose work then ends with an error. One of them leaves."""
+    from elspeth.engine.executors import sink_effects as sink_effects_module
+    from tests.fixtures.landscape import make_factory, make_landscape_db
+
+    db = make_landscape_db()
+    factory = make_factory(db)
+    run_id, sink_id, members = _pipeline_members(factory, 1)
+    heartbeats: list[sink_effects_module._SinkEffectLeaseHeartbeat] = []
+    start = sink_effects_module._SinkEffectLeaseHeartbeat.start
+
+    def remember_and_start(heartbeat: sink_effects_module._SinkEffectLeaseHeartbeat) -> None:
+        heartbeats.append(heartbeat)
+        start(heartbeat)
+
+    monkeypatch.setattr(sink_effects_module._SinkEffectLeaseHeartbeat, "start", remember_and_start)
+
+    def the_renewal_stores_and_the_work_ends(reached: SinkEffectExecutionSeam) -> None:
+        if reached is SinkEffectExecutionSeam.BEFORE_EFFECT:
+            heartbeats[-1]._error = its_renewal_stores
+            heartbeats[-1]._failed_event.set()
+            raise its_work_ends_with
+
+    try:
+        with pytest.raises(type(leaves)) as raised:
+            SinkEffectCoordinator(
+                factory=factory,
+                worker_id="holder",
+                lease_ttl=timedelta(seconds=30),
+                fault_hook=the_renewal_stores_and_the_work_ends,
+                coordination_token=leader_token_for(db, run_id),
+            ).execute(_execution_request(run_id, sink_id, members), DuplicateObservableSink(DuplicateObservableTarget()))
+    finally:
+        db.close()
+    assert raised.value is leaves
+
+
+def test_a_tier_1_error_that_ends_the_work_is_not_replaced_by_the_renewals_finding(monkeypatch: pytest.MonkeyPatch) -> None:
+    finding = LandscapeRecordError("the lease's record is damaged")
+    ending = AuditIntegrityError("the work found its own record damaged")
+
+    _a_sink_write_ends(monkeypatch, its_renewal_stores=finding, its_work_ends_with=ending, leaves=ending)
+
+    assert finding.__context__ is None
+
+
+def test_a_finding_with_a_context_of_its_own_keeps_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The renewal's finding was raised while another error was handled. That error stays its context."""
+    why_the_renewal_failed = OSError("the store did not answer the renewal")
+    finding = LandscapeRecordError("the lease's record is damaged")
+    finding.__context__ = why_the_renewal_failed
+    ending = SQLiteBeginBusy("the next statement got no answer")
+
+    _a_sink_write_ends(monkeypatch, its_renewal_stores=finding, its_work_ends_with=ending, leaves=finding)
+
+    assert (finding.__cause__, finding.__context__) == (None, why_the_renewal_failed)
+    assert finding.__notes__ == ["The work that this lease renewal covered had ended with SQLiteBeginBusy."]
 
 
 def test_execution_heartbeat_retires_before_its_own_successful_finalization(

@@ -251,7 +251,8 @@ or an image.
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52 and epoch-53 stores from earlier 0.8.21 builds. Adding
+  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds,
+  because the output write chains changed within epoch 54. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -587,6 +588,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   several hosts mount. Preflight staging, operation-scoped writes and the
   adoption of a payload that another process registered keep the two-step
   registration.
+- Ctrl-C and a termination signal pause a run on the command line and fail no
+  row. `elspeth run` and `elspeth resume` end in order with exit code 3 and
+  the status `interrupted`, as before. The row that was in work used to fail
+  as cancelled; it is now kept undecided, and `elspeth resume` runs it through
+  its steps again, so a step that had already finished for that row is called
+  once more. The report counts these rows as `Rows in work, waiting for
+  resume` and prints the resume command. A second signal still ends the
+  process at once. A follower started with `elspeth join` leaves its row to
+  the run, as before. A cancel in the Web interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
@@ -660,9 +670,32 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A web run with thousands of LLM calls could finish its work and stay
+  `running`; the server then stopped and could not start again (measured at
+  6,000 calls, one millisecond from the database). Such a run now ends, and can
+  be resumed or recovered. Charging a call no longer gets slower as the run
+  gets longer.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
+- An output that receives rows directly and as the `on_write_failure` output of
+  another now holds all of them in one file, in every mode. A CSV output adds
+  the columns of the diverted rows at the right.
+- A resumed run finishes the output writes that were left open before it writes
+  new rows to the same output. It no longer waits for its own open write and
+  then fails.
+- A row that neither an output nor its `on_write_failure` output can write, or
+  that lacks a field the latter requires, is discarded and counted as failed.
+  A row rejected by its source that does not fit the schema of its output goes
+  to the `on_write_failure` output of that output, or is discarded. Such rows no
+  longer end the run.
+- A run that was cut while it recorded discarded rows can be resumed.
+- `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
+  a SQLite audit database it was off by the machine's own offset from UTC.
+- A resumed run replaces the earlier file of a `mode: write` output also when
+  that file was changed, removed or put back after the run was cut. It no longer
+  refuses, and it no longer reports rows as written when an earlier file with
+  the same content was removed.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.
@@ -893,6 +926,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
   row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
   recorded row error.
+- A run that other workers joined with `elspeth join` no longer fails when one of them takes a row on its way to a
+  coalesce or collector that writes straight to a sink.
+- Workers that join a run with `elspeth join` now apply `max_expand_group_width` as the first worker does.
 - The application and gateway images include a native dependency index and
   bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
   the installed files, references visible in the binaries and additional

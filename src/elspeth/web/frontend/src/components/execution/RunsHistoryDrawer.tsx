@@ -17,7 +17,7 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RunOutputsPanel } from "@/components/inspector/RunOutputsPanel";
 import { DIAGNOSTIC_CAUSE_PHRASES, DIAGNOSTIC_REASON_PHRASES } from "./diagnosticPhrases";
 import { Button, Icon, StatusBadge } from "@/components/ui";
-import { isTerminalRunStatus } from "@/types/index";
+import { damagedRunMessage, isTerminalRunStatus } from "@/types/index";
 import type { Run, RunDiagnostics, RunDiagnosticsWorkingView } from "@/types/index";
 
 interface RunsHistoryDrawerProps {
@@ -382,6 +382,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
           <ul className="runs-history-list">
             {numberedRuns.map(({ run, ordinal }) => {
               const runLabel = labelRun(run, ordinal);
+              const damagedMessage = damagedRunMessage(run);
               return (
               <li key={run.id} className="runs-history-item">
                 <div className="runs-history-item-summary">
@@ -394,9 +395,11 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                     )}
                   </span>
                   <span className="runs-history-item-actions">
-                  <StatusBadge status={run.status}>
-                    {run.status.replace(/_/g, " ")}
-                  </StatusBadge>
+                  {damagedMessage === null && (
+                    <StatusBadge status={run.status}>
+                      {run.status.replace(/_/g, " ")}
+                    </StatusBadge>
+                  )}
                   {run.status === "cancelled" && run.settlement != null && run.error && (
                     <span className="runs-history-settlement">{run.error}</span>
                   )}
@@ -411,14 +414,15 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                       role="alert"
                       title={run.accounting_corruption.violations.join("\n")}
                     >
-                      <Icon name="status-error" width="1em" height="1em" /> audit accounting corrupt
+                      <Icon name="status-error" width="1em" height="1em" />{" "}
+                      {damagedMessage ?? "audit accounting corrupt"}
                     </span>
                   ) : null}
                   {/* REST-backed Cancel for live runs (elspeth-90db33baac):
                       works without the in-memory activeRunId/WebSocket that
                       gates ProgressView's Cancel, so a run stays cancellable
                       after a page reload. */}
-                  {!isTerminalRunStatus(run.status) && (
+                  {!isTerminalRunStatus(run.status) && damagedMessage === null && (
                     <Button
                       variant="danger"
                       className="btn-small"

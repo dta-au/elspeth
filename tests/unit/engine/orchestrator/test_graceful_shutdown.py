@@ -200,9 +200,9 @@ class TestShutdownHandlerContext:
             assert event.is_set()
             assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
 
-    @pytest.mark.parametrize(("received", "cause"), [(signal.SIGTERM, StopCause.HOST), (signal.SIGINT, StopCause.USER)])
-    def test_the_signal_names_the_cause_of_the_stop(self, received: signal.Signals, cause: StopCause) -> None:
-        """SIGTERM is the host ending the process; SIGINT is the person at the terminal."""
+    @pytest.mark.parametrize("received", [signal.SIGTERM, signal.SIGINT])
+    def test_either_signal_names_the_host_as_the_cause_of_the_stop(self, received: signal.Signals) -> None:
+        """Both stop the process and not the run: a host that ends it, and the person at the terminal who pauses it."""
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
         with shutdown_handler_context() as (event, named):
@@ -211,18 +211,49 @@ class TestShutdownHandlerContext:
             handler(received, None)
 
             assert event.is_set()
-            assert named() is cause
+            assert named() is StopCause.HOST
 
-    def test_the_first_signal_stays_the_cause(self) -> None:
-        from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context() as (_event, named):
+class TestStopSignalContext:
+    """Who names the cause of a stop: the caller for its own signal, the process's signals for themselves."""
+
+    @staticmethod
+    def _names_the_user() -> StopCause:
+        return StopCause.USER
+
+    @pytest.mark.parametrize("names_a_cause", [True, False])
+    def test_a_callers_signal_comes_back_with_the_callers_cause_and_no_handler_is_installed(self, names_a_cause: bool) -> None:
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        callers = threading.Event()
+        cause = self._names_the_user if names_a_cause else None
+        handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+        with stop_signal_context(callers, cause) as (event, named):
+            assert (event, named) == (callers, cause)
+            assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == handlers
+
+    def test_without_a_callers_signal_the_processs_signals_stop_the_run_and_name_the_cause(self) -> None:
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        with stop_signal_context(None, None) as (event, named):
             handler = signal.getsignal(signal.SIGTERM)
             assert callable(handler)
             handler(signal.SIGTERM, None)
-            handler(signal.SIGINT, None)
 
-            assert named() is StopCause.HOST
+            assert event.is_set()
+            assert named is not None and named() is StopCause.HOST
+
+    def test_a_cause_without_the_callers_signal_is_refused(self) -> None:
+        from elspeth.contracts.errors import OrchestrationInvariantError
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+        with pytest.raises(OrchestrationInvariantError, match="pass shutdown_event with it"):
+            stop_signal_context(None, self._names_the_user)
+
+        assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == handlers
 
 
 class TestCheckpointInterruptedProgress:
@@ -446,7 +477,11 @@ class TestCheckpointInterruptedProgress:
                 sink_executor_cls.return_value.write.side_effect = write_side_effect
 
                 orchestrator._sink_flush.write_pending_to_sinks(
-                    factory=SimpleNamespace(execution=object(), data_flow=object()),
+                    # No output write is open: the run was not cut.
+                    factory=SimpleNamespace(
+                        execution=SimpleNamespace(sink_effects=SimpleNamespace(get_open_pipeline_effects=lambda _run_id: ())),
+                        data_flow=object(),
+                    ),
                     run_id="run-x",
                     config=config,
                     ctx=SimpleNamespace(shutdown_event=None),

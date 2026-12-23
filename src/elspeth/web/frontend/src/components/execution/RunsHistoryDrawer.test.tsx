@@ -162,6 +162,26 @@ describe("RunsHistoryDrawer", () => {
     expect(screen.getByText(/r1/)).toBeInTheDocument();
   });
 
+  it("shows a damaged unfinished run's message in place of its last status and Cancel", () => {
+    const message = "This run's record is damaged. An administrator has to repair the record.";
+    useExecutionStore.setState({
+      runs: [
+        {
+          id: "r1",
+          status: "running",
+          accounting: null,
+          accounting_corruption: { landscape_run_id: "r1", violations: [message] },
+        } as never,
+      ],
+    } as never);
+
+    render(<RunsHistoryDrawer onClose={vi.fn()} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.queryByText("running")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /cancel/i })).not.toBeInTheDocument();
+  });
+
   it("labels runs by stable ordinal and local start time, newest first", () => {
     const firstId = "c5f713ed-3bef-40d1-adda-7669d573efad";
     const secondId = "ec7f8f38-df73-4f55-ba8a-75c5c138733e";

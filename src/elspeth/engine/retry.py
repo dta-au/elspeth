@@ -43,6 +43,9 @@ from elspeth.engine.admission import CallerLatch, WorkAdmissionRefused, admit_wo
 
 T = TypeVar("T")
 
+# How often a wait before the next attempt renews the row's claim.
+_RENEWAL_SLICE_SECONDS = 5.0
+
 
 class RetryShutdownRequestedError(WorkAdmissionRefused):
     """RetryManager stopped at an explicit cooperative shutdown boundary."""
@@ -76,6 +79,7 @@ class RetryManager:
         on_retry: Callable[[int, BaseException], None] | None = None,
         shutdown_event: Event | None = None,
         check_coordination_latch: CallerLatch | None,
+        renew_claim: Callable[[], None] | None = None,
     ) -> T:
         """Execute operation with retry logic.
 
@@ -96,6 +100,9 @@ class RetryManager:
                       the operation asked and raised it: it is never an
                       attempt's outcome, whatever its class. None for a run
                       that no caller holds.
+            renew_claim: Optional renewal of the row's claim, called while
+                      waiting for the next attempt. An error it raises ends
+                      the retries.
 
         Returns:
             Result of operation
@@ -113,6 +120,14 @@ class RetryManager:
                 raise RetryShutdownRequestedError(f"shutdown requested {when}") from last_error
 
         def interruptible_sleep(seconds: float) -> None:
+            while renew_claim is not None and seconds > 0:
+                pause = min(seconds, _RENEWAL_SLICE_SECONDS)
+                sleep_slice(pause)
+                renew_claim()
+                seconds -= pause
+            sleep_slice(seconds)
+
+        def sleep_slice(seconds: float) -> None:
             if seconds == 0:
                 return
             if shutdown_event is None:

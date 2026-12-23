@@ -28,7 +28,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -127,7 +127,7 @@ from elspeth.engine.orchestrator.run_status import (
     derive_resume_terminal_status_from_audit,
 )
 from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
-from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
+from elspeth.engine.orchestrator.shutdown import stop_signal_context
 from elspeth.engine.orchestrator.source_snapshot import load_committed_source_snapshot
 from elspeth.engine.orchestrator.types import (
     ExecutionCounters,
@@ -1181,9 +1181,7 @@ class ResumeCoordinator:
             prior_follower_results.update(factory.scheduler.reads.follower_results(run_id=run_id))
             # The token reaches each fenced collaborator by value (ADR-048 §3).
             resume_checkpoint_id = resume_point.checkpoint.checkpoint_id
-            # Without a stop signal of the caller's the engine handles the process's
-            # signals, and they name the cause of a stop unless the caller names it.
-            shutdown_ctx = nullcontext((shutdown_event, None)) if shutdown_event is not None else shutdown_handler_context()
+            shutdown_ctx = stop_signal_context(shutdown_event, stop_cause)
 
             durable_run = factory.run_lifecycle.get_run(run_id)
             if durable_run is None:
@@ -1285,7 +1283,7 @@ class ResumeCoordinator:
                     duration_seconds=0.0,
                 )
 
-            with shutdown_ctx as (active_event, signals_cause):
+            with shutdown_ctx as (active_event, active_cause):
                 check_combined_coordination_latch()
                 # F1: bundle the journal-restore inputs (checkpoint scalars +
                 # batch remap) for the processor's construction-time restore
@@ -1309,7 +1307,7 @@ class ResumeCoordinator:
                     shutdown_event=active_event,
                     coordination_token=coordination_token,
                     check_coordination_latch=check_combined_coordination_latch,
-                    stop_cause=stop_cause if stop_cause is not None else signals_cause,
+                    stop_cause=active_cause,
                     source_snapshot_rows=snapshot_rows,
                     next_ingest_sequence=next_ingest_sequence,
                 )

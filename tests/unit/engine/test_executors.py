@@ -79,6 +79,7 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
     PassThroughContractViolation,
     PluginContractViolation,
+    SchedulerLeaseLostError,
     TransformErrorReason,
     ZeroEmissionSuccessContractViolation,
 )
@@ -210,7 +211,6 @@ class TestTransformExecutor:
 
     def test_ownership_loss_after_plugin_return_leaves_attempt_open(self) -> None:
         """A stale worker cannot terminalize node audit after its plugin returns."""
-        from elspeth.contracts.errors import SchedulerLeaseLostError
 
         factory = _make_factory()
         ownership_loss = SchedulerLeaseLostError(work_item_id="work-old", lease_owner="worker-old", run_id="run_1")
@@ -3423,6 +3423,28 @@ class TestTransformExecutorBatchPath:
 
         assert caught.value is refusal
         transform.evict_submission.assert_not_called()
+        factory.execution.complete_node_state.assert_not_called()
+
+    def test_a_claim_lost_during_the_wait_releases_its_submission(self) -> None:
+        """The worker goes on with other rows, so this one must not keep its FIFO slot."""
+        factory = _make_factory()
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
+        transform = self._make_batch_transform()
+        refusal = SchedulerLeaseLostError(work_item_id="item", lease_owner="worker", run_id="run")
+        _install_batch_adapter(executor, _BatchAdapterDouble(_BatchWaiterDouble(side_effect=refusal)))
+
+        with pytest.raises(SchedulerLeaseLostError) as caught:
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+
+        assert caught.value is refusal
+        assert transform.evict_submission.call_count == 1
         factory.execution.complete_node_state.assert_not_called()
 
     def test_non_timeout_exception_does_not_evict(self) -> None:

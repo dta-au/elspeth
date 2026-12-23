@@ -6,10 +6,13 @@ import ast
 import sqlite3
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from elspeth.contracts.limiter_wait import renew_claim_during_limiter_waits
 
 
 def _locks_available_from_another_thread(limiter: object) -> tuple[bool, bool]:
@@ -1100,3 +1103,31 @@ class TestRateLimiterLifecycleGuard:
         limiter = RateLimiter(name="lc_dbl_test", requests_per_minute=60)
         limiter.close()
         limiter.close()  # Should not raise
+
+
+def test_a_wait_for_a_grant_renews_the_claim_of_its_own_thread() -> None:
+    """The first in line and the ones behind it renew; a worker thread, which holds no claim, does not."""
+    from elspeth.core.rate_limit import RateLimiter
+
+    renewed: list[int] = []
+
+    def acquire() -> None:
+        limiter.acquire()
+
+    def acquire_with_a_claim() -> None:
+        with renew_claim_during_limiter_waits(lambda: renewed.append(threading.get_ident())):
+            limiter.acquire()
+
+    with RateLimiter("renewing", requests_per_minute=1, window_ms=200) as limiter:
+        limiter.acquire()
+        threads = [threading.Thread(target=target) for target in (acquire, acquire_with_a_claim, acquire_with_a_claim)]
+        with renew_claim_during_limiter_waits(lambda: renewed.append(-1)):
+            for thread in threads:
+                thread.start()
+        idents = [thread.ident for thread in threads]
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
+    counts = Counter(renewed)
+    assert set(counts) == set(idents[1:])
+    assert min(counts.values()) > 1

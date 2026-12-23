@@ -16,7 +16,7 @@ from typing import Literal
 import pytest
 from sqlalchemy import Connection
 
-from elspeth.cli import _emit_interrupted_from_url, _emit_interrupted_resume_guidance
+from elspeth.cli import _emit_interrupted, _emit_interrupted_from_url, _emit_interrupted_resume_guidance
 from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import EmptyResumeStateError, GracefulShutdownError
@@ -249,3 +249,33 @@ def test_interrupted_report_survives_an_unopenable_audit_database(
     assert "Resumability check failed" in out
     assert "probe with: elspeth resume run-guidance-bad-url" in out
     assert "--execute" not in out
+
+
+@pytest.mark.parametrize("unreadable", ["the_count", "the_failure_list"])
+def test_one_part_of_the_interrupted_report_that_cannot_be_read_does_not_take_the_other_with_it(
+    db: LandscapeDB, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    import elspeth.cli as cli_module
+    from elspeth.core.landscape.scheduler import SchedulerReadModel
+
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, "run-report-parts", lifecycle_state="exhausted")
+
+    def no_answer(*_arguments: object, **_named: object) -> None:
+        raise RuntimeError("the store gave no answer")
+
+    if unreadable == "the_count":
+        monkeypatch.setattr(SchedulerReadModel, "count_work_awaiting_resume", no_answer)
+    else:
+        monkeypatch.setattr(cli_module, "_completion_failures", no_answer)
+
+    _emit_interrupted(db, GracefulShutdownError(rows_processed=3, run_id="run-report-parts"), "json", command="Pipeline")
+
+    event = json.loads(capsys.readouterr().out)
+    assert (event["event"], event["rows_processed"]) == ("interrupted", 3)
+    if unreadable == "the_count":
+        assert "rows_waiting_for_resume" not in event
+        assert (event["rows_not_completed_total"], "rows_not_completed_error" in event) == (0, False)
+    else:
+        assert event["rows_waiting_for_resume"] == 0
+        assert event["rows_not_completed_error"]["error_type"] == "RuntimeError"

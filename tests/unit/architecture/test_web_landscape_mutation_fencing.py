@@ -334,6 +334,7 @@ _MUTATION_APIS: tuple[MutationApi, ...] = (
             "reserve",
             "claim_preparation",
             "complete_plan",
+            "reopen_plan",
             "acquire_lease",
             "heartbeat_lease",
             "takeover_expired",
@@ -371,7 +372,8 @@ _EXPECTED_API_CATEGORY_COUNTS = {
     "execution": 22,
     # QR (lane 5887): 23 -> 24, TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink.
     "scheduler": 24,
-    "sink-effect": 11,
+    # reopen_plan: 11 -> 12, a first write whose target changed before the swap is planned again.
+    "sink-effect": 12,
     "checkpoint": 2,
     "audit-export": 3,
 }
@@ -717,7 +719,7 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # Inline payload registration adds six inserts, all in inline._register_on: the same six
 # tables the two-phase claim and seal write. The write set is unchanged.
 # record_group_losses marks a loss adopted once its claim has told the closer.
-_EXPECTED_DML_COUNT = 263
+_EXPECTED_DML_COUNT = 265
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -867,7 +869,11 @@ _EXPECTED_DML_COUNT = 263
 # The publication insert writes one page of members in one statement: the fingerprint of
 # publication._write_on moves a47a619ce88571e1 -> f23d981adc719bdc. Measured by the gate's
 # scanner against an archive of the base: one moved, 257 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "e0ff037be2b6ab03205b6c398f431cbd05c8855d0b9f96519b24b164b0db8ccd"
+# SinkEffectLifecycle.reopen_plan clears an unpublished plan inside one leader fence: two
+# updates arrive, sink_effects and sink_effect_members. Measured by the gate's scanner
+# against the base tree: 257 -> 259, no departures, write set unchanged. With the six inserts
+# of the inline payload registration the merged tree has 265.
+_EXPECTED_DML_INVENTORY_SHA256 = "bcffbcfcd6ee719b44e306890320840c6c5ed8d88eca2a2636ddf62c29033f4e"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1149,7 +1155,7 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # A confirmed Web failure before engine handoff now consumes the matching
 # unstarted permit through a freshly constructed recorder.
 # The collector guard delegates one atomic release in place of separate flush, hold and quarantine writes.
-_EXPECTED_CALL_COUNT = 272
+_EXPECTED_CALL_COUNT = 273
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1194,7 +1200,10 @@ _EXPECTED_CALL_COUNT = 272
 # activated store is installed on a separate factory only after acquisition.
 # expand_token moves from handle_transform_node to _mint_expansion with the same
 # authority arguments: a re-claim after an expansion mints through it too.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f521084e80f1d790d283af4"
+# SinkEffectCoordinator._execute_effect_under_lease -> reopen_plan: one arrival, 272 -> 273.
+# The drain method that returns a claim undecided has a new name,
+# _return_claim_undecided; its one mark_failed call is the same. 273 with both.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "e10f64f4f9c572e495f6e9ab78ef5cdb9b982263ae134e51df740c4c49b48afb"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1324,13 +1333,14 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "6070d01cb10aa08f4aeaff3e13cafc57d6a11d7fb96
 # calls departed together with its export seat. No new callers arrived.
 _EXPECTED_COORDINATION_CALL_COUNT = 29
 _EXPECTED_COORDINATION_CALL_SHA256 = "635716512f8a3bec4151db0974e9cfd857be059bbf031f4615b64428baff1e30"
-_EXPECTED_INTERNAL_EDGE_COUNT = 93
+_EXPECTED_INTERNAL_EDGE_COUNT = 94
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
 # (deleted) to SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink, and the
 # facade edge TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink -> self.queue
 # arrives (commit 1 pinned an intermediate tree without it; measured on 874fdb7c7).
-_EXPECTED_INTERNAL_EDGE_SHA256 = "b8de17b877a81648f74537a86b1f119e5f49684d9f6d8ec29ad92e4890ca0b68"
+# SinkEffectRepository.reopen_plan -> SinkEffectLifecycle.reopen_plan: one arrival, 93 -> 94.
+_EXPECTED_INTERNAL_EDGE_SHA256 = "34b179f143dee5815fce80017db920a7343e6ed96cb4f2f7e747e2cf16300405"
 
 
 def _repo_root() -> Path:
@@ -11035,10 +11045,15 @@ def _reserve_local_owner_call_receipts(units):
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
-    "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
-    "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
-    "SinkEffectReservation": "618ed68134033fd1a3c5c903463610d3697581745c95ef9db62b692b078098ac",
-    "SinkEffectCoordinator": "2c98673e47270c1d11c29112bae536726c470993a36c98a3c5a052bd08208794",
+    # Reviewed: the two reads that find a recorded aggregation receipt moved into _aggregation_receipt_is_recorded,
+    # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
+    "ExecutionRepository": "a7246a778f114db80d30e098c34ad0a43bfaabf75a56943184dcb0c1b7f1833b",
+    "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
+    "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
+    # Reviewed: _check_wait_interruptions asks the caller's authority before it reads the stop, and _prepare and
+    # _plan_and_execute end the lease renewal through stop_at_the_end_of_its_work. No member, receiver or reserve call
+    # changed. Measured on the tree that also carries the reopened plan.
+    "SinkEffectCoordinator": "9a73e3b16a707141175bbef6fd60809c630db6063b21585e9c326dcac1388994",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11071,9 +11086,14 @@ _reserve_SINK_COORDINATOR_USES = {
     "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
     "_member_attempt_context": ("self._factory.execution",),
     "_execute_effect": (
+        "self._factory.data_flow.get_node_contracts()",
+        "self._plan_and_execute(sink)",
+        "self._plan_and_execute(sink)",
+    ),
+    "_plan_and_execute": (
         "self._effects",
         "self._execute_effect_under_lease(sink)",
-        "self._factory.data_flow.get_node_contracts()",
+        "self._needs_new_plan(sink)",
         "self._prepare(sink)",
     ),
     "_execute_effect_under_lease": (
@@ -11082,9 +11102,16 @@ _reserve_SINK_COORDINATOR_USES = {
         "cast(sink)",
         "self._commit(sink)",
         "self._effects.get_attempts()",
+        "self._effects.reopen_plan()",
         "self._is_member_effect_adapter(sink)",
         "self._is_restaging_adapter(sink)",
+        "self._needs_new_plan(sink)",
         "self._reconcile(sink)",
+    ),
+    "_needs_new_plan": (
+        "isinstance(sink)",
+        "self._effects.get_attempts()",
+        "sink.effect_needs_new_plan()",
     ),
     "_is_restaging_adapter": ("isinstance(sink)",),
     "_is_member_effect_adapter": ("isinstance(sink)",),
@@ -11146,9 +11173,9 @@ _reserve_SINK_COORDINATOR_USES = {
     "_reconcile": (
         "self._effects.begin_attempt()",
         "self._effects.get_attempts()",
-        "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
         "self._effects.record_attempt_result()",
+        "self._needs_new_plan(sink)",
         "sink.effect_call_type",
         "sink.reconcile_effect()",
     ),
@@ -11680,7 +11707,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
         no_fault_hook_callers.add((caller_path, id(calls[0])))
     inline_requests = set()
     sink_unit = indexed.get("src/elspeth/engine/executors/sink.py")
-    for method_name, sink_name in (("_write_primary_effect", "sink"), ("_handle_failsink_effect_diversions", "failsink")):
+    # Rows refused before their output are recorded without it, so its headers are not bound for them.
+    for method_name, sink_name, only_for in (
+        ("_write_primary_effect", "sink", "refusals is None and "),
+        ("_publish_fallback_effect", "failsink", ""),
+    ):
         method = _reserve_node_at(sink_unit, "SinkExecutor." + method_name) if sink_unit is not None else None
         calls = (
             []
@@ -11708,7 +11739,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         constructor = calls[0].func.value
         header_binders = [ast.unparse(keyword.value) for keyword in constructor.keywords if keyword.arg == "bind_original_headers"]
         if any(keyword.arg is None for keyword in constructor.keywords) or header_binders != [
-            f"{sink_name}.bind_original_header_contract if ctx.run_mode is RunMode.LIVE and {sink_name}.needs_resume_field_resolution else None"
+            f"{sink_name}.bind_original_header_contract "
+            f"if {only_for}ctx.run_mode is RunMode.LIVE and {sink_name}.needs_resume_field_resolution else None"
         ]:
             return ["sink-effect original-header supplier changed " + method_name], {}
         inline_requests.add((sink_unit.path, id(calls[0].args[0])))
@@ -16183,7 +16215,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # its transaction begins. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Engines report the state of a refused psycopg2 connect, and an SQLite error without a result
     # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "988b26e29ecb9b25a04330db27c8554a74ba41b06633430adbf12db208cd44d6",
+    # One stream per output changes two required schema names, and four index names join them.
+    # Locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "4638f7defaf02821e5c698a70af29a867e7571a42ff8aa7026175d41a9d956f4",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18299,7 +18333,12 @@ _REVIEWED_REGISTRY_MODULES = {
     # Both writable constructors call report_refused_sessions right after the ownership guard: it
     # listens on a psycopg2 connect only. sqlite_result_code reads an error that carries no code.
     # Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "ab81531c40596206858621b3ae9a81fdb33a02b93922952cbe6127f1f05a09e5",
+    # One stream per output: the required names lose ck_sink_effect_streams_role and take
+    # uq_sink_effect_stream_output. Those two table entries are the whole difference.
+    # Four indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows, held rows and
+    # losses that no leader replayed.
+    # The diff is those entries; guard installation and order and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "63b114c7a8452543ebdd4aad471e7676ca1575ff0a43081f9f258fab625d6444",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -21993,7 +22032,7 @@ def _effect_row_values(conn: Connection, request: SinkEffectReservationRequest, 
     timestamp = read_landscape_transaction_time(conn)
     primary_effect_ids = {member.primary_effect_id for member in identity.members if member.primary_effect_id is not None}
     common_primary_effect_id = next(iter(primary_effect_ids)) if len(primary_effect_ids) == 1 else None
-    return {'effect_id': identity.effect_id, 'run_id': request.run_id, 'sink_node_id': request.sink_node_id, 'role': request.role.value, 'state': SinkEffectState.RESERVED.value, 'protocol_version': SINK_EFFECT_PROTOCOL_VERSION, 'input_kind': request.input_kind.value, 'required_member_ordinal': 0 if request.input_kind is SinkEffectInputKind.PIPELINE_MEMBERS else None, 'required_snapshot_slot': 0 if request.input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT else None, 'config_hash': request.config_hash, 'membership_or_manifest_hash': identity.membership_or_manifest_hash, 'group_payload_hash': identity.group_payload_hash, 'artifact_id': identity.artifact_id, 'artifact_idempotency_key': identity.artifact_idempotency_key, 'target_json': _EMPTY_TARGET_JSON, 'inspection_mode': None, 'inspection_attempt_id': None, 'plan_json': None, 'plan_hash': None, 'descriptor_mode': None, 'expected_descriptor_hash': None, 'precondition_hash': None, 'prepared_at': None, 'lease_owner': None, 'generation': 0, 'lease_expires_at': None, 'lease_heartbeat_at': None, 'reconcile_kind': None, 'reconcile_evidence_hash': None, 'result_descriptor_hash': None, 'publication_performed': None, 'publication_evidence_kind': None, 'primary_effect_id': common_primary_effect_id, 'stream_id': stream_id, 'stream_sequence': stream_sequence, 'predecessor_effect_id': predecessor_effect_id, 'created_at': timestamp, 'updated_at': timestamp, 'finalized_at': None}
+    return {'effect_id': identity.effect_id, 'run_id': request.run_id, 'sink_node_id': request.sink_node_id, 'role': request.role.value, 'state': SinkEffectState.RESERVED.value, 'protocol_version': SINK_EFFECT_PROTOCOL_VERSION, 'input_kind': request.input_kind.value, 'required_member_ordinal': 0 if request.input_kind is SinkEffectInputKind.PIPELINE_MEMBERS else None, 'required_snapshot_slot': 0 if request.input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT else None, 'config_hash': request.config_hash, 'membership_or_manifest_hash': identity.membership_or_manifest_hash, 'group_payload_hash': identity.group_payload_hash, 'artifact_id': identity.artifact_id, 'artifact_idempotency_key': identity.artifact_idempotency_key, 'target_json': EMPTY_TARGET_JSON, 'inspection_mode': None, 'inspection_attempt_id': None, 'plan_json': None, 'plan_hash': None, 'descriptor_mode': None, 'expected_descriptor_hash': None, 'precondition_hash': None, 'prepared_at': None, 'lease_owner': None, 'generation': 0, 'lease_expires_at': None, 'lease_heartbeat_at': None, 'reconcile_kind': None, 'reconcile_evidence_hash': None, 'result_descriptor_hash': None, 'publication_performed': None, 'publication_evidence_kind': None, 'primary_effect_id': common_primary_effect_id, 'stream_id': stream_id, 'stream_sequence': stream_sequence, 'predecessor_effect_id': predecessor_effect_id, 'created_at': timestamp, 'updated_at': timestamp, 'finalized_at': None}
 """
 
 _NULL_DEADLINE_RECIPES[
@@ -22015,7 +22054,7 @@ def _insert_or_compare_effect(self, conn: Connection, request: SinkEffectReserva
     immutable_fields = ((row.run_id, request.run_id), (row.sink_node_id, request.sink_node_id), (row.role, request.role.value), (row.protocol_version, SINK_EFFECT_PROTOCOL_VERSION), (row.input_kind, request.input_kind.value), (row.required_member_ordinal, values['required_member_ordinal']), (row.required_snapshot_slot, values['required_snapshot_slot']), (row.config_hash, request.config_hash), (row.membership_or_manifest_hash, identity.membership_or_manifest_hash), (row.group_payload_hash, identity.group_payload_hash), (row.artifact_id, identity.artifact_id), (row.artifact_idempotency_key, identity.artifact_idempotency_key), (row.primary_effect_id, values['primary_effect_id']), (row.stream_id, values['stream_id']), (row.stream_sequence, values['stream_sequence']), (row.predecessor_effect_id, values['predecessor_effect_id']))
     if any((observed != expected for observed, expected in immutable_fields)):
         raise ValueError('sink effect identity winner is divergent')
-    if inserted and row.target_json != _EMPTY_TARGET_JSON:
+    if inserted and row.target_json != EMPTY_TARGET_JSON:
         raise ValueError('new sink effect did not preserve its empty target sentinel')
     return (inserted, self._effect_loader.load(row))
 """
@@ -22342,6 +22381,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='LandscapeDB')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.execution.result_payloads', names=[alias(name='SinkMemberPayload'), alias(name='SinkPayloads')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape.execution.sink_effect_identity', names=[alias(name='EMPTY_TARGET_JSON')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.model_loaders', names=[alias(name='SinkEffectLoader')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.run_coordination_repository', names=[alias(name='fenced_leader_transaction')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='audit_export_snapshots_table'), alias(name='node_states_table'), alias(name='operations_table'), alias(name='rows_table'), alias(name='runs_table'), alias(name='sink_effect_export_snapshots_table'), alias(name='sink_effect_members_table'), alias(name='sink_effect_streams_table'), alias(name='sink_effects_table'), alias(name='tokens_table')], level=0)",
@@ -29350,7 +29390,7 @@ def test_landscape_mutation_api_inventory_is_literal_complete_and_cardinality_on
     # CODEX-R2 (elspeth-5887fb7928 R4): 92 -> 93, ExecutionRepository.complete_collector_failure.
     # QR (lane 5887): 93 unchanged — DataFlowRepository.create_quarantine_row_with_token leaves,
     # TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink (the fenced quarantine ingest) arrives.
-    assert len(_MUTATION_APIS) == 94
+    assert len(_MUTATION_APIS) == 95
     assert Counter(api.category for api in _MUTATION_APIS) == Counter(_EXPECTED_API_CATEGORY_COUNTS)
     assert len({(api.path, api.symbol) for api in _MUTATION_APIS}) == len(_MUTATION_APIS)
 

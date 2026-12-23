@@ -11,6 +11,7 @@ CompositionStateData is the input DTO for saving new state versions.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass
 from datetime import UTC, datetime
@@ -1833,6 +1834,37 @@ class RunNotFoundError(Exception):
     """The requested run ID has no durable run row."""
 
 
+#: What a user reads about a run whose stored record is damaged.
+DAMAGED_RUN_DETAIL = (
+    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DamagedRunRow:
+    """A run whose session-store row fails its own checks: only what a list needs to name it."""
+
+    id: UUID
+    state_id: UUID
+    status: SessionRunStatus
+    started_at: datetime
+    landscape_run_id: str | None
+
+
+class DamagedRunRecordError(AuditIntegrityError):
+    """One run's own stored record cannot be read as its writers store it.
+
+    It names damage to that run alone, so a caller can refuse the run and keep
+    serving every other session. The stored record is not changed.
+    ``error_type`` is the class name of the failure that showed the damage.
+    """
+
+    def __init__(self, run_id: str, *, error_type: str) -> None:
+        self.run_id = run_id
+        self.error_type = error_type
+        super().__init__(f"The stored record of run {run_id} is damaged ({error_type})")
+
+
 class RunAlreadyActiveError(Exception):
     """Raised when attempting to create a run while one is already active.
 
@@ -2224,6 +2256,8 @@ class SessionOperationRunMutations(Protocol):
     ) -> RunStartPermitRecord: ...
 
     def observe_start_permit_for_cleanup(self, *, run_id: UUID) -> RunStartPermitRecord: ...
+
+    def verify_start_permit_for_recovery(self, *, run_id: UUID) -> None: ...
 
     def complete_admission_refusal(self, *, run_id: UUID) -> None: ...
 
@@ -3612,6 +3646,15 @@ class SessionServiceProtocol(Protocol):
         self, *, session_operation_context: SessionOperationContext, operation: ChargeableOperation
     ) -> ChargeableAdmissionDecision: ...
 
+    async def unsettled_run_token_usage(
+        self,
+        *,
+        session_operation_context: SessionOperationContext,
+        run_id: UUID,
+        entries: tuple[TokenUsageEntry, ...],
+    ) -> tuple[TokenUsageEntry, ...]:
+        """Check a run's complete LLM call list against the ledger; return the calls still to be charged."""
+
     async def record_token_usage(
         self,
         *,
@@ -3619,8 +3662,12 @@ class SessionServiceProtocol(Protocol):
         source: TokenUsageSource,
         run_id: UUID | None,
         entries: tuple[TokenUsageEntry, ...],
+        stopping: threading.Event | None = None,
     ) -> tuple[str, ...]:
-        """Charge auto-title (COMPOSE) or run (EXECUTE) provider calls to the session owner's token ledger."""
+        """Charge auto-title (COMPOSE) or one page of a run's (EXECUTE) provider calls to the session owner's token ledger.
+
+        A server whose ``stopping`` signal is set does not wait for a store that gives no answer.
+        """
 
     async def begin_provider_attempt(
         self,
@@ -3670,13 +3717,23 @@ class SessionServiceProtocol(Protocol):
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None: ...
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]: ...
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
+        """Return the runs recovery has to visit; a run whose own row cannot be read is the error that names it."""
+        ...
+
+    async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        """Read one run as recovery's discovery would, whoever holds its session; ``None`` once it is no candidate."""
+        ...
+
+    async def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        """Read the start permit that recovery would decide on; a damaged one raises the error that names the run."""
+        ...
 
     async def get_run(self, run_id: UUID) -> RunRecord: ...
 
     async def find_run(self, run_id: UUID) -> RunRecord | None: ...
 
-    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]: ...
+    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord | DamagedRunRow]: ...
 
     async def update_run_status(
         self,

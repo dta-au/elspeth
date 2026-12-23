@@ -29,6 +29,7 @@ from elspeth.core.landscape.schema import (
     payload_publications_table,
 )
 from elspeth.core.payload_ledger import inline, runtime
+from elspeth.core.payload_ledger.protection import PayloadProtectionError
 from elspeth.core.payload_ledger.publication import matches_publication_on
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore, publish_page_on, require_prior_page_on
 from elspeth.core.payload_ledger.store import LedgerStore
@@ -357,11 +358,6 @@ class InlinePageCases:
         _publish_page(store, token, many)
         assert all(_matching(ledger_db, many))
 
-
-def _with_name(publication: RunPayloadPublication, name: str, *, operation: str | None = None) -> RunPayloadPublication:
-    receipt = replace(publication.receipt, publication_id=f"pub-{name}", operation_id=operation or f"op-{name}", owner_key=name)
-    return _with_seals(replace(publication, receipt=receipt), publication.seals)
-
     @pytest.mark.parametrize("registered", [0, 1])
     def test_a_registered_payload_does_not_hide_another_that_is_frozen(
         self, ledger_db: LandscapeDB, tmp_path: Path, registered: int
@@ -378,6 +374,32 @@ def _with_name(publication: RunPayloadPublication, name: str, *, operation: str 
         with pytest.raises(inline.PayloadRegistrationRace, match="frozen"):
             inline._settle_together(store._ledger, entries, deadline=monotonic() + 20)
         assert _rows(ledger_db) == before and not entries[1 - registered].registered
+
+    @pytest.mark.parametrize("registered", [0, 1])
+    def test_a_page_with_a_registered_payload_does_not_hide_another_that_is_frozen(
+        self, ledger_db: LandscapeDB, tmp_path: Path, registered: int
+    ) -> None:
+        """The read of a page names one frozen payload too, and it may be the one that needs no registration."""
+        store, token = _leader(ledger_db, tmp_path)
+        page = sorted(
+            (_record(store, f"new {index}".encode(), str(index)) for index in range(2)), key=lambda one: one.receipt.associations[0].sha256
+        )
+        refs = [one.receipt.associations[0].sha256 for one in page]
+        entries = [store._ledger.staging.naming([ref])[0] for ref in refs]
+        assert inline.settle(store._ledger, entries[registered], deadline=monotonic() + 20)
+        with ledger_db.write_connection() as conn:
+            for ref in refs:
+                _freeze(conn, store.binding, ref, 1)
+        before = _rows(ledger_db)
+        refused = pytest.raises((inline.PayloadRegistrationRace, PayloadProtectionError), match="frozen for retention")
+        with refused, _leading(store, token) as conn:
+            publish_page_on(conn, page)
+        assert _rows(ledger_db) == before and not entries[1 - registered].registered
+
+
+def _with_name(publication: RunPayloadPublication, name: str, *, operation: str | None = None) -> RunPayloadPublication:
+    receipt = replace(publication.receipt, publication_id=f"pub-{name}", operation_id=operation or f"op-{name}", owner_key=name)
+    return _with_seals(replace(publication, receipt=receipt), publication.seals)
 
 
 class TestSQLiteInlinePages(InlinePageCases):

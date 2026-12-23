@@ -52,6 +52,11 @@ class LimiterWaitClock:
     def _waited_locked(self) -> float:
         return self._total + (time.monotonic() - self._started if self._active else 0.0)
 
+    def waiting(self) -> bool:
+        """Whether a worker of this budget is waiting for the limiter now."""
+        with self._lock:
+            return self._active > 0
+
     def waited_seconds(self) -> float:
         """Include the elapsed portion of any waits still in progress."""
         with self._lock:
@@ -70,6 +75,25 @@ class LimiterWaitClock:
 
 _budgets: ContextVar[tuple[LimiterWaitClock, ...]] = ContextVar("limiter_wait_budgets", default=())
 _cancellations: ContextVar[tuple[Event, ...]] = ContextVar("limiter_wait_cancellations", default=())
+
+# Not carried to other threads by bind_limiter_waits: only the thread that
+# holds the row's claim may renew its lease.
+_renewal: ContextVar[Callable[[], None] | None] = ContextVar("limiter_wait_renewal", default=None)
+
+
+@contextmanager
+def renew_claim_during_limiter_waits(renew: Callable[[], None] | None) -> Iterator[None]:
+    """Let limiter waits of this thread renew the claim, because they have no upper bound."""
+    token = _renewal.set(renew)
+    try:
+        yield
+    finally:
+        _renewal.reset(token)
+
+
+def limiter_wait_renewal() -> Callable[[], None] | None:
+    """Return the claim renewal of this thread's current plugin call, if any."""
+    return _renewal.get()
 
 
 @contextmanager

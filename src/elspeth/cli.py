@@ -1987,6 +1987,7 @@ def _orchestrator_context(
         sink_effect_admission=sink_effect_admission,
         sink_effect_bindings=execution_sink_bindings_for_runtime(config, plugins.sink_effect_bindings),
         escalation_fixpoint_bound=graph.escalation_fixpoint_bound,
+        max_expand_group_width=config.max_expand_group_width,
     )
 
     # EventBus + formatters. Programmatic dependency execution uses the
@@ -2144,20 +2145,25 @@ def _emit_interrupted(
     *,
     command: Literal["Pipeline", "Resume"],
 ) -> None:
-    """Report an interrupted run: the rows whose transform failed or was cancelled by the stop, and how many rows wait for a resume.
+    """Report an interrupted run: the rows whose transform failed, and how many rows in work wait for a resume.
 
     Never raises: exit code 3 must survive a report that cannot be read, so
     the output says that instead.
     """
     from elspeth.core.landscape.scheduler import SchedulerReadModel
 
+    # Two reads, each on its own: one that fails does not take the other's answer with it.
+    failures: TransformFailureSummary | Exception
     try:
         failures = _completion_failures(db, exc.run_id, RunStatus.INTERRUPTED)
-        _items, rows_waiting = SchedulerReadModel(db.engine).count_work_awaiting_resume(run_id=exc.run_id)
     except Exception as read_error:  # the report must not mask the interrupted exit
-        _write_interrupted(exc, output_format, read_error, command=command)
-    else:
-        _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
+        failures = read_error
+    rows_waiting: int | None
+    try:
+        _items, rows_waiting = SchedulerReadModel(db.engine).count_work_awaiting_resume(run_id=exc.run_id)
+    except Exception:  # as above: the line is left out, the exit code stays
+        rows_waiting = None
+    _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
     if output_format == "console":
         _emit_interrupted_resume_guidance(db, exc.run_id)
 
@@ -2189,7 +2195,7 @@ def _write_interrupted(
     command: Literal["Pipeline", "Resume"],
     rows_waiting: int | None = None,
 ) -> None:
-    """Write the report. ``rows_waiting`` is known whenever the audit database could be read."""
+    """Write the report. ``rows_waiting`` is None when the count could not be read: its line is then left out."""
     unreadable = "The failure report could not be read from the audit database."
     if output_format == "json":
         import json
@@ -4070,7 +4076,7 @@ def resume(
                 typer.echo("  Has barrier scalars: No")
             typer.echo(f"  Blocked barrier rows (journal): {blocked_barrier_rows}")
             typer.echo(f"  Scheduler work items (to re-drive): {scheduler_work_items}")
-            typer.echo(f"  Rows waiting for resume: {rows_waiting}")
+            typer.echo(f"  Rows in work, waiting for resume: {rows_waiting}")
 
         if not execute:
             if output_format != "json":
@@ -4993,6 +4999,7 @@ def join(
             sink_effect_admission=sink_effect_admission,
             sink_effect_bindings=execution_sink_bindings,
             escalation_fixpoint_bound=execution_graph.escalation_fixpoint_bound,
+            max_expand_group_width=settings_config.max_expand_group_width,
         )
 
         import threading

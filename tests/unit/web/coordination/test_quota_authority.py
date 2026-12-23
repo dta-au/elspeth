@@ -39,6 +39,7 @@ from elspeth.web.coordination.quota_authority import (
     begin_provider_attempt_on_connection,
     llm_call_usage_entries,
     settle_provider_attempt_on_connection,
+    unsettled_run_usage_on_connection,
     utc_day_start,
 )
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
@@ -185,13 +186,11 @@ def test_run_usage_refuses_a_ledger_longer_than_the_call_list(fenced_session: Fe
     from elspeth.contracts.errors import AuditIntegrityError
 
     with pytest.raises(AuditIntegrityError, match="more rows than the run has LLM calls"):
-        RepositoryQuotaAuthority.record_token_usage(
-            fenced_session.connection_token,
+        unsettled_run_usage_on_connection(
+            _resolve_mutation_connection(fenced_session.connection_token),
             session_id=fenced_session.session_id,
-            source="run",
             run_id="run-1",
             entries=(_entry(call_id="first"),),
-            recorded_at=DAY,
         )
 
 
@@ -579,14 +578,22 @@ def test_run_replay_refuses_changed_evidence(fenced_session: FencedSession, chan
         ensure_test_identity(conn, identity_id="bob")
         conn.execute(update(sessions_table).where(sessions_table.c.id == fenced_session.session_id).values(user_id="bob"))
     with pytest.raises(AuditIntegrityError):
-        RepositoryQuotaAuthority.record_token_usage(
-            fenced_session.connection_token,
+        unsettled_run_usage_on_connection(
+            _resolve_mutation_connection(fenced_session.connection_token),
             session_id=fenced_session.session_id,
-            source="run",
             run_id="replay-run",
             entries=(entry,),
-            recorded_at=DAY,
         )
+    if change != "id":  # Another call id is another call to the writer; only the complete list shows that one is missing.
+        with pytest.raises(AuditIntegrityError):
+            RepositoryQuotaAuthority.record_token_usage(
+                fenced_session.connection_token,
+                session_id=fenced_session.session_id,
+                source="run",
+                run_id="replay-run",
+                entries=(entry,),
+                recorded_at=DAY,
+            )
 
 
 @pytest.mark.parametrize("usage", [0, 999, 1000, 1001])

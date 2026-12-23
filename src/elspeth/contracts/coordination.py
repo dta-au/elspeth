@@ -68,11 +68,9 @@ DEFAULT_RUN_LIVENESS_WINDOW_SECONDS: Final[float] = 80.0
 
 # Item-level stall budget (design §A.5 :140): a registry-LIVE worker holding
 # an item far past its lease emits ``worker_stalled`` and the item is rotated.
-# Default = 2x scheduler_lease_seconds (the caller threads the configured
-# lease length; the constant here is the MULTIPLIER). Expressed as an absolute
-# seconds constant (not a multiplier) so it can be imported without the
-# scheduler module — callers that want a different budget pass it explicitly.
-# Equals 2x DEFAULT scheduler lease (300 s) = 600 s by default.
+# This is the part for the engine's own work between two renewals. The leader
+# adds the longest call that a configured transform states
+# (``engine/item_stall.py``), so a call within its stated time keeps its row.
 DEFAULT_ITEM_STALL_BUDGET_SECONDS: Final[float] = 600.0
 
 
@@ -99,11 +97,13 @@ class StoreUnansweredPolicy(Enum):
 class StopCause(Enum):
     """Who asked a run to stop, for a caller that sets the run's stop signal for more than one reason.
 
-    ``USER``: somebody asked for this run to stop. A row in the middle of
-    its work is decided by that stop, as a stop always decided it.
+    ``USER``: somebody cancelled this run, and it is not meant to go on. A
+    row in the middle of its work is decided by that stop, as a stop always
+    decided it.
 
     ``HOST``: the process that runs the run is stopping, and the run is
-    meant to go on afterwards. The run ends in order and can be resumed;
+    meant to go on afterwards: a host that goes down, or a person who stops
+    the command at the terminal. The run ends in order and can be resumed;
     a row in the middle of its work is not decided and goes back to be
     taken up again.
 

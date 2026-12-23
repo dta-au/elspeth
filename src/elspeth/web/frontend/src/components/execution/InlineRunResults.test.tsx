@@ -390,6 +390,32 @@ describe("InlineRunResults", () => {
     expect(screen.queryByTestId("progress-view-stub")).not.toBeInTheDocument();
   });
 
+  it("says that a run's record is damaged and never that the run is running", async () => {
+    const message = "This run's record is damaged. An administrator has to repair the record.";
+    useExecutionStore.setState({
+      loadRuns: vi.fn(async () => "loaded" as const),
+      activeRunId: null,
+      progress: null,
+      runs: [
+        {
+          id: "run-damaged",
+          session_id: "sess-1",
+          status: "running",
+          accounting: null,
+          accounting_corruption: { landscape_run_id: "run-damaged", violations: [message] },
+        },
+      ],
+    } as never);
+
+    render(<InlineRunResults />);
+
+    expect(await screen.findByTestId("run-damaged-message")).toHaveTextContent(message);
+    expect(screen.queryByTestId("progress-view-stub")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Hide run results" }));
+    expect(screen.getByText("Record damaged")).toBeInTheDocument();
+    expect(screen.queryByText(/running/i)).not.toBeInTheDocument();
+  });
+
   it("keeps an ordinary cancelled run without a settlement message after reload", async () => {
     const loadRuns = vi.fn(async () => "loaded" as const);
     useExecutionStore.setState({

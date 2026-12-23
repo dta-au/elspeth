@@ -28,7 +28,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts import BatchStatus, CallStatus, CallType, Determinism, PipelineRow, RunStatus
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
-from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, LeaderInfo, StoreUnansweredPolicy
+from elspeth.contracts.coordination import (
+    DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+    CoordinationToken,
+    LeaderInfo,
+    StoreUnansweredPolicy,
+)
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.scheduler import TokenWorkStatus
@@ -49,6 +54,7 @@ from elspeth.core.landscape.schema import (
     aggregation_result_outputs_table,
     aggregation_results_table,
     batches_table,
+    sink_effects_table,
     token_work_items_table,
 )
 from elspeth.core.landscape.unanswered import store_unanswered_reason
@@ -56,6 +62,7 @@ from elspeth.core.payload_ledger.arbitration import PayloadContentionError, Payl
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
+from elspeth.engine.executors.sink_effects import _SinkEffectLeaseHeartbeat
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
 from elspeth.engine.orchestrator.run_finalization import RunFinalization
@@ -74,7 +81,7 @@ from tests.e2e.recovery.harness import (
     _PassthroughTransform,
     _run_to_interrupted_checkpoint,
 )
-from tests.fixtures.landscape import expire_leader_seat, expire_worker
+from tests.fixtures.landscape import expire_leader_seat, expire_sink_effect_lease, expire_worker
 from tests.fixtures.landscape_outage import HeldWriteLock, SqliteFault, StatementFault, real_sqlite_error
 from tests.fixtures.plugins import CollectSink
 from tests.integration.pipeline import test_barrier_hold_payload as barrier
@@ -108,11 +115,11 @@ class _Successor:
 
 
 @contextmanager
-def _successor(crashed: _CrashedRun) -> Iterator[_Successor]:
+def _successor(crashed: _CrashedRun, *, output: CollectSink | None = None) -> Iterator[_Successor]:
     db = LandscapeDB.from_url(crashed.db.connection_string, create_tables=False)
     try:
         checkpoints = CheckpointManager(db)
-        config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
+        config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS, output=output)
         point = RecoveryManager(db, checkpoints).get_resume_point(crashed.run_id, graph)
         assert point is not None
         yield _Successor(
@@ -365,35 +372,41 @@ def _record_a_call(ctx: Any) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("step", "raised"),
-    [("the_payloads_of_a_call_that_was_inserted", LandscapePostCommitError), ("the_result_of_a_row", PayloadLedgerError)],
-)
+@pytest.mark.parametrize("row", ["that_recorded_a_call", "without_a_call"])
 def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     held_lock: Callable[[], HeldWriteLock],
-    step: str,
-    raised: type[Exception],
+    row: str,
 ) -> None:
     """The ledger lives in the audit database and reports the wait as an error of its own.
 
-    Another connection really holds the write lock, and lets go once the
-    ledger has given up: from then on a failed end could be recorded.
+    Another connection really holds the write lock during every step of the
+    ledger from the row's transform on, and lets go once the ledger has given
+    up: from then on a failed end could be recorded.
+
+    In a run that is under way, the payloads of a call and of a row's result
+    are staged beside the database and registered afterwards by their owner's
+    transaction, so those steps pass while the lock is held. The step that
+    waits for the lock is the hold on the row that the output is about to
+    write. The ledger's error reaches the run's end as it is; the forms inside
+    a record error are judged in
+    ``tests/unit/core/landscape/test_store_unanswered.py``.
     """
     crashed = _crashed_with_one_pending_row(tmp_path)
     lock = held_lock()
     given_up: list[Exception] = []
+    supplied_under_the_lock: list[int] = []
     in_step = threading.Event()
     process = _PassthroughTransform.process
     acquire_many = LedgerStore.acquire_many
 
-    def process_then_store(self: _PassthroughTransform, row: PipelineRow, ctx: Any) -> TransformResult:
+    def process_then_store(self: _PassthroughTransform, pending: PipelineRow, ctx: Any) -> TransformResult:
         if not given_up:
             in_step.set()
-            if step == "the_payloads_of_a_call_that_was_inserted":
+            if row == "that_recorded_a_call":
                 _record_a_call(ctx)
-        return process(self, row, ctx)
+        return process(self, pending, ctx)
 
     def acquire_against_the_lock(self: LedgerStore, **arguments: Any) -> Any:
         if not in_step.is_set() or given_up:
@@ -401,7 +414,9 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
         lock.take()
         try:
             # Only this step gets a short time, so that the test need not wait for the real 30 seconds.
-            return acquire_many(self, **{**arguments, "deadline": monotonic() + 1})
+            passed = acquire_many(self, **{**arguments, "deadline": monotonic() + 1})
+            supplied_under_the_lock.append(len(arguments["supplied"]))
+            return passed
         except Exception as exc:
             given_up.append(exc)
             raise
@@ -412,10 +427,13 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
     monkeypatch.setattr(LedgerStore, "acquire_many", acquire_against_the_lock)
 
     with _successor(crashed) as first:
-        with pytest.raises(raised) as ended:
+        with pytest.raises(PayloadLedgerError) as ended:
             first.resume(store_unanswered=_LEAVE)
         assert first.sink.results == []
     assert [type(error) for error in given_up] in ([PayloadContentionError], [PayloadDeadlineError])
+    assert ended.value is given_up[0]
+    # A call brings its request and its response together; without a call no step brings two.
+    assert (2 in supplied_under_the_lock) is (row == "that_recorded_a_call")
     assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)
     assert _seat_holder(crashed) is None
 
@@ -637,6 +655,89 @@ def test_a_blip_after_a_fresh_run_has_read_its_input_leaves_the_run_for_a_succes
     with _successor(left) as successor:
         assert successor.resume() is RunStatus.COMPLETED
         assert successor.sink.results == _SOURCE_ROWS
+    assert _status(left) is RunStatus.COMPLETED
+    assert _duplicate_terminal_outcome_tokens(left.db, left.run_id) == []
+
+
+def _the_database_goes_away_while_the_output_is_in_its_call(
+    monkeypatch: pytest.MonkeyPatch, fault: StatementFault, statements: int
+) -> None:
+    """The output has written, and before its call returns the audit database stops answering and a lease renewal falls due.
+
+    The renewal is the engine's own, and so is what it does with the error it
+    meets. Only its waiting time is ended here: 100 seconds with the lease
+    that the engine sets.
+    """
+    in_the_call = threading.Event()
+    renewal_met_the_outage = threading.Event()
+    renew = _SinkEffectLeaseHeartbeat._run
+    commit = CollectSink.commit_effect
+
+    def renew_once_the_output_is_in_its_call(renewal: _SinkEffectLeaseHeartbeat, coordination_token: CoordinationToken) -> None:
+        while not in_the_call.is_set():
+            if renewal._stop_event.wait(0.005):
+                return
+        renewal._interval_seconds = 0.001
+        renew(renewal, coordination_token)
+        if renewal.failure_event.is_set():
+            renewal_met_the_outage.set()
+
+    def commit_while_the_database_goes_away(self: CollectSink, plan: Any, ctx: Any) -> Any:
+        result = commit(self, plan, ctx)
+        if not in_the_call.is_set():
+            fault.arm(statements)
+            in_the_call.set()
+            assert renewal_met_the_outage.wait(60), "no lease renewal met the outage during the output's call"
+        return result
+
+    monkeypatch.setattr(_SinkEffectLeaseHeartbeat, "_run", renew_once_the_output_is_in_its_call)
+    monkeypatch.setattr(CollectSink, "commit_effect", commit_while_the_database_goes_away)
+
+
+def _output_leases_of_the_departed_leader_run_out(left: _CrashedRun) -> None:
+    """Pass the time of the lease on the open output write, by the database's clock."""
+    with left.db.read_only_connection() as conn:
+        open_writes = conn.execute(
+            select(sink_effects_table.c.effect_id).where(
+                sink_effects_table.c.run_id == left.run_id, sink_effects_table.c.lease_expires_at.is_not(None)
+            )
+        ).scalars()
+        effect_ids = list(open_writes)
+    assert effect_ids, "the run left no output write under a lease"
+    for effect_id in effect_ids:
+        expire_sink_effect_lease(left.db.engine, effect_id)
+
+
+@pytest.mark.parametrize("statements", [1, 10_000])
+def test_an_outage_that_a_lease_renewal_met_during_the_final_output_leaves_the_run_for_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB, statements: int
+) -> None:
+    """The error that the renewal stored ends the output's write. It is the database not answering, so the run is left.
+
+    The output holds its rows. The successor finds them there and writes none again.
+    """
+    fresh = FreshRun.on(audit_db, tmp_path)
+    fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    with monkeypatch.context() as in_the_first_process:
+        _answers_again_before_the_end(in_the_first_process, fault)
+        _the_database_goes_away_while_the_output_is_in_its_call(in_the_first_process, fault, statements)
+
+        with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)) as ended:
+            fresh.start(store_unanswered=_LEAVE)
+
+    fault.disarm()
+    assert fault.raised >= 1, ended.value
+    assert store_unanswered_reason(ended.value) is not None, repr(ended.value)
+    assert fresh.sink.results == _SOURCE_ROWS
+    left = fresh.recorded()
+    assert _status(left) is RunStatus.RUNNING, repr(ended.value)
+    assert _seat_holder(left) is None
+
+    _time_of_the_departed_leader_runs_out(left)
+    _output_leases_of_the_departed_leader_run_out(left)
+    with _successor(left, output=fresh.sink) as successor:
+        assert successor.resume() is RunStatus.COMPLETED
+    assert fresh.sink.results == _SOURCE_ROWS
     assert _status(left) is RunStatus.COMPLETED
     assert _duplicate_terminal_outcome_tokens(left.db, left.run_id) == []
 

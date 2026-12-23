@@ -26,6 +26,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReservationRequest,
     SinkEffectResponseLostCause,
     SinkEffectRole,
+    SinkEffectState,
 )
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
@@ -191,6 +192,9 @@ class SinkEffectRepository:
             coordination_token=coordination_token,
         )
 
+    def reopen_plan(self, effect_id: str, *, lease: SinkEffectLease, coordination_token: CoordinationToken) -> SinkEffect:
+        return self._lifecycle.reopen_plan(effect_id, lease=lease, coordination_token=coordination_token)
+
     def takeover_expired(
         self,
         effect_id: str,
@@ -306,6 +310,23 @@ class SinkEffectRepository:
         rows = self._ops.execute_fetchall(
             select(sink_effects_table)
             .where(sink_effects_table.c.run_id == run_id)
+            .order_by(
+                sink_effects_table.c.stream_id,
+                sink_effects_table.c.stream_sequence,
+                sink_effects_table.c.effect_id,
+            )
+        )
+        return tuple(self._effect_loader.load(row) for row in rows)
+
+    def get_open_pipeline_effects(self, run_id: str) -> tuple[SinkEffect, ...]:
+        """Return the run's pipeline effects that are not finalized, in stream/sequence order."""
+        rows = self._ops.execute_fetchall(
+            select(sink_effects_table)
+            .where(
+                sink_effects_table.c.run_id == run_id,
+                sink_effects_table.c.state.in_([state.value for state in SinkEffectState if state is not SinkEffectState.FINALIZED]),
+                sink_effects_table.c.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value,
+            )
             .order_by(
                 sink_effects_table.c.stream_id,
                 sink_effects_table.c.stream_sequence,

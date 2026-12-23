@@ -198,8 +198,10 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.identity_repository import EnsureIdentityOutcome
 from elspeth.web.sessions.manual_proposal_failure import ComposerManualProposalFailure, consume_manual_proposal_failure
 from elspeth.web.sessions.protocol import (
+    DAMAGED_RUN_DETAIL,
     LANDSCAPE_RECONCILIATION_PENDING_SUFFIX,
     AuditAccessLogWriteError,
+    DamagedRunRecordError,
     RunAlreadyActiveError,
     RunRecord,
     SessionOperationAuthority,
@@ -1995,6 +1997,11 @@ def _create_app(
         # persistence of the caller's message did not fail.
         failed_turn = exc.failed_turn
         request_id = _request_id(request)
+        detail = (
+            DAMAGED_RUN_DETAIL
+            if isinstance(exc, DamagedRunRecordError)
+            else "ELSPETH stopped before replying because it could not verify this session's audit trail."
+        )
         _handler_slog.error(
             "http_audit_integrity_error",
             path=request.url.path,
@@ -2009,7 +2016,7 @@ def _create_app(
                 status_code=500,
                 content={
                     "error_type": "audit_integrity_error",
-                    "detail": "ELSPETH stopped before replying because it could not verify this session's audit trail.",
+                    "detail": detail,
                     "diagnostic": "no_failed_turn_metadata",
                     "reason": "originated outside compose-loop annotation scope",
                     "request_id": request_id,
@@ -2019,7 +2026,7 @@ def _create_app(
             status_code=500,
             content={
                 "error_type": "audit_integrity_error",
-                "detail": "ELSPETH stopped before replying because it could not verify this session's audit trail.",
+                "detail": detail,
                 "failed_turn": {
                     "assistant_message_id": failed_turn.assistant_message_id,
                     "tool_calls_attempted": failed_turn.tool_calls_attempted,

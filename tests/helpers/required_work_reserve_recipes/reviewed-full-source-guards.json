@@ -58,10 +58,10 @@
   },
   "src/elspeth/web/sessions/protocol.py": {
     "protected_exports": [],
-    "sha256": "7fb6a5226f9b9128bc9add0aef93e70ac3faf2b54b4dbc2ef0937dbfe234f2b1"
+    "sha256": "2d2fe62ff556f5fbcc9ec143ccd86afe517d31181ec37d986e95ada44ec4978d"
   },
   "src/elspeth/web/sessions/service.py": {
     "protected_exports": [],
-    "sha256": "969ce10af2a8dea97d74f4bc2c221714c59d4f595436019952fb16d60c699daf"
+    "sha256": "cba0bc5d1354319414dc17830ee742c5866f3c66693e6c7b23ffa49f9762dc5d"
   }
 }

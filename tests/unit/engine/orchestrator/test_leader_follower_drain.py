@@ -1,17 +1,15 @@
 # tests/unit/engine/orchestrator/test_leader_follower_drain.py
-"""Characterization net for LeaderFollowerDrain (archived issue elspeth-6630fb3e31).
+"""The leader's peer wait and follower pending-sink drain (archived issue elspeth-6630fb3e31).
 
-Pins the bounded peer-lease wait and follower pending-sink drain loops extracted
-from Orchestrator._execute_run. Drives the coordinator with a fake processor and
-fake monotonic/sleep so the poll/latch/reap/timeout/sleep mechanics are asserted
-in isolation. Must-preserve invariants covered:
+Drives the coordinator with a fake processor and fake monotonic/sleep so the
+poll/latch/reap/warn/sleep mechanics are asserted in isolation:
 
-  - per-iteration order latch -> shutdown -> (drain) -> reap -> recheck -> timeout -> sleep;
-  - timeout BREAKS (never raises) in BOTH loops;
+  - per-iteration order latch -> shutdown -> (drain) -> reap -> recheck -> warn -> sleep;
+  - neither loop ends while a peer holds a claim; each says so once per interval;
+  - work that no peer holds ends the pending-sink drain after its bound (never raises);
   - a productive drain iteration continues WITHOUT sleeping;
   - shutdown raises make_shutdown_error()'s live-counter result in both methods;
-  - a coordination-latch RunWorkerEvictedError propagates;
-  - the slog.warning event text + payloads are preserved.
+  - a coordination-latch RunWorkerEvictedError propagates.
 
 The end-to-end behaviour through _execute_run stays covered by
 test_adr030_follower_teardown and the e2e recovery multi-worker/follower suites.
@@ -27,27 +25,24 @@ from structlog.testing import capture_logs
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.errors import RunWorkerEvictedError
-from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
+from elspeth.engine.orchestrator.leader_follower_drain import PEER_WAIT_WARNING_SECONDS, LeaderFollowerDrain
 
-# Every scripted wait here ends after a few rounds. Both loops ask for peer leases in
-# every round, so a loop that lost its way out fails its test and does not run on.
-_MOST_QUESTIONS = 100
+# Every scripted wait here ends; the longest one covers 10,000 seconds of a peer's work
+# and stays below this number of questions. Both loops ask for peer leases in every
+# round, so a loop that lost its way out fails its test and does not run on.
+_MOST_QUESTIONS = 10_000
 
 
 class _FakeProcessor:
     """State-driven fake of the narrow processor surface the drain polls."""
 
-    def __init__(self, *, peer_active: bool = False, scheduled: bool = False, wait_budget: float = 5.0) -> None:
+    def __init__(self, *, peer_active: bool = False, scheduled: bool = False) -> None:
         self.peer_active = peer_active
         self.scheduled = scheduled
-        self.wait_budget = wait_budget
         self.owners = ["peer-a"]
         self.reap_count = 0
         self.on_reap: Callable[[_FakeProcessor], None] | None = None
         self.questions = 0
-
-    def peer_lease_wait_budget_seconds(self) -> float:
-        return self.wait_budget
 
     def has_peer_active_leases(self) -> bool:
         self.questions += 1
@@ -84,8 +79,10 @@ class _ShutdownSentinel(Exception):
 def _make(
     processor: _FakeProcessor,
     *,
-    monotonic: _FakeClock,
+    monotonic: Callable[[], float],
     sleeps: list[float],
+    sleep: Callable[[float], None] | None = None,
+    poll_interval: float = 0.5,
     shutdown_set: bool | None = None,
     latch: Callable[[], None] | None = None,
 ) -> LeaderFollowerDrain:
@@ -97,8 +94,8 @@ def _make(
         check_coordination_latch=latch,
         make_shutdown_error=lambda: _ShutdownSentinel(),  # type: ignore[arg-type, return-value]
         monotonic=monotonic,
-        sleep=lambda s: sleeps.append(s),
-        poll_interval=0.5,
+        sleep=sleep if sleep is not None else sleeps.append,
+        poll_interval=poll_interval,
     )
 
 
@@ -118,34 +115,43 @@ def test_wait_returns_immediately_when_no_peer_leases() -> None:
     assert proc.reap_count == 0
 
 
-def test_successive_peer_claims_share_the_first_wait_deadline() -> None:
-    proc = _FakeProcessor(peer_active=True, wait_budget=5.0)
-    sleeps: list[float] = []
-    drain = _make(proc, monotonic=_FakeClock([0.0, 5.0, 6.0, 100.0]), sleeps=sleeps)
+def _run_until(proc: _FakeProcessor, seconds: float, call: Callable[[LeaderFollowerDrain], None]) -> tuple[float, list[float]]:
+    """Let the peers finish after this time on a clock that the sleeps move; return the time and when it warned."""
+    now = 0.0
+    warned: list[float] = []
 
-    def finished(peer: _FakeProcessor) -> None:
-        peer.peer_active = False
+    def sleep(pause: float) -> None:
+        nonlocal now
+        now += pause
 
-    proc.on_reap = finished
-    assert drain.wait_for_peer_leases()
-    proc.on_reap = None
-    proc.peer_active = True
-    assert not drain.wait_for_peer_leases()
-    assert sleeps == []
+    def finish(peer: _FakeProcessor) -> None:
+        peer.peer_active = now < seconds
 
-
-def test_wait_times_out_warns_and_returns_with_half_second_cadence() -> None:
-    proc = _FakeProcessor(peer_active=True, wait_budget=5.0)  # never clears
-    sleeps: list[float] = []
-    # deadline base=0 -> deadline=5; iter1 check 1.0 (<5) -> sleep; iter2 check 999 (>=5) -> timeout.
-    drain = _make(proc, monotonic=_FakeClock([0.0, 1.0, 999.0]), sleeps=sleeps)
-
+    proc.on_reap = finish
+    drain = _make(proc, monotonic=lambda: now, sleeps=[], sleep=sleep, poll_interval=5.0)
     with capture_logs() as logs:
-        drain.wait_for_peer_leases()
+        call(drain)
+    for entry in logs:
+        assert entry["event"].startswith("The run waits for other workers")
+        assert entry["still_leased_peers"] == ["peer-a"]
+        warned.append(entry["waited_seconds"])
+    return now, warned
 
-    assert sleeps == [0.5]
-    events = [e["event"] for e in logs]
-    assert any(str(e).startswith("Bounded peer-lease wait timed out") for e in events)
+
+@pytest.mark.parametrize(
+    "call",
+    [LeaderFollowerDrain.wait_for_peer_leases, lambda drain: drain.drain_pending_sink_work(lambda: False)],
+    ids=["peer-wait", "pending-sink-drain"],
+)
+def test_the_leader_waits_for_a_peer_without_a_limit_and_says_so_seldom(call: Callable[[LeaderFollowerDrain], None]) -> None:
+    ended, warned = _run_until(_FakeProcessor(peer_active=True), 10_000.0, call)
+
+    assert ended == 10_000.0
+    assert warned == [PEER_WAIT_WARNING_SECONDS * n for n in range(1, 12)]
+
+
+def test_the_leader_says_nothing_about_a_short_wait() -> None:
+    assert _run_until(_FakeProcessor(peer_active=True), 60.0, LeaderFollowerDrain.wait_for_peer_leases) == (60.0, [])
 
 
 def test_wait_breaks_when_reap_clears_the_dead_peer() -> None:
@@ -226,19 +232,54 @@ def test_drain_productive_iteration_does_not_sleep_before_quiescing() -> None:
     assert sleeps == []  # every iteration was productive -> continue, never slept
 
 
-def test_drain_times_out_warns_and_returns() -> None:
-    proc = _FakeProcessor(peer_active=True, scheduled=False)  # peer never clears, no drainable work
+def test_drain_ends_over_work_that_no_peer_holds() -> None:
+    proc = _FakeProcessor(peer_active=False, scheduled=True)  # work that this drain cannot finish
     sleeps: list[float] = []
     horizon = 3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
-    # deadline base=0 -> deadline=240; iter1 check 1.0 (<240) -> sleep; iter2 check huge -> timeout.
     drain = _make(proc, monotonic=_FakeClock([0.0, 1.0, horizon + 1.0]), sleeps=sleeps)
 
     with capture_logs() as logs:
         drain.drain_pending_sink_work(lambda: False)
 
     assert sleeps == [0.5]
-    events = [e["event"] for e in logs]
-    assert any(str(e).startswith("Bounded follower-drain wait timed out") for e in events)
+    assert [entry["event"].partition(";")[0] for entry in logs] == ["Work that no worker holds stayed open"]
+
+
+def test_drain_gives_unheld_work_its_full_bound_after_a_long_wait_for_a_peer() -> None:
+    proc = _FakeProcessor(peer_active=True, scheduled=True)
+    now = 0.0
+
+    def sleep(pause: float) -> None:
+        nonlocal now
+        now += pause
+        proc.peer_active = now < 1_000.0
+
+    drain = _make(proc, monotonic=lambda: now, sleeps=[], sleep=sleep, poll_interval=10.0)
+    drain.drain_pending_sink_work(lambda: False)
+
+    assert now == 990.0 + 3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+
+
+def test_drain_bounds_standstill_and_not_the_length_of_the_work() -> None:
+    proc = _FakeProcessor(peer_active=False, scheduled=True)
+    now = 0.0
+    passes = 0
+
+    def sleep(pause: float) -> None:
+        nonlocal now
+        now += pause
+
+    def slow_write() -> bool:
+        nonlocal now, passes
+        passes += 1
+        if passes > 3:
+            return False
+        now += 1_000.0
+        return True
+
+    _make(proc, monotonic=lambda: now, sleeps=[], sleep=sleep, poll_interval=10.0).drain_pending_sink_work(slow_write)
+
+    assert now == 3_000.0 + 3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 
 
 @pytest.mark.parametrize("loop", ["wait", "drain"])
