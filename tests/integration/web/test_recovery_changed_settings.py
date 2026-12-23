@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import select, update
 from structlog.testing import capture_logs
 
@@ -21,7 +22,7 @@ from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.web import operator_telemetry
 from elspeth.web.execution.recovery import observe_run
-from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES
+from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, RunRecord
 from tests.helpers.recovered_run_app import admit_runs, ended, kill_before_the_first_effect, lose_workers, recovery_app, request
 
 _CHANGES = pytest.mark.parametrize(
@@ -43,6 +44,15 @@ _CHANGES = pytest.mark.parametrize(
         ),
     ],
 )
+
+
+async def _left_open(app: FastAPI, run: RunRecord, logs: list[Any]) -> None:
+    """Wait until a worker has failed without an ending for its run and is gone, so that it writes nothing any more."""
+    async with asyncio.timeout(60):
+        while not any(entry["event"] == "run_failure_audit_record_not_ended" for entry in logs):
+            await asyncio.sleep(0.05)
+        while str(run.id) in app.state.execution_service.get_live_run_ids():
+            await asyncio.sleep(0.05)
 
 
 @pytest.mark.asyncio
@@ -186,9 +196,7 @@ async def test_a_damaged_run_gets_no_ending_when_it_starts_again(tmp_path: Path,
     as_written = set_catalog("f" * 64)
     with capture_logs() as logs:
         async with second.router.lifespan_context(second):
-            async with asyncio.timeout(60):
-                while not any(entry["event"] == "pipeline_done_callback_exception" for entry in logs):
-                    await asyncio.sleep(0.05)
+            await _left_open(second, run, logs)
             damaged = await second.state.session_service.get_run(run.id)
             audit = observe_run(url, str(run.id), create_tables=False)
             other = await request(second, "GET", "/api/sessions")
@@ -222,8 +230,7 @@ async def test_a_failed_restart_whose_audit_record_cannot_be_ended_is_taken_up_a
         second = recovery_app(tmp_path)
         with capture_logs() as logs:
             async with second.router.lifespan_context(second):
-                while not any(entry["event"] == "run_failure_audit_record_not_ended" for entry in logs):
-                    await asyncio.sleep(0.05)
+                await _left_open(second, run, logs)
                 open_run = await second.state.session_service.get_run(run.id)
     assert open_run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES
 

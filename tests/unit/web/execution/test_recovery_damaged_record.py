@@ -136,7 +136,7 @@ async def test_a_damaged_leadership_record_stops_the_closing_steps_before_their_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [ValueError("bug in a recovery step"), AuditIntegrityError("a broken guard of the program")])
-async def test_the_same_classes_raised_outside_the_step_still_end_the_pass(failure: Exception, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_the_same_classes_raised_outside_the_step_are_not_called_damage(failure: Exception, monkeypatch: pytest.MonkeyPatch) -> None:
     run = Mock(spec=RunRecord, id=uuid4())
     sessions = Mock(spec=SessionServiceImpl)
     sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(run,))
@@ -144,9 +144,11 @@ async def test_the_same_classes_raised_outside_the_step_still_end_the_pass(failu
     execution.get_live_run_ids.return_value = frozenset()
     coordinator = RunRecoveryCoordinator(sessions, execution, Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False)
     monkeypatch.setattr(coordinator, "_recover_candidate", AsyncMock(spec=coordinator._recover_candidate, side_effect=failure))
-    with pytest.raises(type(failure)) as caught:
+    with capture_logs() as logs:
         await coordinator.recover()
-    assert caught.value is failure
+    assert [(event["event"], event["run_id"], event["error_type"]) for event in logs] == [
+        ("run_recovery_candidate_failed", str(run.id), type(failure).__name__)
+    ]
     execution.set_damaged_runs.assert_not_called()
 
 
@@ -244,7 +246,7 @@ async def test_a_damaged_run_is_counted_and_logged_once_and_the_pass_goes_on(mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [_database_failure(), ValueError("bug in the read")])
-async def test_a_failed_second_look_keeps_the_run_listed_and_is_a_failure_of_the_pass(failure: Exception) -> None:
+async def test_a_failed_second_look_keeps_the_run_listed_and_is_logged_for_that_run(failure: Exception) -> None:
     run_id = str(uuid4())
     sessions = Mock(spec=SessionServiceImpl)
     sessions.list_recoverable_run_records = AsyncMock(
@@ -254,10 +256,13 @@ async def test_a_failed_second_look_keeps_the_run_listed_and_is_a_failure_of_the
     sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, side_effect=failure)
     execution = Mock(spec=ExecutionServiceImpl)
     coordinator = RunRecoveryCoordinator(sessions, execution, Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False)
-    await coordinator.recover()
-    with pytest.raises(type(failure)) as caught:
+    with capture_logs() as logs:
         await coordinator.recover()
-    assert caught.value is failure
+        await coordinator.recover()
+    assert [(event["event"], event["run_id"], event["error_type"]) for event in logs] == [
+        ("run_recovery_record_damaged", run_id, "ValueError"),
+        ("run_recovery_candidate_failed", run_id, type(failure).__name__),
+    ]
     execution.set_damaged_runs.assert_called_once_with({run_id: "ValueError"})
 
 
@@ -282,9 +287,8 @@ async def test_a_listed_run_whose_visit_failed_is_not_looked_at_again_in_that_pa
 
     monkeypatch.setattr(coordinator, "_recover_candidate", visit)
     await coordinator.recover()
-    with capture_logs() as logs, pytest.raises(OperationalError) as caught:
+    with capture_logs() as logs:
         await coordinator.recover()
-    assert caught.value is failure
     sessions.read_recoverable_run_record.assert_not_awaited()
     execution.set_damaged_runs.assert_called_once_with({str(run.id): "ValueError"})
     assert [event["run_id"] for event in logs if event["event"] == "run_recovery_candidate_failed"] == [str(run.id)]

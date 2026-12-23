@@ -1777,7 +1777,7 @@ async def test_only_a_pass_that_decides_a_waiting_run_ends_its_logged_wait(
         world.execution.execution_lease_release_registry = Mock(spec=ExecutionLeaseReleaseRegistry)
         monkeypatch.setattr(SessionOperationLease, "acquire", AsyncMock(spec=SessionOperationLease.acquire, side_effect=failure))
 
-    with capture_logs() as logs, pytest.raises(OSError) if case == "pass-failed" else nullcontext():
+    with capture_logs() as logs:
         await world.coordinator.recover()
 
     assert [entry["event"] for entry in logs if "deferred" in entry["event"]] == logged
@@ -1855,7 +1855,6 @@ async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, re
 
 def _leaderless_checkpoint(world: _World, execution: ExecutionServiceImpl, tmp_path: Path) -> tuple[str, CoordinationToken]:
     """Leave an admissible checkpoint and return its former owner's identity."""
-    from contextlib import nullcontext
 
     from elspeth.config_loading import load_settings_from_yaml_string
     from elspeth.contracts import NodeType
@@ -1972,7 +1971,6 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
 ) -> None:
     """Run through the orchestrator, losing the current seat at the first source."""
     import threading
-    from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import patch
 

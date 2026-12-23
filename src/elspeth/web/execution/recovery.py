@@ -9,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -45,7 +46,12 @@ from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
-from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
+from elspeth.web.execution.service import (
+    _run_token_usage_entries,
+    _structural_traceback_frames,
+    close_execute_lease_before_transfer,
+    run_lease_owned_in_thread,
+)
 from elspeth.web.execution.settlement import ENDED_IN_AUDIT, RecoverySettlement, select_recovery_settlement, waits_for_a_secret
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
@@ -470,10 +476,10 @@ def project_settlement(
 def is_retryable_recovery_failure(failure: BaseException) -> bool:
     """The one retry classification for recovery passes.
 
-    The periodic sweeper retries exactly these failures, and a recovery pass
-    re-raises a failure outside them in preference: an OperationalError, a
-    refused shared-pool admission, or an ExceptionGroup made only of refused
-    admissions. Anything else cannot be fixed by retrying the next interval.
+    The periodic sweeper retries exactly these failures of a whole pass: an
+    OperationalError, a refused shared-pool admission, or an ExceptionGroup
+    made only of refused admissions. Anything else cannot be fixed by retrying
+    the next interval. A failure at one run never reaches it.
     """
     if isinstance(failure, (OperationalError, WORKER_ADMISSION_REFUSED)):
         return True
@@ -481,14 +487,6 @@ def is_retryable_recovery_failure(failure: BaseException) -> bool:
         _refusals, other = failure.split(WORKER_ADMISSION_REFUSED)
         return other is None
     return False
-
-
-def _failure_to_reraise(failures: list[Exception]) -> Exception | None:
-    """The first non-retryable failure of a pass, else its first failure."""
-    for failure in failures:
-        if not is_retryable_recovery_failure(failure):
-            return failure
-    return failures[0] if failures else None
 
 
 class RunRecoveryCoordinator:
@@ -515,6 +513,10 @@ class RunRecoveryCoordinator:
         self._secret_away: set[str] = set()
         self._undecided: set[str] = set()
         self._logged_secret_away: set[str] = set()
+        # The runs whose last visit failed, with the type of that failure:
+        # found by this pass, and logged so far.
+        self._failed: dict[str, str] = {}
+        self._logged_failed: dict[str, str] = {}
         # The runs whose record the last visit found damaged, with the failure
         # that showed it. Each was reported when it entered.
         self._damaged_runs: Mapping[str, str] = {}
@@ -522,20 +524,18 @@ class RunRecoveryCoordinator:
         self._found_damaged: set[str] = set()
 
     async def recover(self) -> None:
-        """Visit every recoverable run, then re-raise one failure.
+        """Visit every recoverable run; a failure at one run is that run's alone.
 
-        One run's failure, an integrity failure included, must not stop the
-        recovery of the others, and it is never swallowed: each failed run is
-        logged with its own id and exception type, and once every candidate has
-        been visited the first non-retryable failure (else the first failure)
-        is raised to the caller unchanged, so corruption is not hidden behind a
-        transient error the periodic sweeper would retry. Each failure is
-        logged as it happens, so a later hang or kill cannot lose it; one
-        event after the loop names the run whose failure is re-raised.
-        Cancellation (a BaseException) still ends the pass at once.
+        Whatever a visit raises, an integrity failure included, holds up only
+        its own run. The run is left as it is for the next pass, the other runs
+        are recovered, and nothing is raised: one run never stops a server or
+        its start. The failure is logged as it happens, with the run and the
+        failure's type, once for as long as it lasts. Raised is only what
+        belongs to the whole pass, such as a session store that cannot list the
+        runs. Cancellation (a BaseException) still ends the pass at once.
 
-        Damage to one run's own record (``DamagedRunRecordError``) is not a
-        failure of the pass: only that run waits until its record is repaired,
+        Damage to one run's own record (``DamagedRunRecordError``) has its own
+        report: only that run waits until its record is repaired,
         and every pass looks at it once more. The run is left as it was found,
         with one exception: the accounting of a run that Landscape still shows
         as running is read only after recovery has taken it over and ended it,
@@ -544,23 +544,15 @@ class RunRecoveryCoordinator:
         sound, or when nothing is left to recover.
         """
         candidates = await self._sessions.list_recoverable_run_records()
+        candidate_ids = {
+            candidate.run_id if isinstance(candidate, DamagedRunRecordError) else str(candidate.id) for candidate in candidates
+        }
         self._secret_away.clear()
-        self._undecided = await self._waiting_unseen(
-            {candidate.run_id if isinstance(candidate, DamagedRunRecordError) else str(candidate.id) for candidate in candidates}
-        )
+        self._failed = {}
+        self._undecided = set()
+        self._undecided |= await self._waiting_unseen(candidate_ids)
         self._found_damaged = set()
-        failures: list[tuple[str, Exception]] = []
-
-        def record_failure(run_id: str, failure: Exception) -> None:
-            self._undecided.add(run_id)
-            failures.append((run_id, failure))
-            slog.error(
-                "run_recovery_candidate_failed",
-                run_id=run_id,
-                error_type=type(failure).__name__,
-                retryable=is_retryable_recovery_failure(failure),
-            )
-
+        self._execution.forget_left_open_runs(keep=candidate_ids | self._undecided)
         for candidate in candidates:
             if isinstance(candidate, DamagedRunRecordError):
                 self._set_aside(candidate)
@@ -570,37 +562,55 @@ class RunRecoveryCoordinator:
             try:
                 await self._recover_candidate(candidate)
             except Exception as failure:
-                record_failure(str(candidate.id), failure)
+                self._leave_for_next_pass(str(candidate.id), failure)
+            except BaseExceptionGroup as ended:
+                # The pass was cancelled while the lease of a failed visit was closing.
+                cancelled, failures = ended.split(asyncio.CancelledError)
+                if cancelled is None or not isinstance(failures, ExceptionGroup):
+                    raise
+                self._leave_for_next_pass(str(candidate.id), failures.exceptions[0])
+                raise asyncio.CancelledError from ended
         self._log_changed_waits()
-        unread = self._damaged_runs.keys() - self._found_damaged - {run_id for run_id, _ in failures}
+        unread = self._damaged_runs.keys() - self._found_damaged - self._failed.keys()
         sound: set[str] = set()
         for run_id in sorted(unread):
             try:
                 if not await self._still_damaged(run_id):
                     sound.add(run_id)
             except Exception as failure:
-                record_failure(run_id, failure)
+                self._leave_for_next_pass(run_id, failure)
         self._keep_damaged_runs({run_id: error_type for run_id, error_type in self._damaged_runs.items() if run_id not in sound})
-        reraised = _failure_to_reraise([recorded for _, recorded in failures])
-        if reraised is not None:
-            reraised_run_id = next(run_id for run_id, recorded in failures if recorded is reraised)
+        # A run that this pass could not look at keeps its logged failure.
+        failed = {run_id: kind for run_id, kind in self._logged_failed.items() if run_id in self._undecided} | self._failed
+        for run_id in self._logged_failed.keys() - failed.keys():
+            slog.info("run_recovery_candidate_no_longer_fails", run_id=run_id, error_type=self._logged_failed[run_id])
+        self._logged_failed = failed
+
+    def _leave_for_next_pass(self, run_id: str, failure: Exception) -> None:
+        """Log a run whose visit failed when its failure is new or of another type than the last one."""
+        self._undecided.add(run_id)
+        self._failed[run_id] = type(failure).__name__
+        if self._logged_failed.get(run_id) != self._failed[run_id]:
+            self._logged_failed[run_id] = self._failed[run_id]
             slog.error(
-                "run_recovery_pass_reraising",
-                run_id=reraised_run_id,
-                error_type=type(reraised).__name__,
-                retryable=is_retryable_recovery_failure(reraised),
-                failed_runs=len(failures),
+                "run_recovery_candidate_failed",
+                run_id=run_id,
+                error_type=self._failed[run_id],
+                traceback_frames=_structural_traceback_frames(failure),
+                operator_action="none at first, each recovery pass looks at this run again; a failure that stays needs a repair",
             )
-            raise reraised
 
     async def _waiting_unseen(self, candidates: set[str]) -> set[str]:
-        """Runs logged as waiting that are open or damaged and yet no candidate: another operation holds their session."""
+        """Runs logged as waiting or failed that are open or damaged and yet no candidate: another operation holds their session."""
         unseen = set()
-        for run_id in self._logged_secret_away - candidates:
+        for run_id in (self._logged_secret_away | self._logged_failed.keys()) - candidates:
             try:
                 run = await self._sessions.read_recoverable_run_record(UUID(run_id))
             except DamagedRunRecordError:
                 unseen.add(run_id)
+                continue
+            except Exception as failure:
+                self._leave_for_next_pass(run_id, failure)
                 continue
             if run is not None and run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
                 unseen.add(run_id)
@@ -942,10 +952,9 @@ class RunRecoveryCoordinator:
                     and run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES
                     and await run_sync_in_worker(self._interrupter_of, run) == "abandon"
                 )
-                # Separate from the bounded shared worker pool: the lock
-                # owner waits for async Sessions/blob work on that pool.
-                task = lease.create_task(
-                    asyncio.to_thread(
+                if await run_lease_owned_in_thread(
+                    lease,
+                    partial(
                         self._reconcile_resumable_terminal,
                         run,
                         observation.status,
@@ -955,8 +964,7 @@ class RunRecoveryCoordinator:
                         taken_over,
                     ),
                     name="run-terminal-reconciliation",
-                )
-                if await asyncio.shield(task):
+                ):
                     _log_settlement_superseded(run, ENDED_IN_AUDIT)
             else:
                 await self._reconcile_terminal(run, observation, lease)
@@ -1056,8 +1064,9 @@ class RunRecoveryCoordinator:
             # takes the deferral below, and the next pass reconciles it to
             # ``failed`` as base does.
             if observation.status == RunStatus.INTERRUPTED:
-                task = lease.create_task(
-                    asyncio.to_thread(
+                if await run_lease_owned_in_thread(
+                    lease,
+                    partial(
                         self._reconcile_resumable_terminal,
                         run,
                         observation.status,
@@ -1070,8 +1079,7 @@ class RunRecoveryCoordinator:
                         abandoned_here,
                     ),
                     name="run-recovery-settlement",
-                )
-                if await asyncio.shield(task):
+                ):
                     _log_settlement_superseded(run, settlement)
             elif observation.status is None:
                 await self._reconcile_terminal(run, observation, lease, settlement)
@@ -1239,17 +1247,11 @@ class RunRecoveryCoordinator:
                 # A successful engine result is immutable and wins over a late
                 # cancel: those observations take the terminal reconcile below.
                 if observation.status in {RunStatus.INTERRUPTED, RunStatus.FAILED}:
-                    task = lease.create_task(
-                        asyncio.to_thread(
-                            self._reconcile_resumable_terminal,
-                            run,
-                            observation.status,
-                            lease,
-                            asyncio.get_running_loop(),
-                        ),
+                    await run_lease_owned_in_thread(
+                        lease,
+                        partial(self._reconcile_resumable_terminal, run, observation.status, lease, asyncio.get_running_loop()),
                         name="run-user-cancel-reconciliation",
                     )
-                    await asyncio.shield(task)
                 else:
                     if not await self._rebind_for_recover_run(run, lease):
                         return
@@ -1264,8 +1266,9 @@ class RunRecoveryCoordinator:
                             passphrase=self._landscape_passphrase,
                         )
                         if cancelled_observation.status in {RunStatus.INTERRUPTED, RunStatus.FAILED}:
-                            task = lease.create_task(
-                                asyncio.to_thread(
+                            await run_lease_owned_in_thread(
+                                lease,
+                                partial(
                                     self._reconcile_resumable_terminal,
                                     run,
                                     cancelled_observation.status,
@@ -1274,7 +1277,6 @@ class RunRecoveryCoordinator:
                                 ),
                                 name="run-user-cancel-reconciliation",
                             )
-                            await asyncio.shield(task)
                 return
             if should_settle_mid_read(observation) and (
                 # An interrupted run settles here only when Landscape shows its

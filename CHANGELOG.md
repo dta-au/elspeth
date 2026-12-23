@@ -686,6 +686,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   6,000 calls, one millisecond from the database). Such a run now ends, and can
   be resumed or recovered. Charging a call no longer gets slower as the run
   gets longer.
+- An error while the server recovers one run no longer ends the server or stops
+  its start. The run stays as it is and each recovery pass tries it again, the
+  other runs are recovered, and the log names the run and the error once
+  (`run_recovery_candidate_failed`). A run whose payload folder is away waits
+  for the folder, and a cancel that its user asked for takes effect then.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
