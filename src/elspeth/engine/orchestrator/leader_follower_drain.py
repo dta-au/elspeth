@@ -94,8 +94,9 @@ class LeaderFollowerDrain:
     def wait_for_peer_leases(self) -> None:
         """Wait until no peer holds an in-flight LEASED item.
 
-        Each iteration honours shutdown (SIGINT) and the coordination latch
-        (epoch deposition), and reaps a dead or hung peer's lease to READY.
+        Each iteration asks the caller's authority first (the coordination
+        latch), then reads the stop signal, and reaps a dead or hung peer's
+        lease to READY.
         The wait has no limit of its own, because a peer may work on a valid
         row for as long as its transforms state.
         """
@@ -103,12 +104,12 @@ class LeaderFollowerDrain:
         next_warning = started + PEER_WAIT_WARNING_SECONDS
         while self._processor.has_peer_active_leases():
             # Authority first. A caller that lost its authority raises the
-            # same signal as a user's stop, so the latch is asked before the
+            # same signal as a stop, so the latch is asked before the
             # signal is read: its error leaves the run RUNNING, and only a
             # stop it lets through takes the graceful-shutdown path.
             if self._check_coordination_latch is not None:
                 self._check_coordination_latch()
-            # SIGINT during the wait: surface the graceful-shutdown path
+            # A stop during the wait: surface the graceful-shutdown path
             # rather than spinning.
             if self._shutdown_event is not None and self._shutdown_event.is_set():
                 raise self._make_shutdown_error()

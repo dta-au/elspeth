@@ -704,7 +704,7 @@ def build_follower_processor(
         coordination_token=None,  # follower: no epoch fence
         member_token=member_token,  # follower: exactly its membership authority
         check_coordination_latch=None,  # no caller holds a follower: its membership is its authority
-        stop_cause=None,  # a follower's stop is its own process's: a user's stop
+        stop_cause=None,  # a follower names no cause: it installs no signal handler, and Ctrl-C ends its process as an interrupt
     )
 
     return FollowerProcessor(
