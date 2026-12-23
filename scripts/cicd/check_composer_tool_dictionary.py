@@ -1,4 +1,4 @@
-"""Check the Composer tool inventory and observation files against an explicit base."""
+"""Check the Composer tool inventory, its observation files and its public page against an explicit base."""
 
 from __future__ import annotations
 
@@ -224,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dictionary-base", required=True)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--write-page", action="store_true", help="write the generated tool list instead of comparing it")
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()
     sys.path.insert(0, str(root))
@@ -233,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
     from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryVerdict, evaluate_inventory
     from elspeth.web.composer.tool_dictionary.yaml_contracts import parse_backlog, parse_entry, parse_shared
+    from scripts.cicd.composer_tool_page import PAGE_PATH, render_block, with_block
 
     entries_dir = root / "config/cicd/composer-tool-contracts"
     try:
@@ -255,6 +257,12 @@ def main(argv: list[str] | None = None) -> int:
         comparison = compare_named_base(
             root, args.dictionary_base, current_path.read_bytes(), current_entries=entries, discharged=discharged
         )
+        page = (root / PAGE_PATH).read_text(encoding="utf-8")
+        generated = with_block(page, render_block(records, verdicts))
+        if args.write_page:
+            (root / PAGE_PATH).write_text(generated, encoding="utf-8")
+        elif generated != page:
+            raise ValueError(f"{PAGE_PATH} differs from the live tools; run this command again with --write-page")
     except (OSError, ValueError, subprocess.CalledProcessError, yaml.YAMLError) as exc:
         print(f"Composer tool dictionary check failed: {exc}", file=sys.stderr)
         return 1

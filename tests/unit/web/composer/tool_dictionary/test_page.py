@@ -1,0 +1,88 @@
+"""The public tool list follows the live tools and the computed verdicts."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+
+import pytest
+from scripts.cicd import composer_tool_page as page
+
+from elspeth.web.composer.tool_dictionary.checker import inventory_records
+from elspeth.web.composer.tool_dictionary.records import (
+    ClaimRef,
+    ComputedInventoryVerdict,
+    InventoryRecord,
+    InventoryVerdict,
+    evaluate_inventory,
+)
+from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.test_step1a import ROOT, _entries
+
+type _Inventory = tuple[tuple[InventoryRecord, ...], tuple[ComputedInventoryVerdict, ...]]
+
+
+@pytest.fixture(scope="module")
+def inventory() -> _Inventory:
+    records = inventory_records(snapshot_live_registrars(), _entries())
+    return records, tuple(evaluate_inventory(record, None) for record in records)
+
+
+def _row(block: str, name: str) -> str:
+    (row,) = [line for line in block.splitlines() if line.startswith(f"| `{name}` |") and line.count(" | ") == 4]
+    return row
+
+
+def test_public_page_lists_every_live_tool_and_all_its_arguments(inventory: _Inventory) -> None:
+    text = (ROOT / page.PAGE_PATH).read_text(encoding="utf-8")
+    block = text[text.index(page.BEGIN) : text.index(page.END) + len(page.END)]
+    assert page.render_block(*inventory) == block
+    definitions = page.live_tool_definitions()
+    assert definitions.keys() == snapshot_live_registrars().universe and len(definitions) == 55
+    for name, definition in definitions.items():
+        assert _row(block, name)
+        section = block.split(f"**`{name}`**", 1)[1].split("\n**`", 1)[0]
+        properties = definition["parameters"].get("properties", {})
+        assert isinstance(properties, dict)
+        assert re.findall(r"^\| `([^`]+)` \|", section, re.M) == list(properties)
+    assert not _find(block, "no_such_tool")
+
+
+def _find(block: str, name: str) -> list[str]:
+    return [line for line in block.splitlines() if f"`{name}`" in line]
+
+
+def test_a_tool_cannot_be_missing_from_the_page(inventory: _Inventory) -> None:
+    records, verdicts = inventory
+    with pytest.raises(ValueError, match=rf"tools and definitions differ.*{records[0].tool.value}"):
+        page.render_block(records[1:], verdicts[1:])
+    with pytest.raises(ValueError, match="verdicts and tools differ"):
+        page.render_block(records, verdicts[::-1])
+
+
+def test_the_page_says_what_the_proof_says(inventory: _Inventory) -> None:
+    records, verdicts = inventory
+    name = "get_expression_grammar"
+    index = next(i for i, record in enumerate(records) if record.tool.value == name)
+
+    def row(verdict: ComputedInventoryVerdict) -> str:
+        return _row(page.render_block(records, (*verdicts[:index], verdict, *verdicts[index + 1 :])), name)
+
+    base = verdicts[index]
+    assert "Not yet verified: its rules are not reviewed" in row(base)
+    rules = tuple(ClaimRef(base.tool, f"rule.{number}") for number in range(3))
+    assert "Not yet verified: 3 rules not fully shown" in row(replace(base, outstanding=rules))
+    verified = replace(base, verdict=InventoryVerdict.VERIFIED, outstanding=())
+    assert row(verified).endswith("| Verified: one argument contract on 7 paths |")
+    assert "with the shared difference below" in row(replace(verified, shared_exception=True))
+    divergent = row(replace(base, verdict=InventoryVerdict.DIVERGENT))
+    assert "Known difference from its rule" in divergent and "erified" not in divergent
+
+
+def test_the_block_replaces_only_what_is_between_its_markers() -> None:
+    text = f"before\n{page.BEGIN}\nold\n{page.END}\nafter\n"
+    block = f"{page.BEGIN}\nnew\n{page.END}"
+    assert page.with_block(text, block) == f"before\n{block}\nafter\n"
+    for broken in ("before\nafter\n", text + text, f"{page.END}\n{page.BEGIN}\n"):
+        with pytest.raises(ValueError, match="between its two markers"):
+            page.with_block(broken, block)
