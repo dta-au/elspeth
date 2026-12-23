@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal, cast
 from pydantic import Field, model_validator
 
 from elspeth.contracts import Call, Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.binary_documents import BINARY_DOCUMENT_MAX_BYTES, binary_document_signature_matches
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
@@ -449,7 +450,7 @@ class _InvariantRenderer:
         pass
 
 
-class PDFRasterize(BaseTransform):
+class PDFRasterize(BaseTransform, TimeBoundedCall):
     """Render each page of a PDF into a PNG payload and emit one row per page."""
 
     output_naming_config_keys = frozenset(
@@ -467,7 +468,7 @@ class PDFRasterize(BaseTransform):
     name = "pdf_rasterize"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:a76348dd390a6030"
+    source_file_hash: str | None = "sha256:9d8db6390f9fb1d9"
     config_model = PDFRasterizeConfig
     usage_when_to_use: str = (
         "Use when each row carries a payload-store content hash for a PDF (from the blob_rows source or blob_fetch) "
@@ -628,6 +629,10 @@ class PDFRasterize(BaseTransform):
     def close(self) -> None:
         self._renderer.close()
         super().close()
+
+    @property
+    def longest_call_seconds(self) -> float:
+        return float(self._limits.render_timeout_seconds)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         field_name = self._blob_ref_field

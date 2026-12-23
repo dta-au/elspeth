@@ -52,6 +52,7 @@ from sqlalchemy import delete, insert, select, update
 
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -1579,8 +1580,24 @@ def test_non_recovery_drains_run_maintenance_every_interval() -> None:
     processor._drain_scheduler_claims(ctx=ctx, pending_items={}, recover_pending_sinks=False)
     recoveries = spy.calls_for("recover_expired_leases")
     assert len(recoveries) == 1
-    assert set(recoveries[0]) == {"coordination_token"}
+    assert set(recoveries[0]) == {"coordination_token", "stall_budget_seconds"}
     assert recoveries[0]["coordination_token"].worker_id == LEADER_OWNER
+
+
+def test_every_reclaim_of_the_leader_spares_the_longest_stated_call() -> None:
+    """Maintenance and pending-sink recovery both pass the limit derived from the transforms."""
+
+    class _LongCall(PassTransform, TimeBoundedCall):
+        determinism = PassTransform.determinism
+        longest_call_seconds = 3600.0
+
+    processor, spy, setup, _clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True, transform=_LongCall())
+    spy.calls.clear()
+    processor.reap_expired_peer_leases()
+    processor.drain_scheduled_work(_ctx(setup))
+    recoveries = spy.calls_for("recover_expired_leases")
+    assert len(recoveries) >= 3
+    assert {call["stall_budget_seconds"] for call in recoveries} == {4200.0}
 
 
 def test_production_maintenance_evicts_only_stale_same_run_follower() -> None:

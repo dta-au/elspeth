@@ -388,6 +388,7 @@ class SchedulerDrainCoordinator:
         scheduler_lease_owner: str,
         scheduler_lease_seconds: int,
         scheduler_heartbeat_seconds: int,
+        item_stall_seconds: float,
         resume_checkpoint_id: str | None,
         live_barrier_holds: dict[str, _LiveBarrierHold],
         pending_group_losses: list[GroupLossSpec],
@@ -417,6 +418,7 @@ class SchedulerDrainCoordinator:
         self._scheduler_lease_owner = scheduler_lease_owner
         self._scheduler_lease_seconds = scheduler_lease_seconds
         self._scheduler_heartbeat_seconds = scheduler_heartbeat_seconds
+        self._item_stall_seconds = item_stall_seconds
         self._resume_checkpoint_id = resume_checkpoint_id
         # SHARED references (never copy): the live-token stash is written by
         # the processor's block-deciding producers and read by both the
@@ -505,6 +507,7 @@ class SchedulerDrainCoordinator:
 
         recovered = self._scheduler.recover_expired_leases(
             coordination_token=coordination_token,
+            stall_budget_seconds=self._item_stall_seconds,
         )
         self._scheduler_drains_since_maintenance = 0
         return recovered
@@ -1071,7 +1074,10 @@ class SchedulerDrainCoordinator:
         while True:
             guard.next_iteration()
 
-            if self._scheduler.recover_expired_leases(coordination_token=coordination_token):
+            if self._scheduler.recover_expired_leases(
+                coordination_token=coordination_token,
+                stall_budget_seconds=self._item_stall_seconds,
+            ):
                 repair_due = True
             if repair_due:
                 repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
@@ -1336,7 +1342,8 @@ class SchedulerDrainCoordinator:
     def heartbeat_active_claim(self) -> None:
         """Refresh the active scheduler lease if heartbeat interval has elapsed.
 
-        Called (via the processor's ``_heartbeat_active_claim`` delegate) from
+        Also called while this worker waits for the local rate limiter or for
+        the next attempt. Called (via the processor's ``_heartbeat_active_claim`` delegate) from
         ``_process_single_token`` on every node-iteration boundary and by the
         drain immediately after traversal returns or raises (ADR-026 RC6
         multi-worker, archived issue elspeth-ddde8144b6 and elspeth-51a4b5c771).
@@ -1345,11 +1352,6 @@ class SchedulerDrainCoordinator:
         write per node.
 
         No-op when no claim is active or the interval has not yet elapsed.
-
-        The leader's peer wait counts a renewed lease as progress of the
-        claim, so nothing may renew an item lease on a timer, only at a node
-        boundary or after a plugin call
-        (``LeaderFollowerDrain.wait_for_peer_leases``).
 
         Raises:
             SchedulerLeaseLostError: the lease was reaped or reassigned by a
@@ -1368,7 +1370,8 @@ class SchedulerDrainCoordinator:
 
         **Single-plugin-call limitation.** This heartbeat fires *between* and
         *after* plugin calls, not *during* a single synchronous call. If one
-        call exceeds ``scheduler_lease_seconds`` plus the hard stall budget,
+        call exceeds ``scheduler_lease_seconds`` plus the stall budget, which
+        covers the longest call the transforms state (``item_stall_seconds``),
         a leader may rotate the attempt while it is in flight. The post-call
         heartbeat then observes lease loss and abandons the old result or
         failure before any stale scheduler disposition. It cannot roll back an

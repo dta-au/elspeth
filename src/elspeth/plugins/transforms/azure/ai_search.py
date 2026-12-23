@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
@@ -94,12 +95,12 @@ class AzureAISearchConfig(RetrievalOutputConfig):
         return self
 
 
-class AzureAISearchTransform(RetrievalTransformBase):
+class AzureAISearchTransform(RetrievalTransformBase, TimeBoundedCall):
     """RAG retrieval against an existing Azure AI Search index."""
 
     name = "azure_ai_search"
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:616f4f1c993a1787"
+    source_file_hash: str | None = "sha256:e80af2437b4c72c5"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
     passes_through_input = True
@@ -153,6 +154,10 @@ class AzureAISearchTransform(RetrievalTransformBase):
         # and a profile alias is deliberately absent from the options seen here.
         hostname = urllib.parse.urlparse(self._search_config.endpoint).hostname
         self.limiter_service_name = f"azure_ai_search:{hostname}"
+
+    @property
+    def longest_call_seconds(self) -> float:
+        return float(self._search_config.request_timeout)
 
     def _build_searcher(self, ctx: LifecycleContext) -> AzureSearchProvider:
         if ctx.landscape is None:

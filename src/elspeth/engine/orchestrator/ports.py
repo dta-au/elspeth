@@ -10,8 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-    from datetime import datetime
+    from collections.abc import Sequence
 
     from elspeth.contracts import RowResult, SourceProtocol, SourceRow, TokenInfo, TransformProtocol
     from elspeth.contracts.barrier_scalars import BarrierScalars
@@ -20,7 +19,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.errors import QuarantineSubstitution
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.plugin_context import PluginContext
-    from elspeth.contracts.scheduler import GroupLossSpec, RemainingWork
+    from elspeth.contracts.scheduler import GroupLossSpec
     from elspeth.contracts.schema_contract import SchemaContract
     from elspeth.contracts.types import CoalesceName, NodeID
     from elspeth.engine.admission import OwedWork, WorkPrevented
@@ -139,20 +138,8 @@ class SchedulerQuiescencePort(RunIdentityPort, Protocol):
         """Return whether any peer worker holds an unexpired LEASED item."""
         ...
 
-    def peer_lease_wait_budget_seconds(self) -> float:
-        """Return bounded wait budget for peer-held active item leases."""
-        ...
-
     def peer_active_lease_owners(self) -> tuple[str, ...]:
-        """Return distinct peer lease owners holding unexpired LEASED rows."""
-        ...
-
-    def remaining_work(self) -> RemainingWork:
-        """Measure the work the run still owes."""
-        ...
-
-    def peer_claim_deadlines(self) -> Mapping[str, datetime]:
-        """Lease deadlines of the producer claims peers hold, by work item id."""
+        """Return the distinct peers that still hold producer claims."""
         ...
 
     def reap_expired_peer_leases(self) -> int:

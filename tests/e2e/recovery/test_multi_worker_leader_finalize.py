@@ -35,6 +35,7 @@ Contracts pinned (each FAILS under the pre-fix code):
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,7 @@ from sqlalchemy import select, update
 
 from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
 from elspeth.contracts.coordination import DEFAULT_ITEM_STALL_BUDGET_SECONDS, DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, WorkerMembershipToken
-from elspeth.contracts.errors import OrchestrationInvariantError, RunWorkerEvictedError
+from elspeth.contracts.errors import GracefulShutdownError, RunWorkerEvictedError
 from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.scheduler import TokenWorkStatus
@@ -184,10 +185,8 @@ def _build(rows: list[dict[str, Any]], seed_cb: Any) -> tuple[PipelineConfig, Ex
 class _FastMonotonic:
     """Scripted monotonic clock: every call advances by ``step`` seconds.
 
-    Patched over ``leader_drain.time.monotonic`` so the 3x liveness deadline is crossed
-    after a few iterations — no real wall-clock wait. ``step`` defaults to a
-    fraction of the liveness window so a handful of iterations exhausts the
-    240s budget.
+    Patched over ``leader_drain.time.monotonic`` so that a long wait passes in a
+    few iterations, without real wall-clock time.
     """
 
     def __init__(self, step: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS) -> None:
@@ -391,24 +390,20 @@ def test_no_peer_state_run_completes_normally(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# H1-7  Wedged-but-alive peer → bounded timeout, not infinite hang.
+# H1-7  Slow-but-alive peer → the leader waits and says so.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.timeout(60)
-def test_wedged_alive_peer_bounded_wait_times_out_then_raises(tmp_path: Path) -> None:
-    """An unexpired, never-resolving peer lease must NOT hang the leader.
+def test_a_long_wait_for_a_peer_is_reported_and_does_not_end_the_run(tmp_path: Path) -> None:
+    """A peer lease that lasts far beyond every limit must not fail the run.
 
-    The bounded 4b-pre wait times out (the fast monotonic crosses the
-    item-lease plus stall-budget deadline) and falls through to
-    has_unresolved_scheduler_work(), which raises naming the still-leased peer.
-    Pre-fix this loop is unbounded and the test would hang (guarded by the
-    60s timeout).
+    The leader keeps waiting on a clock that runs fast, and warns, until the
+    run is stopped.
     """
     orch, db, payload_store = _make_orch(tmp_path)
 
     def _seed(run_id: str) -> None:
-        # Unexpired lease, far in the future → reaper can never recover it.
         _seed_peer_leased_row(
             db, payload_store, run_id, graph, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=_source_node_id(db, run_id)
         )
@@ -417,22 +412,27 @@ def test_wedged_alive_peer_bounded_wait_times_out_then_raises(tmp_path: Path) ->
 
     import structlog.testing
 
+    stop = threading.Event()
+    pauses = 0
+
+    def _stop_after_a_long_wait(_seconds: float) -> None:
+        nonlocal pauses
+        pauses += 1
+        if pauses == 100:
+            stop.set()
+
     with (
         structlog.testing.capture_logs() as captured,
-        patch("elspeth.engine.orchestrator.leader_drain.time.sleep", lambda _s: None),
+        patch("elspeth.engine.orchestrator.leader_drain.time.sleep", _stop_after_a_long_wait),
         patch("elspeth.engine.orchestrator.leader_drain.time.monotonic", _FastMonotonic()),
-        pytest.raises(OrchestrationInvariantError) as exc_info,
+        pytest.raises(GracefulShutdownError),
     ):
-        orch.run(config, graph=graph, payload_store=payload_store)
+        orch.run(config, graph=graph, payload_store=payload_store, shutdown_event=stop)
 
-    # The bounded wait fired (did not hang) and named the still-leased peer.
-    timeout_logs = [e for e in captured if str(e.get("event", "")).startswith("Bounded peer-lease wait timed out")]
-    assert timeout_logs, "the bounded peer-lease wait must time out and log (not hang)"
-    assert PEER_OWNER in timeout_logs[0]["still_leased_peers"]
-    assert timeout_logs[0]["waited_seconds"] == pytest.approx(300.0 + DEFAULT_ITEM_STALL_BUDGET_SECONDS)
-    # And it fell through to the SPECIFIC unresolved-work invariant raise in
-    # core.py (the LEASED row is unresolved) — not some other OrchestrationInvariantError.
-    assert "non-terminal scheduler work" in str(exc_info.value).lower()
+    warnings = [e for e in captured if str(e.get("event", "")).startswith("The run waits for other workers")]
+    assert warnings
+    assert all(entry["still_leased_peers"] == [PEER_OWNER] for entry in warnings)
+    assert warnings[-1]["waited_seconds"] > 300.0 + DEFAULT_ITEM_STALL_BUDGET_SECONDS
     db.close()
 
 
@@ -499,16 +499,16 @@ def test_dead_peer_expired_lease_reaped_to_ready_in_loop(tmp_path: Path) -> None
     """A dead peer's EXPIRED lease is actively reaped to READY by the in-loop
     reap_expired_peer_leases — within the liveness window, not the 300s item TTL.
 
-    Two peer leases are seeded: a still-ALIVE one (unexpired, keeps the bounded
+    Two peer leases are seeded: a still-ALIVE one (unexpired, keeps the
     wait loop running) and a DEAD one (already-expired lease, departed run_workers
     registry row → owner_registry_dead). Each loop iteration drives
     reap_expired_peer_leases, which recovers the dead one to READY (attempt
     bumped) while leaving the live one LEASED. Pre-fix the wait loop performed NO
     reap, so the dead peer's row would sit LEASED until its natural TTL.
 
-    The live peer never resolves, so the bounded wait times out and the run
-    raises — but the dead peer's row has already been reaped to READY (the
-    contract under test).
+    The live peer never resolves, so the run is stopped during the wait — but
+    the dead peer's row has already been reaped to READY (the contract under
+    test).
 
     NOTE on "within the liveness window": the dead peer here is seeded with an
     ALREADY-expired lease AND a departed run_workers registry row, so it is
@@ -536,12 +536,12 @@ def test_dead_peer_expired_lease_reaped_to_ready_in_loop(tmp_path: Path) -> None
 
     config, graph, _sink, _source = _build([{"id": 1, "value": 10}], _seed)
 
+    stop = threading.Event()
     with (
-        patch("elspeth.engine.orchestrator.leader_drain.time.sleep", lambda _s: None),
-        patch("elspeth.engine.orchestrator.leader_drain.time.monotonic", _FastMonotonic()),
-        pytest.raises(OrchestrationInvariantError),
+        patch("elspeth.engine.orchestrator.leader_drain.time.sleep", lambda _s: stop.set()),
+        pytest.raises(GracefulShutdownError),
     ):
-        orch.run(config, graph=graph, payload_store=payload_store)
+        orch.run(config, graph=graph, payload_store=payload_store, shutdown_event=stop)
 
     with db.engine.connect() as conn:
         rows = {

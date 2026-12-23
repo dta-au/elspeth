@@ -6617,17 +6617,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
-    # The lease deadlines of the claims peers hold: one read-only SELECT under the
-    # same shared-connection lock. It exposes no connection.
-    WriterIdentity(
-        "src/elspeth/core/landscape/scheduler/read_model.py",
-        "SchedulerReadModel.peer_claim_deadlines",
-        "<non-session-write-connection>",
-        "write_connection",
-        "0479199def4cd39e",
-        1,
-        None,
-    ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.can_relinquish_pending",
@@ -22135,7 +22124,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 66
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 65
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

@@ -30,6 +30,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import (
     HTTPCallRequest,
     MultipartMetadata,
@@ -845,7 +846,7 @@ def _page_error(reason: TransformErrorReason, pages: list[PageProvenance], *, st
     return TransformResult.error(reason)
 
 
-class WebScrapeTransform(BaseTransform):
+class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     """Fetch webpages, extract content, generate fingerprints.
 
     Designed for compliance monitoring use cases. Features:
@@ -903,7 +904,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:60c5653d8dac6b64"
+    source_file_hash: str | None = "sha256:d87c54437613fc09"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1325,6 +1326,11 @@ class WebScrapeTransform(BaseTransform):
         self._payload_store = ctx.payload_store
         self._limiter = ctx.rate_limit_registry
         self._telemetry_emit = ctx.telemetry_emit
+
+    @property
+    def longest_call_seconds(self) -> float:
+        pages = 0.0 if self._pagination is None else float(self._pagination.max_elapsed_seconds)
+        return float(self._timeout) + pages
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         """Fetch URL and enrich row with content and fingerprint.

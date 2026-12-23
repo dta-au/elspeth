@@ -11,6 +11,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import HTTPCallRequest
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
@@ -297,7 +298,7 @@ def _build_blob_fetch_output_schema_config(schema_config: SchemaConfig, cfg: Blo
     )
 
 
-class BlobFetch(BaseTransform):
+class BlobFetch(BaseTransform, TimeBoundedCall):
     """Fetch an HTTP(S) URL into the run payload store and emit a blob reference."""
 
     # url_field is the INPUT column (the URL to fetch); every option below is
@@ -316,7 +317,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:9faef6293ceaa3d6"
+    source_file_hash: str | None = "sha256:e3b6358fa299d614"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -524,6 +525,10 @@ class BlobFetch(BaseTransform):
         self._payload_store = ctx.payload_store
         self._limiter = ctx.rate_limit_registry
         self._telemetry_emit = ctx.telemetry_emit
+
+    @property
+    def longest_call_seconds(self) -> float:
+        return float(self._timeout)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         try:
