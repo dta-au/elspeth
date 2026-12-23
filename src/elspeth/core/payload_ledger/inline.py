@@ -163,7 +163,7 @@ _CAPACITY = 4096
 _READ_PAGE = 100
 # Rows of one statement of an insert that returns them. An individual SQLite connection can have the traditional
 # 999-variable limit, and the claims have the most columns.
-_INSERT_PAGE = {"insertmanyvalues_page_size": 999 // len(claims.c)}
+_INSERT_ROWS = 999 // len(claims.c)
 # An unregistered file older than this is given a new modification time when it is staged again.
 # A younger one keeps its time, so a file in use can be this much older than the acquisition that
 # uses it. Anything that judges such a file by its age must allow more than this.
@@ -1470,8 +1470,12 @@ def _register_on(
             }
         )
     if created:
-        inserted = conn.execute(digests.insert().returning(digests.c.sha256), created, execution_options=_INSERT_PAGE).all()
-        recorded = conn.execute(events.insert().returning(events.c.event_id), decisions, execution_options=_INSERT_PAGE).all()
+        inserted = conn.execute(
+            digests.insert().returning(digests.c.sha256), created, execution_options={"insertmanyvalues_page_size": _INSERT_ROWS}
+        ).all()
+        recorded = conn.execute(
+            events.insert().returning(events.c.event_id), decisions, execution_options={"insertmanyvalues_page_size": _INSERT_ROWS}
+        ).all()
         if len(inserted) != len(created):
             raise PayloadAttemptError("Payload digest insert did not preserve exact coverage")
         if len(recorded) != len(decisions):
@@ -1532,7 +1536,7 @@ def _register_on(
             }
             for e, _, v in placed
         ],
-        execution_options=_INSERT_PAGE,
+        execution_options={"insertmanyvalues_page_size": _INSERT_ROWS},
     ).all()
     if len(protected) != len(placed):
         raise PayloadAttemptError("Payload claim insert did not preserve exact coverage")
