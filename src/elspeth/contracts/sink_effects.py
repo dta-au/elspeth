@@ -193,9 +193,12 @@ class SinkEffectAttemptState(StrEnum):
 class SinkEffectResponseLostCause(StrEnum):
     """Why an attempt was classified ``response_lost``.
 
-    Either way the outcome is unrecorded and must be reconciled. Only
-    RESULT_REFUSED asserts something: the call returned, and the executor
-    refused the returned result before recording it. UNRECORDED asserts
+    In every case the outcome must be reconciled. RESULT_REFUSED asserts that
+    the call returned, and the executor refused the returned result before
+    recording it. ERROR_ANSWERS asserts that every send of a member's write got
+    an HTTP error answer, and records their statuses; whether these prove that
+    nothing was applied is the adapter's to say. NOT_SENT asserts that the
+    client reported that no part of the request left. UNRECORDED asserts
     nothing: no answer was recorded, but one may have arrived. A refusal
     while recording the result, a result outside the closed union, and every
     attempt written before this cause existed all carry UNRECORDED.
@@ -203,6 +206,8 @@ class SinkEffectResponseLostCause(StrEnum):
 
     UNRECORDED = "unrecorded"
     RESULT_REFUSED = "result_refused"
+    ERROR_ANSWERS = "error_answers"
+    NOT_SENT = "not_sent"
 
 
 def _require_exact_enum[EnumT: StrEnum](value: object, enum_type: type[EnumT], field_name: str) -> None:
@@ -1839,6 +1844,32 @@ class SinkEffectCommitResult:
         return failure
 
 
+class SinkEffectTargetUnavailableError(RuntimeError):
+    """The target said nothing about a planned write, so there is no verdict.
+
+    An adapter raises this from reconciliation when its question was not
+    answered: no connection, a timeout, no access, a busy or locked target. An
+    answer that contradicts the plan is a verdict, ``UNKNOWN``. The coordinator
+    records the attempt as ``response-lost``, and the next resume asks again.
+
+    ``answer`` names, in the adapter's own words, an answer that says nothing
+    about a member of which no write can have been applied.
+    """
+
+    def __init__(self, plugin_name: str, cause: BaseException, *, answer: str | None = None) -> None:
+        # The class name only: a provider's text can hold addresses or values.
+        self.plugin_name = plugin_name
+        self.cause_type = type(cause).__name__
+        problem, repair = "could not be reached to check what it already holds", "Restore access"
+        if answer is not None:
+            problem, repair = f"did not say what it already holds: it answered {answer}", "Correct the cause"
+        super().__init__(
+            f"The output ({plugin_name}) {problem} ({self.cause_type}). "
+            f"No row was written by this check. {repair} and resume the run. "
+            "A resume right after this can wait, without a message, up to about five minutes for the ended command's lease."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class SinkEffectReconcileResult:
     kind: SinkEffectReconcileKind
@@ -1980,7 +2011,15 @@ class MemberSinkEffectCapability:
 
 
 class FreshMemberReconcileCapability:
-    """Nominal opt-in for member reconciliation before the first commit attempt."""
+    """Nominal opt-in for member reconciliation while no commit attempt can have been applied."""
+
+    def write_was_refused(self, statuses: tuple[int, ...]) -> bool:
+        """Do these HTTP answers, one for each send of a write, prove that it applied nothing?
+
+        Asked only about answers that ELSPETH recorded. The default claims no proof.
+        """
+        del statuses
+        return False
 
     def reconcile_fresh_member_effect(
         self,
@@ -1989,11 +2028,14 @@ class FreshMemberReconcileCapability:
         effect_input: SinkEffectPipelineMembersInput,
         ctx: RestrictedSinkEffectContext,
     ) -> SinkEffectReconcileResult:
-        """Reconcile a member with no recorded COMMIT attempt.
+        """Reconcile a member of which no recorded COMMIT attempt can have been applied.
+
+        There is no such attempt, or each one was never sent or was refused.
 
         A differing target is NOT_APPLIED so the member can perform its
         declared first write. An exact match returns APPLIED_WITH_EXACT_DESCRIPTOR.
-        An ambiguous or unverifiable lookup stays UNKNOWN.
+        Two matching records stay UNKNOWN. A lookup that got no answer, or one
+        that says nothing about the member, raises SinkEffectTargetUnavailableError.
         """
         raise NotImplementedError
 
@@ -2075,6 +2117,7 @@ __all__ = [
     "SinkEffectRole",
     "SinkEffectRuntimeBinding",
     "SinkEffectState",
+    "SinkEffectTargetUnavailableError",
     "sink_effect_descriptor_payload",
     "sink_effect_returned_result_body",
 ]

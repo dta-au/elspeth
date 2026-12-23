@@ -36,6 +36,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectMember,
     SinkEffectPlan,
     SinkEffectReconcileResult,
+    SinkEffectTargetUnavailableError,
 )
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, parse_diversion_attribution
 
@@ -786,18 +787,24 @@ def commit_local_effect(
     )
 
 
-def reconcile_local_effect(plan: SinkEffectPlan, *, replaces_target: bool = False) -> SinkEffectReconcileResult:
+def reconcile_local_effect(plan: SinkEffectPlan, *, plugin_name: str, replaces_target: bool = False) -> SinkEffectReconcileResult:
     """Classify target state using the closed NOT_APPLIED/APPLIED/UNKNOWN set.
 
     With ``replaces_target`` a first write that finds its exact bytes at the
     target is applied, also when they were copied to another file since.
+
+    A folder that is missing or cannot be read says nothing about the write, so
+    it raises ``SinkEffectTargetUnavailableError``.
     """
     try:
         evidence, target, staging, _lock, expected = _parse_plan(plan)
+        target.parent.stat()
         current = _snapshot(target)
         candidate = _snapshot(staging)
-    except (LocalFileEffectError, OSError) as exc:
+    except (LocalFileEffectError, NotADirectoryError) as exc:
         return SinkEffectReconcileResult.unknown(evidence={"reason": type(exc).__name__})
+    except OSError as exc:
+        raise SinkEffectTargetUnavailableError(plugin_name, exc) from exc
 
     any_file_with_its_bytes = (
         replaces_target and plan.input_kind is SinkEffectInputKind.PIPELINE_MEMBERS and not evidence.predecessor_declared
