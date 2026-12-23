@@ -158,6 +158,7 @@ from elspeth.contracts.scheduler import (
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
     GroupLossSpec,
+    RemainingWork,
     SourceIngestSpec,
     TokenWorkItem,
     TokenWorkStatus,
@@ -4185,6 +4186,14 @@ class RowProcessor:
             run_id=self._run_id,
             caller_owner=self._scheduler_lease_owner,
         )
+
+    def remaining_work(self) -> RemainingWork:
+        """Measure the work the run still owes, for a wait that checks whether its peers advance."""
+        return self._scheduler.reads.remaining_work(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
+
+    def peer_claim_deadlines(self) -> Mapping[str, datetime]:
+        """Lease deadlines of the producer claims peers hold, by work item id."""
+        return self._scheduler.reads.peer_claim_deadlines(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
 
     def reap_expired_peer_leases(self) -> int:
         """Drive lease maintenance once so dead peers are actively reaped.

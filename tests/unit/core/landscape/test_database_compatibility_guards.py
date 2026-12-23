@@ -491,7 +491,8 @@ class TestSchemaCompatibilityGuards:
             "updated_at",
         } <= required_token_work_columns
         assert {
-            ("token_work_items", "ix_token_work_items_ready"),
+            ("token_work_items", "ix_token_work_items_claim_order"),
+            ("token_work_items", "ix_token_work_items_intake"),
             ("token_work_items", "ix_token_work_items_lease"),
             ("token_work_items", "ix_token_work_items_recovery"),
             ("token_work_items", "ix_token_work_items_pending_sink_token"),
@@ -667,6 +668,20 @@ class TestSchemaCompatibilityGuards:
         assert "Landscape database schema is outdated" in msg
         instance.close()
 
+    @pytest.mark.parametrize("index", ["ix_token_work_items_claim_order", "ix_token_work_items_intake"])
+    def test_a_store_without_an_index_of_the_work_queue_is_refused_on_open(self, tmp_path: Path, index: str) -> None:
+        db_path = tmp_path / "no_queue_index.db"
+        engine = create_engine(f"sqlite:///{db_path}")
+        metadata.create_all(engine)
+        _stamp_current_landscape_identity(engine)
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
+            conn.execute(text(f"DROP INDEX {index}"))
+        engine.dispose()
+
+        with pytest.raises(SchemaCompatibilityError, match=rf"token_work_items\.{index}"):
+            LandscapeDB.from_url(f"sqlite:///{db_path}")
+
     def test_run_coordination_substrate_is_required_schema_contract(self) -> None:
         """Epoch-21 coordination tables must participate in stale-DB detection (ADR-030)."""
         assert ("token_work_items", "barrier_adopted_epoch") in database_module._REQUIRED_COLUMNS
@@ -705,6 +720,8 @@ class TestSchemaCompatibilityGuards:
         _stamp_current_landscape_identity(engine)
         with engine.begin() as conn:
             conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
+            # SQLite refuses to drop a column that an index condition names.
+            conn.execute(text("DROP INDEX ix_token_work_items_intake"))
             conn.exec_driver_sql("ALTER TABLE token_work_items DROP COLUMN barrier_adopted_epoch")
         engine.dispose()
 

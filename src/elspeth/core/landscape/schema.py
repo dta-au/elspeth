@@ -32,6 +32,7 @@ from sqlalchemy import (
     false,
     func,
     literal,
+    literal_column,
     or_,
     select,
     text,
@@ -512,6 +513,8 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        Landscape and matching payload store.
 #   54 → pending sink failures retain the producing decision through
 #        terminalization. Earlier stores cannot identify it unambiguously.
+#        Work items are indexed in claim order and held rows in the order of
+#        their intake.
 SQLITE_SCHEMA_EPOCH = 54
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -2787,7 +2790,18 @@ token_work_items_table = Table(
     ForeignKeyConstraint(["coalesce_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
     CheckConstraint(_OptionalLowerHex16Check("pending_error_hash"), name="ck_token_work_items_pending_error_hash_hex"),
 )
-Index("ix_token_work_items_ready", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.available_at)
+# Both claims take the first waiting item in this order. After run and status
+# the index has every ORDER BY column of ``SchedulerLeaseRepository._candidate_on``,
+# so a claim reads its first entry and does not sort every waiting item.
+Index(
+    "ix_token_work_items_claim_order",
+    token_work_items_table.c.run_id,
+    token_work_items_table.c.status,
+    token_work_items_table.c.ingest_sequence,
+    token_work_items_table.c.step_index,
+    token_work_items_table.c.created_at,
+    token_work_items_table.c.work_item_id,
+)
 Index(
     "ix_token_work_items_lease", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.lease_expires_at
 )
@@ -3026,12 +3040,29 @@ def blocked_barrier_hold_clause() -> ColumnElement[bool]:
     ``TokenSchedulerRepository.list_blocked_barrier_items`` and
     ``count_blocked_barrier_items``. The literal ``'blocked'`` MUST match
     ``TokenWorkStatus.BLOCKED.value`` (a lowercase ``StrEnum``), consistent
-    with the status literals in this module's CHECK constraints.
+    with the status literals in this module's CHECK constraints. It is written
+    into the statement and not bound: PostgreSQL can use the partial index below
+    in a generic plan only when the query states the index's condition itself.
     """
     return and_(
-        token_work_items_table.c.status == "blocked",
+        token_work_items_table.c.status == literal_column("'blocked'"),
         token_work_items_table.c.barrier_key.is_not(None),
     )
+
+
+# Barrier holds that no leader has adopted, in the order in which an intake pass
+# adopts them. Every pass asks for them; without the index it would visit every
+# row held in the run. A row has an entry only from its hold to its adoption.
+_awaiting_intake = and_(blocked_barrier_hold_clause(), token_work_items_table.c.barrier_adopted_epoch.is_(None))
+Index(
+    "ix_token_work_items_intake",
+    token_work_items_table.c.run_id,
+    token_work_items_table.c.barrier_key,
+    token_work_items_table.c.ingest_sequence,
+    token_work_items_table.c.work_item_id,
+    sqlite_where=_awaiting_intake,
+    postgresql_where=_awaiting_intake,
+)
 
 
 scheduler_events_table = Table(

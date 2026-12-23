@@ -2947,6 +2947,8 @@ Epoch 54 records the decision that routed a failed row to a sink. The
 scheduler stores the decision kind, reference and, for a transform error,
 the state ID of the attempt in `token_work_items`. Recovery checks this
 evidence before it retries delivery. Earlier stores lack these references.
+Work items are indexed in claim order and held rows in intake order. A store
+without these indexes is refused; start with a fresh store.
 
 Epoch 53 introduced the payload ledger. A Landscape database and its payload
 store form a pair. For a fresh installation choose an empty payload

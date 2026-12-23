@@ -9,6 +9,7 @@ events. Extracted from ``TokenSchedulerRepository``
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
@@ -926,3 +927,18 @@ class SchedulerReadModel:
         )
         with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
             return tuple(conn.execute(query).scalars())
+
+    def peer_claim_deadlines(self, *, run_id: str, caller_owner: str) -> dict[str, datetime]:
+        """Lease deadline of each producer claim a peer holds, by work item id.
+
+        The id contains the attempt, so an item that maintenance took back and
+        handed out again is another claim.
+        """
+        work = token_work_items_table.c
+        query = (
+            select(work.work_item_id, work.lease_expires_at)
+            .where(work.run_id == run_id, work.status == TokenWorkStatus.LEASED.value)
+            .where(work.pending_sink_name.is_(None), work.lease_owner != caller_owner)
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            return dict(conn.execute(query).tuples().all())

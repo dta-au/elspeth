@@ -1047,6 +1047,13 @@ class SchedulerDrainCoordinator:
         progress guard ends the loop only if the number left does not go down,
         as when some other code path keeps recreating PENDING_SINK rows behind us.
 
+        The repair of rows whose token already has a terminal outcome reads
+        every waiting row, so it runs until it finds none and again only after
+        a sweep returned expired work. Nothing else can add such a row here:
+        this leader records the outcomes of waiting rows, after this loop, and
+        a deposed leader's sink write is fenced. A dead worker's lease can
+        expire while the loop runs, with the outcome recorded and the row not.
+
         Only the resume entry point (``drain_scheduled_work``) calls into this
         path. Inside the main claim_ready loop, PENDING_SINK rows produced by
         ``mark_pending_sink`` MUST NOT be re-claimed here — see
@@ -1060,20 +1067,22 @@ class SchedulerDrainCoordinator:
             message="Pending-sink recovery exceeded {limit} iterations and its remaining work is not going down. "
             "Possible infinite loop in PENDING_SINK recovery.",
         )
+        repair_due = True
         while True:
             guard.next_iteration()
 
-            self._scheduler.recover_expired_leases(
-                coordination_token=coordination_token,
-            )
-            repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
-                caller_owner=self._scheduler_lease_owner,
-                coordination_token=coordination_token,
-                sink_ids=self._sink_ids,
-                edge_ids=self._edge_ids,
-            )
-            if repaired:
-                continue
+            if self._scheduler.recover_expired_leases(coordination_token=coordination_token):
+                repair_due = True
+            if repair_due:
+                repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
+                    caller_owner=self._scheduler_lease_owner,
+                    coordination_token=coordination_token,
+                    sink_ids=self._sink_ids,
+                    edge_ids=self._edge_ids,
+                )
+                if repaired:
+                    continue
+                repair_due = False
             pending_sink = self._scheduler.claim_pending_sink(
                 coordination_token=coordination_token,
                 lease_owner=self._scheduler_lease_owner,
@@ -1336,6 +1345,11 @@ class SchedulerDrainCoordinator:
         write per node.
 
         No-op when no claim is active or the interval has not yet elapsed.
+
+        The leader's peer wait counts a renewed lease as progress of the
+        claim, so nothing may renew an item lease on a timer, only at a node
+        boundary or after a plugin call
+        (``LeaderFollowerDrain.wait_for_peer_leases``).
 
         Raises:
             SchedulerLeaseLostError: the lease was reaped or reassigned by a
