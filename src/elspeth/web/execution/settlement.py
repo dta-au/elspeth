@@ -20,6 +20,7 @@ from elspeth.core.payload_ledger.protection import PayloadFrozenError
 from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, PayloadRootPopulatedError, PayloadRootUnreadableError
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
+from elspeth.web.execution.retained_inputs import RetainedInputStoreAway
 
 # What a continuation can meet that a person or a little time puts right. It
 # does not use up the run's continuations, however long it lasts. Content that
@@ -46,6 +47,8 @@ WAITS_FOR_ITS_REPAIR: tuple[type[Exception], ...] = (
     # The payload store gave no answer.
     PayloadCommitUnknown,
     PayloadUnavailableError,
+    # The store of the kept inputs gave no answer.
+    RetainedInputStoreAway,
 )
 
 

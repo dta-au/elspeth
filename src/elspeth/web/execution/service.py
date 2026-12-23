@@ -210,7 +210,12 @@ from elspeth.web.execution.progress import BroadcastResult, ProgressBroadcaster
 from elspeth.web.execution.protocol import ExecutionService, FrozenRunSettings, StateAccessError, YamlGenerator
 from elspeth.web.execution.provider_clock import RunProviderAttemptClock
 from elspeth.web.execution.recovery_requests import EarlyRecoveryPasses
-from elspeth.web.execution.retained_inputs import read_retained_input, retain_execution_inputs, retain_source_bytes
+from elspeth.web.execution.retained_inputs import (
+    RetainedInputStoreAway,
+    read_retained_input,
+    retain_execution_inputs,
+    retain_source_bytes,
+)
 from elspeth.web.execution.schemas import (
     CHECK_PROOF_DIAGNOSTICS,
     VALIDATION_CHECK_NAMES,
@@ -6004,7 +6009,10 @@ class ExecutionServiceImpl:
             logged = self._left_open.get(run_id) == class_chain
             if exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not logged:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
-            if may_have_an_audit_record and not self._audit_record_allows_failed(run_id, landscape_db):
+            # Only a run that recovery started reads kept inputs, and it does so
+            # before the engine has it: there may be no audit record to ask yet.
+            kept_input_away = isinstance(exc, RetainedInputStoreAway)
+            if kept_input_away or (may_have_an_audit_record and not self._audit_record_allows_failed(run_id, landscape_db)):
                 # The audit record does not say this run failed, or could not
                 # be asked. Record nothing and finalize nothing: the recovery
                 # pass carries the audit record's own outcome across, or

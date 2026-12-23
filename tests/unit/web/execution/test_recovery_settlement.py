@@ -6,11 +6,13 @@ import pytest
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.errors import AuditIntegrityError, WriteLockHeldError
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.recovery import RecoveryObservation, should_settle_mid_read
+from elspeth.web.execution.retained_inputs import RetainedInputStoreAway
 from elspeth.web.execution.settlement import (
     _RECOVERY_DECISIONS,
     BINDING_CHANGED,
@@ -305,3 +307,5 @@ def test_only_a_busy_an_unanswering_and_an_unusable_payload_store_wait_for_their
         "PayloadUnderRemovalError",
     }
     assert not issubclass(MissingPayloadError, WAITS_FOR_ITS_REPAIR)
+    others = {error for error in WAITS_FOR_ITS_REPAIR if not issubclass(error, PayloadLedgerError)}
+    assert others == {AuditIntegrityError, WriteLockHeldError, RetainedInputStoreAway}

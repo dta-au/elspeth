@@ -33,7 +33,7 @@ class RetainedInputUnavailable(ValueError):
 
 
 class RetainedInputStoreAway(OSError):
-    """The folder of the retained inputs is not there, so the store gave no answer about a file in it."""
+    """The store of the retained inputs gave no answer about a file: its folder is not there, or the file cannot be read now."""
 
 
 def _refuse_absent(retained: RetainedRunInput, absent: FileNotFoundError) -> Never:
@@ -54,6 +54,8 @@ def read_retained_input(retained: RetainedRunInput) -> bytes:
         content = Path(retained.retained_path).read_bytes()
     except FileNotFoundError as exc:
         _refuse_absent(retained, exc)
+    except OSError as exc:
+        raise RetainedInputStoreAway("A retained run input cannot be read now") from exc
     if len(content) != retained.size_bytes or hashlib.sha256(content).hexdigest() != retained.content_hash:
         raise RetainedInputUnavailable("retained_input_changed")
     return content
