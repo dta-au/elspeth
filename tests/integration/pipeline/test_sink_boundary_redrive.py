@@ -9,7 +9,7 @@ import pytest
 
 def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) -> None:
     from elspeth.contracts import NodeStateStatus, TerminalOutcome, TerminalPath
-    from elspeth.contracts.errors import SinkTransactionalInvariantError
+    from elspeth.contracts.errors import SinkRequiredFieldsViolation
     from elspeth.core.landscape.database import LandscapeDB
     from tests.fixtures.base_classes import as_sink
     from tests.fixtures.sink_effects import DuplicateObservableTarget
@@ -42,7 +42,7 @@ def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) ->
         assert finalized_outcome is not None
         before_operations = factory.execution.get_operations_for_run(run_id)
 
-        with pytest.raises(SinkTransactionalInvariantError, match="must_exist"):
+        with pytest.raises(SinkRequiredFieldsViolation, match="must_exist"):
             _executor_for(factory, run_id).write(
                 as_sink(sink),
                 tokens,
@@ -72,7 +72,7 @@ def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) ->
 
 def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path) -> None:
     from elspeth.contracts import NodeStateStatus, TerminalOutcome, TerminalPath
-    from elspeth.contracts.errors import SinkTransactionalInvariantError
+    from elspeth.contracts.errors import SinkRequiredFieldsViolation
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
     from tests.fixtures.base_classes import as_sink
@@ -106,7 +106,7 @@ def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path)
         assert target.publication_count == 1
         before_operations = factory.execution.get_operations_for_run(run_id)
         recovered = _executor_for(factory, run_id)
-        with pytest.raises(SinkTransactionalInvariantError, match="must_exist"):
+        with pytest.raises(SinkRequiredFieldsViolation, match="must_exist"):
             recovered.write(
                 as_sink(sink),
                 tokens,
@@ -155,7 +155,7 @@ def test_primary_boundary_fails_open_nonmember_interrupted_before_reservation(tm
     from collections.abc import Callable
 
     from elspeth.contracts import NodeStateStatus, SinkEffectRole, TerminalOutcome, TerminalPath, TokenInfo
-    from elspeth.contracts.errors import SinkTransactionalInvariantError
+    from elspeth.contracts.errors import SinkRequiredFieldsViolation
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
     from tests.fixtures.base_classes import as_sink
@@ -196,7 +196,7 @@ def test_primary_boundary_fails_open_nonmember_interrupted_before_reservation(tm
         )
         assert factory.data_flow.get_token_outcome(tokens[0].token_id) is None
 
-        with pytest.raises(SinkTransactionalInvariantError, match="must_exist"):
+        with pytest.raises(SinkRequiredFieldsViolation, match="must_exist"):
             write(tokens)
         for token in tokens:
             states = [state for state in factory.query.get_node_states_for_token(token.token_id) if state.node_id == sink_id]
@@ -212,7 +212,7 @@ def test_primary_boundary_preserves_diverted_member_with_open_anchor(tmp_path: P
     from collections.abc import Callable
 
     from elspeth.contracts import NodeStateStatus, SinkEffectRole, TokenInfo
-    from elspeth.contracts.errors import SinkTransactionalInvariantError
+    from elspeth.contracts.errors import SinkRequiredFieldsViolation
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
     from tests.fixtures.base_classes import as_sink
@@ -261,7 +261,7 @@ def test_primary_boundary_preserves_diverted_member_with_open_anchor(tmp_path: P
         assert factory.execution.sink_effects.get_members_for_tokens(
             run_id=run_id, sink_node_id=primary_id, role=SinkEffectRole.PRIMARY, token_ids=(tokens[0].token_id,)
         )
-        with pytest.raises(SinkTransactionalInvariantError, match="must_exist"):
+        with pytest.raises(SinkRequiredFieldsViolation, match="must_exist"):
             write(tokens)
         assert [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == primary_id] == a_anchor
         assert factory.data_flow.get_token_outcome(tokens[0].token_id) is None
@@ -271,12 +271,12 @@ def test_primary_boundary_preserves_diverted_member_with_open_anchor(tmp_path: P
         db.close()
 
 
-def test_failsink_executor_contract_preserves_finalized_member(tmp_path: Path) -> None:
+def test_failsink_executor_contract_preserves_finalized_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from elspeth.contracts import NodeStateStatus, TerminalOutcome, TerminalPath, TokenInfo
     from elspeth.contracts.errors import SinkTransactionalInvariantError
     from elspeth.core.landscape.database import LandscapeDB
     from tests.fixtures.base_classes import as_sink
-    from tests.fixtures.sink_effects import DuplicateObservableTarget, PartitioningObservableSink
+    from tests.fixtures.sink_effects import DuplicateObservableTarget, PartitioningObservableSink, reach_the_check_at_the_write
     from tests.integration.pipeline.test_sink_effect_recovery import (
         _PENDING_SUCCESS,
         _executor_for,
@@ -323,6 +323,8 @@ def test_failsink_executor_contract_preserves_finalized_member(tmp_path: Path) -
         assert len(finalized_failsink) == 1 and finalized_failsink[0].status is NodeStateStatus.COMPLETED
         assert finalized_outcome is not None
         before_operations = factory.execution.get_operations_for_run(run_id)
+        # With the first check on, the fallback discards the row and nothing stops the run: the second check needs its own way in.
+        reach_the_check_at_the_write(monkeypatch)
         with pytest.raises(SinkTransactionalInvariantError, match="must_exist"):
             write(tokens)
 
@@ -344,13 +346,13 @@ def test_failsink_executor_contract_preserves_finalized_member(tmp_path: Path) -
         db.close()
 
 
-def test_failsink_boundary_preserves_published_interrupted_member(tmp_path: Path) -> None:
+def test_failsink_boundary_preserves_published_interrupted_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from elspeth.contracts import NodeStateStatus, TerminalOutcome, TerminalPath, TokenInfo
     from elspeth.contracts.errors import SinkTransactionalInvariantError
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
     from tests.fixtures.base_classes import as_sink
-    from tests.fixtures.sink_effects import DuplicateObservableTarget, PartitioningObservableSink
+    from tests.fixtures.sink_effects import DuplicateObservableTarget, PartitioningObservableSink, reach_the_check_at_the_write
     from tests.integration.pipeline.test_sink_effect_recovery import (
         _PENDING_SUCCESS,
         _executor_for,
@@ -402,6 +404,8 @@ def test_failsink_boundary_preserves_published_interrupted_member(tmp_path: Path
         assert factory.data_flow.get_token_outcome(tokens[0].token_id) is None
         before_operations = factory.execution.get_operations_for_run(run_id)
 
+        # With the first check on, the fallback discards the row and nothing stops the run: the second check needs its own way in.
+        reach_the_check_at_the_write(monkeypatch)
         with pytest.raises(SinkTransactionalInvariantError, match="must_exist"):
             write(tokens)
 
