@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from threading import Event
-from time import monotonic, tzset
+from threading import Event, Thread
+from threading import enumerate as living_threads
+from time import monotonic, sleep, tzset
+from typing import Any
 from unittest.mock import create_autospec, patch
 
 import pytest
@@ -17,12 +20,12 @@ from sqlalchemy.exc import DBAPIError
 
 from elspeth.contracts.audit import Checkpoint
 from elspeth.contracts.checkpoint import ResumePoint
-from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipLost
 from elspeth.contracts.enums import RunMode, RunStatus
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.contracts.events import RunStarted
 from elspeth.contracts.hashing import CANONICAL_VERSION
-from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission
+from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission, SealedAttempt
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
 from elspeth.contracts.payload_policy import ReopenPolicy, RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
@@ -49,7 +52,8 @@ from elspeth.core.payload_ledger.pins import matches_pin_on, matches_release_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, run_lifecycle
+from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.orchestrator.run_state import GraphArtifacts
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from elspeth.plugins.sources.csv_source import CSVSource
@@ -614,6 +618,115 @@ def test_public_policy_conflict_refuses_before_using_a_supplied_context(db: Land
     with db.read_only_connection() as conn:
         assert conn.execute(select(runs_table)).first() is None
         assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.STAGING
+
+
+def _beating() -> list[Thread]:
+    return [thread for thread in living_threads() if thread.name.startswith("run-heartbeat:")]
+
+
+def _seat_end(db: LandscapeDB) -> datetime:
+    with db.read_only_connection() as conn:
+        end = conn.scalar(select(run_coordination_table.c.leader_heartbeat_expires_at))
+    assert end is not None
+    return end
+
+
+def _start_with(db: LandscapeDB, root: Path, before_activation: Callable[[], None]) -> tuple[RecorderFactory, CoordinationToken]:
+    """Start a run whose activation first does ``before_activation``."""
+    activate = RunPayloadContext.activate
+
+    def activation(context: RunPayloadContext, **request: Any) -> RunPayloadStore:
+        before_activation()
+        return activate(context, **request)
+
+    with patch.object(RunPayloadContext, "activate", activation):
+        return _initialize(db, _reserve(db, root, run_id=_RUN), permit=None)
+
+
+def test_a_start_keeps_its_seat_while_it_takes_over_its_payloads(db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_lifecycle, "RunHeartbeatThread", partial(RunHeartbeatThread, heartbeat_seconds=0.05))
+    moved = []
+
+    def wait_for_two_beats() -> None:
+        first = _seat_end(db)
+        limit = monotonic() + 10
+        for _ in range(2):
+            while _seat_end(db) == first and monotonic() < limit:
+                sleep(0.02)
+            moved.append(_seat_end(db) > first)
+            first = _seat_end(db)
+
+    factory, token = _start_with(db, tmp_path, wait_for_two_beats)
+    assert moved == [True, True]
+    assert _beating() == []
+    leader = factory.run_coordination.seat_holder(run_id=_RUN)
+    assert leader is not None and leader.leader_worker_id == token.worker_id and leader.seat_live
+    factory.run_coordination.release_seat(token=token)
+
+
+@pytest.mark.parametrize("ending", [PayloadAdmissionError("activation refused"), KeyboardInterrupt()], ids=["error", "Ctrl-C"])
+def test_an_activation_that_ends_early_leaves_no_heartbeat_and_no_seat(db: LandscapeDB, tmp_path: Path, ending: BaseException) -> None:
+    during = []
+
+    def end() -> None:
+        during.extend(_beating())
+        raise ending
+
+    with pytest.raises(type(ending)):
+        _start_with(db, tmp_path, end)
+    assert len(during) == 1
+    assert _beating() == []
+    assert make_factory(db).run_coordination.seat_holder(run_id=_RUN) is None
+
+
+def test_a_last_beat_that_waits_for_the_database_ends_neither_the_start_nor_the_release(db: LandscapeDB, tmp_path: Path) -> None:
+    stop = RunHeartbeatThread.stop
+
+    def too_slow(heartbeat: RunHeartbeatThread, **request: Any) -> None:
+        stop(heartbeat, **request)
+        raise TimeoutError("the beat still waits")
+
+    with patch.object(RunHeartbeatThread, "stop", too_slow):
+        factory, token = _start_with(db, tmp_path, lambda: None)
+    factory.run_coordination.release_seat(token=token)
+    # What a beat does that comes after the release.
+    late = factory.run_coordination.worker_heartbeat(member_token=token.membership, window_seconds=80)
+    assert isinstance(late, WorkerMembershipLost)
+    assert factory.run_coordination.seat_holder(run_id=_RUN) is None
+
+
+def test_a_start_that_lost_its_seat_takes_over_no_further_payload(db: LandscapeDB, tmp_path: Path) -> None:
+    context = RunPayloadContext.stage(db, root=tmp_path / "payload", run_id=_RUN)
+    pages = 3
+    for number in range(pages * RunPayloadPolicy().max_members):
+        context.store.store_as(f"input {number}".encode(), field_name=f"input_{number}", critical=True)
+    acquire, acquired = LedgerStore.acquire_many, []
+
+    def lose_the_seat_after_one_page(store: LedgerStore, **request: Any) -> SealedAttempt:
+        sealed = acquire(store, **request)
+        acquired.append(sealed)
+        if len(acquired) == 1:
+            with db.write_connection() as conn:
+                conn.execute(run_coordination_table.update().values(leader_heartbeat_expires_at=datetime(2020, 1, 1, tzinfo=UTC)))
+            make_factory(db).run_coordination.acquire_run_leadership(
+                run_id=_RUN, worker_id="successor", window_seconds=80, entry_point="resume", payload_binding=context.admission.binding
+            )
+        return sealed
+
+    config, _ = _pipeline()
+    with patch.object(LedgerStore, "acquire_many", lose_the_seat_after_one_page), pytest.raises(RunLeadershipLostError):
+        Orchestrator(db)._initialize_database_phase(
+            config,
+            context.store,
+            None,
+            payload_context=context,
+            openrouter_catalog_sha256="b" * 64,
+            openrouter_catalog_source="bundled",
+        )
+    assert len(acquired) == 1
+    assert _beating() == []
+    leader = make_factory(db).run_coordination.seat_holder(run_id=_RUN)
+    assert leader is not None and leader.leader_worker_id == "successor"
 
 
 def test_public_policy_forwarded_to_checkpoint_resume(db: LandscapeDB, tmp_path: Path) -> None:
