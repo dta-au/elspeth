@@ -47,7 +47,7 @@ def test_non_ascii_response_header_name_is_framework_bug() -> None:
         )
     ) as client:
         with pytest.raises(FrameworkBugError) as error:
-            client._filter_response_headers({"x-tést": "private-value"})
+            client._filter_response_headers(httpx.Headers([("x-tést".encode(), b"private-value")]))
         assert "x-tést" not in str(error.value)
         assert "private-value" not in str(error.value)
 

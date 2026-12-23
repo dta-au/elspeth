@@ -657,7 +657,7 @@ def _exercise_process_death_seam(
     ids=["boundary-rejected", "boundary-rejected-telemetry-off", "valid-control"],
 )
 @pytest.mark.timing_sensitive
-def test_snapshot_tail_joins_published_member_on_real_kill_resume(
+def test_snapshot_tail_follows_published_member_on_real_kill_resume(
     tmp_path: Path, second_row_valid: bool, witness_sink_batches: bool
 ) -> None:
     rows = [
@@ -720,20 +720,19 @@ def test_snapshot_tail_joins_published_member_on_real_kill_resume(
     b_token_id = next(token["token_id"] for token in first_resume_image.tables["tokens"] if token["row_id"] == b_row_id)
     assert type(b_token_id) is str
     if witness_sink_batches:
-        # The first resume must hand the re-driven member A and the fresh row B to
-        # ONE sink invocation; that invocation is the one the boundary rejects.
+        # The first resume must finish the write of A that the kill left open,
+        # and only then hand over the fresh row B, whose invocation is the one
+        # the boundary rejects.
         sink_batches = json.loads(output_path.with_suffix(_SINK_BATCHES_SUFFIX).read_text())
-        assert [sorted(batch["token_ids"]) for batch in sink_batches] == [sorted([a_token_id, b_token_id])], (
-            f"first resume did not write A and B in one sink invocation: A={a_token_id!r}, B={b_token_id!r}, sink batches={sink_batches!r}"
-        )
-        expected_span_status = EngineSpanStatus.OK if second_row_valid else EngineSpanStatus.ERROR
-        assert sink_batches[0]["status"] == expected_span_status.value, (
-            f"the A+B sink invocation ended {sink_batches[0]['status']!r}, expected {expected_span_status.value!r}"
-        )
+        b_span_status = EngineSpanStatus.OK if second_row_valid else EngineSpanStatus.ERROR
+        assert sink_batches == [
+            {"token_ids": [a_token_id], "status": EngineSpanStatus.OK.value},
+            {"token_ids": [b_token_id], "status": b_span_status.value},
+        ], f"first resume did not finish A's open write before B: A={a_token_id!r}, B={b_token_id!r}"
     else:
         # The telemetry-off run is the operator default; it keeps every durable
         # assertion below and must leave no witness sidecar behind. It does not
-        # witness that A and B shared one sink invocation: only the
+        # witness the order of the two sink invocations: only the
         # boundary-rejected sibling proves that.
         assert not output_path.with_suffix(_SINK_BATCHES_SUFFIX).exists()
 
@@ -751,7 +750,7 @@ def test_snapshot_tail_joins_published_member_on_real_kill_resume(
             if outcome["token_id"] == b_token_id and outcome["completed"] == 1
         ] == ["failure"]
         # Ordered so the pre-fix regression (A failed with B's batch) is named
-        # before the generic "A has no outcome yet" check can trip on it.
+        # before the generic check of A's one outcome can trip on it.
         a_failure_outcomes = [
             (outcome["outcome"], outcome["path"], outcome["completed"])
             for outcome in rejected_image.tables["token_outcomes"]
@@ -769,16 +768,18 @@ def test_snapshot_tail_joins_published_member_on_real_kill_resume(
             for outcome in rejected_image.tables["token_outcomes"]
             if outcome["token_id"] == a_token_id and outcome["completed"] == 1
         ]
-        assert a_completed_outcomes == [], f"A must stay undecided until its effect reconciles: (outcome, path)={a_completed_outcomes!r}"
+        assert a_completed_outcomes == [("success", "default_flow")], (
+            f"A's open write must be finished before B is rejected: (outcome, path)={a_completed_outcomes!r}"
+        )
         a_sink_states = [
             state["status"]
             for state in rejected_image.tables["node_states"]
             if state["token_id"] == a_token_id and state["node_id"] == sink_node_id
         ]
-        assert a_sink_states == ["open"], f"B's boundary rejection closed the published member A's sink state: {a_sink_states!r}"
+        assert a_sink_states == ["completed"], f"A's sink state must be closed as delivered before B is rejected: {a_sink_states!r}"
         rejected_effect = next(effect for effect in rejected_image.tables["sink_effects"] if effect["effect_id"] == effect_id)
-        assert rejected_effect["state"] == "in_flight", (
-            f"A's in-flight effect changed state across B's rejection: {rejected_effect['state']!r}"
+        assert rejected_effect["state"] == "finalized", (
+            f"A's open effect was not finished before B's rejection: {rejected_effect['state']!r}"
         )
         failed_operations = [
             operation

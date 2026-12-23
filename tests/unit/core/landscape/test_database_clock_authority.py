@@ -65,6 +65,7 @@ _CLOCK_AUTHORITY_VERBS = frozenset(
         "register_run_leader_on",
         "renew_export_leadership",
         "release_seat",
+        "require_leader_fence_on",
         "takeover_expired",
         "verify_and_extend_leader_fence",
         "worker_heartbeat",
@@ -197,7 +198,7 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # Scheduler discovery and rotation preparation use their own decision clocks.
 # SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction: 68dc30ac… → the
 # value below, +1 identity. Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "93ce4ebd1fa6ee1e2506ada8aa15266c3a4f96284d11794c558ddf7b8af5c074"
+_CLOCK_BOUNDARY_DIGEST = "173c8f2434dbcc24d7b3aad1d87d4bb4deaa95e8fd5959f00887ddfec290a934"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -349,6 +350,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.worker_heartbeat"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "_renew_leader_deadline_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "fenced_leader_transaction"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "require_leader_fence_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "verify_and_extend_leader_fence"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.complete_run"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.finalize_run"),
@@ -3524,8 +3526,8 @@ def _scan_sources(sources: dict[str, str]) -> tuple[ClockViolation, ...]:
 def _reviewed_source_row_transfers(sources: dict[str, str]) -> set[ClockViolation]:
     """One prepared row carries its creation time into the audit INSERTs.
 
-    The receiving writer verifies and extends the seat with database time
-    before reading the record. Require all four exact producer/consumer
+    The receiving writer runs under a seat that this transaction verified and
+    extended with database time before it reads the record. Require all four exact producer/consumer
     bodies, including the INSERT mapping, and only the prepared keyword.
     """
     path = "src/elspeth/core/landscape/data_flow/tokens.py"
@@ -3535,7 +3537,7 @@ def _reviewed_source_row_transfers(sources: dict[str, str]) -> set[ClockViolatio
         "RowTokenRepository.prepare_source_row": "7f03bd70bd28d23114061c855322147f5ee89714457b555b33ee843106c6c6b8",
         "RowTokenRepository._row_insert_values": "5f87f1a5bf1d49d2a5757d4650c63c9bceaa1797b164f08463deb4e7af788d0a",
         "RowTokenRepository.create_row_with_token": "2b2ac79012c174e392c67a261c86d520709f65ee9adfb42e1534a769b9da8a1b",
-        "RowTokenRepository.insert_row_with_token_on": "20bdfb5c99fa9bff2d0f6dc030cf446c2f9de1455ac43be37ad790dfae899e7a",
+        "RowTokenRepository.insert_row_with_token_on": "99bbf57889e05a0d1d71d4dc65bfe350aaba45b89d455eccd35addfba31c8d4d",
     }
     records = [row for row in _function_records({path: sources[path]}) if row.symbol in reviewed]
     if len(records) != len(reviewed) or {row.symbol for row in records} != reviewed.keys():
@@ -4096,6 +4098,7 @@ def fenced_leader_transaction(engine: Tier1Engine, *, token: CoordinationToken, 
     try:
         with begin_write(engine) if arbitration is None else arbitration.coordination_transaction(engine) as conn:
             verify_and_extend_leader_fence(conn, token=token, window_seconds=window_seconds, verb=verb)
+            open_fenced_proofs(conn)[_leader_deadline_key(token)] = True
             yield conn
             if arbitration is not None:
                 arbitration.recheck_on(conn)
@@ -4120,6 +4123,7 @@ def _scoped_leader_owner(tree: ast.Module, owner: ast.FunctionDef | ast.AsyncFun
     required = {
         "ArbitrationScope": "elspeth.core.payload_ledger.arbitration",
         "PayloadBindingError": "elspeth.core.payload_ledger.binding",
+        "open_fenced_proofs": "elspeth.core.landscape.fenced_proofs",
     }
     for name, module in required.items():
         imports = [
@@ -4754,7 +4758,7 @@ def _split_leader_issuance_violations(
     transactions = _leader_fence_contexts(owner, scoped=scoped)
     if (
         len(transactions) != 1
-        or len(transactions[0].body) != (4 if scoped else 3)
+        or len(transactions[0].body) != (5 if scoped else 3)
         or ast.dump(transactions[0].body[-1], include_attributes=False) != ast.dump(expected_tail, include_attributes=False)
     ):
         problems.append("missing-or-unconditional-leader-tail-renewal")
@@ -5277,6 +5281,8 @@ def test_arbitrated_leader_transaction_preserves_the_first_cas_and_precommit_rec
         ("yield conn\n            if arbitration", "yield other\n            if arbitration"),
         ("arbitration.recheck_on(conn)", "arbitration.recheck_on(other)"),
         ("arbitration.recheck_on(conn)", "pass"),
+        ("open_fenced_proofs(conn)[_leader_deadline_key(token)] = True", "open_fenced_proofs(conn)[_leader_deadline_key(other)] = True"),
+        ("from elspeth.core.landscape.fenced_proofs import", "from foreign import"),
         ("if has_issued_deadline(conn, key=_leader_deadline_key(token)):", "if True:"),
         ('context={"verb": verb},\n            arbitration=arbitration', "context={}, arbitration=None"),
         ("arbitration: ArbitrationScope | None = None", "arbitration: ArbitrationScope | None = new()"),

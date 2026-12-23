@@ -32,7 +32,7 @@ from elspeth.web.execution.diagnostics import load_run_diagnostics_from_db
 from tests.fixtures.base_classes import as_sink, as_source, create_observed_contract
 from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
 from tests.fixtures.pipeline import build_linear_pipeline
-from tests.fixtures.sink_effects import DuplicateObservableTarget, PartitioningObservableSink
+from tests.fixtures.sink_effects import DuplicateObservableTarget, PartitioningObservableSink, reach_the_check_at_the_write
 from tests.fixtures.stores import MockPayloadStore
 
 
@@ -140,13 +140,15 @@ def _effect_tokens(factory: RecorderFactory, *, run_id: str, source_id: str, row
     return tokens
 
 
-def _run_failing_failsink(db: LandscapeDB) -> tuple[str, str]:
+def _run_failing_failsink(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
     """Divert a token to a failsink that rejects it at its input boundary.
 
     Returns ``(run_id, failsink_node_id)``. The primary effect finalizes
     normally, so its own sink_write operation is 'completed' — only the
     failsink's write fails.
     """
+    # With the first check on, the fallback discards the row and nothing stops the run: the second check needs its own way in.
+    reach_the_check_at_the_write(monkeypatch)
     factory = make_factory(db)
     run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
     source_id = register_test_node(factory.data_flow, run.run_id, "source", node_type=NodeType.SOURCE, plugin_name="source")
@@ -200,7 +202,7 @@ def _run_failing_failsink(db: LandscapeDB) -> tuple[str, str]:
     return str(run.run_id), str(failsink_id)
 
 
-def test_failsink_boundary_failure_records_a_failed_sink_write_operation(tmp_path: Path) -> None:
+def test_failsink_boundary_failure_records_a_failed_sink_write_operation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The failsink boundary must mirror the primary path's operation record.
 
     When the linked failsink rejects the enriched rows, the primary effect has
@@ -210,7 +212,7 @@ def test_failsink_boundary_failure_records_a_failed_sink_write_operation(tmp_pat
     """
     db = LandscapeDB(f"sqlite:///{tmp_path / 'failsink_boundary.db'}")
     try:
-        run_id, failsink_id = _run_failing_failsink(db)
+        run_id, failsink_id = _run_failing_failsink(db, monkeypatch)
 
         with db.connection() as conn:
             operations = conn.execute(select(operations_table).where(operations_table.c.run_id == run_id)).fetchall()
@@ -248,7 +250,7 @@ def test_primary_boundary_failure_projects_failure_detail_at_the_sink() -> None:
     assert "input validation failed" in diagnostics.failure_detail.error_message
 
 
-def test_failsink_boundary_failure_projects_failure_detail_at_the_failsink(tmp_path: Path) -> None:
+def test_failsink_boundary_failure_projects_failure_detail_at_the_failsink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The failsink that raised must win over the primary divert anchors.
 
     One boundary_error terminalizes the failsink states AND the primary divert
@@ -259,7 +261,7 @@ def test_failsink_boundary_failure_projects_failure_detail_at_the_failsink(tmp_p
     """
     db = LandscapeDB(f"sqlite:///{tmp_path / 'failsink_ui.db'}")
     try:
-        run_id, failsink_id = _run_failing_failsink(db)
+        run_id, failsink_id = _run_failing_failsink(db, monkeypatch)
         diagnostics = load_run_diagnostics_from_db(db, run_id="ui", landscape_run_id=run_id, run_status="failed")
 
         assert diagnostics.failure_detail is not None

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import batched
@@ -247,6 +247,20 @@ class LedgerStore:
                 removals.wait_for_removal(self, tuple(contents), period=budget)
             deadline = monotonic() + budget
 
+    def acquire_each(self, pages: Iterable[Mapping[str, bytes]], *, deadline: Callable[[], float]) -> dict[str, SealedAttempt]:
+        """Acquire each payload as a deferred attempt of its own, with the ledger read and the directories synced for many at once.
+
+        The caller acquires a payload that the answer leaves out with ``acquire``.
+        """
+        require_no_active_transaction(self.db.engine)
+        return inline.stage_each(self, map(self._own_digests, pages), deadline=deadline)
+
+    @staticmethod
+    def _own_digests(contents: Mapping[str, bytes]) -> Mapping[str, bytes]:
+        if any(type(payload) is not bytes or hashlib.sha256(payload).hexdigest() != key for key, payload in contents.items()):
+            raise PayloadAttemptError("Expected immutable payload bytes under their own digests")
+        return contents
+
     def _acquire(self, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> SealedAttempt:
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())
         # Whatever staging cannot prove takes the protocol below, which also names every refusal.
@@ -413,15 +427,15 @@ class LedgerStore:
             confirm=committed,
         )
 
-    def _check_hold(self, sealed: SealedAttempt) -> None:
-        self.check_holds((sealed,))
+    def _check_hold(self, sealed: SealedAttempt, *, staged_file_only: bool = False) -> None:
+        self.check_holds((sealed,), staged_file_only=staged_file_only)
 
-    def check_holds(self, seals: Collection[SealedAttempt]) -> None:
+    def check_holds(self, seals: Collection[SealedAttempt], *, staged_file_only: bool = False) -> None:
         """Prove that every one of these seals is live now, with one read for a page of them."""
         distinct = {sealed.attempt_id: sealed for sealed in seals}
         if any(distinct[sealed.attempt_id] != sealed or sealed.authority != self.authority for sealed in seals):
             raise PayloadAttemptError("No matching live payload seal")
-        recorded = [sealed for sealed in distinct.values() if not inline.check_hold(self, sealed)]
+        recorded = [sealed for sealed in distinct.values() if not inline.check_hold(self, sealed, staged_file_only=staged_file_only)]
         for page in batched(recorded, _HOLD_PAGE, strict=False):
             with self.db.read_only_connection() as conn:
                 if not matches_attempts_on(conn, self.binding, page) or not self._current_on(conn):

@@ -8,7 +8,7 @@ on its own connection and can match that same receipt after a lost reply.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -89,6 +89,8 @@ from elspeth.core.payload_ledger.store import LedgerStore
 
 # One statement or transaction names at most this many payloads.
 _ROLE_PAGE = 100
+# Payloads of one write whose contents are held in memory and staged together.
+_ACQUIRE_PAGE = 100
 
 # A peer can replace the same digest once per writer while a local file
 # is being verified. Charge each reopen against one absolute time budget.
@@ -719,6 +721,22 @@ class RunPayloadStore:
         self._receipts.remember(sealed)
         return JournalHold(self._ledger, sealed)
 
+    def journal_holds(self, digests: Iterable[str], content: Callable[[str], bytes]) -> dict[str, JournalHold]:
+        """The hold of ``journal_hold`` for each of these supplied payloads, acquired together.
+
+        ``content`` gives the bytes of a digest when they are needed, a page at a time.
+        """
+        self._active_only()
+        wanted = tuple(digests)
+        pages = ({key: content(key) for key in page} for page in batched(wanted, _ACQUIRE_PAGE, strict=False))
+        seals = self._ledger.acquire_each(pages, deadline=self._policy.deadline)
+        holds: dict[str, JournalHold] = {}
+        for key in wanted:
+            sealed = seals[key] if key in seals else self._ledger.acquire(content(key), deadline=self._policy.deadline(), deferred=True)
+            self._receipts.remember(sealed)
+            holds[key] = JournalHold(self._ledger, sealed)
+        return holds
+
     def prepare(
         self,
         associations: tuple[PayloadAssociation, ...],
@@ -766,7 +784,7 @@ class RunPayloadStore:
                     existing = cached[key]
                     held = {m.sha256 for m in existing.members}
                     if held <= keys:
-                        self._ledger._check_hold(existing)
+                        self._ledger._check_hold(existing, staged_file_only=True)
                         chosen.append(existing)
                         keys.difference_update(held)
         for batch in batched(sorted(keys), self._policy.max_members, strict=False):

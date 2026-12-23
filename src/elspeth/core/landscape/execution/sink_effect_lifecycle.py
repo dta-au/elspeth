@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from sqlalchemy import ColumnElement, Row, bindparam, func, select
 from sqlalchemy.engine import Connection
@@ -15,7 +15,7 @@ from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, decode_call_e
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
-from elspeth.contracts.sink_effect_timing import MemberCallTiming
+from elspeth.contracts.sink_effect_timing import MemberCallTiming, are_error_answers
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
     SinkEffectAttemptRefusal,
@@ -155,17 +155,28 @@ RESULT_REFUSAL_TYPE_NAMES: Final[frozenset[str]] = frozenset(
 )
 
 
-def response_lost_evidence(cause: SinkEffectResponseLostCause, refusal_type: str | None) -> dict[str, str]:
+def response_lost_evidence(
+    cause: SinkEffectResponseLostCause, refusal_type: str | None, statuses: tuple[int | None, ...] = ()
+) -> dict[str, str | list[int]]:
     """The evidence a ``response_lost`` attempt records, for its row and its call.
 
     UNRECORDED is exactly the payload every earlier release wrote, so existing
     rows and their hashes keep their meaning. RESULT_REFUSED names only the
     refusing exception's type, from ``RESULT_REFUSAL_TYPE_NAMES``: its
     message can quote plugin-supplied keys, and the refused result itself is
-    not recorded.
+    not recorded. ERROR_ANSWERS holds the HTTP status of every send. NOT_SENT
+    holds nothing else: there was no send.
     """
     if type(cause) is not SinkEffectResponseLostCause:
         raise TypeError("cause must be SinkEffectResponseLostCause")
+    if cause is SinkEffectResponseLostCause.ERROR_ANSWERS:
+        if refusal_type is not None or not are_error_answers(statuses):
+            raise ValueError("error answers require one HTTP error status for every send and no refusal type")
+        return {"cause": cause.value, "classification": "response_lost", "statuses": list(statuses)}
+    if cause is SinkEffectResponseLostCause.NOT_SENT:
+        if refusal_type is not None or statuses:
+            raise ValueError("a write that was not sent has no send and no refusal type")
+        return {"cause": cause.value, "classification": "response_lost"}
     if cause is SinkEffectResponseLostCause.UNRECORDED:
         if refusal_type is not None:
             raise ValueError("an unrecorded response-lost attempt has no refusal type")
@@ -173,6 +184,42 @@ def response_lost_evidence(cause: SinkEffectResponseLostCause, refusal_type: str
     if type(refusal_type) is not str or refusal_type not in RESULT_REFUSAL_TYPE_NAMES:
         raise ValueError("a refused result requires one of the closed refusal type names")
     return {"cause": cause.value, "classification": "response_lost", "refusal_type": refusal_type}
+
+
+def error_answers(attempt: SinkEffectAttempt) -> tuple[int, ...] | None:
+    """The HTTP status of every send of a closed member write, or None where the record does not hold them all.
+
+    An empty tuple means that nothing was sent. Lost-response evidence in any
+    shape that ``response_lost_evidence`` does not write is refused.
+    """
+    if attempt.state is SinkEffectAttemptState.ERROR:
+        # The attempt record validated this evidence when it was loaded: the last send was stopped locally.
+        data = decode_call_error(attempt.evidence_json)
+        assert data is not None
+        return tuple(cast("list[int]", data["prior_statuses"])) if data["request_sent"] is True else ()
+    if attempt.state is not SinkEffectAttemptState.RESPONSE_LOST:
+        return None
+    data = decode_call_error(attempt.evidence_json)
+    if data is None:
+        raise LandscapeRecordError("a response-lost sink effect attempt has no evidence")
+    statuses: tuple[int, ...] | None = None
+    if data == {"classification": "response_lost"}:
+        expected = response_lost_evidence(SinkEffectResponseLostCause.UNRECORDED, None)
+    elif data == {"cause": "not_sent", "classification": "response_lost"}:
+        statuses = ()
+        expected = response_lost_evidence(SinkEffectResponseLostCause.NOT_SENT, None)
+    elif set(data) == {"cause", "classification", "refusal_type"} and (
+        type(data["refusal_type"]) is str and data["refusal_type"] in RESULT_REFUSAL_TYPE_NAMES
+    ):
+        expected = response_lost_evidence(SinkEffectResponseLostCause.RESULT_REFUSED, data["refusal_type"])
+    elif set(data) == {"cause", "classification", "statuses"} and type(data["statuses"]) is list and are_error_answers(data["statuses"]):
+        statuses = tuple(data["statuses"])
+        expected = response_lost_evidence(SinkEffectResponseLostCause.ERROR_ANSWERS, None, statuses)
+    else:
+        raise LandscapeRecordError("the evidence of a response-lost sink effect attempt is malformed")
+    if attempt.evidence_json != canonical_json(expected) or attempt.evidence_hash != stable_hash(expected):
+        raise LandscapeRecordError("the evidence of a response-lost sink effect attempt is malformed")
+    return statuses
 
 
 class SinkEffectLifecycle:
@@ -1053,7 +1100,9 @@ class SinkEffectLifecycle:
             raise TypeError("recovery_lease must be exact SinkEffectLease or None")
         if member_timing is not None and type(member_timing) is not MemberCallTiming:
             raise TypeError("member_timing must be exact MemberCallTiming or None")
-        evidence = response_lost_evidence(cause, refusal_type)
+        if cause is SinkEffectResponseLostCause.NOT_SENT and (member_timing is None or not member_timing.nothing_was_sent):
+            raise ValueError("a write is recorded as not sent only when its client reported it")
+        evidence = response_lost_evidence(cause, refusal_type, () if member_timing is None else member_timing.statuses)
         evidence_json = canonical_json(evidence)
         evidence_hash = sha256(evidence_json.encode("utf-8")).hexdigest()
         with fenced_leader_transaction(
@@ -1277,5 +1326,6 @@ __all__ = [
     "SinkEffectAttemptResult",
     "SinkEffectLease",
     "SinkEffectLifecycle",
+    "error_answers",
     "response_lost_evidence",
 ]

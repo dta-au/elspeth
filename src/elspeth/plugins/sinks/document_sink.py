@@ -102,7 +102,7 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
     name = "document"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5f1a0a852d3e4b34"
+    source_file_hash: str | None = "sha256:e6a13f3c45becfa6"
     config_model = DocumentSinkConfig
     supports_resume = False
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -340,7 +340,7 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan, replaces_target=self._replaces_target())
+        return reconcile_local_effect(plan, plugin_name=self.name, replaces_target=self._replaces_target())
 
     def _replaces_target(self) -> bool:
         return self._collision_policy != "fail_if_exists"
