@@ -1,8 +1,14 @@
 import { useState, useEffect, type FormEvent } from "react";
-import { useAuth } from "../../hooks/useAuth";
+import { useAuthStore } from "../../stores/authStore";
+import {
+  EMAIL_VERIFICATION_NEXT_STEP,
+  EMAIL_VERIFICATION_RESULT,
+  useEmailVerificationStore,
+} from "../../stores/emailVerificationStore";
 import * as api from "../../api/client";
 import type { ApiError, AuthConfig } from "../../types/index";
 import { Button, Input, AlertBanner, WordMark } from "../ui";
+import { OtherSignIn } from "./OtherSignIn";
 import { captureSsoCallback, ssoFailureMessage, type SsoCallbackOutcome } from "./ssoCallback";
 
 /**
@@ -12,7 +18,8 @@ import { captureSsoCallback, ssoFailureMessage, type SsoCallbackOutcome } from "
  * - "local": renders a username/password form; when the backend's
  *   registration_mode is "open" or "email_verified", also offers a
  *   "Create an account" view. Open registration auto-logs the account in;
- *   email-verified registration waits for the verification link.
+ *   email-verified registration waits for the verification link, which
+ *   verifies the address only: the person then signs in on this page.
  * - any SSO provider: renders a "Sign in with SSO" button that navigates
  *   to config.sso_start_url — the BACKEND's /api/auth/sso/start. The
  *   backend is the confidential client: it builds the authorization
@@ -25,7 +32,8 @@ import { captureSsoCallback, ssoFailureMessage, type SsoCallbackOutcome } from "
  *
  * The callback is captured and scrubbed from the address bar synchronously
  * during the first render, before any effect can start network IO. Email
- * verification remains a separate local-auth path on the query string.
+ * verification is separate: AuthGuard handles its link, signed in or not
+ * (emailVerificationStore), and this page says what became of it.
  *
  * Failed sign-in attempts keep the username and clear only the
  * password (WCAG 3.3.7 Redundant Entry, elspeth-d49f8ad511); the
@@ -37,11 +45,11 @@ import { captureSsoCallback, ssoFailureMessage, type SsoCallbackOutcome } from "
 const LOGIN_ERROR_ID = "login-error";
 /** id linking the registration error banner to its targeted fields. */
 const REGISTER_ERROR_ID = "register-error";
-const VERIFY_TOKEN_MAX_BYTES = 16 * 1024;
 
-type CallbackCapture =
-  | { kind: "verify"; token: string | null; started: boolean }
-  | { kind: "sso"; outcome: SsoCallbackOutcome; started: boolean };
+interface CallbackCapture {
+  outcome: SsoCallbackOutcome;
+  started: boolean;
+}
 
 // React StrictMode constructs the component twice. The callback must be
 // scrubbed during the first render, while the second render must receive the
@@ -53,26 +61,10 @@ function captureCallback(): CallbackCapture | null {
     return pendingCallbackCapture;
   }
 
-  const sso = captureSsoCallback();
-  if (sso !== null) {
-    const capture: CallbackCapture = { kind: "sso", outcome: sso, started: false };
-    pendingCallbackCapture = capture;
-    return capture;
-  }
-
-  const params = new URLSearchParams(window.location.search);
-  if (!params.has("verify_token")) return null;
-  const verificationTokens = params.getAll("verify_token");
-  const token =
-    verificationTokens.length === 1 &&
-    verificationTokens[0].length > 0 &&
-    new TextEncoder().encode(verificationTokens[0]).byteLength <= VERIFY_TOKEN_MAX_BYTES
-      ? verificationTokens[0]
-      : null;
-  window.history.replaceState(null, "", window.location.pathname + window.location.hash);
-  const capture: CallbackCapture = { kind: "verify", token, started: false };
-  pendingCallbackCapture = capture;
-  return capture;
+  const outcome = captureSsoCallback();
+  if (outcome === null) return null;
+  pendingCallbackCapture = { outcome, started: false };
+  return pendingCallbackCapture;
 }
 
 /** Which registration fields the current registration error is about. */
@@ -92,7 +84,11 @@ const NO_REGISTER_TARGETS: RegisterErrorTargets = {
 
 export function LoginPage() {
   const [callbackCapture] = useState(captureCallback);
-  const { login, loginWithToken, loginError } = useAuth();
+  // From the store, not `useAuth`: that takes over the browser's latest sign-in
+  // on mount. AuthGuard did so at page load; after a sign-out the user stays here.
+  const login = useAuthStore((s) => s.login);
+  const loginWithToken = useAuthStore((s) => s.loginWithToken);
+  const loginError = useAuthStore((s) => s.loginError);
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -103,9 +99,9 @@ export function LoginPage() {
   const [view, setView] = useState<"signin" | "register">("signin");
   const [registerError, setRegisterError] = useState<string | null>(null);
   const [registerNotice, setRegisterNotice] = useState<string | null>(null);
-  const [verificationError, setVerificationError] = useState<string | null>(
-    null,
-  );
+  const [ssoError, setSsoError] = useState<string | null>(null);
+  const verification = useEmailVerificationStore((s) => s.outcome);
+  const dismissVerification = useEmailVerificationStore((s) => s.dismiss);
   const [registerErrorTargets, setRegisterErrorTargets] =
     useState<RegisterErrorTargets>(NO_REGISTER_TARGETS);
 
@@ -132,7 +128,7 @@ export function LoginPage() {
 
   // Process the already-consumed callback. The capture happens synchronously
   // during render, before this or the config-fetch effect can start network IO.
-  // Neither branch waits for the auth config: the handoff code is complete in
+  // This does not wait for the auth config: the handoff code is complete in
   // itself, and the backend refuses it on its own authority.
   useEffect(() => {
     if (callbackCapture === null || callbackCapture.started) return;
@@ -141,25 +137,9 @@ export function LoginPage() {
       pendingCallbackCapture = null;
     };
 
-    if (callbackCapture.kind === "verify") {
-      if (callbackCapture.token === null) {
-        setVerificationError("Email verification failed. Please request a new link.");
-        finish();
-        return;
-      }
-      api
-        .verifyEmail(callbackCapture.token)
-        .then(({ access_token }) => loginWithToken(access_token))
-        .catch(() => {
-          setVerificationError("Email verification failed. Please request a new link.");
-        })
-        .finally(finish);
-      return;
-    }
-
     const { outcome } = callbackCapture;
     if (outcome.kind !== "code") {
-      setVerificationError(ssoFailureMessage(outcome));
+      setSsoError(ssoFailureMessage(outcome));
       finish();
       return;
     }
@@ -167,7 +147,7 @@ export function LoginPage() {
       .completeSsoLogin(outcome.code)
       .then(({ access_token }) => loginWithToken(access_token))
       .catch(() => {
-        setVerificationError("Single sign-on failed. Please try again.");
+        setSsoError("Single sign-on failed. Please try again.");
       })
       .finally(finish);
   }, [callbackCapture, loginWithToken]);
@@ -177,7 +157,8 @@ export function LoginPage() {
     if (!username || !password) return;
 
     setIsSubmitting(true);
-    setVerificationError(null);
+    setSsoError(null);
+    dismissVerification();
     const succeeded = await login(username, password);
     if (!succeeded) {
       // Keep the username (WCAG 3.3.7 Redundant Entry) — only the
@@ -215,7 +196,8 @@ export function LoginPage() {
     setIsSubmitting(true);
     setRegisterError(null);
     setRegisterNotice(null);
-    setVerificationError(null);
+    setSsoError(null);
+    dismissVerification();
     setRegisterErrorTargets(NO_REGISTER_TARGETS);
     try {
       const result = emailVerificationRequired
@@ -266,7 +248,8 @@ export function LoginPage() {
     setConfirmPassword("");
     setRegisterError(null);
     setRegisterNotice(null);
-    setVerificationError(null);
+    setSsoError(null);
+    dismissVerification();
     setRegisterErrorTargets(NO_REGISTER_TARGETS);
   }
 
@@ -381,12 +364,11 @@ export function LoginPage() {
           </p>
         </div>
 
+        <OtherSignIn />
         {isSso ? (
           <>
             {loginError && <AlertBanner tone="error">{loginError}</AlertBanner>}
-            {verificationError && (
-              <AlertBanner tone="error">{verificationError}</AlertBanner>
-            )}
+            {ssoError && <AlertBanner tone="error">{ssoError}</AlertBanner>}
             {ssoWired ? (
               <Button
                 variant="primary"
@@ -532,8 +514,11 @@ export function LoginPage() {
                 {loginError}
               </AlertBanner>
             )}
-            {verificationError && (
-              <AlertBanner tone="error">{verificationError}</AlertBanner>
+            {ssoError && <AlertBanner tone="error">{ssoError}</AlertBanner>}
+            {verification && (
+              <AlertBanner tone={verification === "verified" ? "success" : "error"}>
+                {EMAIL_VERIFICATION_RESULT[verification] + EMAIL_VERIFICATION_NEXT_STEP[verification]}
+              </AlertBanner>
             )}
             <form
               onSubmit={handleSubmit}

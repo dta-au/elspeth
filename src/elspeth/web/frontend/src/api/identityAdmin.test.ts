@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { activateIdentity, adminErrorMessage, assertRelationship, listIdentities, listRoles, preProvisionIdentity, revokeRole } from "./identityAdmin";
+import { signThisPageIn } from "@/test/signedInPage";
 
 const fetchMock = vi.fn();
 const ok = (body: unknown): Response => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
@@ -8,7 +9,7 @@ describe("identity admin API", () => {
   beforeEach(() => {
     fetchMock.mockReset();
     globalThis.fetch = fetchMock;
-    localStorage.setItem("auth_token", "admin-token");
+    signThisPageIn("admin-token");
   });
 
   it("passes the bounded page and state to the live admin route", async () => {
