@@ -715,7 +715,16 @@ async def test_only_a_child_that_the_lost_lease_cancelled_itself_is_the_loss_and
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("work", ["had failed already", "fails later", "fails later, its caller cancelled"])
+@pytest.mark.parametrize(
+    "work",
+    [
+        "had failed already",
+        "had failed already, its caller cancelled",
+        "fails later",
+        "fails later, its caller cancelled",
+        "fails later, its caller cancelled in the turn of the loss",
+    ],
+)
 async def test_a_failure_of_a_runs_work_reaches_its_caller_or_the_log(
     store: _Store, execution_fixture: ExecutionTestCustody, work: str
 ) -> None:
@@ -737,19 +746,24 @@ async def test_a_failure_of_a_runs_work_reaches_its_caller_or_the_log(
             async with asyncio.timeout(30):
                 while not begun.is_set():
                     await asyncio.sleep(0.01)
-            if work == "had failed already":
+            if work.startswith("had failed already"):
                 # The loop does not run here, so it has not seen the end of the thread's work when the loss comes.
                 may_fail.set()
                 assert failed.wait(30)
                 time.sleep(0.2)
-            if work == "fails later, its caller cancelled":
-                caller.cancel()
-            else:
+            if not work.endswith("its caller cancelled"):
+                (child,) = lease._owned_tasks
                 lease._record_renewal_error(SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED))
+            if work.endswith("in the turn of the loss"):
+                while not child.cancelled():
+                    await asyncio.sleep(0)
+                assert not caller.done()
+            if "its caller cancelled" in work:
+                caller.cancel()
             ended = (await asyncio.gather(caller, return_exceptions=True))[0]
             may_fail.set()
             async with asyncio.timeout(30):
-                while work != "had failed already" and not logs:
+                while work != "had failed already" and "run_work_failed_after_its_caller_left" not in {entry["event"] for entry in logs}:
                     await asyncio.sleep(0.01)
         await close_execute_lease_before_transfer(lease)
         await _the_loop_has_run()
@@ -759,6 +773,7 @@ async def test_a_failure_of_a_runs_work_reaches_its_caller_or_the_log(
     if work == "had failed already":
         assert ended is own_error and told == []
     elif work == "fails later":
+        # Nobody cancelled the caller, so the loss is its answer. A cancelled caller stays cancelled.
         assert isinstance(ended, SessionOperationFenceLost) and told == unread
     else:
         assert isinstance(ended, asyncio.CancelledError) and told == unread

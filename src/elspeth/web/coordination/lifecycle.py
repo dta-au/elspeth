@@ -212,7 +212,9 @@ def _own_failure_of_a_lost_child(ended: BaseException) -> BaseException | None:
     """What a child that a lost lease cancelled reports beside that loss; ``None`` when its cancellation is all there is.
 
     A cancellation that reached the child while it handled another error, or
-    that names one as its cause, stands for that error.
+    that names one as its cause, stands for that error. That holds also for an
+    error the child had dealt with, as in the pause before its own next try:
+    an error too many on record is better than one that nobody sees.
     """
     error = ended
     while isinstance(error, asyncio.CancelledError):
