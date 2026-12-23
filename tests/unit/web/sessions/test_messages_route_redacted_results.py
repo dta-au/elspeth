@@ -317,6 +317,7 @@ _CLEAN_REVIEW = json.dumps(
 )
 
 
+@pytest.mark.parametrize("failed_before", [False, True], ids=["first-message", "after-a-failed-message"])
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [
@@ -326,9 +327,13 @@ _CLEAN_REVIEW = json.dumps(
     ids=["mapper", "pipeline-with-llm"],
 )
 def test_a_fork_of_a_conversation_with_a_refused_call_finishes_its_next_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, Any]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, Any], failed_before: bool
 ) -> None:
-    """The fork holds only the stored copies of its parent's tool results, and the Advisor's review must read them."""
+    """The fork holds only the stored copies of its parent's tool results, and the Advisor's review must read them.
+
+    A fork whose message failed on a reader without these forms is not lost:
+    the same stored history serves its next messages.
+    """
     app = _build_audit_readiness_app(tmp_path, authed_user_id="alice")
     model = "anthropic/claude-opus-4-7"
     settings = _make_settings(data_dir=tmp_path, composer_model=model)
@@ -378,10 +383,23 @@ def test_a_fork_of_a_conversation_with_a_refused_call_finishes_its_next_turn(
             json={"operation_id": str(uuid4()), "from_message_id": question["id"], "new_message_content": "Take another way."},
         )
         assert forked.status_code == 201, forked.text
+        child = UUID(forked.json()["session_id"])
         reviewed = len(reviews)
-        settled = send(UUID(forked.json()["session_id"]), "Explain the pipeline again.")
-        assert settled.final.json()["status"] == "completed", settled.final.text
-        assert len(reviews) == reviewed + 1
+        if failed_before:
+            with monkeypatch.context() as earlier:
+                earlier.setattr(hint_projection, "_are_redacted_schema_cards", lambda _attachments: False)
+                earlier.setattr(hint_projection, "is_withheld_response_mapping", lambda value: value == "<redacted-response-mapping>")
+                settled = send(child, "Explain the pipeline again.")
+            assert settled.final.json()["status"] == "failed", settled.final.text
+            status, error = settled.error()
+            assert (status, error["error_type"]) == (500, "audit_integrity_error")
+            assert len(reviews) == reviewed
+        history = asyncio.run(app.state.session_service.get_messages(child, limit=None))
+        for content in ("Explain the pipeline once more.", "Which step is missing?"):
+            settled = send(child, content)
+            assert settled.final.json()["status"] == "completed", settled.final.text
+        assert len(reviews) == reviewed + 2
+        assert asyncio.run(app.state.session_service.get_messages(child, limit=None))[: len(history)] == history
         assert listing.status_code == 200, listing.text
         (row,) = (row for row in listing.json() if row["role"] == "tool" and row["tool_call_id"] == "call_refused")
         stored = json.loads(row["content"])

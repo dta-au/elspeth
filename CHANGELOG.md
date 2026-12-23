@@ -685,8 +685,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
-- The tool rows of a conversation can be listed again after a refused plugin option or in a draft with more than 64 findings,
-  and the Composer advisor can review a fork of such a conversation.
+- A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
+  The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can
