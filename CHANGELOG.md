@@ -553,6 +553,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   them, so remove or repair damaged rows if there are thousands.
 - A shared pipeline can be imported while another user's unfinished import is
   damaged. The damaged import stays hidden, is kept as it is and is logged.
+- YAML export accepts an imported pipeline whose credential option is exactly
+  `${NAME}`, where `NAME` is one of your secrets and may be used there. The
+  exported file keeps `${NAME}`.
 - One stored Composer operation whose text is not valid UTF-8 no longer stops
   the worker and admission for every other session on SQLite. A lost or
   locked database is still reported as before.

@@ -19,6 +19,7 @@ from elspeth.contracts.secrets import AdmittedSecretSites, SecretScope, WebSecre
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.secrets import (
     collect_credential_field_violations,
+    deferred_secret_names,
     parse_secret_ref_marker,
     secret_env_ref_name,
 )
@@ -982,6 +983,20 @@ def validate_secret_evidence(
     else:
         outcome_code = CHECK_OUTCOME_SECRET_REFS_SKIPPED_NO_SERVICE
         detail = "No secret service — check skipped"
+        secret_names = deferred_secret_names()
+        if secret_names:
+            # Deferred validation judges no wiring here, but an exact
+            # ``${NAME}`` is a secret only at a position admission accepts.
+            # Where admission refuses, the text is judged as the literal it is.
+            admission = admit_secret_sites(
+                authored=policy.authored_state,
+                lowered=state,
+                operator_profile_references=policy.operator_profile_secret_references,
+                inventory_names=secret_names,
+                secret_wiring_policy=secret_wiring_policy,
+            )
+            if not admission.refused:
+                admitted_secret_sites = admission.sites
     return PhaseReport(
         artifact=SecretValidatedState(
             policy=policy,

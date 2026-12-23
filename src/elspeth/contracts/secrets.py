@@ -39,7 +39,14 @@ _ALLOWED_UNAVAILABILITY_REASONS = frozenset(literal_values(SecretUnavailabilityR
 
 @dataclass(frozen=True, slots=True)
 class DeferredSecretValueValidation:
-    """Owned authority for checks that require a deferred secret value."""
+    """Owned authority for checks that require a deferred secret value.
+
+    ``secret_names`` are the author's own secret names, never values. They
+    decide which exact ``${NAME}`` strings name a secret at an admitted
+    credential position. Without them such a string is ordinary text.
+    """
+
+    secret_names: frozenset[str] = frozenset()
 
 
 def _validate_secret_scope(owner: str, scope: SecretScope) -> None:

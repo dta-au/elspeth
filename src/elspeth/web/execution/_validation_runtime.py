@@ -18,7 +18,12 @@ from elspeth.core.config import AggregationSettings, ElspethSettings
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
 from elspeth.core.dag.wiring import WiredTransform
-from elspeth.core.secrets import redact_secret_refs_for_validation, resolve_secret_refs
+from elspeth.core.secrets import (
+    exact_env_reference_as_marker,
+    redact_secret_refs_for_validation,
+    replace_at_admitted_sites,
+    resolve_secret_refs,
+)
 from elspeth.engine.orchestrator.types import PipelineConfig, RouteValidationError
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceValidationError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
@@ -224,8 +229,15 @@ def load_runtime_settings(
             # resolved; any other reference stays the literal text it is.
             resolved_dict, _resolutions = resolve_secret_refs(config_dict, secret_service, user_id, sites=admitted)
             settings_config = resolved_dict
-        elif secret_service is None and pipeline.mentions("secret_ref"):
-            settings_config = redact_secret_refs_for_validation(config_dict)
+        elif secret_service is None:
+            deferred = pipeline.mentions("secret_ref")
+            if admitted is not None and any(site.form == "env" for site in admitted.sites):
+                # An admitted ``${NAME}`` is the same wiring as its marker.
+                # This mapping is this call's own load; the pipeline keeps its text.
+                replace_at_admitted_sites(config_dict, admitted, exact_env_reference_as_marker)
+                deferred = True
+            if deferred:
+                settings_config = redact_secret_refs_for_validation(config_dict)
 
         if operator_settings is not None:
             authored_config = settings_config if settings_config is not None else config_dict

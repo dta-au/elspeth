@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -45,10 +47,14 @@ def browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SyncASG
         composer_planner_max_request_bytes=1_000_000,
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=SecretBytes(b"\x00" * 32),
-        plugin_allowlist=("sink:database", "transform:field_mapper"),
+        plugin_allowlist=("sink:database", "sink:power_automate", "transform:field_mapper"),
         composer_boot_probe_enabled=False,
-        server_secret_allowlist=("DB_URL",),
-        secret_wiring_allowlist=({"secret": "DB_URL", "component_type": "sink", "plugin": "database", "option_key": "url"},),
+        power_automate_allowed_origins=("https://flow.example.invalid",),
+        server_secret_allowlist=("DB_URL", "FLOW_URL", "UNWIRED_URL"),
+        secret_wiring_allowlist=(
+            {"secret": "DB_URL", "component_type": "sink", "plugin": "database", "option_key": "url"},
+            {"secret": "FLOW_URL", "component_type": "sink", "plugin": "power_automate", "option_key": "auth.trigger_url_secret"},
+        ),
     )
     app = create_app(settings=settings)
     wire_test_pipeline_user_authority(
@@ -222,6 +228,107 @@ def test_export_with_wired_database_url_keeps_the_secret_reference(browser: Sync
     document = yaml.safe_load(exported_yaml)
     assert document["sinks"]["out"]["options"]["url"] == {"secret_ref": "DB_URL"}
     assert "elspeth-preflight-secret-placeholder" not in export.text
+
+
+_DATABASE_OPTIONS: dict[str, Any] = {"url": "${DB_URL}", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER}
+_FLOW_OPTIONS: dict[str, Any] = {
+    "allowed_origin": "https://flow.example.invalid",
+    "auth": {"method": "sas_url", "trigger_url_secret": "${FLOW_URL}"},
+    "fields": ["text"],
+    "schema": _SCHEMA,
+}
+_SECRET_VALUES = {
+    "DB_URL": "postgresql://RoleQ731:PassQ731@HostQ731:5432/StoreQ731",  # secret-scan: allow-this-line
+    "FLOW_URL": "https://flow.example.invalid/workflows/Q731/triggers/manual/paths/invoke?api-version=1&sig=SigQ731",
+    "UNWIRED_URL": "postgresql://RoleQ731:PassQ731@HostQ731:5432/OtherQ731",  # secret-scan: allow-this-line
+}
+
+
+def _import_yaml(browser: SyncASGITestClient, plugin: str, options: dict[str, Any]) -> tuple[UUID, Any]:
+    """Import a document through the real route, as a user pastes one."""
+    session_id, _state_id = _seed(
+        browser, {"url": {"secret_ref": "DB_URL"}, "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER}
+    )
+    uploaded = browser.post(f"/api/sessions/{session_id}/blobs", files={"file": ("input.csv", io.BytesIO(b"text\nhello\n"), "text/csv")})
+    assert uploaded.status_code == 201, uploaded.text
+    document = {
+        "sources": {
+            "input": {
+                "plugin": "csv",
+                "on_success": "out",
+                "options": {"schema": _SCHEMA, "on_validation_failure": "discard"},
+            }
+        },
+        "sinks": {"out": {"plugin": plugin, "options": options, "on_write_failure": "discard"}},
+    }
+    return session_id, browser.post(
+        f"/api/sessions/{session_id}/state/yaml", json={"yaml": json.dumps(document), "source_blob_ids": {"input": uploaded.json()["id"]}}
+    )
+
+
+@pytest.fixture
+def secret_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-test-key")
+    for name, value in _SECRET_VALUES.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize(
+    ("plugin", "options", "path", "held"),
+    [
+        ("database", _DATABASE_OPTIONS, ("url",), "${DB_URL}"),
+        ("power_automate", _FLOW_OPTIONS, ("auth", "trigger_url_secret"), "${FLOW_URL}"),
+    ],
+)
+def test_imported_exact_secret_name_validates_and_exports_unchanged(
+    browser: SyncASGITestClient,
+    secret_values: None,
+    caplog: pytest.LogCaptureFixture,
+    plugin: str,
+    options: dict[str, Any],
+    path: tuple[str, ...],
+    held: str,
+) -> None:
+    """Export reads an exact ``${NAME}`` in a credential field as the secret it names, as validation does."""
+    session_id, imported = _import_yaml(browser, plugin, options)
+    assert imported.status_code == 200, imported.text
+    validation = browser.post(f"/api/sessions/{session_id}/validate", params={"state_id": imported.json()["id"]})
+    assert validation.status_code == 200
+    assert validation.json()["is_valid"] is True, validation.text
+
+    export = browser.get(f"/api/sessions/{session_id}/state/yaml")
+
+    assert export.status_code == 200, export.text
+    value = yaml.safe_load(export.json()["yaml"])["sinks"]["out"]["options"]
+    for key in path:
+        value = value[key]
+    assert value == held
+    for response in (imported, validation, export):
+        assert "Q731" not in response.text
+        assert "elspeth-preflight-secret-placeholder" not in response.text
+    assert "Q731" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "${NOT_A_SECRET}",
+        "${DB_URL} ",
+        "prefix-${DB_URL}",
+        "${DB_URL:-not-a-url}",
+        "${UNWIRED_URL}",
+        "not-a-url",
+    ],
+    ids=["unknown_name", "trailing_text", "leading_text", "fallback_text", "not_wired_here", "literal"],
+)
+def test_export_still_refuses_an_invalid_database_url(
+    browser: SyncASGITestClient, secret_values: None, caplog: pytest.LogCaptureFixture, url: str
+) -> None:
+    session_id, _state_id = _seed(browser, {**_DATABASE_OPTIONS, "url": url})
+    export = browser.get(f"/api/sessions/{session_id}/state/yaml")
+    assert export.status_code == 409, export.text
+    assert "Q731" not in export.text
+    assert "Q731" not in caplog.text
 
 
 def test_malformed_literal_url_does_not_echo_dummy_password(browser: SyncASGITestClient, caplog: pytest.LogCaptureFixture) -> None:

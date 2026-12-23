@@ -21,7 +21,7 @@ from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigi
 from elspeth.contracts.enums import is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.secrets import DeferredSecretValueValidation
+from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.secrets import collect_credential_field_violations
@@ -2019,10 +2019,15 @@ async def _require_yaml_export_preflight(
     *,
     request: Request,
     session_id: UUID,
+    user_id: str,
     plugin_snapshot: PluginAvailabilitySnapshot,
     session_operation_context: SessionOperationContext,
 ) -> None:
-    """Validate with verified inline bytes under the export's existing lease."""
+    """Validate with verified inline bytes under the export's existing lease.
+
+    The check knows the names of the user's secrets, never a value: it gets
+    no resolver.
+    """
 
     def metadata_hint(blob_id: UUID) -> tuple[str, str | None, int] | None:
         blob_service: BlobServiceProtocol = request.app.state.blob_service
@@ -2053,11 +2058,13 @@ async def _require_yaml_export_preflight(
             read_blob=read_blob,
             metadata_hint=metadata_hint,
         )
+        secret_service: WebSecretResolver = request.app.state.scoped_secret_resolver
+        secrets = await run_sync_in_worker(secret_service.list_refs, user_id)
         return await _runtime_preflight_for_state(
             state,
             settings=request.app.state.settings,
             secret_service=None,
-            deferred_secret_values=DeferredSecretValueValidation(),
+            deferred_secret_values=DeferredSecretValueValidation(secret_names=frozenset(item.name for item in secrets)),
             user_id=None,
             session_id=session_id,
             plugin_snapshot=plugin_snapshot,
@@ -2199,6 +2206,7 @@ async def get_state_yaml(
                 state,
                 request=request,
                 session_id=session.id,
+                user_id=str(user.user_id),
                 plugin_snapshot=plugin_snapshot,
                 session_operation_context=lease.context,
             )
