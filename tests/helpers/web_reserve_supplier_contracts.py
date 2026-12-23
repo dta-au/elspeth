@@ -15,6 +15,7 @@ def contracts(h):
         h[name] for name in ("assign", "annotate", "expr", "ret", "raising", "iff", "with_")
     )
     index, union, seq, list_, try_, handler = (h[name] for name in ("index", "union", "seq", "list_", "try_", "handler"))
+    while_ = h["while_"]
     error = n("AuditIntegrityError")
     own_registry = a(s("registry"), "_lock")
     require_self = expr(call(a(s("registry"), "_require_obligation"), n("self")))
@@ -103,7 +104,12 @@ def contracts(h):
         ),
     }
     plain_values = ("registry", "authority", "session_id", "owner_instance_id", "lease_seconds", "executor", "generation")
+    # A run's lease acquires through the method that takes its identity.
+    captured_methods = {"_acquire": "acquire_identified", "_release": "release"}
     annotated_none = {
+        "lease_extended_at": union(n("float"), c(None)),
+        "_release_ends_at": union(n("float"), c(None)),
+        "settlement": union(n("ExecutionSettlement"), c(None)),
         "_registration": union(n("_ExecutionRegistration"), c(None)),
         "_retirement": union(n("_ExecutionRetirement"), c(None)),
         "release_submission": union(n("ExecutionLeaseSQLSubmission"), c(None)),
@@ -131,6 +137,10 @@ def contracts(h):
         "generation",
         "_acquire",
         "_release",
+        "identity",
+        "lease_extended_at",
+        "_release_ends_at",
+        "settlement",
         "acquire_submission",
         "release_submission",
         "context",
@@ -157,14 +167,23 @@ def contracts(h):
         "unknown_pipeline_cleanup_declared",
         "observation_failures",
     )
-    obligation_body = [iff(cmp(n("seal"), ast.IsNot, n("_ISSUANCE_SEAL")), [raising(error)])]
+    obligation_body = [
+        ast.ImportFrom(
+            module="elspeth.web.coordination.repository", names=[ast.alias(name="new_operation_identity", asname=None)], level=0
+        ),
+        iff(cmp(n("seal"), ast.IsNot, n("_ISSUANCE_SEAL")), [raising(error)]),
+    ]
     for field in field_order:
         if field in plain_values:
             obligation_body.append(assign(s(field), n(field)))
         elif field in annotated_none:
             obligation_body.append(annotate(s(field), annotated_none[field], c(None)))
-        elif field in ("_acquire", "_release"):
-            obligation_body.append(assign(s(field), a(n("authority"), field[1:])))
+        elif field in captured_methods:
+            obligation_body.append(assign(s(field), a(n("authority"), captured_methods[field])))
+        elif field == "identity":
+            obligation_body.append(
+                annotate(s(field), n("OperationIdentity"), call("new_operation_identity", owner_instance_id=n("owner_instance_id")))
+            )
         elif field == "acquire_submission":
             obligation_body.append(
                 assign(s(field), call("ExecutionLeaseSQLSubmission", n("_ISSUANCE_SEAL"), n("self"), a(n("_ExecutionSQLArm"), "ACQUIRE")))
@@ -303,6 +322,9 @@ def contracts(h):
                 annotate(s("original_error"), union(n("BaseException"), c(None)), c(None)),
                 annotate(s("source_value"), union(n("SessionOperationContext"), c(None)), c(None)),
                 annotate(s("domain_refusal"), union(n("BaseException"), c(None)), c(None)),
+                annotate(s("statement_error"), union(n("BaseException"), c(None)), c(None)),
+                assign(s("decision_pending"), c(False)),
+                assign(s("tries_without_answer"), c(0)),
                 assign(s("observed"), c(False)),
                 assign(s("no_submission"), c(False)),
                 assign(s("callback_return_observed"), c(False)),
@@ -337,6 +359,9 @@ def contracts(h):
                 annotate(s("_pending"), index(n("dict"), seq(n("int"), n("ExecutionAcquisitionObligation"))), ast.Dict(keys=[], values=[])),
                 annotate(s("_failures"), index(n("list"), n("BaseException")), list_()),
                 assign(s("_recovery_requested"), c(False)),
+                annotate(s("_given_up_sessions"), index(n("set"), n("UUID")), call("set")),
+                assign(s("_given_up_unreported"), c(0)),
+                annotate(s("_given_up_reported_at"), union(n("float"), c(None)), c(None)),
             ],
         ),
         "ExecutionLeaseReleaseRegistry.admit": (
@@ -384,16 +409,16 @@ def contracts(h):
                     ),
                     [raising(error)],
                 ),
-                assign(seq(n("acquire"), n("release")), seq(a(n("authority"), "acquire"), a(n("authority"), "release"))),
+                assign(seq(n("acquire"), n("release")), seq(a(n("authority"), "acquire_identified"), a(n("authority"), "release"))),
                 iff(
                     either(
                         *(
                             check
-                            for method in ("acquire", "release")
+                            for local, method in (("acquire", "acquire_identified"), ("release", "release"))
                             for check in (
-                                cmp(call("type", n(method)), ast.IsNot, n("MethodType")),
-                                cmp(a(n(method), "__self__"), ast.IsNot, n("authority")),
-                                cmp(a(n(method), "__func__"), ast.IsNot, a(n("_SessionOperationAuthorityRepository"), method)),
+                                cmp(call("type", n(local)), ast.IsNot, n("MethodType")),
+                                cmp(a(n(local), "__self__"), ast.IsNot, n("authority")),
+                                cmp(a(n(local), "__func__"), ast.IsNot, a(n("_SessionOperationAuthorityRepository"), method)),
                             )
                         )
                     ),
@@ -529,7 +554,7 @@ def contracts(h):
                                     neg(call(a(n("actual"), "done"))),
                                     cmp(s("reservation"), ast.Is, c(None)),
                                 ),
-                                [raising(error)],
+                                [raising(n("AuditIntegrityError"))],
                             ),
                             iff(s("observed"), [ret()]),
                             iff(either(neg(a(s("reservation"), "released")), neg(s("callback_return_observed"))), [ret()]),
@@ -546,7 +571,7 @@ def contracts(h):
                             ),
                             iff(
                                 either(a(n("trace"), "impossible"), neg(a(n("trace"), "exited")), neg(a(n("trace"), "callable_finished"))),
-                                [raising(error)],
+                                [raising(n("AuditIntegrityError"))],
                             ),
                             try_(
                                 [assign(n("value"), call(a(n("actual"), "result")))],
@@ -569,10 +594,26 @@ def contracts(h):
                                                             cmp(s("arm"), ast.Is, a(n("_ExecutionSQLArm"), "RELEASE")),
                                                             a(s("obligation"), "release_lost"),
                                                         ),
-                                                        [expr(call(a(n("registry"), "_retire_settled_if_complete"), s("obligation")))],
                                                         [
-                                                            expr(call(a(n("registry"), "_retain_failure"), n("original"))),
-                                                            assign(n("failed_cleanup"), n("original")),
+                                                            expr(
+                                                                call(
+                                                                    a(n("registry"), "_settle"),
+                                                                    s("obligation"),
+                                                                    a(n("ExecutionSettlement"), "LOST"),
+                                                                )
+                                                            ),
+                                                            expr(call(a(n("registry"), "_retire_settled_if_complete"), s("obligation"))),
+                                                        ],
+                                                        [
+                                                            iff(
+                                                                cmp(n("original"), ast.Is, s("statement_error")),
+                                                                [assign(s("decision_pending"), c(True))],
+                                                                [
+                                                                    expr(call(a(n("registry"), "_retain_failure"), n("original"))),
+                                                                    expr(call(a(n("registry"), "_settle_failed"), n("self"))),
+                                                                    assign(n("failed_cleanup"), n("original")),
+                                                                ],
+                                                            )
                                                         ],
                                                     )
                                                 ],
@@ -597,18 +638,26 @@ def contracts(h):
                                                         call("str", a(s("obligation"), "session_id")),
                                                     ),
                                                 ),
-                                                [raising(error)],
+                                                [raising(n("AuditIntegrityError"))],
                                             ),
                                             assign(a(s("obligation"), "context"), n("value")),
                                         ],
-                                        [iff(cmp(n("value"), ast.IsNot, c(None)), [raising(error)])],
+                                        [iff(cmp(n("value"), ast.IsNot, c(None)), [raising(n("AuditIntegrityError"))])],
                                     ),
                                     assign(s("observed"), c(True)),
                                     iff(
                                         cmp(s("arm"), ast.Is, a(n("_ExecutionSQLArm"), "RELEASE")),
                                         [
                                             assign(a(s("obligation"), "release_succeeded"), c(True)),
+                                            expr(
+                                                call(a(n("registry"), "_settle"), s("obligation"), a(n("ExecutionSettlement"), "RELEASED"))
+                                            ),
                                             expr(call(a(n("registry"), "_retire_settled_if_complete"), s("obligation"))),
+                                        ],
+                                        [
+                                            expr(
+                                                call(a(a(n("registry"), "_given_up_sessions"), "discard"), a(s("obligation"), "session_id"))
+                                            )
                                         ],
                                     ),
                                 ],
@@ -629,18 +678,6 @@ def contracts(h):
             ),
         ],
     )
-    dispatch_guard = either(
-        *(
-            check
-            for method in ("acquire", "release")
-            for check in (
-                cmp(call("type", n(method)), ast.IsNot, n("MethodType")),
-                cmp(a(n(method), "__self__"), ast.IsNot, a(n("obligation"), "authority")),
-                cmp(a(n(method), "__func__"), ast.IsNot, a(n("_SessionOperationAuthorityRepository"), method)),
-            )
-        )
-    )
-    captured_dispatch = assign(seq(n("acquire"), n("release")), seq(a(n("obligation"), "_acquire"), a(n("obligation"), "_release")))
     execution["ExecutionLeaseSQLSubmission.assert_canonical_dispatch"] = (
         ("self",),
         (),
@@ -659,8 +696,18 @@ def contracts(h):
                 a(a(n("obligation"), "registry"), "_lock"),
                 [expr(call(a(a(n("obligation"), "registry"), "_require_submission"), n("self")))],
             ),
-            captured_dispatch,
-            iff(dispatch_guard, [raising(error)]),
+            assign(seq(n("acquire"), n("release")), seq(a(n("obligation"), "_acquire"), a(n("obligation"), "_release"))),
+            iff(
+                either(
+                    cmp(call("type", n("acquire")), ast.IsNot, n("MethodType")),
+                    cmp(a(n("acquire"), "__self__"), ast.IsNot, a(n("obligation"), "authority")),
+                    cmp(a(n("acquire"), "__func__"), ast.IsNot, a(n("_SessionOperationAuthorityRepository"), "acquire_identified")),
+                    cmp(call("type", n("release")), ast.IsNot, n("MethodType")),
+                    cmp(a(n("release"), "__self__"), ast.IsNot, a(n("obligation"), "authority")),
+                    cmp(a(n("release"), "__func__"), ast.IsNot, a(n("_SessionOperationAuthorityRepository"), "release")),
+                ),
+                [raising(n("AuditIntegrityError"))],
+            ),
             iff(
                 both(
                     cmp(s("arm"), ast.Is, a(n("_ExecutionSQLArm"), "RELEASE")),
@@ -670,7 +717,7 @@ def contracts(h):
                         neg(a(a(n("obligation"), "acquire_submission"), "observed")),
                     ),
                 ),
-                [raising(error)],
+                [raising(n("AuditIntegrityError"))],
             ),
         ],
     )
@@ -683,46 +730,93 @@ def contracts(h):
         (),
         [
             ast.ImportFrom(
-                module="elspeth.web.coordination.contracts", names=[ast.alias(name="SessionOperationFenceLost", asname=None)], level=0
+                module="elspeth.web.coordination.contracts",
+                names=[ast.alias(name="FenceLossReason", asname=None), ast.alias(name="SessionOperationFenceLost", asname=None)],
+                level=0,
+            ),
+            ast.ImportFrom(
+                module="elspeth.web.coordination.lifecycle", names=[ast.alias(name="_LEASE_END_CLOCK_SLACK_SECONDS", asname=None)], level=0
             ),
             ast.ImportFrom(
                 module="elspeth.web.coordination.repository",
                 names=[
-                    ast.alias(name=name, asname=None)
-                    for name in ("CanonicalExecutionReleaseLoss", "SessionOperationConflictError", "_SessionOperationAuthorityRepository")
+                    ast.alias(name="CanonicalExecutionReleaseLoss", asname=None),
+                    ast.alias(name="SessionOperationConflictError", asname=None),
+                    ast.alias(name="_SessionOperationAuthorityRepository", asname=None),
                 ],
                 level=0,
             ),
             assign(n("obligation"), s("obligation")),
-            captured_dispatch,
-            iff(dispatch_guard, [raising(error)]),
+            assign(seq(n("acquire"), n("release")), seq(a(n("obligation"), "_acquire"), a(n("obligation"), "_release"))),
+            iff(
+                either(
+                    cmp(call("type", n("acquire")), ast.IsNot, n("MethodType")),
+                    cmp(a(n("acquire"), "__self__"), ast.IsNot, a(n("obligation"), "authority")),
+                    cmp(a(n("acquire"), "__func__"), ast.IsNot, a(n("_SessionOperationAuthorityRepository"), "acquire_identified")),
+                    cmp(call("type", n("release")), ast.IsNot, n("MethodType")),
+                    cmp(a(n("release"), "__self__"), ast.IsNot, a(n("obligation"), "authority")),
+                    cmp(a(n("release"), "__func__"), ast.IsNot, a(n("_SessionOperationAuthorityRepository"), "release")),
+                ),
+                [raising(n("AuditIntegrityError"))],
+            ),
             iff(
                 cmp(s("arm"), ast.Is, a(n("_ExecutionSQLArm"), "ACQUIRE")),
                 [
-                    try_(
+                    annotate(n("ends_at"), union(n("float"), c(None)), c(None)),
+                    while_(
+                        c(True),
                         [
-                            annotate(
-                                n("value"),
-                                n("SessionOperationContext"),
-                                call(
-                                    "acquire",
-                                    session_id=a(n("obligation"), "session_id"),
-                                    operation_kind=a(n("SessionOperationKind"), "EXECUTE"),
-                                    owner_instance_id=a(n("obligation"), "owner_instance_id"),
-                                    lease_seconds=a(n("obligation"), "lease_seconds"),
-                                ),
-                            )
-                        ],
-                        [
-                            handler(
-                                seq(n("SessionOperationConflictError"), n("SessionOperationFenceLost")),
-                                "original",
-                                [assign(s("domain_refusal"), n("original")), ast.Raise(exc=None, cause=None)],
-                            )
+                            assign(n("reading"), call(a(n("time"), "monotonic"))),
+                            iff(
+                                cmp(n("ends_at"), ast.Is, c(None)),
+                                [
+                                    assign(
+                                        n("ends_at"),
+                                        ast.BinOp(
+                                            left=ast.BinOp(left=n("reading"), op=ast.Add(), right=a(n("obligation"), "lease_seconds")),
+                                            op=ast.Sub(),
+                                            right=n("_LEASE_END_CLOCK_SLACK_SECONDS"),
+                                        ),
+                                    )
+                                ],
+                            ),
+                            try_(
+                                [
+                                    annotate(
+                                        n("value"),
+                                        n("SessionOperationContext"),
+                                        call(
+                                            "acquire",
+                                            session_id=a(n("obligation"), "session_id"),
+                                            operation_kind=a(n("SessionOperationKind"), "EXECUTE"),
+                                            owner_instance_id=a(n("obligation"), "owner_instance_id"),
+                                            lease_seconds=a(n("obligation"), "lease_seconds"),
+                                            identity=a(n("obligation"), "identity"),
+                                        ),
+                                    )
+                                ],
+                                [
+                                    handler(
+                                        seq(n("SessionOperationConflictError"), n("SessionOperationFenceLost")),
+                                        "original",
+                                        [assign(s("domain_refusal"), n("original")), ast.Raise(exc=None, cause=None)],
+                                    ),
+                                    handler(
+                                        n("Exception"),
+                                        "original",
+                                        [
+                                            iff(call(s("_is_sent_again"), n("original"), n("ends_at")), [ast.Continue()]),
+                                            expr(call(s("_keep_statement_error"), n("original"))),
+                                            ast.Raise(exc=None, cause=None),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            assign(s("source_value"), n("value")),
+                            assign(a(n("obligation"), "lease_extended_at"), n("reading")),
+                            ret(n("value")),
                         ],
                     ),
-                    assign(s("source_value"), n("value")),
-                    ret(n("value")),
                 ],
             ),
             assign(n("context"), a(n("obligation"), "context")),
@@ -734,28 +828,59 @@ def contracts(h):
                     cmp(a(n("context"), "operation_kind"), ast.IsNot, a(n("SessionOperationKind"), "EXECUTE")),
                     cmp(a(a(n("context"), "fence"), "session_id"), ast.NotEq, call("str", a(n("obligation"), "session_id"))),
                 ),
-                [raising(error)],
+                [raising(n("AuditIntegrityError"))],
             ),
-            try_(
-                [expr(call("release", n("context")))],
+            assign(n("release_ends_at"), call(a(n("obligation"), "release_ends_at"))),
+            while_(
+                c(True),
                 [
-                    handler(
-                        n("CanonicalExecutionReleaseLoss"),
-                        "original",
+                    try_(
+                        [expr(call("release", n("context")))],
                         [
-                            iff(
-                                both(
-                                    cmp(call("type", n("original")), ast.Is, n("CanonicalExecutionReleaseLoss")),
-                                    cmp(a(n("original"), "context"), ast.Is, n("context")),
-                                ),
-                                [assign(s("domain_refusal"), n("original"))],
+                            handler(
+                                n("CanonicalExecutionReleaseLoss"),
+                                "original",
+                                [
+                                    iff(
+                                        both(
+                                            cmp(call("type", n("original")), ast.Is, n("CanonicalExecutionReleaseLoss")),
+                                            cmp(a(n("original"), "context"), ast.Is, n("context")),
+                                        ),
+                                        [assign(s("domain_refusal"), n("original"))],
+                                    ),
+                                    ast.Raise(exc=None, cause=None),
+                                ],
                             ),
-                            ast.Raise(exc=None, cause=None),
+                            handler(
+                                n("SessionOperationFenceLost"),
+                                "original",
+                                [
+                                    iff(
+                                        both(
+                                            cmp(s("tries_without_answer"), ast.Gt, c(0)),
+                                            cmp(call("type", n("original")), ast.Is, n("SessionOperationFenceLost")),
+                                            cmp(a(n("original"), "reason"), ast.Is, a(n("FenceLossReason"), "RELEASED")),
+                                        ),
+                                        [ret(c(None))],
+                                    ),
+                                    expr(call(s("_keep_statement_error"), n("original"))),
+                                    ast.Raise(exc=None, cause=None),
+                                ],
+                            ),
+                            handler(
+                                n("Exception"),
+                                "original",
+                                [
+                                    iff(call(s("_is_sent_again"), n("original"), n("release_ends_at")), [ast.Continue()]),
+                                    expr(call(s("_keep_statement_error"), n("original"))),
+                                    ast.Raise(exc=None, cause=None),
+                                ],
+                            ),
                         ],
-                    )
+                    ),
+                    ret(c(None)),
                 ],
             ),
-            ret(c(None)),
         ],
     )
     execution["ExecutionLeaseSQLSubmission.bind_reservation"] = (
@@ -1068,7 +1193,8 @@ def supplier_local_contracts(units, h):
             }
         )
         roots.update(
-            "elspeth.web.coordination.repository._SessionOperationAuthorityRepository." + method for method in ("acquire", "release")
+            "elspeth.web.coordination.repository._SessionOperationAuthorityRepository." + method
+            for method in ("acquire_identified", "release")
         )
         for owner, fields in (
             ("_ExecutionRegistration", ("registry", "obligation")),

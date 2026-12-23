@@ -390,10 +390,23 @@ class ComposerAsyncWorker:
         try:
             while not self._stopping and not self._instance_draining.is_set():
                 self._wake.clear()
+                found_no_worker = False
                 try:
                     await self.reap_once()
                     await self._claim_once()
-                except (OperationalError, WORKER_ADMISSION_REFUSED) as exc:
+                except WORKER_ADMISSION_REFUSED as exc:
+                    # No worker was free, so nothing was submitted: that says
+                    # nothing about the store and is not one of its failures. It
+                    # neither counts towards the bound nor starts the count again.
+                    # When it refuses a reap lease's own release, that lease has
+                    # already stopped renewing, so its fence lapses with its lease.
+                    found_no_worker = True
+                    slog.warning(
+                        "composer_operation.worker_poll_found_no_worker",
+                        exc_class=type(exc).__name__,
+                        consecutive_failures=consecutive_failures,
+                    )
+                except OperationalError as exc:
                     # Only custody-free statements reach here: each is its own
                     # transaction and holds no lease or fence when it raises
                     # (a reap's session lease and its own-lapsed settlement
@@ -401,10 +414,7 @@ class ComposerAsyncWorker:
                     # commits each candidate separately: a claim whose commit
                     # is unknown, and any committed before the failing one, are
                     # never run here, stay queued, and are taken again with a
-                    # new token once their claim lease lapses. A refused
-                    # admission submits nothing; when it refuses a reap
-                    # lease's own release, that lease has already stopped
-                    # renewing, so its fence lapses with its lease. exc_info is
+                    # new token once their claim lease lapses. exc_info is
                     # deliberately omitted: SQLAlchemy cause chains carry the
                     # database URL.
                     consecutive_failures += 1
@@ -422,7 +432,7 @@ class ComposerAsyncWorker:
                     )
                 else:
                     consecutive_failures = 0
-                if consecutive_failures:
+                if consecutive_failures or found_no_worker:
                     # A failed scan waits its whole interval: new submissions
                     # set the wake, which must not spend the bound in a burst.
                     await asyncio.sleep(self._scan_interval)

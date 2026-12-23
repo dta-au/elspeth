@@ -235,12 +235,12 @@ def test_sweep_tuple_mutant_is_rejected() -> None:
     _reject_mutant(path, "_periodic_orphan_cleanup", source.replace(original, "except (OperationalError, ExceptionGroup) as cleanup_exc:"))
 
 
-def test_composer_tuple_mutant_is_rejected() -> None:
+def test_composer_handler_mutant_is_rejected() -> None:
     path = "src/elspeth/web/sessions/composer_async_worker.py"
     source = (_ROOT / path).read_text(encoding="utf-8")
-    original = "except (OperationalError, WORKER_ADMISSION_REFUSED) as exc:"
+    original = "except WORKER_ADMISSION_REFUSED as exc:"
     assert source.count(original) == 1
-    _reject_mutant(path, "ComposerAsyncWorker._loop", source.replace(original, "except OperationalError as exc:"))
+    _reject_mutant(path, "ComposerAsyncWorker._loop", source.replace(original, "except ValueError as exc:"))
 
 
 def test_watcher_handler_mutant_is_rejected() -> None:

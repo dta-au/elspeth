@@ -11,7 +11,7 @@ import json
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, final, get_args
@@ -317,6 +317,25 @@ def _new_lease_token(*, owner_instance_id: str) -> str:
     while token == owner_instance_id:
         token = secrets.token_urlsafe(32)
     return token
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class OperationIdentity:
+    """The operation id and lease token of one acquisition.
+
+    An acquisition that may send its statement more than once makes its
+    identity first and gives it to every try, so that a later try recognises
+    the row an earlier one wrote when that one's answer did not arrive.
+    """
+
+    operation_id: str
+    lease_token: str
+
+
+def new_operation_identity(*, owner_instance_id: str) -> OperationIdentity:
+    _validate_owner(owner_instance_id)
+    return OperationIdentity(_new_operation_id(), _new_lease_token(owner_instance_id=owner_instance_id))
 
 
 _EXECUTION_RELEASE_LOSS_ISSUER = object()
@@ -5238,6 +5257,11 @@ class _SessionOperationAuthorityRepository:
         """
         return self._lease_upkeep_authority
 
+    @property
+    def expired_lease_frees_the_session(self) -> bool:
+        """Whether a lease that ran out can be taken over without the end of the server that held it."""
+        return False
+
     def _locked_transaction(self, session_id: str) -> AbstractContextManager[Connection]:
         """The dialect's same-session locked transaction (process + transaction lock).
 
@@ -5366,6 +5390,51 @@ class _SessionOperationAuthorityRepository:
         so readers coexist with each other and with one live writer. Every
         other kind is exclusive and advances the row by epoch.
         """
+        return self._acquire(
+            session_id=session_id,
+            operation_kind=operation_kind,
+            owner_instance_id=owner_instance_id,
+            lease_seconds=lease_seconds,
+            identity=None,
+        )
+
+    def acquire_identified(
+        self,
+        *,
+        session_id: UUID,
+        operation_kind: SessionOperationKind,
+        owner_instance_id: str,
+        lease_seconds: int,
+        identity: OperationIdentity,
+    ) -> SessionOperationContext:
+        """Acquire for an exclusive operation that may send this statement again.
+
+        The caller makes ``identity`` once and gives it to every try. The row
+        is written with it, and a try that finds the row live under exactly
+        this identity, owner and kind extends it and returns it, with the
+        epoch the row has: an earlier try, whose answer did not arrive, wrote
+        it.
+        """
+        if type(identity) is not OperationIdentity or operation_kind is SessionOperationKind.BLOB_READ:
+            raise ValueError("identity must be an OperationIdentity of an exclusive acquisition")
+        return self._acquire(
+            session_id=session_id,
+            operation_kind=operation_kind,
+            owner_instance_id=owner_instance_id,
+            lease_seconds=lease_seconds,
+            identity=identity,
+        )
+
+    def _acquire(
+        self,
+        *,
+        session_id: UUID,
+        operation_kind: SessionOperationKind,
+        owner_instance_id: str,
+        lease_seconds: int,
+        identity: OperationIdentity | None,
+    ) -> SessionOperationContext:
+        """The one implementation of :meth:`acquire` and :meth:`acquire_identified`."""
         if type(session_id) is not UUID:
             raise ValueError("session_id must be a UUID")
         _validate_kind(operation_kind)
@@ -5387,7 +5456,29 @@ class _SessionOperationAuthorityRepository:
                 operation_kind=operation_kind,
                 owner_instance_id=owner_instance_id,
                 lease_seconds=lease_seconds,
+                identity=identity,
             )
+
+    def unreleased_holder(self, session_id: UUID) -> OperationIdentity | None:
+        """Read which operation holds this session's lease row unreleased; ``None`` when none does.
+
+        A plain read on a connection of its own: it takes neither the session
+        lock nor a row lock, so it does not wait for a writer. It says nothing
+        about whether the lease has run out.
+        """
+        if type(session_id) is not UUID:
+            raise ValueError("session_id must be a UUID")
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(
+                    session_operation_fences_table.c.operation_id,
+                    session_operation_fences_table.c.lease_token,
+                    session_operation_fences_table.c.released_at,
+                ).where(session_operation_fences_table.c.session_id == str(session_id))
+            ).one_or_none()
+        if row is None or row.released_at is not None:
+            return None
+        return OperationIdentity(row.operation_id, row.lease_token)
 
     def _advance_exclusive_fence_on_connection(
         self,
@@ -5397,6 +5488,7 @@ class _SessionOperationAuthorityRepository:
         operation_kind: SessionOperationKind,
         owner_instance_id: str,
         lease_seconds: int,
+        identity: OperationIdentity | None = None,
     ) -> SessionOperationContext:
         session_row = conn.execute(
             select(sessions_table.c.archived_at).where(sessions_table.c.id == session_id_text).with_for_update()
@@ -5415,6 +5507,36 @@ class _SessionOperationAuthorityRepository:
             raise SessionOperationFenceLost(FenceLossReason.OWNER_INACTIVE)
         if released_at is None:
             if lease_expires_at > database_now:
+                if (
+                    identity is not None
+                    and row.operation_id == identity.operation_id
+                    and row.lease_token == identity.lease_token
+                    and row.owner_instance_id == owner_instance_id
+                    and row.operation_kind == operation_kind.value
+                ):
+                    # An earlier try of this same acquisition wrote the row.
+                    extended = conn.execute(
+                        update(session_operation_fences_table)
+                        .where(
+                            session_operation_fences_table.c.session_id == session_id_text,
+                            session_operation_fences_table.c.operation_id == row.operation_id,
+                            session_operation_fences_table.c.lease_token == row.lease_token,
+                            session_operation_fences_table.c.operation_epoch == row.operation_epoch,
+                            session_operation_fences_table.c.released_at.is_(None),
+                        )
+                        .values(lease_expires_at=database_now + timedelta(seconds=lease_seconds))
+                    )
+                    if extended.rowcount != 1:
+                        raise SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
+                    return SessionOperationContext(
+                        fence=SessionOperationFence(
+                            session_id=session_id_text,
+                            operation_id=row.operation_id,
+                            lease_token=row.lease_token,
+                            operation_epoch=row.operation_epoch,
+                        ),
+                        operation_kind=operation_kind,
+                    )
                 raise SessionOperationConflictError
             if not self._expired_owner_allows_takeover(
                 conn,
@@ -5423,8 +5545,8 @@ class _SessionOperationAuthorityRepository:
             ):
                 raise SessionOperationConflictError
 
-        operation_id = _new_operation_id()
-        lease_token = _new_lease_token(owner_instance_id=owner_instance_id)
+        operation_id = identity.operation_id if identity is not None else _new_operation_id()
+        lease_token = identity.lease_token if identity is not None else _new_lease_token(owner_instance_id=owner_instance_id)
         operation_epoch = row.operation_epoch + 1
         result = conn.execute(
             update(session_operation_fences_table)

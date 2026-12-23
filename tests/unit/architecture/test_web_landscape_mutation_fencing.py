@@ -6624,7 +6624,7 @@ _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
-    "src/elspeth/web/sessions/composer_async_worker.py": "6f401e07f254066a90e0941356d6e4f7bf62748704ae67773f9323560bbd210f",
+    "src/elspeth/web/sessions/composer_async_worker.py": "e7e6619f54592696adae2e8916be8af13fab9a46ea1b6a274937494d973b66a8",
 }
 
 
@@ -7515,7 +7515,8 @@ def _reserve_authority_receiver_contract(units):
     if cls.bases or cls.keywords or cls.decorator_list or cls.type_params:
         return ["canonical SQL authority class lookup is not ordinary"]
     methods = {
-        name: [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name] for name in ("acquire", "release")
+        name: [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name]
+        for name in ("acquire", "acquire_identified", "release")
     }
     if any(len(nodes) != 1 for nodes in methods.values()):
         return ["canonical SQL authority captured method is not unique"]
@@ -7537,14 +7538,15 @@ def _reserve_authority_receiver_contract(units):
     if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in forbidden for node in cls.body):
         return ["canonical SQL authority class supplies an overriding lookup or constructor"]
     for statement in cls.body:
-        if statement in methods["acquire"] + methods["release"]:
+        if statement in methods["acquire"] + methods["acquire_identified"] + methods["release"]:
             continue
         if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete, ast.Import, ast.ImportFrom)):
             for part in ast.walk(statement):
                 if (
                     isinstance(part, ast.Name)
                     and isinstance(part.ctx, (ast.Store, ast.Del))
-                    and part.id in {"acquire", "release", "__getattribute__", "__getattr__", "__setattr__", "__delattr__"}
+                    and part.id
+                    in {"acquire", "acquire_identified", "release", "__getattribute__", "__getattr__", "__setattr__", "__delattr__"}
                 ):
                     return ["canonical SQL authority class namespace shadows captured method"]
         if isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match)):
@@ -11807,7 +11809,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/lifecycle.py",
             "SessionOperationLease",
-            "8a603a0d6b6818cd378ce442480bdd42591d1e66bea429eb43c6c124ea4bd971",
+            "3725c13679cfa64f177438ed518ebce170a74c8a6455f2bf7061b8f0bc1476db",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
@@ -11822,7 +11824,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "698d5cb20876b56cdcbbc5915914b5effbaaa5a9cc593647651d64625d1ca61d",
+            "d490754766a2b2137038f56abb91a384c1667f79f0b9b62e2d8b3e099f770b9d",
         ),
         (
             "src/elspeth/web/coordination/repository.py",

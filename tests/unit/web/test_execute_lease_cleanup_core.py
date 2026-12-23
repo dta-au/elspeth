@@ -364,7 +364,10 @@ async def _lease(fixture, registry, session_id):
 
 
 @pytest.mark.asyncio
-async def test_actual_commit_then_acquire_handoff_failure_retains_unknown_authority(tmp_path, monkeypatch):
+async def test_actual_commit_then_acquire_handoff_failure_gives_up_that_start_only(tmp_path, monkeypatch):
+    """Every try commits and loses its answer. The store can be read, so only this start is given up."""
+    from elspeth.web.execution_lease_cleanup import ExecutionSettlement
+
     fixture, registry = await _core(tmp_path)
     service = fixture.app.state.session_service
     original = OperationalError("local controlled acknowledgment failure", {}, RuntimeError("offline acknowledgment"))
@@ -383,7 +386,7 @@ async def test_actual_commit_then_acquire_handoff_failure_retains_unknown_author
         service.session_operation_authority,
         session_id=fixture.session_id,
         owner_instance_id=service.session_operation_owner_instance_id,
-        lease_seconds=30,
+        lease_seconds=3,
     )
     try:
         with pytest.raises(OperationalError) as failure:
@@ -392,15 +395,18 @@ async def test_actual_commit_then_acquire_handoff_failure_retains_unknown_author
                 session_id=fixture.session_id,
                 operation_kind=SessionOperationKind.EXECUTE,
                 owner_instance_id=service.session_operation_owner_instance_id,
-                lease_seconds=30,
+                lease_seconds=3,
                 execution_obligation=obligation,
             )
         assert failure.value is original
-        assert commits == [str(fixture.session_id)]
+        # The statement was sent again while its lease lasted, always for this one session.
+        assert len(commits) > 1 and set(commits) == {str(fixture.session_id)}
         submission = obligation.acquire_submission
+        assert submission.tries_without_answer == len(commits) - 1
         assert submission.future is not None and submission.future.done()
         assert submission.reservation is not None and submission.reservation.released
-        assert submission.original_error is original
+        assert submission.original_error is original and submission.statement_error is original
+        assert not submission.decision_pending
         assert submission.domain_refusal is None
         assert submission.source_value is None and obligation.context is None
         with fixture.app.state.session_engine.connect() as connection:
@@ -411,22 +417,21 @@ async def test_actual_commit_then_acquire_handoff_failure_retains_unknown_author
                 .mappings()
                 .one()
             )
+        # The first try wrote the row; every later one found it again and did not advance it.
         assert fence["operation_kind"] == SessionOperationKind.EXECUTE.value
+        assert fence["operation_id"] == obligation.identity.operation_id
+        assert fence["operation_epoch"] == 2
         assert fence["released_at"] is None
+        # No context was ever returned, so nothing is released and nothing is recorded: the row runs out.
+        assert obligation.settlement is ExecutionSettlement.START_GIVEN_UP
+        assert obligation.retired and not obligation.no_resource
         registry.seal()
-        for _ in range(3):
-            assert any(error is original for error in registry.observe_ready())
-        assert registry.has_pending_physical_owners()
-        assert not obligation.retired
+        assert registry.observe_ready() == ()
+        assert not registry.has_pending_physical_owners()
         assert async_workers.outstanding_admissions() == 0
-        with pytest.raises(BaseExceptionGroup) as retained:
-            registry.assert_completed()
-        assert any(error is original for error in retained.value.exceptions)
-        await fixture.app.state.process_recovery.join_escalation()
-        assert not fixture.app.state.process_recovery.watchdog.completed
+        registry.assert_completed()
+        assert not registry.recovery.instance_draining.is_set()
     finally:
-        # Temporary DB still contains the intentionally unknown authority.
-        # No reconstructed context, fabricated release or COMPLETE is issued.
         fixture.app.state.session_engine.dispose()
 
 
@@ -935,10 +940,10 @@ async def test_actual_execute_close_joins_held_release_with_three_original_cance
     from elspeth.web.coordination import lifecycle
 
     fixture, registry = await _core(tmp_path)
-    service = fixture.app.state.session_service
     obligation, lease = await _lease(fixture, registry, fixture.session_id)
     entered, release = threading.Event(), threading.Event()
-    sql_original = OperationalError("controlled actual release failure", {}, RuntimeError("offline"))
+    # The first release statement is rolled back with this error; the next one is answered.
+    faults = [OperationalError("controlled actual release failure", {}, RuntimeError("offline"))] if sql_fails else []
     delivered = []
     original_transaction = SQLiteLocalSessionOperationAuthority._locked_transaction
     original_retain = lifecycle._retain_cancellation
@@ -949,8 +954,8 @@ async def test_actual_execute_close_joins_held_release_with_three_original_cance
             entered.set()
             release.wait()
             yield connection
-            if sql_fails:
-                raise sql_original
+            if faults:
+                raise faults.pop()
 
     def retain_original(target, original):
         original_retain(target, original)
@@ -980,7 +985,9 @@ async def test_actual_execute_close_joins_held_release_with_three_original_cance
             return (error,)
 
         actual = leaves(failure.value)
-        expected = (*delivered, *((sql_original,) if sql_fails else ()))
+        # A release statement that got no answer is sent again while the lease
+        # lasts, so only the caller's cancellations are left.
+        expected = tuple(delivered)
         assert len(actual) == len(expected)
         assert all(left is right for left, right in zip(actual, expected, strict=True))
         assert obligation.release_submission is not None
@@ -988,12 +995,9 @@ async def test_actual_execute_close_joins_held_release_with_three_original_cance
         assert obligation.release_submission.callback_return_observed
         assert async_workers.outstanding_admissions() == 0
         registry.observe_ready()
-        if sql_fails:
-            assert obligation.release_submission.original_error is sql_original
-            assert registry.has_pending_physical_owners() and not obligation.retired
-            assert not fixture.app.state.process_recovery.watchdog.completed
-        else:
-            assert obligation.release_succeeded and obligation.retired
+        assert obligation.release_submission.tries_without_answer == (1 if sql_fails else 0)
+        assert obligation.release_submission.original_error is None
+        assert obligation.release_succeeded and obligation.retired
     except BaseException as original:
         body_error = original
         raise
@@ -1004,10 +1008,6 @@ async def test_actual_execute_close_joins_held_release_with_three_original_cance
         if join_failure is not None:
             cleanup_errors.append(join_failure)
         monkeypatch.setattr(SQLiteLocalSessionOperationAuthority, "_locked_transaction", original_transaction)
-        if sql_fails:
-            # Temporary fixture cleanup uses the exact known source context;
-            # it does not erase the registry's retained original/Unknown.
-            _attempt(cleanup_errors, lambda: service.session_operation_authority.release(lease.context))
         _attempt(cleanup_errors, fixture.app.state.session_engine.dispose)
         _raise_body_first(body_error, cleanup_errors)
 
