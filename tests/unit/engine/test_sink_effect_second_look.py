@@ -222,7 +222,8 @@ def test_an_unwritten_target_that_contradicted_once_stays_refused(setup: Recorde
     assert output.writes() == 0
 
 
-_BOB_IS_THERE = "name\nann\nbob\n"
+# Byte for byte what the later write stages.
+_BOB_IS_THERE = b"name\r\nann\r\nbob\r\n"
 
 
 @pytest.mark.parametrize(
@@ -231,13 +232,13 @@ _BOB_IS_THERE = "name\nann\nbob\n"
         (_CUT_BEFORE_THE_COMMIT, _BOB_IS_THERE, 1),
         (SinkEffectExecutionSeam.BEFORE_EFFECT, _BOB_IS_THERE, 1),
         (SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN, _BOB_IS_THERE, 1),
-        (_CUT_BEFORE_THE_COMMIT, "name\nother\n", 0),
+        (_CUT_BEFORE_THE_COMMIT, b"name\nother\n", 0),
         (_CUT_BEFORE_THE_COMMIT, None, 0),
     ],
     ids=["planned-has_its_row", "begun-has_its_row", "swapped_in-has_its_row", "planned-other_rows", "planned-gone"],
 )
 def test_a_later_write_of_a_replacing_output_is_never_planned_again(
-    setup: RecorderSetup, tmp_path: Path, cut: object, found: str | None, bobs: int
+    setup: RecorderSetup, tmp_path: Path, cut: object, found: bytes | None, bobs: int
 ) -> None:
     """Its plan holds the rows of the write before it, so another target is no longer the file of this run.
 
@@ -253,16 +254,18 @@ def test_a_later_write_of_a_replacing_output_is_never_planned_again(
     written, unfinished = setup.factory.execution.sink_effects.get_effects_for_run(setup.run_id)
     assert unfinished.predecessor_effect_id == written.effect_id
 
-    target.unlink()
+    if cut is SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN:
+        assert target.read_bytes() == found
+    # The new file has the same bytes as the staged one or others, but it is not the file that this run wrote.
+    target.rename(tmp_path / "aside.csv")
     if found is not None:
-        # The new file has the same bytes as the staged one or others, but it is not the file that this run wrote.
-        target.write_text(found, encoding="utf-8")
+        target.write_bytes(found)
     for _ in range(2):
         with pytest.raises(SinkEffectUnknownError):
             _execute(setup, output, later)
-        held = target.read_text(encoding="utf-8") if target.exists() else None
+        held = target.read_bytes() if target.exists() else None
         assert held == found
-        assert (held or "").split().count("bob") == bobs
+        assert (held or b"").split().count(b"bob") == bobs
 
 
 def test_a_target_that_changes_after_every_look_is_looked_at_twice_and_then_refused(setup: RecorderSetup, tmp_path: Path) -> None:
