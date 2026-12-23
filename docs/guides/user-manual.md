@@ -417,6 +417,7 @@ Output:
     Has barrier scalars: No
     Blocked barrier rows (journal): 0
     Scheduler work items (to re-drive): 55
+    Rows waiting for resume: 55
 
   Dry run - use --execute to actually resume processing.
   Topology validation passed - checkpoint is compatible with current config.

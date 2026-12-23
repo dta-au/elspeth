@@ -309,9 +309,9 @@ def test_post_preflight_format_refusal_reaches_cli(
         with db.engine.begin() as connection:
             run_id = connection.execute(select(runs_table.c.run_id)).scalar_one()
             connection.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status="failed"))
-        original = RecoveryManager.count_active_scheduler_work
+        original = RecoveryManager.count_work_awaiting_resume
 
-        def format_changes_after_preflight(self: RecoveryManager, observed_run_id: str) -> int:
+        def format_changes_after_preflight(self: RecoveryManager, observed_run_id: str) -> tuple[int, int]:
             # The checkpoint changes after the CLI's advisory preflight read;
             # the resume's own checkpoint re-verification must refuse it.
             with db.engine.begin() as connection:
@@ -321,7 +321,7 @@ def test_post_preflight_format_refusal_reaches_cli(
             return original(self, observed_run_id)
 
         with patch.object(
-            RecoveryManager, "count_active_scheduler_work", autospec=True, side_effect=format_changes_after_preflight
+            RecoveryManager, "count_work_awaiting_resume", autospec=True, side_effect=format_changes_after_preflight
         ) as preflight_read:
             result = runner.invoke(app, ["resume", run_id, "-s", str(settings), "--execute", "--format", "json"])
         preflight_read.assert_called_once()

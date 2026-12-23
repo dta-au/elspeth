@@ -840,7 +840,7 @@ def test_recovery_barrier_resume_boundary_supports_read_only_handles(tmp_path: P
         recovery = RecoveryManager(read_only, CheckpointManager(read_only))
 
         assert recovery.count_blocked_barrier_items(run_id) == 1
-        assert recovery.count_active_scheduler_work(run_id) == 2
+        assert recovery.count_work_awaiting_resume(run_id) == (2, 1)
     finally:
         read_only.close()
 

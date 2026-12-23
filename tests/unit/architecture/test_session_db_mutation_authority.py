@@ -6666,6 +6666,15 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.count_work_awaiting_resume",
+        "<non-session-write-connection>",
+        "write_connection",
+        "ac17992d2da3971d",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.count_unquiesced_work",
         "<non-session-write-connection>",
         "write_connection",

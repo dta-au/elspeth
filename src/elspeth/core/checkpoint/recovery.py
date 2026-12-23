@@ -965,14 +965,16 @@ class RecoveryManager:
             barrier_scalars=barrier_scalars,
         )
 
-    def count_active_scheduler_work(self, run_id: str) -> int:
-        """Count the run's non-terminal scheduler work items (READY / LEASED / BLOCKED / PENDING_SINK).
+    def count_work_awaiting_resume(self, run_id: str) -> tuple[int, int]:
+        """Count what a resume will drive on, as (scheduler work items, rows).
 
         Public resume-inspection surface: resume re-drives exactly this work
         (it never re-derives a source row), so the CLI resume preflight
-        reports it as what a resume will process.
+        reports it as what a resume will process. It is the run's non-terminal
+        work (READY / LEASED / BLOCKED / PENDING_SINK) and its FAILED work that
+        decided nothing, which resume returns to READY.
         """
-        return SchedulerReadModel(self._db.engine).count_active_work(run_id=run_id)
+        return SchedulerReadModel(self._db.engine).count_work_awaiting_resume(run_id=run_id)
 
     def count_blocked_barrier_items(self, run_id: str) -> int:
         """Count journal BLOCKED barrier holds for a run.
