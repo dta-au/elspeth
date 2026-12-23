@@ -78,6 +78,14 @@ one of three closed results:
 
 There is no safe speculative commit after `UNKNOWN`.
 
+An answer that contradicts the plan is recorded as `UNKNOWN` and kept; a resume
+does not ask again. A target that could not be asked gives no verdict: restore
+access and resume. This covers a refused connection, a timeout, refused access,
+a busy service, a locked database and a missing folder. The attempt is recorded
+as `response-lost`, nothing is written, and the command ends with exit code 1
+and, for the local file, database, Dataverse and audit bundle outputs, with a
+message that names the output plugin.
+
 One case is not a refusal. A local file output that replaces its file
 (`mode: write` without `collision_policy: fail_if_exists`) does so whatever the
 earlier file holds. When the earlier file was changed, removed or put back
@@ -122,6 +130,7 @@ is not written again.
 | Commit outcome is `response-lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
 | Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
+| Reconcile gave no verdict (`response-lost`) | Restore access to the target and resume. The coordinator asks again. |
 | Reconcile says `UNKNOWN` | Keep the effect and its successor blocked. Escalate with the target evidence; do not commit or manually finalize. A resume does not ask again. |
 | `FINALIZED` | Reuse the durable finalization. Scheduler repair may close remaining pending-sink work without re-publication. |
 
@@ -140,6 +149,11 @@ staging files until reconciliation completes. A divergent final file,
 unsupported filesystem, ambiguous rename result, or unverifiable tail is
 `UNKNOWN`; do not append or replace it again. An earlier file that the run was
 about to replace is the exception described under "Mental model".
+
+Before you resume a run whose output is on a network share, check that the
+share is mounted: a run that was cut after its write and is resumed while the
+folder exists but the share is not mounted finds neither the output nor its
+staged file, records `UNKNOWN` and stays blocked.
 
 Perform **staging cleanup** only after the owning effect is `FINALIZED`, or
 after code has proved that the candidate is unreferenced and outside the
@@ -173,6 +187,10 @@ claim must share the target transaction. Missing ledger DDL, insufficient
 permissions, or a transaction boundary that cannot prove the effect ID is a
 preflight failure; it is not a reason to fall back to legacy writes.
 
+A ledger that is missing next to an existing target table is `UNKNOWN`: the
+record of the write is gone. If the target table is missing too, the
+connection leads to another or an empty database, and that gives no verdict.
+
 A row with a field the target table has no column for is refused whole: none of
 its values are written. It is recorded with a reason that names the fields and
 follows the output's `on_write_failure`; the other rows are written. A field
@@ -191,9 +209,11 @@ declared upsert. An exact existing record lets the member finalize without a
 write. After any recorded write attempt, a differing record remains `UNKNOWN`
 until resolved.
 
-A reconcile verdict already recorded as `UNKNOWN` is kept when the same run is
-resumed; resuming does not write. Start a new run of the pipeline to perform
-the upsert.
+A lookup that Dataverse did not answer, or answered with 401, 403, 408, 429 or a
+server error, gives no verdict; the next resume looks the row up again. Two
+records for one key, a differing record after a write attempt and an unreadable
+answer are recorded as `UNKNOWN` and kept. Start a new run of the pipeline to
+perform the upsert.
 
 A row whose alternate key is missing, empty or not text, that lacks a mapped
 field, or whose lookup value is not a record reference is refused before any
@@ -223,7 +243,8 @@ the configured secret reference and are never stored in Landscape.
 ## Operator repair boundary
 
 An operator may restore service, correct credentials or target availability,
-provision approved target ledger DDL, and resume the coordinator. An operator
+provision approved target ledger DDL, and resume the coordinator. Do not
+provision an empty ledger for a run that has already written. An operator
 must not manufacture a descriptor, change the plan hash, mark an effect
 `FINALIZED`, or convert `UNKNOWN` to `NOT_APPLIED` with SQL. If native target
 evidence cannot establish an exact result, preserve the incident as

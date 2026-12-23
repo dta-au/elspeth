@@ -591,6 +591,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   that file was changed, removed or put back after the run was cut. It no longer
   refuses, and it no longer reports rows as written when an earlier file with
   the same content was removed.
+- An output that could not be reached no longer blocks a run for good. A
+  database, Dataverse, local file or audit bundle output that gives no answer
+  when ELSPETH checks what it already holds ends the command with exit code 1
+  and a message that names the output plugin. Restore access and resume the run.
+  Before, one failed Dataverse lookup in a running pipeline, or an outage during
+  a resume, was recorded as a contradiction and the run could not be finished.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

@@ -17,7 +17,12 @@ from sqlalchemy import Column, Integer, MetaData, Table, Text, create_engine
 
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.sink_effect_http import SinkEffectHTTPEnvironment
-from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectState
+from elspeth.contracts.sink_effects import (
+    SinkEffectAttemptAction,
+    SinkEffectReconcileKind,
+    SinkEffectState,
+    SinkEffectTargetUnavailableError,
+)
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionSeam,
@@ -35,6 +40,7 @@ from elspeth.plugins.sinks.text_sink import TextSink
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.landscape import RecorderSetup, make_landscape_db, make_recorder_with_run
 from tests.unit.engine.test_sink_effect_fresh_member import _FlowPostFactory, _request, _TracingDataverseClient
+from tests.unit.plugins.sinks import test_audit_export_bundle_effects as bundle
 from tests.unit.plugins.sinks import test_dataverse_sink as dataverse
 from tests.unit.plugins.sinks import test_power_automate_sink as power_automate
 from tests.unit.plugins.sinks import test_remote_object_sink_effects as remote
@@ -272,6 +278,8 @@ class _DisturbedDataverseClient(_TracingDataverseClient):
             if self.disturbance == "changed":
                 return replace(page, rows=[{**page.rows[0], "fullname": "Somebody Else"}])
             return page
+        if self.disturbance == "unreadable":
+            raise DataverseClientError("Invalid JSON from Dataverse", retryable=False, status_code=200)
         status = None if self.disturbance in ("refused", "timeout") else int(self.disturbance or 0)
         raise DataverseClientError(f"lookup failed: {self.disturbance}", retryable=False, status_code=status)
 
@@ -343,7 +351,7 @@ _BUILD: dict[str, Callable[[Path, str], _Target]] = {
 
 _NOT_ASKED = [
     *(("database", how) for how in ("folder-gone", "folder-empty", "no-permission", "locked")),
-    *((name, how) for name in ("csv", "json", "text", "document") for how in ("no-permission", "folder-gone", "folder-empty")),
+    *((name, how) for name in ("csv", "json", "text", "document") for how in ("no-permission", "folder-gone")),
     *(("aws_s3", how) for how in _S3_ERRORS),
     *(("azure_blob", how) for how in _AZURE_ERRORS),
     *(("dataverse", how) for how in ("refused", "timeout", "401", "403", "429", "503")),
@@ -353,6 +361,10 @@ _CONTRADICTED = [
     ("database", "ledger-dropped"),
     ("database", "marker-divergent"),
     *((name, "changed") for name in ("csv", "json", "text", "document", "aws_s3", "azure_blob")),
+    # The folder answers: neither the output nor its staged file is there.
+    *((name, "folder-empty") for name in ("csv", "json", "text", "document")),
+    ("dataverse", "400"),
+    ("dataverse", "unreadable"),
     ("dataverse", "two-records"),
     ("dataverse", "changed"),
     ("power_automate", "answers-unknown"),
@@ -477,3 +489,66 @@ def test_a_first_lookup_that_fails_in_a_running_pipeline_is_asked_again(
     print("STORY first lookup:", how, "during", type(during.value).__name__, "after", after, "writes", target.writes())
     assert after == SinkEffectState.FINALIZED.value
     assert target.writes() == 1
+
+
+def test_a_replacing_output_waits_for_its_missing_folder(setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The write was planned, not begun: without its folder the output is not planned anew somewhere else."""
+    target = _local("csv")(tmp_path, "folder-gone")
+    request = _request(setup, "csv", target.row)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, target, request, fault=SinkEffectExecutionSeam.AFTER_PLAN_CAS)
+    with target.disturb():
+        with pytest.raises(SinkEffectTargetUnavailableError, match=r"The output \(csv\) could not be reached .*FileNotFoundError"):
+            _execute(setup, target, request)
+        assert not (tmp_path / "out").exists()
+    assert _execute(setup, target, request).effect.state is SinkEffectState.FINALIZED
+    assert target.writes() == 1
+
+
+@pytest.mark.parametrize("how", ["refused", "timeout"])
+def test_the_error_names_the_output_and_never_the_providers_text(
+    setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    target = _dataverse(tmp_path, how)
+    request = _request(setup, target.open_sink().name, target.row)
+    with target.disturb(), pytest.raises(SinkEffectTargetUnavailableError) as told:
+        _execute(setup, target, request)
+    assert str(told.value) == (
+        "The output (dataverse) could not be reached to check what it already holds (DataverseClientError). "
+        "No row was written by this check. Restore access and resume the run."
+    )
+
+
+# --- audit export bundle ----------------------------------------------------
+
+
+@pytest.mark.parametrize("published", [True, False], ids=["written", "not-written"])
+@pytest.mark.parametrize("how", ["folder-gone", "no-permission", "tree-no-permission", "file-no-permission"])
+def test_an_audit_bundle_that_cannot_be_read_gives_no_verdict(tmp_path: Path, how: str, published: bool) -> None:
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    plan = bundle._prepare(folder / "audit")
+    if published:
+        bundle.bundle_effects.commit_audit_export_bundle(plan)
+    tree = bundle._target(plan) if published else bundle._stage(plan)
+    away = {
+        "folder-gone": lambda: _moved(folder),
+        "no-permission": lambda: _mode(folder, 0),
+        "tree-no-permission": lambda: _mode(tree, 0),
+        "file-no-permission": lambda: _mode(tree / "run.csv", 0),
+    }[how]
+    with away(), pytest.raises(SinkEffectTargetUnavailableError, match=r"The output \(csv\)"):
+        bundle.bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv")
+    expected = SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR if published else SinkEffectReconcileKind.NOT_APPLIED
+    assert bundle.bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is expected
+
+
+def test_an_audit_folder_replaced_by_something_else_is_an_answer(tmp_path: Path) -> None:
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    plan = bundle._prepare(folder / "audit")
+    with _moved(folder):
+        folder.write_text("a file")
+        told = bundle.bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv")
+        folder.unlink()
+    assert told.kind is SinkEffectReconcileKind.UNKNOWN

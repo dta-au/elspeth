@@ -1195,9 +1195,16 @@ coordinator calls `reconcile_fresh_member_effect()` instead of
 recorded reconcile verdict; a recorded verdict is reused as it stands. The
 fresh method returns `NOT_APPLIED` for a single differing record to permit the
 declared first write, returns `APPLIED_WITH_EXACT_DESCRIPTOR` for an exact
-match, and leaves ambiguous or unverifiable lookups `UNKNOWN`. Once any commit
+match, and leaves ambiguous or unreadable answers `UNKNOWN`. Once any commit
 attempt is recorded, the coordinator uses ordinary member reconciliation when
 a new lookup is needed.
+
+A verdict needs an answer. When the target could not be asked (no connection, a
+timeout, no access, a busy or locked target), reconciliation raises
+`SinkEffectTargetUnavailableError` with the plugin name and the cause. The
+coordinator records the attempt as `response-lost`, the run ends resumable, and
+the next resume asks again. `UNKNOWN` is for an answer that contradicts the plan;
+it is kept.
 
 #### Effect identity and target authority
 

@@ -45,6 +45,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
+    SinkEffectTargetUnavailableError,
 )
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.core.canonical import canonical_json
@@ -121,6 +122,12 @@ def _member_authority(ctx: RestrictedSinkEffectContext) -> Callable[[], None]:
     if ctx.before_send is None:
         raise FrameworkBugError("Dataverse member effect requires dispatch authority")
     return ctx.before_send
+
+
+def _lookup_was_not_answered(error: DataverseClientError) -> bool:
+    """No response, no access, or a busy service: nothing was said about the record."""
+    status = error.status_code
+    return status is None or status in (401, 403, 408, 429) or status >= 500
 
 
 def _is_row_attributable_write_error(error: DataverseClientError) -> bool:
@@ -391,7 +398,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:19aed3097a2eb47f"
+    source_file_hash: str | None = "sha256:84c628b98a6dec87"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -931,6 +938,8 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         except DataverseClientError as exc:
             if exc.status_code == 404:
                 return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))
+            if _lookup_was_not_answered(exc):
+                raise SinkEffectTargetUnavailableError(self.name, exc) from exc
             return SinkEffectReconcileResult.unknown(evidence=self._member_group_evidence(plan, "unverifiable"))
         if len(response.rows) == 0:
             return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))

@@ -1839,6 +1839,25 @@ class SinkEffectCommitResult:
         return failure
 
 
+class SinkEffectTargetUnavailableError(RuntimeError):
+    """The target gave no answer about a planned write, so there is no verdict.
+
+    An adapter raises this from reconciliation when its question was not
+    answered: no connection, a timeout, no access, a busy or locked target. An
+    answer that contradicts the plan is a verdict, ``UNKNOWN``. The coordinator
+    records the attempt as ``response-lost``, and the next resume asks again.
+    """
+
+    def __init__(self, plugin_name: str, cause: BaseException) -> None:
+        # The class name only: a provider's text can hold addresses or values.
+        self.plugin_name = plugin_name
+        self.cause_type = type(cause).__name__
+        super().__init__(
+            f"The output ({plugin_name}) could not be reached to check what it already holds ({self.cause_type}). "
+            "No row was written by this check. Restore access and resume the run."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class SinkEffectReconcileResult:
     kind: SinkEffectReconcileKind
@@ -1993,7 +2012,8 @@ class FreshMemberReconcileCapability:
 
         A differing target is NOT_APPLIED so the member can perform its
         declared first write. An exact match returns APPLIED_WITH_EXACT_DESCRIPTOR.
-        An ambiguous or unverifiable lookup stays UNKNOWN.
+        An ambiguous or unreadable answer stays UNKNOWN. A lookup that got no
+        answer raises SinkEffectTargetUnavailableError.
         """
         raise NotImplementedError
 
@@ -2075,6 +2095,7 @@ __all__ = [
     "SinkEffectRole",
     "SinkEffectRuntimeBinding",
     "SinkEffectState",
+    "SinkEffectTargetUnavailableError",
     "sink_effect_descriptor_payload",
     "sink_effect_returned_result_body",
 ]
