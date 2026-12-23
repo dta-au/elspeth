@@ -11,9 +11,10 @@ from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, Term
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.core.landscape.data_flow.tokens import _releases_query
 from elspeth.core.landscape.database import begin_write
 from elspeth.core.landscape.scheduler_repository import record_group_loss
-from elspeth.core.landscape.schema import collector_group_failures_table
+from elspeth.core.landscape.schema import collector_group_failures_table, group_records_table
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
 from tests.helpers.sqlite_steps import sqlite_steps
 
@@ -877,12 +878,46 @@ def test_only_an_empty_group_without_a_verdict_is_owed_one() -> None:
     assert owed(run_id="another-run", opener_node_ids=[opener]) == ()
 
 
-def test_finding_empty_groups_does_not_visit_the_other_node_states_of_the_run() -> None:
-    """Every intake pass asks this, so its work must not grow with the run."""
+def _add_groups_with_members(setup: RecorderSetup, count: int) -> list[str]:
+    """Add groups with one member each, whose openers hold no node state; return the openers."""
+    leader, now = setup.coordination_token, datetime.now(UTC)
+    groups = []
+    for index in range(1000, 1000 + count):
+        _row, token = setup.factory.data_flow.create_row_with_token(
+            setup.source_node_id, index, {"id": index}, source_row_index=index, ingest_sequence=index, coordination_token=leader
+        )
+        group = {"group_id": f"group-{index}", "opener_token_id": token.token_id, "closes_group_id": f"closed-{index}"}
+        groups.append(group | {"run_id": setup.run_id, "kind": FrameKind.EXPAND.value, "member_count": 1, "created_at": now})
+    with setup.db.engine.begin() as conn:
+        conn.execute(insert(group_records_table), groups)
+    return [str(group["opener_token_id"]) for group in groups]
+
+
+def test_finding_empty_groups_does_not_visit_the_rest_of_the_run() -> None:
+    """Every intake pass asks this, so its work must not grow with the node states or the groups of the run."""
     steps = []
-    for other_states in (10, 200):
-        setup, opener, _waiting = _run_with_empty_groups(other_states=other_states)
+    for others in (10, 200):
+        setup, opener, _waiting = _run_with_empty_groups(other_states=others)
+        _add_groups_with_members(setup, others)
         find = partial(setup.factory.barrier_restore.pending_empty_expansion_groups, run_id=setup.run_id, opener_node_ids=[opener])
         steps.append(sqlite_steps(setup.db.engine, find))
     few, many = steps
     assert many == few
+
+
+def _release_ids(setup: RecorderSetup, opener: str, closed: str) -> set[str]:
+    with setup.db.engine.connect() as conn:
+        query = _releases_query(run_id=setup.run_id, representative_token_id=opener, closed_group_id=closed)
+        return {row.group_id for row in conn.execute(query)}
+
+
+def test_finding_the_releases_of_a_group_does_not_visit_the_other_groups() -> None:
+    steps = []
+    for others in (10, 200):
+        setup = make_recorder_with_run(run_id="run-releases")
+        openers = _add_groups_with_members(setup, others)
+        assert _release_ids(setup, openers[3], "closed-1007") == {"group-1003", "group-1007"}
+        assert _release_ids(setup, openers[3], "closed-1003") == {"group-1003"}
+        steps.append(sqlite_steps(setup.db.engine, partial(_release_ids, setup, openers[3], "closed-1007")))
+    few, many = steps
+    assert few < many * 1.1 and many < few * 1.1
