@@ -118,7 +118,8 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "issuance.settle_on": ("issuance._record_outcome",),
     "issuance.transfer_on": ("issuance._dispose", "issuance._decision"),
     "pins._close": (),
-    "pins._issue": (),
+    "pins._insert_pin_on": (),
+    "pins._issue": ("pins._insert_pin_on",),
     "pins._release": (),
     "pins._renew_live_pin": (),
     "pins.accept_import_on": (),
@@ -127,17 +128,19 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "pins.expire_grant_on": ("pins._close",),
     "pins.expire_pin_on": ("pins._release",),
     "pins.issue_share_pin_on": ("pins._issue",),
-    "pins.issue_source_pin_on": ("pins._issue",),
     "pins.release_pin_on": ("pins._release",),
+    "pins.store_drafted_pin_on": ("pins._insert_pin_on",),
     "protection.quarantine_on": ("discrepancy.record_discrepancy_on",),
     "protection.refresh_hints_on": ("transitions.transition_digest",),
     "publication._connect_on": (),
+    "publication._insert_declarations_on": (),
+    "publication._insert_headers_on": (),
     "publication._publish_on": ("publication._write_on",),
-    "publication._write_on": ("publication._write_staged_on", "publication._connect_on"),
-    "publication._write_staged_on": (),
+    "publication._write_on": ("publication._insert_headers_on", "publication._insert_declarations_on", "publication._connect_on"),
+    "publication._write_staged_on": ("publication._insert_headers_on", "publication._insert_declarations_on"),
     "publication.publish_on": ("publication._publish_on",),
     "publication.publish_receipt_page_on": ("publication._publish_on",),
-    "publication.publish_staging_on": ("publication._publish_on",),
+    "publication.store_staged_rows_on": ("publication._write_staged_on",),
     "publication.write_publications_on": ("publication._write_on",),
     "retirement._record_ownership": ("retirement._retire_claims",),
     "retirement._retire_claims": (),
@@ -195,8 +198,8 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     # authority, as one bounded repeat: the phase form of the store's three, proven by ``_phase_owner``.
     "inline._settle": ("9a67fb2bedfe17f0df1db887", ("inline._register_on",)),
     "inheritance.prepare_source_pin": (
-        "bcb5867a0899e6cf857b1986",
-        ("authority.renew_staging_on", "pins.issue_source_pin_on", "authority.renew_staging_on"),
+        "53acfebcc03a08625e7d7bfa",
+        ("pins.store_drafted_pin_on", "authority.renew_staging_on"),
     ),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
@@ -238,17 +241,21 @@ _PAGED = {
     "closure.finish_closure_on": "ccfbb3e91abc02af51d4cdbb",
     "issuance.close_epoch_on": "66be4e91744f59b8a6c6644e",
     "issuance.return_page_on": "7169c28a9513ab2fa0f4651f",
-    "pins._issue": "eba56624414254ff6c706695",
-    "pins._release": "7fdbd06ca4e868ea7dfa1e10",
+    "pins.store_drafted_pin_on": "0c37928ab320cf958f4ff375",
+    "pins._issue": "0fce9e53a62b66038d8d2e0f",
+    "pins._release": "499fa00499e2d62110f24f69",
     "protection.refresh_hints_on": "24089a9a929765e013b25f78",
     "publication._connect_on": "f534e01f8fab85627db10a5c",
-    "publication._publish_on": "ed5818410ac807b5f64da9d7",
-    "publication._write_on": "a742db11c2e2b5242cf373da",
+    "publication._publish_on": "3a3fc4629a38ec1aaf6999d0",
+    "publication._write_on": "49d49526a2f66cddf75ed5bf",
     "runtime.publish_page_on": "f03e1611cd88e0a115222865",
     "runtime.require_prior_page_on": "099edcaf7c80549b807c4be1",
     "retirement._record_ownership": "3144db6e14d9dcc99eaac4d9",
     "retirement._retire_claims": "8baa616b7b4f1958c77c57cf",
     "seat.invalidate_displaced_on": "7073ff348a519535583bcb94",
+    "publication._insert_declarations_on": "7ba273ddd523bdc925d670cf",
+    "publication._insert_headers_on": "09c1a423694af9886f3d735a",
+    "publication._write_staged_on": "24779731d835968806fafe57",
 }
 
 # These two connection-taking operations have no production caller.
@@ -262,12 +269,20 @@ _UNCALLED = {
 # the existing business transaction are part of the same decision.
 _CALLBACKS = {
     "admission.admit_run_on": "928b6730f0c82915d2b8de7c",
+    # The rows of a large pin and header are stored before the namespace is locked. These two decide under it.
+    "pins.issue_drafted_pin_on": "ddf9abc9aa6815eab1298364",
+    "publication.publish_staging_on": "8274fc58a8dfcc41285f80a4",
     _BRIDGE: "3e6a7a81871020f6090a048b",
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
     "attempts._member_evidence_on": "d7a2ce94a06d6b0933ecd40e",
     "attempts._attempts_evidence_on": "7159adfae5bfe56437575d05",
     "attempts.require_seals_on": "11b8410f9a454f6b5bd19da4",
+    # The rows of a pin and of a run header, packed outside the transaction. The owner of each table inserts and counts them.
+    "bulk_rows.pack_rows": "7d20d7a987d14f9f0e2ff142",
+    "bulk_rows.unpack": "e713e22d19bd32649cfd3db2",
+    "pins.draft_source_pin": "1a394d89c90c1ae2c995991d",
+    "pins._count_held_on": "41fbf57da7efe8254cd0b1fc",
     # Both nomination and the locked recheck exclude runs and admissions.
     "cleanup._expired": "3191dc2139f53d3cf797771d",
     "cleanup._unadmitted": "7cc978f8641a701502c9ea38",
@@ -302,7 +317,6 @@ _CALLBACKS = {
 _RENEWALS: dict[str, tuple[str, tuple[str, ...]]] = {
     "admission.renew_preparation_on": ("7fe02e4e5c041bd51ca8ab75", ("authority.renew_staging_on",)),
     "admission._check_manifest": ("2f63f3c97a52d58783471795", ("authority.renew_staging_on", "authority.renew_staging_on")),
-    "inheritance._members_on": ("17fc61d22e590af328e9c38e", ("authority.renew_staging_on",)),
     "pins._require_share_use": ("19ac37fa1ed6aa1a09a6de07", ("pins._renew_live_pin",)),
     "pins.require_source_pin_on": ("9638140ac4a71552cb8c8c3f", ("pins._renew_live_pin",)),
     "pins.require_source_pin_page_on": ("82f92e50dffc9abea014f168", ("pins._renew_live_pin",)),
@@ -360,7 +374,7 @@ _FENCED = {
     "scheduler.queue.SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink": ("self._payloads.publish_on",),
 }
 _ESTABLISHMENT = {
-    "run_lifecycle_repository.RunLifecycleRepository.begin_run": ("admission.admit_run_on", "publication.publish_staging_on"),
+    "run_lifecycle_repository.RunLifecycleRepository.begin_run": ("publication.store_staged_rows_on", "admission.admit_run_on"),
     "run_coordination_repository.RunCoordinationRepository.acquire_export_leadership": ("seat.invalidate_displaced_on",),
     "run_coordination_repository.RunCoordinationRepository.acquire_reconciliation_leadership": ("seat.invalidate_displaced_on",),
     "run_coordination_repository.RunCoordinationRepository.acquire_run_leadership": ("seat.invalidate_displaced_on",),

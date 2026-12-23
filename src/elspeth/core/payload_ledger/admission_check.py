@@ -21,9 +21,9 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import PayloadHolderState
 from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
+from elspeth.core.payload_ledger import bulk_rows
 from elspeth.core.payload_ledger.admission import (
     CheckedManifest,
-    DigestRange,
     renew_preparation_on,
     require_exact_borrowing_on,
     require_same_attempts_on,
@@ -34,8 +34,6 @@ from elspeth.core.payload_ledger.durability import durable_transaction
 _PAGE = 100
 # After this many pages the reservation and the source pin are renewed.
 _PAGES_PER_RENEWAL = 100
-# One statement of the writer rechecks at most this many payloads.
-_RECHECKED_DIGESTS = 5_000
 
 
 def check_admission(
@@ -71,7 +69,7 @@ def check_admission(
     # Two attempts of one run can hold the same payload.
     counts = Counter(member.sha256 for sealed in admission.sealed for member in sealed.members)
     ranges = tuple(
-        DigestRange(digests[-1], sum(counts[digest] for digest in digests))
-        for digests in batched(sorted(counts), _RECHECKED_DIGESTS, strict=False)
+        bulk_rows.DigestRange(digests[-1], sum(counts[digest] for digest in digests))
+        for digests in batched(sorted(counts), bulk_rows.ROWS_PER_STATEMENT, strict=False)
     )
     return CheckedManifest(admission, permit, admission.fingerprint(permit), ranges)

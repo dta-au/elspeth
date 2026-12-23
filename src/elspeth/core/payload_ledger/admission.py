@@ -49,6 +49,7 @@ from elspeth.core.payload_ledger.authority import (
     retire_staging_on,
 )
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
+from elspeth.core.payload_ledger.bulk_rows import DigestRange
 
 _SCOPE = "elspeth_run_payload_admission"
 
@@ -191,14 +192,6 @@ def _check_header(
         )
         if active is None:
             raise PayloadAdmissionError("New RUN requires its first leader and active membership")
-
-
-@dataclass(frozen=True, slots=True)
-class DigestRange:
-    """How many sealed members a selection has up to one digest, from the range before it."""
-
-    last: str
-    members: int
 
 
 @dataclass(frozen=True, slots=True)

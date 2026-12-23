@@ -722,7 +722,9 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # A source pin and a RUN reservation move their end while their owner makes progress:
 # pins._renew_live_pin and authority.renew_staging_on, one update each. A staged header
 # writes its prepared associations and obligations in publication._write_staged_on.
-_EXPECTED_DML_COUNT = 269
+# The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
+# is locked; those of a share pin still by pins._issue.
+_EXPECTED_DML_COUNT = 270
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -877,7 +879,7 @@ _EXPECTED_DML_COUNT = 269
 # against the base tree: 257 -> 259, no departures, write set unchanged. With the six inserts
 # of the inline payload registration the merged tree has 265, and with the four writes of the
 # renewals and the staged header 269.
-_EXPECTED_DML_INVENTORY_SHA256 = "b1a7b18c686dd69cbb59588b049fcb4836ed68ebce0a16b890450bd9f53b20db"
+_EXPECTED_DML_INVENTORY_SHA256 = "0f2ab727537028bd9b8c7b82fc6feabe02b69f46f0ea97945361f51591852044"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1283,7 +1285,11 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "2e7150bfa7386ff8e27d650fe760842c88ab438b4d
 # (whole pin, page, share use) and seven to renew_staging_on (manifest twice, borrowed members,
 # source pin twice, store, preparation page). _write_on -> _write_staged_on is the last arrival;
 # _publish_on -> _write_on moves cd0fbca9c150fabe -> cd8f67d6fd2aad5d. None departed.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 269
+# The rows of a source pin and of a staged header go in before the namespace is locked. Seven edges
+# to _insert_pin_on, _insert_headers_on, _insert_declarations_on and store_drafted_pin_on and one from
+# store_staged_rows_on arrive; two to renew_staging_on, issue_source_pin_on -> _issue and
+# _write_on -> _write_staged_on depart, and _publish_on -> _write_on moves back.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 273
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1321,7 +1327,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 269
 # publication.write_publications_on passes a page to _write_on. Measured by the gate's
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "7841b85e59d44d5fd74b4e9fd9604117c1e90d3edb4d846b5f6b693806578aaf"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "84bfac7e8fe07178408162a4ceec1159d28551f5330ab32230f970715ff4521d"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -19667,9 +19673,9 @@ _FINALIZATION_PAYLOAD_MODULES = {
     **_PAYLOAD_CONTRACTS,
     # Exact active-owner promotion (or fully retired, cancelled staging),
     # verified publication seals, and same-seat prior-epoch invalidation.
-    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "26b9c1d8d00b13ea7a8d18d6561b38d7e7dd95483e4e464a653452312a6930c6",
+    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "fa716c3562b075ea3431b730eb5d245b4de72cf4aa3c2986cc53bd180afd8a19",
     f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "1917bad68dd8cbc5c4673f2f5cf159211f593b457a4f10f658d6b47d9f4e6066",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "7a590a5ba587a0961abc044fc439936ca2d5b208929a13ab90f0f75065a8a7ed",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "aebe646e7597a5549cf7ffc800515dbba5965340ac1f100dfbb32ed6aee382d4",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -20219,6 +20225,8 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
     try:
         checked = check_admission(self._db, payload_admission, permit=run_start_permit)
         with durable_transaction(self._db, confirm=confirm) as conn:
+            if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
+                store_staged_rows_on(conn, payload_admission.binding, payload_admission.staging, publication, source_pin=payload_admission.source_pin)
             with admit_run_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit, checked=checked) as admitted:
                 if admitted.existing:
                     if isinstance(payload_admission, AuditOnlyAdmission):
@@ -20374,6 +20382,7 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
         "check_admission": "elspeth.core.payload_ledger.admission_check.check_admission",
         "prepare_staging": "elspeth.core.payload_ledger.publication.prepare_staging",
         "publish_staging_on": "elspeth.core.payload_ledger.publication.publish_staging_on",
+        "store_staged_rows_on": "elspeth.core.payload_ledger.publication.store_staged_rows_on",
         "durable_transaction": "elspeth.core.payload_ledger.durability.durable_transaction",
         "Run": "elspeth.contracts.Run",
         "RateLimitPolicy": "elspeth.contracts.rate_limit.RateLimitPolicy",
@@ -21548,6 +21557,8 @@ def test_finalization_refuses_coordination_graph_mutants(finalization_source_uni
         ("payload_generation=admitted.generation", "payload_generation=None"),
         ("if admitted.existing:", "if False:"),
         ("publish_staging_on(\n                            conn,", "publish_staging_on(\n                            foreign,"),
+        ("store_staged_rows_on(\n                        conn,", "store_staged_rows_on(\n                        foreign,"),
+        ("source_pin=payload_admission.source_pin,", "source_pin=None,"),
         ("matches_publication_on(conn, publication.receipt)", "True"),
         ("from elspeth.core.payload_ledger.admission import", "from foreign import"),
         ("from elspeth.contracts.payload_admission import", "from foreign import"),
@@ -23228,7 +23239,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_pin"): (
         "_transaction",
-        "48443f3d65671c6f4b9480751185cc4ce593529f0ff779213f8e82ca9e1e235f",
+        "c23a4eecd7e09ed6141899ff730bb9429c58447aa5f1db53b6a907c87f380a10",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
         "durable_phase",

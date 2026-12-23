@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from itertools import batched, zip_longest
 from typing import Any
 
-from sqlalchemy import Connection, Row, Select, and_, or_, select, tuple_
+from sqlalchemy import Connection, Row, Select, and_, func, or_, select, tuple_
 
 from elspeth.contracts.payload_admission import SealedAttempt
 from elspeth.contracts.payload_identity import (
@@ -49,10 +49,11 @@ from elspeth.core.landscape.schema import payload_pin_members_table as pin_membe
 from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
+from elspeth.core.payload_ledger import bulk_rows
 from elspeth.core.payload_ledger.attempts import require_seal_on
 from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED, _lock_holder, _require_writer, _utc
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
-from elspeth.core.payload_ledger.protection import published_claim, require_unfrozen_on
+from elspeth.core.payload_ledger.protection import frozen_claim, published_claim, require_unfrozen_on
 from elspeth.core.payload_ledger.publication import PublicationReceipt, matches_publication_on, publish_on
 
 _PAGE = 100
@@ -455,7 +456,7 @@ def expire_grant_on(conn: Connection, binding: PayloadBinding, grant: ShareGrant
     _close(conn, binding, grant, retirement_id, expired=True)
 
 
-def _check_source(conn: Connection, binding: PayloadBinding, source: HolderKey, members: tuple[PinMember, ...]) -> None:
+def _lock_source(conn: Connection, binding: PayloadBinding, source: HolderKey) -> None:
     if not isinstance(source, HolderKey) or source.kind is not PayloadHolderKind.RUN:
         raise PayloadPinError("Expected a RUN source")
     lock_pin_holder_on(conn, binding, source)
@@ -476,20 +477,17 @@ def _check_source(conn: Connection, binding: PayloadBinding, source: HolderKey, 
     )
     if header is None:
         raise PayloadPinError("Source must have a live, unmarked ledger generation")
+
+
+def _check_source(conn: Connection, binding: PayloadBinding, source: HolderKey, members: tuple[PinMember, ...]) -> None:
+    _lock_source(conn, binding, source)
     _check_protection(conn, binding, source, members)
 
 
-def _recorded(
-    conn: Connection, pin: UsePin, *, require_unreleased: bool, page: tuple[PinMember, ...] | None = None, contiguous: bool = True
-) -> datetime | None:
-    """Return the present end of exactly this pin, or nothing.
-
-    ``pin`` names the end it was issued with. Its owner may have moved the
-    stored end later since then, and nothing moves it earlier.
-    """
-    p, m = pins.c, pin_members.c
-    key = pin.holder
-    head = select(p.released_at, p.expires_at).where(
+def _recorded_header(pin: UsePin) -> Select[tuple[datetime | None, datetime]]:
+    """Select the release and the present end of the stored pin with this identity, number of members and hash."""
+    p, key = pins.c, pin.holder
+    return select(p.released_at, p.expires_at).where(
         p.pin_id == pin.pin_id,
         p.namespace == pin.namespace,
         p.kind == key.kind,
@@ -501,6 +499,18 @@ def _recorded(
         p.member_count == len(pin.members),
         p.manifest_hash == pin.manifest_hash,
     )
+
+
+def _recorded(
+    conn: Connection, pin: UsePin, *, require_unreleased: bool, page: tuple[PinMember, ...] | None = None, contiguous: bool = True
+) -> datetime | None:
+    """Return the present end of exactly this pin, or nothing.
+
+    ``pin`` names the end it was issued with. Its owner may have moved the
+    stored end later since then, and nothing moves it earlier.
+    """
+    p, m = pins.c, pin_members.c
+    head = _recorded_header(pin)
     if require_unreleased:
         head = head.where(p.released_at.is_(None))
     header = conn.execute(head).one_or_none()
@@ -572,6 +582,121 @@ def load_pin_on(conn: Connection, binding: PayloadBinding, pin_id: str) -> UsePi
     return pin
 
 
+@dataclass(frozen=True, slots=True)
+class PinDraft:
+    """A pin with its hash and the rows of its members, made before the writer opens. It protects nothing yet."""
+
+    pin: UsePin
+    rows: bulk_rows.PackedRows
+    ranges: tuple[bulk_rows.DigestRange, ...]
+
+
+def draft_source_pin(
+    binding: PayloadBinding,
+    *,
+    source: HolderKey,
+    members: tuple[PinMember, ...],
+    pin_id: str,
+    owner_id: str,
+    drafted_at: datetime,
+    duration: timedelta,
+) -> PinDraft:
+    """Build the pin of a source RUN. ``drafted_at`` is the database clock from before the writer opens."""
+    if type(duration) is not timedelta or not timedelta(milliseconds=1) <= duration <= _MAX_DURATION:
+        raise PayloadPinError("Invalid use pin duration")
+    if not isinstance(source, HolderKey) or source.kind is not PayloadHolderKind.RUN:
+        raise PayloadPinError("Expected a RUN source")
+    pin = UsePin(pin_id, binding.namespace, source, owner_id, drafted_at, drafted_at + duration, members)
+    rows = bulk_rows.pack_rows(
+        (bulk_rows.SharedValue("pin_id", pin_id), bulk_rows.SharedValue("namespace", binding.namespace)),
+        ("sha256", "incarnation", "attempt_id"),
+        ((m.sha256, m.incarnation, m.attempt_id) for m in members),
+    )
+    ranges = tuple(
+        bulk_rows.DigestRange(page[-1].sha256, len(page)) for page in batched(members, bulk_rows.ROWS_PER_STATEMENT, strict=False)
+    )
+    return PinDraft(pin, rows, ranges)
+
+
+def _count_held_on(conn: Connection, binding: PayloadBinding, pin: UsePin, *, after: str | None, last: str) -> int:
+    """Lock and count the members of a new pin in one range of digests that its source still holds and publishes."""
+    c, m = claims.c, pin_members.c
+    held = (
+        published_members(binding, pin.holder)
+        .with_only_columns(c.sha256)
+        .join(pin_members, and_(m.sha256 == c.sha256, m.incarnation == c.incarnation, m.attempt_id == c.attempt_id))
+        .where(m.pin_id == pin.pin_id, m.namespace == pin.namespace, m.sha256 <= last, ~frozen_claim())
+        .order_by(c.sha256)
+        .with_for_update(of=digests)
+    )
+    if after is not None:
+        held = held.where(m.sha256 > after)
+    return conn.scalar(select(func.count()).select_from(held.subquery())) or 0
+
+
+def store_drafted_pin_on(conn: Connection, binding: PayloadBinding, draft: PinDraft) -> None:
+    """Store the rows of a drafted pin before :func:`issue_drafted_pin_on` takes the lock that every payload writer needs.
+
+    The source is locked first. PostgreSQL lets others write payloads until
+    the namespace is locked, and nobody sees these rows before the commit.
+    """
+    pin = draft.pin
+    _check_pin_identity(binding, pin)
+    lock_pin_holder_on(conn, binding, pin.holder)
+    now = read_landscape_decision_time(conn)
+    if now < pin.issued_at:
+        raise PayloadPinError("Pin was drafted after the present time")
+    with conn.begin_nested():
+        # The making of the draft took time. The interval of the hold starts now.
+        _insert_pin_on(conn, pin, expires_at=now + (pin.expires_at - pin.issued_at))
+        inserted = 0
+        for rows in bulk_rows.unpack(conn.dialect, pin_members, draft.rows):
+            statement = pin_members.insert().from_select(draft.rows.columns, rows)
+            inserted += conn.execute(statement.execution_options(preserve_rowcount=True)).rowcount
+        if inserted != draft.rows.count:
+            raise PayloadPinError("Expected all pin members")
+
+
+def issue_drafted_pin_on(conn: Connection, binding: PayloadBinding, draft: PinDraft) -> None:
+    """Decide whether the stored pin may be committed: the source must still hold and publish each member.
+
+    The caller rolls everything back on a refusal. The stored rows are
+    compared with the draft page by page, before the owner copies from them.
+    """
+    pin = draft.pin
+    _lock_source(conn, binding, pin.holder)
+    after = None
+    for expected in draft.ranges:
+        if _count_held_on(conn, binding, pin, after=after, last=expected.last) != expected.members:
+            raise PayloadPinError("Incomplete live publication for pin")
+        after = expected.last
+
+
+def _insert_pin_on(conn: Connection, pin: UsePin, *, expires_at: datetime) -> None:
+    ids = (
+        conn.execute(
+            pins.insert()
+            .values(
+                pin_id=pin.pin_id,
+                namespace=pin.namespace,
+                kind=pin.holder.kind,
+                holder_id=pin.holder.holder_id,
+                generation=pin.holder.generation,
+                owner_id=pin.owner_id,
+                issued_at=pin.issued_at,
+                expires_at=expires_at,
+                member_count=len(pin.members),
+                manifest_hash=pin.manifest_hash,
+            )
+            .returning(pins.c.pin_id)
+        )
+        .scalars()
+        .all()
+    )
+    if ids != [pin.pin_id]:
+        raise PayloadPinError("Expected exactly one pin")
+
+
 def _issue(
     conn: Connection,
     binding: PayloadBinding,
@@ -603,28 +728,7 @@ def _issue(
             raise PayloadPinError("Pin does not match the original live request")
         return pin
     with conn.begin_nested():
-        ids = (
-            conn.execute(
-                pins.insert()
-                .values(
-                    pin_id=pin_id,
-                    namespace=pin.namespace,
-                    kind=holder.kind,
-                    holder_id=holder.holder_id,
-                    generation=holder.generation,
-                    owner_id=owner_id,
-                    issued_at=issued_at,
-                    expires_at=deadline,
-                    member_count=len(members),
-                    manifest_hash=pin.manifest_hash,
-                )
-                .returning(pins.c.pin_id)
-            )
-            .scalars()
-            .all()
-        )
-        if ids != [pin_id]:
-            raise PayloadPinError("Expected exactly one pin")
+        _insert_pin_on(conn, pin, expires_at=deadline)
         for page in batched(members, _PAGE, strict=False):
             rows = (
                 conn.execute(
@@ -656,20 +760,6 @@ def issue_share_pin_on(
     row = _lock_grant(conn, binding, grant)
     members = _share_members(conn, binding, grant)
     return _issue(conn, binding, grant.holder, members, pin_id=pin_id, owner_id=owner_id, duration=duration, grant=grant, grant_row=row)
-
-
-def issue_source_pin_on(
-    conn: Connection,
-    binding: PayloadBinding,
-    *,
-    source: HolderKey,
-    members: tuple[PinMember, ...],
-    pin_id: str,
-    owner_id: str,
-    duration: timedelta,
-) -> UsePin:
-    _check_source(conn, binding, source, members)
-    return _issue(conn, binding, source, members, pin_id=pin_id, owner_id=owner_id, duration=duration, grant=None, grant_row=None)
 
 
 def _check_pin_identity(binding: PayloadBinding, pin: UsePin) -> None:
@@ -770,16 +860,16 @@ def _release(conn: Connection, binding: PayloadBinding, pin: UsePin, *, expired:
     _require_writer(conn, binding)
     _check_pin_identity(binding, pin)
     lock_pin_holder_on(conn, binding, pin.holder)
-    recheck_payload_binding(conn, binding)
-    end = _recorded(conn, pin, require_unreleased=False)
-    if end is None:
-        raise PayloadPinError("No matching pin to release")
     p = pins.c
-    previous = conn.scalar(select(p.released_at).where(p.pin_id == pin.pin_id).with_for_update())
-    if previous is not None:
-        if _utc(previous) < pin.issued_at:
-            raise PayloadPinError("Pin release predates issuance")
-        if expired and _utc(previous) < end:
+    header = conn.execute(_recorded_header(pin).with_for_update()).one_or_none()
+    if header is None:
+        raise PayloadPinError("No matching pin to release")
+    end = _utc(header.expires_at)
+    if header.released_at is not None:
+        recheck_payload_binding(conn, binding)
+        if not matches_release_on(conn, pin):
+            raise PayloadPinError("Pin release is incomplete or predates issuance")
+        if expired and _utc(header.released_at) < end:
             raise PayloadPinError("Pin was released before expiry")
         return
     now = read_landscape_decision_time(conn)
@@ -793,23 +883,27 @@ def _release(conn: Connection, binding: PayloadBinding, pin: UsePin, *, expired:
         )
         if changed.rowcount != 1:
             raise PayloadPinError("Expected exactly one pin release")
+        # The members of a pin never change, and its header names their number
+        # and their hash. The caller's readback compares each of them.
         m = pin_members.c
-        for page in batched(pin.members, _PAGE, strict=False):
-            keys = [(member.sha256, member.incarnation, member.attempt_id) for member in page]
+        after = None
+        for page in batched(pin.members, bulk_rows.ROWS_PER_STATEMENT, strict=False):
+            # Nothing bounds the last range, so a member that the pin does not name shows in the count.
+            last = page[-1].sha256
+            bounds = [] if after is None else [m.sha256 > after]
+            if last != pin.members[-1].sha256:
+                bounds.append(m.sha256 <= last)
             released = conn.execute(
                 pin_members.update()
-                .where(
-                    m.pin_id == pin.pin_id,
-                    m.namespace == pin.namespace,
-                    m.released_at.is_(None),
-                    tuple_(m.sha256, m.incarnation, m.attempt_id).in_(keys),
-                )
+                .where(m.pin_id == pin.pin_id, m.namespace == pin.namespace, m.released_at.is_(None), *bounds)
                 .values(released_at=now)
             )
-            if released.rowcount != len(keys):
+            if released.rowcount != len(page):
                 raise PayloadPinError("Incomplete pin member release")
-        if not matches_release_on(conn, pin):
-            raise PayloadPinError("Pin member timestamps disagree with the release")
+            after = last
+        # Every payload writer needs the namespace, so it is locked last. Until
+        # the commit all others still see the pin, and keep what it holds.
+        recheck_payload_binding(conn, binding)
 
 
 def release_pin_on(conn: Connection, binding: PayloadBinding, pin: UsePin) -> None:

@@ -69,7 +69,7 @@ from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.inherited_roles import inherited_members_on, source_roles_on
 from elspeth.core.payload_ledger.liveness import _verify_identity
-from elspeth.core.payload_ledger.pins import lock_source_and_target_on, require_source_pin_on, require_source_pin_page_on
+from elspeth.core.payload_ledger.pins import lock_source_and_target_on, require_source_pin_page_on
 from elspeth.core.payload_ledger.protection import has_live_sources_on
 from elspeth.core.payload_ledger.provisioning import _open_root, _owned_fd, _read_registration_on, provision_payload_root
 from elspeth.core.payload_ledger.publication import (
@@ -468,11 +468,13 @@ class RunPayloadStore:
                 raise PayloadNotFoundError(key)
         raise PayloadAuthorityError("No verified payload hold for this RUN")
 
-    def _check_pin(self, pin: UsePin, deadline: float) -> None:
+    def _check_pin(self, pin: UsePin, page: tuple[PinMember, ...], deadline: float) -> tuple[PayloadAssociation, ...]:
+        """Require one page of the source pin, renew both holds, and return the roles that the source gave these members."""
         with _transaction(self.db, self._policy.limits, deadline) as conn:
             lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
             self._ledger._authorize(conn)
-            require_source_pin_on(conn, self.binding, pin, owner_id=self.authority.reservation_id)
+            require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=page)
+            return source_roles_on(conn, pin, page)
 
     def require_inherited(self, ref: str, *, source_run_id: str, field_name: str) -> None:
         """Validate one exact inherited role and hold it under the current caller."""
@@ -1028,10 +1030,14 @@ class RunPayloadContext:
         if not isinstance(pin, UsePin):
             raise PayloadAdmissionError("Expected an exact source pin")
         store = self.store
+        # Others that write payloads wait for each check, so each covers one
+        # page. The pages are contiguous: together they prove that the stored
+        # pin has exactly these members.
         if store._source_pin is not None:
             if store._source_pin != pin:
                 raise PayloadAdmissionError("Staging already has a different source pin")
-            store._check_pin(pin, store._policy.deadline(members=len(pin.members)))
+            for page in batched(pin.members, 100, strict=False):
+                store._check_pin(pin, page, store._policy.deadline())
             return self
         with store._receipts.lock:
             if store._receipts.by_digest:
@@ -1040,15 +1046,10 @@ class RunPayloadContext:
         for page in batched(pin.members, min(100, store._policy.max_members), strict=False):
             # A page is one operation. The source run may have any number of them.
             deadline = store._policy.deadline()
-            with _transaction(self.db, store._policy.limits, deadline) as conn:
-                lock_source_and_target_on(conn, store.binding, pin, target=store.authority.holder)
-                store._ledger._authorize(conn)
-                require_source_pin_page_on(conn, store.binding, pin, owner_id=store.authority.reservation_id, page=page)
-                for role in source_roles_on(conn, pin, page):
-                    copied._receipts.associate(role)
+            for role in store._check_pin(pin, page, deadline):
+                copied._receipts.associate(role)
             sealed = store._ledger.acquire_many(supplied=(), adopt=tuple(m.sha256 for m in page), deadline=deadline)
             if tuple((m.sha256, m.incarnation) for m in sealed.members) != tuple((m.sha256, m.incarnation) for m in page):
                 raise PayloadAdmissionError("Acquired incarnation differs from the source pin")
             copied._receipts.remember(sealed)
-        copied._check_pin(pin, store._policy.deadline(members=len(pin.members)))
         return RunPayloadContext(copied, self._request_id)

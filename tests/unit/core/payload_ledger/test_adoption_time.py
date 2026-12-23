@@ -23,25 +23,39 @@ from sqlalchemy.exc import IntegrityError
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.payload_admission import SealedAttempt
-from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadHolderKind, PayloadLedgerError, PayloadPinError, UsePin
+from elspeth.contracts.payload_identity import (
+    PayloadAuthorityError,
+    PayloadBinding,
+    PayloadHolderKind,
+    PayloadLedgerError,
+    PayloadPinError,
+    PayloadPublicationError,
+    UsePin,
+)
 from elspeth.contracts.payload_policy import RunPayloadPolicy
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import PayloadHolderState
+from elspeth.core.landscape.schema import payload_associations_table as associations
+from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_holders_table as holders
+from elspeth.core.landscape.schema import payload_obligations_table as obligations
 from elspeth.core.landscape.schema import payload_pin_members_table as pin_members
 from elspeth.core.landscape.schema import payload_pins_table as pins
-from elspeth.core.payload_ledger import cleanup, publication
+from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.schema import runs_table as runs
+from elspeth.core.payload_ledger import bulk_rows, cleanup, inheritance, publication
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, arbitrate
 from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED, renew_staging_on, reserve_holder_on
 from elspeth.core.payload_ledger.discovery import PurgeCursor, preview_purge
 from elspeth.core.payload_ledger.grants import ShareGrants
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.liveness import LockMode
-from elspeth.core.payload_ledger.pins import lock_pin_holder_on, release_pin_on, require_source_pin_page_on
+from elspeth.core.payload_ledger.pins import PinDraft, lock_pin_holder_on, release_pin_on, require_source_pin_page_on
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, _header_receipt
 from elspeth.core.payload_ledger.store import LedgerStore
+from tests.unit.core.payload_ledger import test_runtime
 from tests.unit.core.payload_ledger.test_arbitration import limits, purge
 from tests.unit.core.payload_ledger.test_executor import _cutoff, _pass
 from tests.unit.core.payload_ledger.test_grants import _FILES, _SNAPSHOT
@@ -73,8 +87,8 @@ class _Clock:
         return monotonic() + self.ahead.total_seconds()
 
 
-@pytest.fixture
-def clock() -> Iterator[_Clock]:
+@contextmanager
+def moved_clock() -> Iterator[_Clock]:
     moved = _Clock()
     with ExitStack() as patches:
         for name, module in tuple(sys.modules.items()):
@@ -83,6 +97,12 @@ def clock() -> Iterator[_Clock]:
                     patches.enter_context(patch.object(module, "read_landscape_decision_time", moved.database))
                 if vars(module).get("monotonic") is monotonic:
                     patches.enter_context(patch.object(module, "monotonic", moved.process))
+        yield moved
+
+
+@pytest.fixture
+def clock() -> Iterator[_Clock]:
+    with moved_clock() as moved:
         yield moved
 
 
@@ -122,6 +142,40 @@ def _after_each_page(action: Callable[[int], None]) -> ExitStack:
     stack = ExitStack()
     stack.enter_context(patch.object(LedgerStore, "acquire_many", acquire_many))
     return stack
+
+
+@dataclass
+class _Sent:
+    statements: int = 0
+    many: bool = False
+
+
+@contextmanager
+def _longest_writer(db: LandscapeDB) -> Iterator[_Sent]:
+    """Count what the write transaction with the most statements sends. Reads before or after it make nobody wait."""
+    longest, current = _Sent(), _Sent()
+
+    def begin(conn: Connection) -> None:
+        nonlocal current
+        current = _Sent()
+
+    def sent(conn: Connection, _cursor: Any, _statement: str, _parameters: Any, _context: Any, many: bool) -> None:
+        options = conn.get_execution_options()
+        if options.get(WRITE_INTENT_OPTION) is True:
+            current.statements += 1
+            current.many |= many
+            if current.statements > longest.statements:
+                longest.statements = current.statements
+            longest.many |= many
+
+    hooks = (("begin", begin), ("before_cursor_execute", sent))
+    for name, hook in hooks:
+        event.listen(db.engine, name, hook)
+    try:
+        yield longest
+    finally:
+        for name, hook in hooks:
+            event.remove(db.engine, name, hook)
 
 
 def _state(db: LandscapeDB, run_id: str = "target") -> str | None:
@@ -193,6 +247,21 @@ def _wait_until_blocked(db: LandscapeDB) -> None:
                 return
         sleep(0.05)
     pytest.fail("Nobody waits for the lock")
+
+
+def _stored(db: LandscapeDB, run_id: str) -> dict[str, int]:
+    """What the start of ``run_id`` has left: its pin on the source, the rows of its header and the header itself."""
+    own = (publications, obligations, associations)
+    with db.read_only_connection() as conn:
+        counts = {
+            "pins": conn.scalar(select(func.count()).select_from(pins)),
+            "pin members": conn.scalar(select(func.count()).select_from(pin_members)),
+            "runs": conn.scalar(select(func.count()).select_from(runs).where(runs.c.run_id == run_id)),
+        }
+        named = select(publications.c.publication_id).where(publications.c.holder_id == run_id)
+        for table in own:
+            counts[table.name] = conn.scalar(select(func.count()).select_from(table).where(table.c.publication_id.in_(named)))
+    return {name: count for name, count in counts.items() if count}
 
 
 class AdoptionTimeCases:
@@ -539,6 +608,144 @@ class AdoptionTimeCases:
         # One page of 100 seals each time. Single checks took more than 13 statements for each of the 30.
         assert statements < 200
 
+    def test_what_others_wait_for_sends_no_more_statements_for_more_payloads(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """Pin, header and release hold the lock of every payload writer. None of them may work through the payloads one by one."""
+        sent: list[int] = []
+        for payloads in (4 * 3, 4 * 40):
+            source, target = f"source-{payloads}", f"target-{payloads}"
+            _completed(ledger_db, tmp_path, payloads=payloads, run_id=source)
+            context = staged(ledger_db, tmp_path, run_id=target)
+            with _longest_writer(ledger_db) as pinned:
+                pin = prepare_source_pin(ledger_db, admission=context.admission, source_run_id=source, mode=RunMode.REPLAY)
+            assert pin is not None
+            adopted = context.inherit(pin)
+            with _longest_writer(ledger_db) as admitted:
+                token = promoted(adopted)
+            adopted.activate(token=token)
+            with _longest_writer(ledger_db) as released:
+                release_source_pin(ledger_db, admission=adopted.admission, pin=pin)
+            sent += [writer.statements for writer in (pinned, admitted, released)]
+            assert not any(writer.many for writer in (pinned, admitted, released))
+        assert sent[:3] == sent[3:]
+        # The header on PostgreSQL sends the most: 64.
+        assert max(sent) <= 64
+
+    def test_a_large_takeover_is_written_and_released_in_several_documents(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bulk_rows, "ROWS_PER_STATEMENT", 7)
+        _completed(ledger_db, tmp_path, payloads=30)
+        context, pin = _begin(ledger_db, tmp_path)
+        adopted = context.inherit(pin)
+        adopted.activate(token=promoted(adopted))
+        release_source_pin(ledger_db, admission=adopted.admission, pin=pin)
+        header = _header_receipt(adopted.admission, adopted.associations)
+        with ledger_db.read_only_connection() as conn:
+            assert publication.matches_publication_on(conn, header)
+            assert conn.scalar(select(func.count()).select_from(pin_members).where(pin_members.c.released_at.is_not(None))) == 30
+
+    def test_a_pin_is_refused_when_the_source_gave_up_a_payload_since_it_was_read(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _completed(ledger_db, tmp_path)
+        context = staged(ledger_db, tmp_path, run_id="target")
+        draft = inheritance.draft_source_pin
+
+        def given_up(binding: PayloadBinding, **request: Any) -> PinDraft:
+            drafted = draft(binding, **request)
+            with ledger_db.write_connection() as conn:
+                digest = drafted.pin.members[-1].sha256
+                changed = conn.execute(digests.update().where(digests.c.sha256 == digest).values(protection_hint=0))
+                assert changed.rowcount == 1
+            return drafted
+
+        monkeypatch.setattr(inheritance, "draft_source_pin", given_up)
+        with pytest.raises(PayloadPinError, match="Incomplete live publication"):
+            prepare_source_pin(ledger_db, admission=context.admission, source_run_id="origin", mode=RunMode.REPLAY)
+        assert _stored(ledger_db, "target") == {}
+
+    def test_a_header_is_refused_when_a_payload_was_given_up_since_it_was_checked(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """The rows are stored before the deciding count. A refusal takes all of them back, and the run was never recorded."""
+        _completed(ledger_db, tmp_path)
+        context, pin = _begin(ledger_db, tmp_path)
+        adopted = context.inherit(pin)
+        before = _stored(ledger_db, "target")
+        store, stored = test_runtime.header_rows_on, []
+
+        @contextmanager
+        def given_up(conn: Connection, *arguments: Any) -> Iterator[None]:
+            with store(conn, *arguments):
+                # The rows are there, and the content is no longer protected when the admission counts.
+                stored.append(conn.scalar(select(func.count()).select_from(obligations).where(obligations.c.holder_id == "target")))
+                changed = conn.execute(digests.update().where(digests.c.sha256 == pin.members[-1].sha256).values(protection_hint=0))
+                assert changed.rowcount == 1
+                yield
+
+        with patch.object(test_runtime, "header_rows_on", given_up), pytest.raises(PayloadLedgerError):
+            promoted(adopted)
+        assert stored == [len(pin.members)]
+        assert _stored(ledger_db, "target") == before
+        # The reservation is as it was, so the same start succeeds.
+        adopted.activate(token=promoted(adopted))
+
+    def test_another_run_writes_and_starts_while_a_replay_takes_over(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _completed(ledger_db, tmp_path)
+        over = Event()
+
+        def beside() -> int:
+            done = 0
+            with _another_process(ledger_db) as other:
+                while not over.is_set() or not done:
+                    run = staged(other, tmp_path, run_id=f"beside-{done}")
+                    run.store.store_as(f"beside {done}".encode(), field_name="input", critical=True)
+                    run.activate(token=promoted(run)).store(f"beside {done}, active".encode())
+                    done += 1
+            return done
+
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(beside)
+            try:
+                context, pin = _begin(ledger_db, tmp_path)
+                adopted = context.inherit(pin)
+                adopted.activate(token=promoted(adopted))
+                release_source_pin(ledger_db, admission=adopted.admission, pin=pin)
+            finally:
+                over.set()
+            assert running.result() > 0
+
 
 class TestAdoptionTime(AdoptionTimeCases):
     """SQLite. PostgreSQL runs the same cases."""
+
+    @pytest.mark.parametrize(
+        ("table", "refusal"),
+        [
+            ("payload_pin_members", "Expected all pin members"),
+            ("payload_obligations", "Incomplete payload obligations of a RUN header"),
+            ("payload_associations", "Incomplete payload associations of a RUN header"),
+        ],
+    )
+    def test_a_row_that_the_database_did_not_store_refuses_the_whole_step(
+        self, ledger_db: LandscapeDB, tmp_path: Path, table: str, refusal: str
+    ) -> None:
+        _completed(ledger_db, tmp_path)
+        key = sha256(b"source payload 7").hexdigest()
+
+        def lose_one_row() -> None:
+            with ledger_db.write_connection() as conn:
+                conn.exec_driver_sql(
+                    f"CREATE TRIGGER lose_one BEFORE INSERT ON {table} WHEN NEW.sha256 = '{key}' BEGIN SELECT RAISE(IGNORE); END"
+                )
+
+        if table == "payload_pin_members":
+            lose_one_row()
+            with pytest.raises(PayloadPinError, match=refusal):
+                _begin(ledger_db, tmp_path)
+            assert _open_pins(ledger_db) == (0, 0)
+            return
+        context, pin = _begin(ledger_db, tmp_path)
+        adopted = context.inherit(pin)
+        lose_one_row()
+        with pytest.raises(PayloadPublicationError, match=refusal):
+            promoted(adopted)
+        assert _state(ledger_db) == PayloadHolderState.STAGING

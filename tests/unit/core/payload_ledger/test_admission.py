@@ -54,6 +54,7 @@ from elspeth.core.payload_ledger import admission as admission_module
 from elspeth.core.payload_ledger import admission_check as check_module
 from elspeth.core.payload_ledger import attempts as attempts_module
 from elspeth.core.payload_ledger import authority as authority_module
+from elspeth.core.payload_ledger import bulk_rows
 from elspeth.core.payload_ledger import pins as pin_module
 from elspeth.core.payload_ledger.admission import RunAdmissionResult, admit_run_on, resolve_run_authority_on
 from elspeth.core.payload_ledger.admission_check import check_admission
@@ -64,6 +65,7 @@ from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_staging, publish_staging_on
 from elspeth.core.payload_ledger.transitions import DigestVersion, transition_digest
+from tests.helpers.payload_pins import header_rows_on, issue_source_pin_on
 
 _RUN = "admission"
 _PERMIT = RunStartPermitBinding(_RUN, "issued", 3, "a" * 64)
@@ -395,10 +397,11 @@ class AdmissionCases:
                 associations=tuple(PayloadAssociation(f"input_{key}", key * 64, True) for key in keys),
             )
             checked = check_admission(ledger_db, request, permit=None)
-            short = replace(publication, rows=replace(publication.rows, fields=publication.rows.fields[1:]))
+            short = replace(publication, associations=replace(publication.associations, count=len(keys) + 1))
             with (
                 pytest.raises(PayloadPublicationError, match="Incomplete"),
                 ledger_db.write_connection() as conn,
+                header_rows_on(conn, request, short),
                 admit_run_on(conn, run_id=run, admission=request, permit=None, checked=checked) as created,
             ):
                 _header(conn, created, permit=None, run_id=run)
@@ -413,6 +416,7 @@ class AdmissionCases:
             try:
                 with (
                     ledger_db.write_connection() as conn,
+                    header_rows_on(conn, request, publication),
                     admit_run_on(conn, run_id=run, admission=request, permit=None, checked=checked) as created,
                 ):
                     _header(conn, created, permit=None, run_id=run)
@@ -428,7 +432,7 @@ class AdmissionCases:
     def test_a_payload_in_two_attempts_does_not_look_like_a_change(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(check_module, "_RECHECKED_DIGESTS", 2)
+        monkeypatch.setattr(bulk_rows, "ROWS_PER_STATEMENT", 2)
         request = _reserve(ledger_db, tmp_path)
         request = replace(request, sealed=tuple(_seal(ledger_db, request, *keys) for keys in ("abc", "bcd", "c")))
         checked = check_admission(ledger_db, request, permit=None)
@@ -465,31 +469,30 @@ class AdmissionCases:
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from elspeth.contracts.payload_identity import PinMember
-        from elspeth.core.payload_ledger.pins import issue_source_pin_on, release_pin_on
+        from elspeth.core.payload_ledger.pins import release_pin_on
 
         source = _reserve(ledger_db, tmp_path, run_id="origin")
         seal = _seal(ledger_db, source, "a", "b")
         source = replace(source, sealed=(seal,))
         coordinator = RunCoordinationRepository(ledger_db.engine)
-        with ledger_db.write_connection() as conn, admit_run_on(conn, run_id="origin", admission=source, permit=None) as created:
+        publication = prepare_staging(
+            source.binding,
+            source.staging,
+            publication_id="origin-publication",
+            operation_id="origin-inputs",
+            owner_table="runs",
+            owner_key="origin",
+            seals=(seal,),
+            associations=tuple(PayloadAssociation("input", m.sha256, True) for m in seal.members),
+        )
+        with (
+            ledger_db.write_connection() as conn,
+            header_rows_on(conn, source, publication),
+            admit_run_on(conn, run_id="origin", admission=source, permit=None) as created,
+        ):
             _header(conn, created, permit=None, run_id="origin")
             _seat(conn, coordinator, run_id="origin")
-            publish_staging_on(
-                conn,
-                source.binding,
-                source.staging,
-                admission=created,
-                publication=prepare_staging(
-                    source.binding,
-                    source.staging,
-                    publication_id="origin-publication",
-                    operation_id="origin-inputs",
-                    owner_table="runs",
-                    owner_key="origin",
-                    seals=(seal,),
-                    associations=tuple(PayloadAssociation("input", m.sha256, True) for m in seal.members),
-                ),
-            )
+            publish_staging_on(conn, source.binding, source.staging, admission=created, publication=publication)
 
         target = _reserve(ledger_db, tmp_path)
         members = tuple(PinMember(m.sha256, m.incarnation, seal.attempt_id) for m in seal.members)

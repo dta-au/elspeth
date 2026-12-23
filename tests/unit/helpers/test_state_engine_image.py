@@ -14,6 +14,7 @@ from sqlalchemy import insert, select, update
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import landscape_database_now, leader_coordination_token, leader_token_for, member_token_for
 from tests.fixtures.run_payload_admission import reserve_run_payload
+from tests.helpers.payload_pins import issue_source_pin_on
 from tests.helpers.state_engine import (
     EXCLUDED_STATE_ENGINE_TABLES,
     STATE_ENGINE_TABLES,
@@ -56,7 +57,6 @@ from elspeth.core.payload_ledger.pins import (
     activate_share_on,
     close_grant_on,
     issue_share_pin_on,
-    issue_source_pin_on,
     matches_release_on,
     release_pin_on,
 )
