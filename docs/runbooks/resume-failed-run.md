@@ -315,6 +315,9 @@ names the file and the row field. The run continues with the other rows.
 
 Wait a few minutes, then run the affected rows again. A resume or a replay of
 the same run gives the step the same error, also if the file shows by then.
+If an earlier step split one row into several, and the file was late for only
+some of them, a replay refuses the file to all of them. The replay then reports
+a difference from the source run.
 
 - A `blob_rows` source checks its files before its first row. If one is not
   visible, the run stops before any row. Start it again.

@@ -319,3 +319,28 @@ def test_replay_gives_the_file_to_the_step_that_read_it_before_a_resume_found_it
     assert len(refused) == len(set(refused)) == readers and all("second" in node for node in refused), refused
     (tmp_path / "held-back").rename(_file(pipeline, late))
     _replays_as_recorded(pipeline, mode)
+
+
+def test_a_second_branch_keeps_the_refusal_of_its_row_when_the_file_shows_in_between(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both branches were recorded without the file. The first reader of either branch brings it into sight."""
+    pipeline, late = _read_twice(tmp_path, "fork")
+    run_id = pipeline.crash_in(monkeypatch, ValueTransform)
+    held_back = tmp_path / "held-back"
+    _file(pipeline, late).rename(held_back)
+    process = BlobTextExpand.process
+
+    def show(self: BlobTextExpand, row: PipelineRow, ctx: Any) -> TransformResult:
+        if held_back.exists():
+            held_back.rename(_file(pipeline, late))
+        return process(self, row, ctx)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(BlobTextExpand, "process", show)
+        result = pipeline.resume(run_id)
+    assert (result.exit_code, pipeline.status()) == (1, "completed_with_failures"), (result.output, result.exception)
+    assert not held_back.exists()
+    assert [row["name"] for row in pipeline.rows("failed")] == ["late", "late"]
+    assert [row["name"] for row in pipeline.rows()] == ["good", "good"]
+    _replays_as_recorded(pipeline, "replay")
