@@ -11758,7 +11758,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/resume.py",
             "ResumeCoordinator.reconstruct_resume_state",
-            "480be491f374d72d6e16a3e97e9282caa3f17a7c8da57fcacc9400a14478e49d",
+            "a2703d24b75198414785930995c9678af1e947775adbaf2fe8a808d5059dcdfd",
         ),
         (
             "src/elspeth/engine/orchestrator/resume.py",
@@ -11773,7 +11773,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",
             "CallerAuthorityGuard",
-            "76e99571f3b81281b9c40357a00fd25732ae1ea3a8f99429e573e60a01819c35",
+            "640ce0cba07d991e562824ccae5916c164195688367d885045acdafbf72b9a02",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
@@ -31744,7 +31744,7 @@ def test_actual_lifecycle_release_calls_have_proven_authority():
             arguments = {keyword.arg: keyword.value for keyword in call.keywords}
             assert len(arguments) == len(call.keywords) and set(arguments) in (
                 {"coordination_token"},
-                {"coordination_token", "authority_lost"},
+                {"coordination_token", "authority_lost", "left_for_successor"},
             )
             owner = _owner_function(call)
             assert owner is not None and proof.expression(arguments["coordination_token"], owner, resolver, call, _LEADER_SCOPE), (

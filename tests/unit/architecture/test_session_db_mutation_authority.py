@@ -6431,10 +6431,12 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "check_source_lifecycle_resumable",
         "<non-session-write-connection>",
         "write_connection",
-        "4a125a85b3de2efa",
+        "6ecbf04c54666c79",
         1,
         None,
-        # A shared canonical-version resume check was added above.
+        # A shared canonical-version resume check was added above. The states
+        # it reads are judged by source_lifecycle.incomplete_sources; the
+        # connection and its one SELECT are as reviewed.
     ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the

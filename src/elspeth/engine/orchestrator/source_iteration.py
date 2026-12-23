@@ -70,7 +70,7 @@ from elspeth.engine.orchestrator.outcomes import (
 )
 from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
 from elspeth.engine.orchestrator.run_state import AggNodeEntry, LoopContext, LoopResult
-from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceLifecycleRecorder
+from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceLifecycleRecorder, SourceReadProgress
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data
 from elspeth.engine.orchestrator.source_replay import AuditedSource, replay_source_rows
 from elspeth.engine.orchestrator.source_snapshot import (
@@ -119,12 +119,13 @@ class SourceIterationDriver:
         events: EventBusProtocol,
         span_factory: SpanFactory,
         ceremony: RunCeremony,
+        source_progress: SourceReadProgress | None = None,
     ) -> None:
         self._events = events
         self._span_factory = span_factory
         self._ceremony = ceremony
         self._quarantine_router = QuarantineRouter(ceremony=ceremony)
-        self._lifecycle_recorder = SourceLifecycleRecorder(ceremony=ceremony)
+        self._lifecycle_recorder = SourceLifecycleRecorder(ceremony=ceremony, progress=source_progress)
 
     def restore_source_iteration_context(
         self,

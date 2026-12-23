@@ -35,3 +35,18 @@ class CallerAuthorityGuard:
         if self._failure is not None:
             integrity_failure = tier_1_error_in_chain(pending)
             raise_keeping_own_links(self._failure if integrity_failure is None else integrity_failure)
+
+    def ask_before_stamp(self, pending: BaseException) -> None:
+        """Ask the caller once more before ``pending`` is recorded as the run's ending.
+
+        An error can reach the run on a path that never asked the caller: a
+        plugin's own thread, for one. If the caller no longer owns the run,
+        that error is not the run's ending, and it takes the ending of a lost
+        authority instead. A refusal already latched is not asked again.
+        """
+        if self._failure is None and self._callback is not None:
+            try:
+                self._callback()
+            except BaseException as exc:
+                self._failure = exc
+        self.raise_on_loss(pending)

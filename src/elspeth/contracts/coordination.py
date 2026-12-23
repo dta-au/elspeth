@@ -21,6 +21,9 @@ Value objects threaded through the leader/follower coordination protocol
 - :class:`CoordinationSnapshot` — returned by an admitted ``worker_heartbeat`` so
   followers learn of seat handover on their existing cadence (§A.3;
   consumed by the slice-4 heartbeat thread).
+- :class:`StoreUnansweredPolicy` — what a leader does with its run when the
+  audit database gives no answer: record the run as failed, or leave it
+  RUNNING for a successor. Chosen by the caller of ``run`` and ``resume``.
 - :class:`RegisteredWorker` — forensic registry row surfaced by the §B.4
   BUSY-takeover diagnostic (``WriteLockHeldError``). The local CLI presents
   registered candidates, including host and PID; these may be stale and do
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from typing import Final, Literal
 from uuid import uuid4
 
@@ -43,6 +47,7 @@ __all__ = [
     "LeaderInfo",
     "LiveLeader",
     "RegisteredWorker",
+    "StoreUnansweredPolicy",
     "WorkerMembershipLost",
     "WorkerMembershipToken",
     "mint_worker_id",
@@ -69,6 +74,26 @@ DEFAULT_RUN_LIVENESS_WINDOW_SECONDS: Final[float] = 80.0
 # scheduler module — callers that want a different budget pass it explicitly.
 # Equals 2x DEFAULT scheduler lease (300 s) = 600 s by default.
 DEFAULT_ITEM_STALL_BUDGET_SECONDS: Final[float] = 600.0
+
+
+class StoreUnansweredPolicy(Enum):
+    """What a leader does with its run when the audit database gives no answer.
+
+    ``FAIL`` records the run as failed, as any other error does. A later
+    ``elspeth resume`` continues it. This is the default: a command-line or
+    local run has nobody else to continue it.
+
+    ``LEAVE`` records nothing: the leader gives up its seat and the run stays
+    RUNNING for a successor that the caller provides. It applies only to a
+    run that has read all of its input, because only such a run can be
+    continued; any other run is recorded as failed. A caller passes ``LEAVE``
+    only if it continues its own runs.
+
+    Never stored: it is an argument of one invocation.
+    """
+
+    FAIL = "fail"
+    LEAVE = "leave"
 
 
 def mint_worker_id(run_id: str) -> str:

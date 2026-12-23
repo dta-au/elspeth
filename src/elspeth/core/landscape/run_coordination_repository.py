@@ -1333,9 +1333,6 @@ class RunCoordinationRepository:
             if admitted_by_service is not None:
                 from elspeth.core.checkpoint.recovery import NonResumableRunError
 
-                # The sentence that names `elspeth resume` as the step after
-                # `elspeth abandon` belongs at the end of this reason. It is
-                # left out until resume of an abandoned service run is in the base.
                 raise NonResumableRunError(
                     run_id,
                     "this run was started by the web service and is still running there; the service continues it by itself. "

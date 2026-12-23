@@ -60,7 +60,6 @@ from elspeth.core.landscape.scheduler.group_losses import (
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
-    SOURCE_COMPLETE_LIFECYCLE_STATES,
     group_losses_table,
     group_records_table,
     node_states_table,
@@ -70,6 +69,7 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+from elspeth.core.landscape.source_lifecycle import incomplete_sources as _incomplete_sources
 
 if TYPE_CHECKING:
     from elspeth.core.dag import ExecutionGraph
@@ -360,7 +360,7 @@ def check_source_lifecycle_resumable(db: LandscapeDB, run_id: str) -> SourceLife
             select(run_sources_table.c.source_name, run_sources_table.c.lifecycle_state).where(run_sources_table.c.run_id == run_id)
         ).fetchall()
     lifecycle_by_source = {str(row.source_name): str(row.lifecycle_state) for row in rows}
-    incomplete_sources = {name: state for name, state in lifecycle_by_source.items() if state not in SOURCE_COMPLETE_LIFECYCLE_STATES}
+    incomplete_sources = _incomplete_sources(lifecycle_by_source)
     if incomplete_sources:
         source_summary = ", ".join(f"{source}={state}" for source, state in sorted(incomplete_sources.items()))
         reason = (

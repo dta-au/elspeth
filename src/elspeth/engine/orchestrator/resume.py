@@ -41,6 +41,7 @@ from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationToken,
+    StoreUnansweredPolicy,
     mint_worker_id,
 )
 from elspeth.contracts.errors import (
@@ -85,7 +86,8 @@ from elspeth.core.landscape.group_settlement import GroupSettlementReads
 # takeover CAS and the run_lifecycle conditional UPDATEs).
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
-from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table, run_start_admissions_table, runs_table
+from elspeth.core.landscape.schema import rows_table, run_start_admissions_table, runs_table
+from elspeth.core.landscape.source_lifecycle import incomplete_sources as incomplete_source_states
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -129,6 +131,7 @@ from elspeth.engine.orchestrator.source_snapshot import load_committed_source_sn
 from elspeth.engine.orchestrator.types import (
     ExecutionCounters,
 )
+from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
 from elspeth.engine.orchestrator.validation import (
     validate_pipeline_route_targets,
 )
@@ -527,6 +530,8 @@ class ResumeCoordinator:
         pre_effect_guard: Callable[[], None] | None = None,
         on_resume_point_refreshed: Callable[[ResumePoint], None] | None = None,
         resumed_by_admitting_service: bool = False,
+        check_coordination_latch: Callable[[], None] | None = None,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> ResumeState:
         """Reconstruct state needed to process resumed rows.
 
@@ -649,23 +654,38 @@ class ResumeCoordinator:
                 batch_id_remap=batch_id_remap,
                 coordination_token=coordination_token,
             )
-        except BaseException:
+        except BaseException as exc:
             # resume() cannot own this cleanup: no ResumeState has returned to
             # it yet. Direct reconstruction callers have the same obligation.
             # No heartbeat or trace scope has started during reconstruction.
             finalization = RunFinalization()
+            caller_authority = CallerAuthorityGuard(check_coordination_latch)
+            left_for_successor = False
             try:
                 try:
-                    with best_effort("Failure ceremony during resume reconstruction", run_id=snapshot.run_id):
-                        self._ceremony.emit_failed_ceremony(
-                            snapshot.run_id,
-                            snapshot.factory,
-                            reconstruction_start_time,
-                            finalization=finalization,
-                            coordination_token=coordination_token,
-                        )
+                    # The same two questions as in resume()'s own handler,
+                    # before anything is recorded: does the caller still own
+                    # the run, and did the audit database give no answer.
+                    caller_authority.ask_before_stamp(exc)
+                    left_for_successor = leaves_run_for_successor(
+                        store_unanswered, exc, snapshot.source_lifecycle_by_source, run_id=snapshot.run_id
+                    )
+                    if not left_for_successor:
+                        with best_effort("Failure ceremony during resume reconstruction", run_id=snapshot.run_id):
+                            self._ceremony.emit_failed_ceremony(
+                                snapshot.run_id,
+                                snapshot.factory,
+                                reconstruction_start_time,
+                                finalization=finalization,
+                                coordination_token=coordination_token,
+                            )
                 finally:
-                    finalization.release(snapshot.factory, coordination_token=coordination_token)
+                    finalization.release(
+                        snapshot.factory,
+                        coordination_token=coordination_token,
+                        authority_lost=caller_authority.lost,
+                        left_for_successor=left_for_successor,
+                    )
             finally:
                 self._ceremony.safe_flush_telemetry()
             raise
@@ -888,6 +908,7 @@ class ResumeCoordinator:
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
         resumed_by_admitting_service: bool = False,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
         """Resume a failed run from a checkpoint.
 
@@ -1075,6 +1096,8 @@ class ResumeCoordinator:
             pre_effect_guard=pre_effect_guard,
             on_resume_point_refreshed=accept_current_resume_point,
             resumed_by_admitting_service=resumed_by_admitting_service,
+            check_coordination_latch=check_coordination_latch,
+            store_unanswered=store_unanswered,
         )
         run_id = state.run_id
         factory = state.factory
@@ -1091,6 +1114,7 @@ class ResumeCoordinator:
             )
         resume_start_time = time.perf_counter()
         finalization = RunFinalization()
+        left_for_successor = False
         _heartbeat: RunHeartbeatThread | None = None
         resume_failure_counter_baseline: ExecutionCounters | None = None
         prior_follower_results: Counter[FollowerResultFact] = Counter()
@@ -1127,8 +1151,7 @@ class ResumeCoordinator:
             trace_stack.enter_context(self._span_factory.trace_scope(run_id, durable_run.started_at))
             incomplete_sources = {
                 state.source_names_by_source[source_node_id]: lifecycle_state
-                for source_node_id, lifecycle_state in state.source_lifecycle_by_source.items()
-                if lifecycle_state not in SOURCE_COMPLETE_LIFECYCLE_STATES
+                for source_node_id, lifecycle_state in incomplete_source_states(state.source_lifecycle_by_source).items()
             }
             if incomplete_sources:
                 raise IncompleteSourceResumeError(run_id, incomplete_sources)
@@ -1303,8 +1326,16 @@ class ResumeCoordinator:
         except BaseException as exc:
             with best_effort("Stop resume heartbeat during failure", run_id=run_id):
                 finalization.stop_heartbeat(_heartbeat)
-            caller_authority.raise_on_loss(exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc)
+            pending = exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc
+            caller_authority.raise_on_loss(pending)
             if finalization.status is RunStatus.RUNNING:
+                # An ending is about to be recorded. The caller is asked once
+                # more first. Then an audit database that gave no answer may
+                # leave the run for a successor (unanswered_ending.py). The
+                # states were read at the takeover: a resume opens no source.
+                caller_authority.ask_before_stamp(pending)
+                left_for_successor = leaves_run_for_successor(store_unanswered, pending, state.source_lifecycle_by_source, run_id=run_id)
+            if finalization.status is RunStatus.RUNNING and not left_for_successor:
                 if isinstance(exc, GracefulShutdownError):
                     with best_effort("Interrupted ceremony on resume", run_id=run_id):
                         self._ceremony.emit_interrupted_ceremony(
@@ -1338,7 +1369,12 @@ class ResumeCoordinator:
             try:
                 with best_effort("Stop resume heartbeat during cleanup", run_id=run_id):
                     finalization.stop_heartbeat(_heartbeat)
-                finalization.release(factory, coordination_token=coordination_token, authority_lost=caller_authority.lost)
+                finalization.release(
+                    factory,
+                    coordination_token=coordination_token,
+                    authority_lost=caller_authority.lost,
+                    left_for_successor=left_for_successor,
+                )
             finally:
                 try:
                     self._ceremony.safe_flush_telemetry()
