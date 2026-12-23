@@ -28,7 +28,8 @@ guarantee (§A.2).
 All write transactions use the slice-1 write-intent discipline
 (:func:`~elspeth.core.landscape.database.begin_write` — ``BEGIN IMMEDIATE``,
 WAL write lock at BEGIN, ``OperationalError("database is locked")`` after the
-5000 ms ``busy_timeout`` poll).
+run liveness window; heartbeats and best-effort events ask once, for the
+5000 ms ``busy_timeout``).
 
 Slice ownership of the §G verb surface (this module is slice 2):
 
@@ -103,6 +104,7 @@ from elspeth.core.landscape.database import (
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.fenced_proofs import open_fenced_proofs
 from elspeth.core.landscape.lease_deadlines import (
     DeadlineKey,
     DeadlineKind,
@@ -835,6 +837,7 @@ def verify_membership_fence(
             worker_id=member_token.worker_id,
             verb=verb,
         )
+    open_fenced_proofs(conn)
 
 
 @contextmanager

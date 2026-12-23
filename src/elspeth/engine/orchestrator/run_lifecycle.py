@@ -97,6 +97,7 @@ from elspeth.engine.orchestrator.source_compatibility import admit_source_config
 from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceReadProgress
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
 from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
+from elspeth.engine.spans import _canonical_trace_started_at
 
 if TYPE_CHECKING:
     import threading
@@ -472,7 +473,7 @@ class RunLifecycleCoordinator:
             try:
                 self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
                 started = RunStarted(
-                    timestamp=run.started_at,
+                    timestamp=_canonical_trace_started_at(run.started_at),
                     run_id=run.run_id,
                     config_hash=run.config_hash,
                     source_plugin=first_source.name,

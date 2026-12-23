@@ -134,6 +134,7 @@ def test_builder_emits_follower_row_as_root_in_durable_run_trace() -> None:
         run_lifecycle=run_lifecycle,
         run_coordination=run_coordination,
         data_flow=object(),
+        payload_store=None,
     )
     config = SimpleNamespace(sources={}, transforms=[], sinks={})
     telemetry = _Telemetry()

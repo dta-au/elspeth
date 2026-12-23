@@ -509,8 +509,8 @@ class SinkEffectCoordinator:
             seen = {effect.effect_id}
             pending = False
             while predecessor_id is not None:
-                if predecessor_id in seen or len(seen) > 256:
-                    raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
+                if predecessor_id in seen:
+                    raise LandscapeRecordError("sink effect predecessor chain is cyclic")
                 seen.add(predecessor_id)
                 predecessor = self._effects.get_effect(predecessor_id)
                 if predecessor is None:
@@ -724,6 +724,7 @@ class SinkEffectCoordinator:
             self._bind_original_headers(contract)
         ctx = self._context(effect)
         plan = self._prepare(effect, request, sink, ctx, coordination_token=coordination_token)
+        self._require_plan_members(plan, len(request.finalization_members))
         effect = self._require_effect(effect.effect_id)
         if effect.state is SinkEffectState.FINALIZED:
             return self._load_finalized(effect.effect_id)
@@ -1282,10 +1283,14 @@ class SinkEffectCoordinator:
     ) -> tuple[tuple[SinkEffectMember, ...], int]:
         chain: list[SinkEffect] = []
         predecessor_id = effect.predecessor_effect_id
+        # The walk ends at the stream's first effect or at a repeated effect.
+        # Its length is not limited: every resume and every late drain of
+        # another worker's rows legally adds an effect to the stream, so a
+        # count would stop a valid run. A repeat is the only real fault.
         seen = {effect.effect_id}
         while predecessor_id is not None:
-            if predecessor_id in seen or len(chain) >= 256:
-                raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
+            if predecessor_id in seen:
+                raise LandscapeRecordError("sink effect predecessor chain is cyclic")
             seen.add(predecessor_id)
             predecessor = self._require_effect(predecessor_id)
             if predecessor.state is not SinkEffectState.FINALIZED:
@@ -1679,6 +1684,14 @@ class SinkEffectCoordinator:
             raise
         except (KeyError, TypeError, ValueError) as exc:
             raise LandscapeRecordError("prepared sink effect durable plan is incomplete or divergent") from exc
+
+    @staticmethod
+    def _require_plan_members(plan: SinkEffectPlan, member_count: int) -> None:
+        """Hold a durable plan's member lists to the check its writer made."""
+        try:
+            plan.require_member_count(member_count)
+        except ValueError as exc:
+            raise LandscapeRecordError("durable sink effect plan does not name exactly the effect's members") from exc
 
     def _lease(self, effect: SinkEffect, *, coordination_token: CoordinationToken) -> SinkEffectLease:
         try:
@@ -2135,8 +2148,8 @@ class SinkEffectCoordinator:
         predecessor_id: str | None = effect.predecessor_effect_id
         seen = {effect.effect_id}
         while predecessor_id is not None:
-            if predecessor_id in seen or len(seen) > 256:
-                raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
+            if predecessor_id in seen:
+                raise LandscapeRecordError("sink effect predecessor chain is cyclic")
             seen.add(predecessor_id)
             predecessor = self._effects.get_effect(predecessor_id)
             if predecessor is None:

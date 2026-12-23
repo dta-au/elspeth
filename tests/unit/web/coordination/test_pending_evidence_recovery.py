@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 from sqlalchemy import select, update
 from tests.fixtures import composer_operation_store
+from tests.helpers.proposal_admission import staged_admission
 from tests.unit.web.coordination.test_graph_recovery_persistence import begin, finish
 from tests.unit.web.sessions.test_interpretation_events_service import _llm_node
 
@@ -98,6 +99,7 @@ async def test_pending_ordinary_proposal_refuses_existing_rejection(operation_st
             arguments_redacted_json={"patch": {"name": "Draft"}},
             base_state_id=None,
             actor="alice",
+            admission=staged_admission("set_metadata", {"patch": {"name": "Draft"}}, session_id=sid),
             session_operation_context=context,
         )
     finally:

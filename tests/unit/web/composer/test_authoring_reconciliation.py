@@ -21,7 +21,7 @@ from elspeth.web.composer.source_demand import (
     source_data_contract_artifact_hash,
 )
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import ToolContext, execute_tool
+from elspeth.web.composer.tools import ToolContext
 from elspeth.web.composer.turn_audit import _state_payload_for_compose_turn
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import (
@@ -41,6 +41,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 
 
 def _requirement(

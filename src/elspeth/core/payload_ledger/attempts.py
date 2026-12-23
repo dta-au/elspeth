@@ -25,6 +25,7 @@ from elspeth.contracts.payload_identity import (
     PayloadAuthority,
     PayloadBinding,
     PayloadHolderKind,
+    PayloadUnderRemovalError,
     PayloadUnregisteredError,
     _check_id,
     _check_text,
@@ -195,7 +196,7 @@ def _acquire_page(
         row = current.get(key)
         prior = DigestVersion(PayloadDigestState(row.state), row.incarnation) if row is not None else None
         if prior is not None and prior.state is PayloadDigestState.DELETING:
-            raise PayloadAttemptError("Cannot acquire a deleting payload")
+            raise PayloadUnderRemovalError("Payload is under removal")
         receipt = row.byte_receipt if row is not None else None
         if not member.supplied and receipt is None:
             raise PayloadAttemptError("Payload adoption requires a current receipt")
@@ -395,15 +396,35 @@ def _member_evidence_on(
     conn: Connection, binding: PayloadBinding, handle: PendingAttempt | SealedAttempt, *, lock: bool, check_publication: bool
 ) -> tuple[str | None, ...]:
     """Use the same manifest, claim, receipt and discrepancy evidence on readback."""
-    authority = handle.authority
+    return _attempts_evidence_on(conn, binding, (handle,), lock=lock, check_publication=check_publication)[0]
+
+
+def _attempts_evidence_on(
+    conn: Connection, binding: PayloadBinding, handles: Sequence[PendingAttempt | SealedAttempt], *, lock: bool, check_publication: bool
+) -> tuple[tuple[str | None, ...], ...]:
+    """Check each attempt of one holder against its own records, with one read for the page."""
+    authority = handles[0].authority
     holder = authority.holder
-    pending = isinstance(handle, PendingAttempt)
+    pending = isinstance(handles[0], PendingAttempt)
+    by_attempt = {handle.attempt_id: handle for handle in handles}
+    if (
+        len(handles) > _PAGE
+        or len(by_attempt) != len(handles)
+        or any(handle.authority != authority or isinstance(handle, PendingAttempt) is not pending for handle in handles)
+    ):
+        raise PayloadAttemptError("Expected a bounded page of distinct attempts under one authority")
+
+    def named(column: ColumnElement[str]) -> ColumnElement[bool]:
+        return column == handles[0].attempt_id if len(handles) == 1 else column.in_(tuple(by_attempt))
+
     attempt = attempts.c
     expected = manifest.c
     acquired = acquisitions.c
     claim = claims.c
     digest = digests.c
-    expected_count = select(func.count()).select_from(manifest).where(expected.attempt_id == handle.attempt_id).scalar_subquery()
+    expected_count = (
+        select(func.count()).select_from(manifest).where(expected.attempt_id == attempt.attempt_id).correlate(attempts).scalar_subquery()
+    )
     coverage = (
         select(
             attempt.manifest_hash,
@@ -413,6 +434,8 @@ def _member_evidence_on(
             acquired.temp_id,
             acquired.byte_receipt,
             digest.byte_receipt.label("current_receipt"),
+            attempt.attempt_id,
+            attempt.member_count,
         )
         .select_from(attempts)
         .join(manifest, expected.attempt_id == attempt.attempt_id)
@@ -420,7 +443,7 @@ def _member_evidence_on(
         .join(claims, and_(claim.attempt_id == acquired.attempt_id, claim.sha256 == acquired.sha256))
         .join(digests, and_(digest.namespace == acquired.namespace, digest.sha256 == acquired.sha256))
         .where(
-            attempt.attempt_id == handle.attempt_id,
+            named(attempt.attempt_id),
             attempt.namespace == binding.namespace,
             attempt.kind == holder.kind,
             attempt.holder_id == holder.holder_id,
@@ -429,7 +452,6 @@ def _member_evidence_on(
             attempt.seat_epoch == authority.seat_epoch,
             attempt.state == (PayloadAttemptState.PENDING if pending else PayloadAttemptState.SEALED),
             attempt.member_count == expected_count,
-            attempt.member_count == len(handle.members),
             acquired.namespace == attempt.namespace,
             acquired.supplied == expected.supplied,
             acquired.protection_ended_by.is_(None),
@@ -445,23 +467,29 @@ def _member_evidence_on(
             digest.state == PayloadDigestState.ACTIVE,
             digest.protection_hint == 1,
         )
-        # The join equates both hashes. Ordering by the acquisition uses
+        # The join equates both keys. Ordering by the acquisition uses
         # the attempt's key range even when a run has many other claims.
-        .order_by(acquired.sha256)
+        .order_by(acquired.attempt_id, acquired.sha256)
     )
     if lock:
         coverage = coverage.with_for_update(of=digests)
-    recorded = select(quarantine_links.c.sha256, quarantine_links.c.original_event_id).where(
-        quarantine_links.c.attempt_id == handle.attempt_id, quarantine_links.c.namespace == binding.namespace
+    recorded = select(quarantine_links.c.sha256, quarantine_links.c.original_event_id, quarantine_links.c.attempt_id).where(
+        named(quarantine_links.c.attempt_id), quarantine_links.c.namespace == binding.namespace
     )
-    versions = {member.sha256: member.quarantine_ids for member in handle.members if member.quarantine_ids}
+    versions = {
+        (handle.attempt_id, member.sha256): member.quarantine_ids
+        for handle in handles
+        for member in handle.members
+        if member.quarantine_ids
+    }
     if versions:
         # The primary key makes each (digest, event) unique. Check membership
         # against the immutable handle and the exact count without retaining
         # another manifest of every link, regardless of database collation.
         seen = 0
         with conn.execute(recorded.execution_options(yield_per=_PAGE)) as rows:
-            for key, event_id in rows:
+            for digest_key, event_id, attempt_id in rows:
+                key = attempt_id, digest_key
                 if key not in versions:
                     raise PayloadAttemptError("Unexpected payload quarantine link")
                 ids = versions[key]
@@ -476,17 +504,18 @@ def _member_evidence_on(
         # omitted evidence must still fail against the independent links.
         coverage = coverage.where(~recorded.exists())
     if check_publication:
-        require_unfrozen_on(conn, binding, ((m.sha256, m.incarnation) for m in handle.members))
+        require_unfrozen_on(conn, binding, ((m.sha256, m.incarnation) for handle in handles for m in handle.members))
         # Each currently open discrepancy must have been linked at admission.
         # A later clearance never erases the earlier acquisition evidence.
         linked = (
             select(quarantine_links.c.original_event_id)
             .where(
-                quarantine_links.c.attempt_id == handle.attempt_id,
+                quarantine_links.c.attempt_id == acquired.attempt_id,
                 quarantine_links.c.namespace == quarantine.c.namespace,
                 quarantine_links.c.sha256 == quarantine.c.sha256,
                 quarantine_links.c.original_event_id == quarantine.c.original_event_id,
             )
+            .correlate(quarantine, acquisitions)
             .exists()
         )
         unseen = (
@@ -500,11 +529,15 @@ def _member_evidence_on(
             .exists()
         )
         coverage = coverage.where(~unseen)
-    fingerprint: str | None = None
-    observed: list[tuple[str, bool]] = []
-    receipts: list[str | None] = []
+    fingerprints: dict[str, str] = {}
+    observed: dict[str, list[tuple[str, bool]]] = {attempt_id: [] for attempt_id in by_attempt}
+    receipts: dict[str, list[str | None]] = {attempt_id: [] for attempt_id in by_attempt}
     with conn.execute(coverage.execution_options(yield_per=_PAGE)) as rows:
-        for position, row in enumerate(rows):
+        for row in rows:
+            handle = by_attempt[row.attempt_id]
+            position = len(observed[row.attempt_id])
+            if row.member_count != len(handle.members):
+                raise PayloadAttemptError("No complete current payload attempt")
             if position >= len(handle.members):
                 raise PayloadAttemptError("Unexpected payload attempt member")
             member = handle.members[position]
@@ -516,14 +549,15 @@ def _member_evidence_on(
                     raise PayloadAttemptError("Payload pending member does not match acquisition")
             elif VerifiedMember(row.sha256, row.incarnation, row.byte_receipt, attempt_id=handle.attempt_id, quarantine_ids=ids) != member:
                 raise PayloadAttemptError("Payload seal does not match acquisition")
-            fingerprint = row.manifest_hash
-            observed.append((row.sha256, row.supplied))
-            receipts.append(row.current_receipt)
-    if len(observed) != len(handle.members):
-        raise PayloadAttemptError("No complete current payload attempt")
-    if stable_hash(observed) != fingerprint:
-        raise PayloadAttemptError("Payload manifest changed after admission")
-    return tuple(receipts)
+            fingerprints[row.attempt_id] = row.manifest_hash
+            observed[row.attempt_id].append((row.sha256, row.supplied))
+            receipts[row.attempt_id].append(row.current_receipt)
+    for attempt_id, handle in by_attempt.items():
+        if len(observed[attempt_id]) != len(handle.members):
+            raise PayloadAttemptError("No complete current payload attempt")
+        if stable_hash(observed[attempt_id]) != fingerprints[attempt_id]:
+            raise PayloadAttemptError("Payload manifest changed after admission")
+    return tuple(tuple(receipts[attempt_id]) for attempt_id in by_attempt)
 
 
 def seal_on(
@@ -621,6 +655,16 @@ def require_seal_on(conn: Connection, binding: PayloadBinding, sealed: SealedAtt
     if not isinstance(sealed, SealedAttempt):
         raise PayloadAttemptError("Expected a sealed payload attempt")
     now, _ = _coverage_on(conn, binding, sealed)
+    return now
+
+
+def require_seals_on(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority, seals: Sequence[SealedAttempt]) -> datetime:
+    """Apply :func:`require_seal_on` to a page of one holder's attempts, proving the authority once for the transaction's locks."""
+    if any(not isinstance(sealed, SealedAttempt) or sealed.authority != authority for sealed in seals):
+        raise PayloadAttemptError("Expected sealed payload attempts of the current authority")
+    now = require_authority_on(conn, binding, authority)
+    for page in batched(seals, _PAGE, strict=False):
+        _attempts_evidence_on(conn, binding, page, lock=True, check_publication=True)
     return now
 
 

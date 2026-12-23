@@ -9,14 +9,7 @@ from fastapi import HTTPException
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
-from elspeth.web.composer.audit import (
-    DispatchAudit,
-    begin_dispatch,
-    finish_arg_error,
-    finish_cancelled,
-    finish_plugin_crash,
-    finish_success,
-)
+from elspeth.web.composer.audit import DispatchAudit, finish_arg_error, finish_cancelled, finish_plugin_crash, finish_success
 from elspeth.web.composer.pipeline_commit import PipelineCommitError, PipelineDispatchAuditBinding
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, ValidationSummary
@@ -25,6 +18,8 @@ from elspeth.web.sessions.composer_app_services import composer_app_services
 from elspeth.web.sessions.routes._helpers import _initial_composition_state
 from elspeth.web.sessions.routes.composer import pipeline_settlement
 from tests.fixtures import composer_operation_store
+from tests.helpers.proposal_admission import admitted, current_staged_admission
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.sessions.test_composer_proposals import _pipeline_plan_result, _pipeline_public_arguments, _session_operation_context
 
 operation_store = composer_operation_store.operation_store
@@ -77,6 +72,8 @@ async def test_unsuccessful_pipeline_dispatch_binding(operation_store, test_clie
     engine, _repository, _authority, service, session_id = operation_store
     services = replace(composer_app_services(test_client.app), session_service=service, session_engine=engine)
     plan = _pipeline_plan_result()
+    admission = await current_staged_admission(service, "set_pipeline", plan.proposal.pipeline, session_id=session_id)
+    plan = replace(plan, admission=admission)
     async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as compose_context:
         row = await service.create_pipeline_composition_proposal(
             session_id=session_id,
@@ -97,7 +94,7 @@ async def test_unsuccessful_pipeline_dispatch_binding(operation_store, test_clie
     invocation = _unsuccessful_invocation(audit, state, status)
     dispatch = None
     if with_dispatch:
-        successful = _completed_invocation(audit, state, success=True)
+        successful = admitted(_completed_invocation(audit, state, success=True), session_id)
         dispatch = PipelineDispatchAuditBinding.from_invocation(successful)
     body = PipelineCommitError("Pipeline validation failed", code="VALIDATION_FAILED", invocation=invocation, dispatch=dispatch)
 

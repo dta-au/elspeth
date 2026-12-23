@@ -24,6 +24,7 @@ from elspeth.contracts.scheduler import (
     FINISHED_IN_CLAIM_PAIRS,
     FOLLOWER_RESULT_PAIRS,
     FollowerResultFact,
+    RemainingWork,
     SchedulerEventType,
     TokenWorkStatus,
 )
@@ -732,6 +733,60 @@ class SchedulerReadModel:
                 .where(token_work_items_table.c.status.in_(active_statuses))
             ).scalar_one()
         return int(result)
+
+    def remaining_work(self, *, run_id: str, caller_owner: str) -> RemainingWork:
+        """Measure the work left in the journal, for a drain that checks its own progress.
+
+        Reads every item of the run, so a drain asks once in many claims. The
+        leader can queue more source rows, new or left over from before a resume,
+        while a follower drains: they count as rows entered, not as lost progress.
+        A sink handoff that ``caller_owner`` holds is done as far as its drain is
+        concerned: it waits only for the sink write.
+        """
+        items = token_work_items_table.c
+        claimable = unquiesced_work_predicate()
+        held = and_(items.status == TokenWorkStatus.LEASED.value, items.lease_owner.is_distinct_from(caller_owner))
+        handoff = or_(
+            items.status == TokenWorkStatus.PENDING_SINK.value,
+            and_(held, items.pending_sink_name.is_not(None)),
+        )
+        merged = items.join_group_id.is_not(None)
+        active = (
+            TokenWorkStatus.READY.value,
+            TokenWorkStatus.LEASED.value,
+            TokenWorkStatus.BLOCKED.value,
+            TokenWorkStatus.PENDING_SINK.value,
+        )
+
+        def count(condition: ColumnElement[bool]) -> ColumnElement[int]:
+            return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
+
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            rows_entered = conn.execute(select(func.count(items.row_id.distinct())).where(items.run_id == run_id)).scalar_one()
+            groups = (
+                conn.execute(
+                    select(
+                        items.step_index,
+                        merged,
+                        count(claimable),
+                        count(items.status == TokenWorkStatus.BLOCKED.value),
+                        count(handoff),
+                        count(held),
+                    )
+                    .where(items.run_id == run_id, items.status.in_(active))
+                    .group_by(items.step_index, merged)
+                )
+                .tuples()
+                .all()
+            )
+        return RemainingWork(
+            rows_entered=int(rows_entered),
+            by_position={
+                (int(step), bool(after)): (int(ready), int(blocked)) for step, after, ready, blocked, _, _ in groups if ready or blocked
+            },
+            sink_handoffs=sum(int(group[4]) for group in groups),
+            peer_leases=sum(int(group[5]) for group in groups),
+        )
 
     def count_unquiesced_work(self, *, run_id: str) -> int:
         """Count work items still able to deposit new barrier arrivals (§D step 2)."""

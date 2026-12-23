@@ -48,7 +48,6 @@ from elspeth.web.composer.planner_authoring_aids import (
 )
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import ToolContext, build_set_pipeline_candidate
-from elspeth.web.composer.tools import execute_tool as _dispatch_tool
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -59,6 +58,7 @@ from tests.fixtures.deployment_options import AZURE_SAFETY_OPTIONS
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _dispatch_tool
 
 
 def _empty_state() -> CompositionState:
@@ -2686,7 +2686,7 @@ class TestReviewRegistry:
 
         These aids ride in the planner request — whose palette carries no
         ``request_interpretation_review``, so obeying an unconditional
-        instruction to call it lands on the DISCOVERY_ONLY terminal guard — and
+        instruction to call it earns a ``tool_not_offered`` refusal — and
         in the compose-loop catalog context, whose palette does carry it. The
         STAGING half is unconditional on both surfaces and stays verbatim; only
         the CALL half is scoped. The conditional clause is shared word-for-word

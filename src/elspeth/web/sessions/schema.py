@@ -52,7 +52,8 @@ _UPGRADE_NOTES_POINTER = " See the upgrade notes for this release."
 # Incompatible stores require a separately reviewed compatibility disposition.
 # Epoch 82 makes recipient import custody and publication receipts durable.
 # Epoch 83 changes the stored Composer tool result format.
-_COORDINATION_HARD_CUT_EPOCH = 83
+# Epoch 84 requires admission evidence in stored Composer tool records.
+_COORDINATION_HARD_CUT_EPOCH = 84
 _COORDINATION_HARD_CUT_EXPIRY_INDEXES: dict[str, str] = {
     "auth_session_families": "ix_auth_session_families_expires_at",
     "web_instances": "ix_web_instances_lease_expires_at",

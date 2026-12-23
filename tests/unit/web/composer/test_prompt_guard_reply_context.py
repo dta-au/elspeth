@@ -32,6 +32,7 @@ from elspeth.web.composer.prompt_guard_rendering import json_argument_content_pa
 from elspeth.web.composer.provider_gateway import ProviderGateway
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily
 from elspeth.web.composer.service import _REPLY_ONLY_HISTORY_PREFIX, _reply_only_messages
+from elspeth.web.composer.tool_offer import ToolOffer
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
 from tests.unit.web.composer._helpers import _make_settings
 from tests.unit.web.composer.test_prompt_guard_admission import _checks
@@ -259,7 +260,7 @@ async def test_actual_json_producers_send_decoded_cjk_to_azure(authority, monkey
     else:
         response = _response(("emit_pipeline_proposal", {"pipeline": {"nodes": [{"prompt_template": original_text}]}}))
         message, calls = _parse_response_tool_calls(
-            response, max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset({"emit_pipeline_proposal"})
+            response, max_tool_calls=1, dialect=ToolContractDialect.NONE, offer=ToolOffer(("emit_pipeline_proposal",))
         )
         messages = [_assistant_tool_calls_message(message, calls), UserMessage(_USER)]
     gateway, inspected = _gateway(monkeypatch)

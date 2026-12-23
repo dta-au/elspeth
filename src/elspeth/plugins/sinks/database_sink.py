@@ -12,8 +12,9 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
+from itertools import groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, cast
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, insert, select, text
@@ -169,6 +170,14 @@ class DatabaseEffectMarkerDivergence(DatabaseEffectLedgerError):
     """A durable target marker exists but does not exactly bind the requested plan."""
 
 
+class _EffectRow(NamedTuple):
+    """One member's SQL row, and why it is refused before any insert (None when it fits the table)."""
+
+    ordinal: int
+    row: dict[str, Any]
+    refusal: str | None
+
+
 class DatabaseEffectLedgerConfig(BaseModel):
     """Operator declaration for an already-provisioned target-side ledger."""
 
@@ -277,15 +286,18 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     and will crash the pipeline (Tier 2 contract).
 
     The schema can be:
-        - Observed: {"mode": "observed"} - accept any fields (columns inferred from first row)
-        - Fixed: {"mode": "fixed", "fields": ["id: int", "name: str"]} - columns from schema
-        - Flexible: {"mode": "flexible", "fields": ["id: int"]} - columns from schema, extras allowed
+        - Observed: {"mode": "observed"} - any table
+        - Fixed: {"mode": "fixed", "fields": ["id: int", "name: str"]} - the table has exactly these fields
+        - Flexible: {"mode": "flexible", "fields": ["id: int"]} - the table has at least these fields
+
+    The columns come from the operator's table. A row with a field that the
+    table has no column for is refused on its own.
     """
 
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:10698bfb5af5b281"
+    source_file_hash: str | None = "sha256:0be44fc230dfbea4"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -405,13 +417,6 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         # DataPluginConfig ensures schema_config is not None
         self._schema_config = cfg.schema_config
 
-        # Database supports all schema modes via infer-and-lock:
-        # - mode='fixed': columns from config, extras rejected at insert time
-        # - mode='flexible': declared columns + extras from first row, then locked
-        # - mode='observed': columns from first row, then locked
-        #
-        # Table schema is created on first write; subsequent rows must match.
-
         # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
         # Sinks receive PIPELINE DATA (already validated by source)
         self._schema_class: type[PluginSchema] = create_schema_from_config(
@@ -436,7 +441,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         # plan's payload hash. The bounded plan evidence carries only the
         # member count; rows are re-derived from durable members by
         # restage_effect before every executor commit (resume included).
-        self._staged_effect_rows: dict[str, tuple[str, list[tuple[int, dict[str, Any]]]]] = {}
+        self._staged_effect_rows: dict[str, tuple[str, list[_EffectRow]]] = {}
 
     def _target_reference(self) -> str:
         ledger = self._require_effect_ledger_config()
@@ -661,23 +666,21 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         self,
         effect_input: SinkEffectPipelineMembersInput,
         target_columns: set[str],
-    ) -> tuple[str, list[tuple[int, dict[str, Any]]]]:
+    ) -> tuple[str, list[_EffectRow]]:
         """Serialize members to SQL rows and hash them with their ordinals and payload hashes.
 
-        Deterministic over the canonical member payload, so recovery re-derives
-        the exact rows the plan bound from durable members.
+        Deterministic over the canonical member payload and the planned target
+        columns, so recovery re-derives the exact rows the plan bound from
+        durable members, and refuses the same ones.
         """
         source_rows = [deep_thaw(member.row) for member in effect_input.members]
         serialized_rows = self._serialize_any_typed_fields(source_rows)
-        members: list[tuple[int, dict[str, Any]]] = []
+        members: list[_EffectRow] = []
         hashed_members: list[dict[str, object]] = []
         for member, serialized_row in zip(effect_input.members, serialized_rows, strict=True):
             extra = sorted(set(serialized_row) - target_columns)
-            if extra:
-                raise DatabaseEffectLedgerError(
-                    f"Database sink effect member {member.ordinal} has fields absent from target table: {extra}"
-                )
-            members.append((member.ordinal, serialized_row))
+            reason = "Row contains fields the database table does not have: " + ", ".join(extra) if extra else None
+            members.append(_EffectRow(member.ordinal, serialized_row, reason))
             hashed_members.append({"ordinal": member.ordinal, "payload_hash": member.payload_hash, "row": serialized_row})
         return hashlib.sha256(canonical_json(hashed_members).encode("utf-8")).hexdigest(), members
 
@@ -803,41 +806,55 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         self,
         conn: Connection,
         target: Table,
-        members: Sequence[tuple[int, dict[str, Any]]],
+        members: Sequence[_EffectRow],
     ) -> tuple[list[dict[str, Any]], tuple[int, ...], tuple[int, ...], tuple[DiversionAttribution, ...]]:
-        rows = [row for _ordinal, row in members]
+        """Insert the rows that fit the table and refuse the others with a recorded reason."""
+        fitting = [member.row for member in members if member.refusal is None]
+        # Inline: SQLAlchemy otherwise reads the generated key of a one-row
+        # insert back, and then the role also needs SELECT on the target.
+        insert_row = insert(target).inline()
         batch_savepoint = conn.begin_nested()
         try:
-            conn.execute(insert(target), rows)
+            # A bulk insert takes its columns from the first row it is given
+            # and drops every other field without an error. Rows of one write
+            # can carry different fields (observed schemas, rejected rows), so
+            # each run of rows with the same fields is inserted on its own.
+            # The runs keep the row order, and a field a row does not have is
+            # left out, so the column's own default applies.
+            for _fields, same_fields in groupby(fitting, key=frozenset):
+                conn.execute(insert_row, list(same_fields))
             batch_savepoint.commit()
+            batch_inserted = True
         except (IntegrityError, DataError):
             batch_savepoint.rollback()
-        else:
-            return rows, tuple(ordinal for ordinal, _row in members), (), ()
+            batch_inserted = False
 
         accepted_rows: list[dict[str, Any]] = []
         accepted_ordinals: list[int] = []
         diverted_ordinals: list[int] = []
         diversion_attribution: list[DiversionAttribution] = []
-        for ordinal, row in members:
-            row_savepoint = conn.begin_nested()
-            try:
-                conn.execute(insert(target), [row])
-                row_savepoint.commit()
-            except (IntegrityError, DataError) as exc:
-                row_savepoint.rollback()
-                reason = _constraint_failure_reason(exc)
-                # Populate the live diversion log BEFORE the marker commits, so
-                # the executor can route the diverted row with its real reason.
-                # If no on_write_failure policy is configured this raises inside
-                # the outer transaction, rolling everything back (fail closed) —
-                # exactly mirroring the streaming write path.
-                self._divert_row(row, row_index=ordinal, reason=reason)
-                diverted_ordinals.append(ordinal)
-                diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=reason))
-            else:
+        for ordinal, row, refusal in members:
+            reason = refusal
+            if reason is None and not batch_inserted:
+                row_savepoint = conn.begin_nested()
+                try:
+                    conn.execute(insert_row, [row])
+                    row_savepoint.commit()
+                except (IntegrityError, DataError) as exc:
+                    row_savepoint.rollback()
+                    reason = _constraint_failure_reason(exc)
+            if reason is None:
                 accepted_rows.append(row)
                 accepted_ordinals.append(ordinal)
+                continue
+            # Populate the live diversion log BEFORE the marker commits, so
+            # the executor can route the diverted row with its real reason.
+            # If no on_write_failure policy is configured this raises inside
+            # the outer transaction, rolling everything back (fail closed) —
+            # exactly mirroring the streaming write path.
+            self._divert_row(row, row_index=ordinal, reason=reason)
+            diverted_ordinals.append(ordinal)
+            diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=reason))
         return accepted_rows, tuple(accepted_ordinals), tuple(diverted_ordinals), tuple(diversion_attribution)
 
     def _result_from_marker(
@@ -1233,7 +1250,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "on_write_failure routes per-row constraint violations (UNIQUE / NOT NULL / CHECK / foreign-key) — the offending row is diverted and the rest of the batch commits. Batch-integrity failures (connection loss, lock timeout, bad SQL) are not row-attributable and crash the run.",
+                        "on_write_failure diverts a row that breaks a constraint (UNIQUE, NOT NULL, CHECK, foreign key) or has a field the table lacks; the rest of the batch commits. A lost connection, a lock timeout or bad SQL belongs to no single row and ends the run.",
                         requires_tools=frozenset(),
                     ),
                 ),

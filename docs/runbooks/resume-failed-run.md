@@ -339,7 +339,9 @@ In each case a resume is safe: it writes nothing twice.
 Where a metrics exporter is installed, the counters
 `payload_ledger_phase_waits_total`, `payload_ledger_phase_retries_total` and
 `payload_ledger_phase_budget_exhausted_total` show such waits by step and
-reason before a run fails.
+reason before a run fails. The reason `removal` is a run that waits for
+content which `purge` or `reconcile-payloads` is removing; see
+[Interpret progress and retry](database-maintenance.md#interpret-progress-and-retry).
 
 On SQLite, every other write of a run to the Landscape database also waits
 when another connection holds the file's write lock: it asks for the lock
@@ -349,6 +351,10 @@ logged once as a warning:
 ```text
 A Landscape write is waiting for the SQLite write lock. It asks again for up to 80 s.
 ```
+
+With `--format json` the warning is a log record on stderr, separate from the
+error event that may follow
+([Errors in JSON Mode](../guides/user-manual.md#errors-in-json-mode)).
 
 A write that is still refused at the end of the window fails the run with
 `database is locked`, and a note on that error says how long it waited and

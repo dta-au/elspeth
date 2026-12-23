@@ -80,7 +80,8 @@ _LIMITS = ArbitrationLimits(
     # Provisional until measured. A limit that is reached must not end a run
     # needlessly, so change these on evidence from the retry counters.
     # The lock wait covers BEGIN IMMEDIATE on SQLite, including unrelated
-    # writers, and matches the busy timeout of every other Landscape write.
+    # writers, and matches the busy timeout of a Landscape connection. Other
+    # Landscape writes repeat that wait; a ledger phase has its own budget.
     # A statement contains its lock wait, so its limit stays the longer one.
     lock_timeout_ms=5000,
     statement_timeout_ms=6000,
@@ -96,6 +97,7 @@ _LIMITS = ArbitrationLimits(
 )
 
 
+# Provisional until 1.0: the count and the second are uncalibrated. The second runs from the first repeat.
 _REOPEN = ReopenPolicy(shared=False, max_reopens=8, retry_seconds=0, budget_seconds=1)
 
 
@@ -112,7 +114,9 @@ class RunPayloadPolicy:
     # confirmation read it must stay shorter than the run liveness window.
     # It is longer than the grace of a serving process that is asked to
     # stop: a stop during a longer stall ends that process hard, and the run
-    # continues by takeover or resume.
+    # continues by takeover or resume. A wait for a removal by retention is
+    # not cut to it: that ends when nothing has shown for this long that the
+    # removal goes on.
     operation_seconds: float = 30
     window_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 

@@ -125,8 +125,8 @@ async def _seed_output_only_draft(app: FastAPI, service: SessionServiceImpl, ses
     it cannot make a later configured-source or completed-pipeline claim true.
     """
     from elspeth.web.catalog.policy_view import PolicyCatalogView
-    from elspeth.web.composer.tools import execute_tool
     from tests.helpers.session_fences import fenced_operation_context
+    from tests.helpers.tool_calls import execute_tool
 
     catalog = app.state.catalog_service
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
@@ -1442,9 +1442,9 @@ async def _run_extra_round_turn(
 
     from elspeth.web.blobs.service import BlobServiceImpl
     from elspeth.web.catalog.policy_view import PolicyCatalogView
-    from elspeth.web.composer.tools import execute_tool
     from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
     from tests.helpers.session_fences import fenced_operation_context
+    from tests.helpers.tool_calls import execute_tool
     from tests.unit.web.composer._helpers import _mock_catalog
 
     app, sessions = _make_app(tmp_path)
@@ -1727,10 +1727,10 @@ async def test_actual_proof_exhaustion_reviews_or_withholds_public_and_saved_can
     from elspeth.web.blobs.service import BlobServiceImpl
     from elspeth.web.catalog.policy_view import PolicyCatalogView
     from elspeth.web.composer.advisor_decision import AdvisorGatePassed
-    from elspeth.web.composer.tools import execute_tool
     from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
     from tests.helpers.advisor_review import parse_advisor_publication_review
     from tests.helpers.session_fences import fenced_operation_context
+    from tests.helpers.tool_calls import execute_tool
     from tests.unit.web.composer._helpers import _mock_catalog
 
     app, sessions = _make_app(tmp_path)

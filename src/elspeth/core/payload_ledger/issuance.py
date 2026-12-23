@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
-from sqlalchemy import ColumnElement, Connection, RowMapping, Table, and_, or_, select
+from sqlalchemy import ColumnElement, Connection, RowMapping, Select, Table, and_, or_, select
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION
@@ -841,15 +841,13 @@ def held_reservations_on(
     )
 
 
-def _return_unissued(conn: Connection, reservation: Reservation, close_id: str, now: datetime) -> None:
+def _return_member(conn: Connection, reservation: Reservation, disposition_id: str, now: datetime) -> None:
+    """Give one held member back in the state it was reserved from."""
     key, binding = reservation.member, reservation.epoch.binding
-    plan = _locked_reservation(conn, binding, reservation)
-    if (
-        plan["member_count"] != 1
-        or conn.scalar(select(permits.c.issuance_id).where(_member_key(permits, binding, key)).limit(1)) is not None
-    ):
-        raise PayloadIssuanceError("Only a never-issued singleton may be returned")
-    state = PayloadDigestState.ACTIVE if reservation.origin is PayloadReservationOrigin.ACTIVE else PayloadDigestState.DELETED
+    # DELETED records a removal, or an absence that was seen. Nothing was removed here, so only a digest that was
+    # DELETED before says it again. A file without a record keeps a row with no receipt, no protection and no
+    # acquisition, which a listing takes for no record (leftovers._unaccounted).
+    state = PayloadDigestState.DELETED if reservation.origin is PayloadReservationOrigin.DELETED else PayloadDigestState.ACTIVE
     _require_change(conn.execute(digests.update().where(_reserved_digest(reservation)).values(state=state, purge_epoch=None)).rowcount)
     _require_change(
         conn.execute(
@@ -857,7 +855,7 @@ def _return_unissued(conn: Connection, reservation: Reservation, close_id: str, 
             .where(_held(reservation))
             .values(
                 state=PayloadReservationState.RETURNED,
-                disposition_id=close_id,
+                disposition_id=disposition_id,
                 disposed_at=now,
             )
         ).rowcount
@@ -869,6 +867,18 @@ def _return_unissued(conn: Connection, reservation: Reservation, close_id: str, 
             .values(state=PayloadMemberState.RELEASED)
         ).rowcount
     )
+    _decision(conn, reservation, "return", disposition_id, now)
+
+
+def _return_unissued(conn: Connection, reservation: Reservation, close_id: str, now: datetime) -> None:
+    key, binding = reservation.member, reservation.epoch.binding
+    plan = _locked_reservation(conn, binding, reservation)
+    if (
+        plan["member_count"] != 1
+        or conn.scalar(select(permits.c.issuance_id).where(_member_key(permits, binding, key)).limit(1)) is not None
+    ):
+        raise PayloadIssuanceError("Only a never-issued singleton may be returned")
+    _return_member(conn, reservation, close_id, now)
     if plan["kind"] == PayloadWorkKind.PURGE:
         _require_change(
             conn.execute(
@@ -889,7 +899,61 @@ def _return_unissued(conn: Connection, reservation: Reservation, close_id: str, 
             .values(state=PayloadWorkState.WITHDRAWN, completed_at=now)
         ).rowcount
     )
-    _decision(conn, reservation, "return", close_id, now)
+
+
+def _issued_before(work_id: str) -> Select[tuple[str]]:
+    """Members with content of their own which ever had a permit, in any epoch and state.
+
+    A file that no record names can stand as ACTIVE without a receipt after an earlier return. There is nothing
+    to verify it against, and nothing relies on it.
+    """
+    p = and_(
+        permits.c.work_id == reservations.c.work_id,
+        permits.c.sha256 == reservations.c.sha256,
+        permits.c.incarnation == reservations.c.incarnation,
+    )
+    return select(reservations.c.sha256).where(
+        reservations.c.work_id == work_id,
+        reservations.c.state == PayloadReservationState.HELD,
+        reservations.c.origin == PayloadReservationOrigin.ACTIVE,
+        reservations.c.original_receipt.is_not(None),
+        select(permits.c.issuance_id).where(p).exists(),
+    )
+
+
+def _removal_begun(conn: Connection, work_id: str) -> bool:
+    """An outstanding permit can still remove a file. A settled member already lost it."""
+    outstanding = select(permits.c.issuance_id).where(permits.c.work_id == work_id, permits.c.state == PayloadPermitState.ISSUING)
+    settled = select(members.c.sha256).where(
+        members.c.work_id == work_id, members.c.state.in_((PayloadMemberState.SETTLED, PayloadMemberState.DISPOSED))
+    )
+    return conn.scalar(outstanding.limit(1)) is not None or conn.scalar(settled.limit(1)) is not None
+
+
+def returnable_on(conn: Connection, binding: PayloadBinding, *, work_id: str) -> tuple[str, ...] | None:
+    """Name the files to verify before a return, or None if the group must stay held."""
+    _identifier(work_id)
+    recheck_payload_binding(conn, binding)
+    if _removal_begun(conn, work_id):
+        return None
+    return tuple(conn.scalars(_issued_before(work_id).order_by(reservations.c.sha256)))
+
+
+def return_page_on(conn: Connection, binding: PayloadBinding, *, work_id: str, verified: frozenset[str], limit: int) -> None:
+    """Give back one page of a group which removed nothing.
+
+    The first released member bars every later permit of its group. The caller
+    has verified the file of each member with an earlier permit, under the
+    exclusive arbitration it still holds.
+    """
+    page = held_reservations_on(conn, binding, work_id=work_id, limit=limit)
+    if _removal_begun(conn, work_id):
+        raise PayloadIssuanceError("A group whose removal has begun cannot be returned")
+    if not verified.issuperset(conn.scalars(_issued_before(work_id))):
+        raise PayloadIssuanceError("Content with an earlier permit requires its verified file")
+    now = read_landscape_decision_time(conn)
+    for reservation in page:
+        _return_member(conn, reservation, work_id, now)
 
 
 def close_epoch_on(conn: Connection, binding: PayloadBinding, joined: JoinedIssuer, *, close_id: str) -> None:

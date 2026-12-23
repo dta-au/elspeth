@@ -8,9 +8,10 @@ from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
+from httpx import AsyncClient
 
 from elspeth.web.auth.models import IdentityClaims
-from elspeth.web.auth.sso import AdmittedIdentity, ConsumedHandoff, SsoIdentityRebound
+from elspeth.web.auth.sso import AdmittedIdentity, ConsumedHandoff, SsoIdentityRebound, handoff_cookie_name, new_browser_binding
 from tests.helpers.fake_idp import FakeIdP
 from tests.unit.web.auth.conftest import saturated_worker_pool
 from tests.unit.web.auth.test_sso_routes import (
@@ -35,6 +36,11 @@ def _block_operation[**P, T](
         return original(*args, **kwargs)
 
     return blocked
+
+
+def _present_binding(client: AsyncClient, *, code: str) -> None:
+    """Hold a well-formed binding cookie for ``code``, so the refusal under test is the store's."""
+    client.cookies.set(handoff_cookie_name(code), new_browser_binding())
 
 
 @pytest.mark.asyncio
@@ -273,6 +279,7 @@ async def test_cancelled_complete_still_audits_a_started_handoff_refusal(monkeyp
     monkeypatch.setattr(recorder, "record_auth_failure", record_failure)
     try:
         async with _client(_app(sso=runtime, recorder=recorder)) as client:
+            _present_binding(client, code="unknown")
             task = asyncio.create_task(client.post("/api/auth/sso/complete", json={"code": "unknown"}))
             try:
                 await asyncio.wait_for(entered.wait(), timeout=5)

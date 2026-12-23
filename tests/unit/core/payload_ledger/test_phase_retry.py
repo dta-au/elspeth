@@ -42,7 +42,6 @@ from elspeth.core.payload_ledger.attempts import PayloadAttemptError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_phase
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.retention import purge as retention_purge
-from tests.helpers.postgres_startup import startup_server
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
 PHASES = frozenset({"claim", "seal", "abort", "settle", "confirmation"})
@@ -655,29 +654,43 @@ def test_a_session_that_no_server_judged_is_a_wait(url: str, reason: str) -> Non
 
 @pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
 def test_a_connect_that_may_not_fit_the_budget_is_not_started(counts: Counts, driver: str) -> None:
-    """The driver's connect limit (here 2 s, its shortest) is not cut to what is left of the budget."""
-    pytest.importorskip(driver)
-    with startup_server(None) as port:
-        engine = create_engine(f"postgresql+{driver}://user:secret@127.0.0.1:{port}/ledger", connect_args={"connect_timeout": 2})
-        report_refused_sessions(engine)
-        started = monotonic()
-        waits = arbitration.PhaseWaits(cast(LandscapeDB, SimpleNamespace(engine=engine)), started + 7.0, "claim")
+    """The driver's connect limit (here 2 s) is not cut to what is left of the budget.
 
-        def until_the_budget_ends() -> None:
+    The clock is the test's own: each connect takes 2 s of it and each pause what it asks for, so
+    the count of attempts does not depend on the machine.
+    """
+    pytest.importorskip(driver)
+    engine = create_engine(f"postgresql+{driver}://user:secret@127.0.0.1:1/ledger")
+    report_refused_sessions(engine)
+    clock = [1000.0]
+    pauses: list[float] = []
+    connects = 0
+
+    def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        clock[0] += seconds
+
+    with (
+        patch.object(arbitration, "monotonic", lambda: clock[0]),
+        patch.object(arbitration, "sleep", pause),
+        patch.object(arbitration, "uniform", lambda low, high: high),
+    ):
+        waits = arbitration.PhaseWaits(cast(LandscapeDB, SimpleNamespace(engine=engine)), clock[0] + 7.0, "claim")
+        with pytest.raises(OperationalError) as failure:
             while True:
                 try:
+                    connects += 1
                     engine.connect()
                 except OperationalError as exc:
+                    clock[0] += 2.0
                     waits.absorb(exc)
-
-        with pytest.raises(OperationalError) as failure:
-            until_the_budget_ends()
-        elapsed = monotonic() - started
-        engine.dispose()
+    engine.dispose()
+    # Two connects of 2 s and their pauses leave less than 2 s after the third: no fourth starts.
+    assert connects == 3 and len(pauses) == 3
+    assert clock[0] == pytest.approx(1007.0)
     assert counts.waits.added == [{"phase": "claim", "reason": "connect"}] * 3
     assert (len(counts.retries.added), len(counts.exhausted.added)) == (2, 1)
     assert "This step saved nothing." in failure.value.__notes__[0]
-    assert 6.9 < elapsed < 7.5
 
 
 @pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])

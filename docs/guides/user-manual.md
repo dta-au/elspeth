@@ -77,6 +77,7 @@ Options:
 | `explain` | Explain lineage for a row or token |
 | `plugins list` | List available plugins |
 | `--managed purge` | Preview or retire eligible payloads on an enrolled local deployment |
+| `--managed reconcile-payloads` | Report, and with `--delete` remove, payload files that no ledger record accounts for |
 | `resume` | Resume a failed run from checkpoint |
 | `export-resume` | Resume a finalized run's unfinished audit export |
 | `audit-export verify` | Verify a bounded private snapshot of a delivered JSON file or portable CSV bundle without its Landscape database, and report its artifact digest |
@@ -149,6 +150,35 @@ Console mode does not print the run ID. To capture it for querying the audit
 trail later, use `--format json` — the `run_completed` and `execution_result`
 events both carry `run_id` — or query the most recent run with
 `elspeth explain --run latest`.
+
+### Errors in JSON Mode
+
+`run`, `resume`, `export-resume`, `abandon` and `join` take `--format json`.
+Standard output then carries only the result document or event stream. Error
+events go to stderr, one JSON object per line, and share that stream with
+diagnostics. Read stderr line by line:
+
+- An **error event** is a line with a JSON object that has `event` and no
+  `level`. One failure can write more than one, such as `phase_error` and then
+  `error` from `run`.
+- A **log record** is a JSON object with `event`, `level` and `timestamp`. It
+  can come before or after an error event.
+- **Skip every other line.** Console telemetry has its own format, and a
+  library or Python itself can write a warning as text.
+
+```bash
+elspeth run --settings settings.yaml --execute --format json 2>run.err
+jq -cR 'fromjson? | objects | select(has("event") and (has("level") | not))' run.err
+```
+
+A failure found before the work starts, such as a missing settings file or an
+invalid setting, is still reported as text with a nonzero exit code and no
+error event.
+
+A write that finds the audit database locked waits for up to 80 seconds. The
+command logs that it is waiting: as a text line in console mode, and as a log
+record with `"level": "warning"` in JSON mode. See
+[Resume a failed run](../runbooks/resume-failed-run.md).
 
 ### Exit Codes
 
@@ -405,7 +435,10 @@ Resume mode:
 
 - Uses stored row payloads and, when enabled and sealed, the source snapshot;
   it does not reload the original input file
-- Appends to existing output files (doesn't overwrite)
+- Writes each output in its configured `mode` and with its configured
+  `collision_policy`, and leaves the files a run without the interruption
+  would have left. With `mode: write` (the default) the rows are not added to
+  an earlier run's file; with `mode: append` they are
 - Continues from last successful checkpoint
 - Exits with the same [exit codes](#exit-codes) as `elspeth run --execute`
 

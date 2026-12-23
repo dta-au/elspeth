@@ -110,6 +110,7 @@ from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError,
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.engine._tier_1_chain import tier_1_error_in_chain
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+from elspeth.engine.orchestrator.run_finalization import settle_staged_payloads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -501,6 +502,9 @@ class FollowerProcessor:
                 continue
 
             # ── idle: no READY work right now ─────────────────────────
+            # The run is still RUNNING here, so this member can still register what it staged
+            # and never recorded. Once the leader has finalized, it no longer can.
+            settle_staged_payloads(self._factory, run_id=run_id)
             logger.debug(
                 "follower %r: idle — no READY work in run %r; polling in %.1fs",
                 worker_id,
@@ -535,6 +539,7 @@ class FollowerProcessor:
         evidence, not an established race), Tier-1 audit-integrity errors,
         and programming failures — propagates.
         """
+        settle_staged_payloads(self._factory, run_id=self._token.run_id)
         try:
             self._run_coordination.depart_worker(member_token=self._token)
         except (OperationalError, InterfaceError, DisconnectionError, PoolTimeoutError):

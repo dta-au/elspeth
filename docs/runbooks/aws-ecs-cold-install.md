@@ -758,8 +758,11 @@ PostgreSQL driver, generated TLS URL, Secrets Manager injection, task role,
 network path, and least-privilege database roles together.
 
 Both doctor reports must also show `rds_trust_root`, `session_tls`,
-`landscape_tls`, `session_schema`, and `landscape_schema` green before the
-service is enabled. Those checks bind the baked, root-owned RDS trust root and
+`landscape_tls`, `landscape_commit_route`, `session_schema`, and
+`landscape_schema` green before the service is enabled. `landscape_commit_route`
+applies the [commit requirements](database-maintenance.md#commit-requirements)
+that every run applies: Aurora PostgreSQL needs `synchronous_commit=on` and a
+connection to the writer. The other checks bind the baked, root-owned RDS trust root and
 the TLS posture of the connection that inspected each schema; the package
 README's
 [immutable RDS trust-root admission](../../deploy/aws-ecs/terraform/README.md#immutable-rds-trust-root-admission)

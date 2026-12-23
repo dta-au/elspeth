@@ -18,9 +18,10 @@ import pytest
 from evals.lib.decode_tools import _main, decode_tool_sequence
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.composer.audit import begin_dispatch, finish_cancelled, finish_success
+from elspeth.web.composer.audit import finish_cancelled, finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, StoredToolInvocationEnvelope
+from tests.helpers.tool_calls import begin_dispatch
 
 _SCHEMA = """
 CREATE TABLE chat_messages (

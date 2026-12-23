@@ -31,7 +31,7 @@ from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
 from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, runs_table
-from elspeth.core.payload_ledger import files, runtime
+from elspeth.core.payload_ledger import files, inline, runtime
 from elspeth.core.payload_ledger.admission import admit_run_on, run_header_publication_keys
 from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -521,11 +521,15 @@ class RuntimeCases:
             active.require_current(_KEY, incarnation=member.incarnation)
         with pytest.raises(PayloadAuthorityError):
             context.store.require_current(_KEY, incarnation=member.incarnation)
-        with patch.object(files, "verify_member", wraps=files.verify_member) as verify:
+        # Each member's bytes are verified once, by whichever acquisition path takes it, and never on the second pass.
+        with (
+            patch.object(files, "verify_member", wraps=files.verify_member) as verify,
+            patch.object(inline, "_existing", wraps=inline._existing) as existing,
+        ):
             for _ in range(2):
                 for item in writer.sealed.members:
                     active.require_current(item.sha256, incarnation=item.incarnation)
-            assert verify.call_count == 2
+            assert verify.call_count + existing.call_count == 2
             with pytest.raises(PayloadAuthorityError):
                 active.require_current(_KEY, incarnation=member.incarnation + 1)
         assert active.retrieve(_KEY) == _DATA

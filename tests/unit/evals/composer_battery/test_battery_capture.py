@@ -132,8 +132,9 @@ def test_cancelled_listing_keeps_null_result_reference_without_a_variant() -> No
 
 
 def test_stored_envelope_is_not_a_listed_invocation() -> None:
-    from elspeth.web.composer.audit import begin_dispatch, finish_success
+    from elspeth.web.composer.audit import finish_success
     from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+    from tests.helpers.tool_calls import begin_dispatch
 
     dispatch = begin_dispatch("mutation", "set_metadata", {"patch": {"name": "Example"}}, version_before=1, actor="composer")
     invocation = finish_success(dispatch, result_payload=completed_result(2), version_after=2)
@@ -184,10 +185,11 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
     from uuid import uuid4
 
     from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-    from elspeth.web.composer.audit import begin_dispatch, finish_arg_error, finish_cancelled, finish_success
+    from elspeth.web.composer.audit import finish_arg_error, finish_cancelled, finish_success
     from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
     from elspeth.web.sessions.protocol import ChatMessageRecord
     from elspeth.web.sessions.routes._helpers import _message_response, _tool_call_outcomes_by_call_id
+    from tests.helpers.tool_calls import begin_dispatch
 
     state_id = uuid4()
     upsert_args = {

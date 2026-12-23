@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token, leader_token_for
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.fixtures.stores import MockPayloadStore
@@ -23,6 +24,7 @@ from elspeth.contracts import NodeType, RoutingMode, RoutingSpec, RunStatus, Ter
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason
+from elspeth.contracts.payload_identity import PayloadUnregisteredError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.canonical import stable_hash
@@ -32,7 +34,6 @@ from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.schema import payload_publications_table, routing_events_table, token_work_items_table
-from elspeth.core.payload_ledger.arbitration import PayloadContentionError
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -363,8 +364,10 @@ def test_crash_after_reason_store_restarts_to_exact_event(tmp_path: Path) -> Non
     expected_ref = stable_hash(REASON)
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
         store = _resume(db, payload_dir)
-        store.adopt(expected_ref)
-        assert store.exists(expected_ref)
+        # The bytes reached the disk, but the decision that would have recorded them never committed.
+        assert (store.binding.root / expected_ref[:2] / expected_ref).is_file()
+        with pytest.raises(PayloadUnregisteredError):
+            store.adopt(expected_ref)
         with db.read_only_connection() as conn:
             assert conn.execute(select(routing_events_table.c.event_id)).all() == []
             assert (
@@ -380,6 +383,7 @@ def test_crash_after_reason_store_restarts_to_exact_event(tmp_path: Path) -> Non
         )
         assert event.reason_hash == expected_ref
         assert event.reason_ref == expected_ref
+        store.adopt(expected_ref)
         assert store.retrieve(expected_ref) == b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}'
 
         with db.read_only_connection() as conn:
@@ -399,7 +403,8 @@ def test_busy_payload_writer_refuses_before_publishing_then_retries(tmp_path: Pa
         writer = _resume(db, root, policy=policy)
         member = leader_token_for(db, RUN_ID).membership
         recorder = RecorderFactory(db, payload_store=writer).execution
-        with blocker.write_connection(), pytest.raises(PayloadContentionError):
+        # The payload is registered in the decision's own transaction, so a busy database refuses the two together.
+        with blocker.write_connection(), pytest.raises(OperationalError, match="database is locked"):
             recorder.record_routing_event(STATE_ID, EDGE_ID, RoutingMode.MOVE, reason=REASON, member_token=member)
         with db.read_only_connection() as conn:
             assert conn.scalar(select(routing_events_table.c.event_id)) is None
