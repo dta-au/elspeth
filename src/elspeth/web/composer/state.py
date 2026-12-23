@@ -2080,28 +2080,25 @@ def _batch_aware_placement_error(
     not emit exactly one row per buffered row as an aggregation under
     ``output_mode: passthrough``, and an aggregation whose trigger count
     exceeds the plugin's declared ``max_batch_rows``. An absent
-    ``output_mode`` is the runtime default, ``transform``.
+    ``output_mode`` is the runtime default, ``transform``. A trigger that does
+    not parse says nothing about the placement: the trigger check reports it
+    with its own code and repair.
     """
     if plugin_name is None:
         return None
 
     if node_type == "aggregation" and plugin_name in _known_transform_plugins_requiring_complete_source_batch():
-        parsed, error = _parse_aggregation_trigger(node_id, trigger or {})
-        if error is not None:
-            return error.message
-        assert parsed is not None
-        if parsed.has_count or parsed.has_timeout or parsed.has_condition:
+        parsed, _ = _parse_aggregation_trigger(node_id, trigger or {})
+        if parsed is not None and (parsed.has_count or parsed.has_timeout or parsed.has_condition):
             return f"Node '{node_id}' uses '{plugin_name}', which requires an EOF-only trigger; omit trigger or use {{}}"
 
     batch_caps = _known_transform_plugin_batch_caps() if node_type == "aggregation" else {}
     if plugin_name in batch_caps:
-        parsed, error = _parse_aggregation_trigger(node_id, trigger or {})
-        if error is not None:
-            return error.message
-        assert parsed is not None
-        cap_error = aggregation_trigger_count_cap_error(node_id, plugin_name, batch_caps[plugin_name], parsed.count)
-        if cap_error is not None:
-            return cap_error
+        parsed, _ = _parse_aggregation_trigger(node_id, trigger or {})
+        if parsed is not None:
+            cap_error = aggregation_trigger_count_cap_error(node_id, plugin_name, batch_caps[plugin_name], parsed.count)
+            if cap_error is not None:
+                return cap_error
 
     if node_type == "collector" and plugin_name in _known_transform_plugins_requiring_aggregation_batch_context():
         return (

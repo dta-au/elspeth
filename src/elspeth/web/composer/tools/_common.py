@@ -1957,6 +1957,11 @@ _STEP_DESCRIPTION_DESCRIPTION: Final[str] = (
     "purpose or description. Informational only — never affects validation or execution."
 )
 
+# The settings check of an aggregation trigger (core/config.py) admits exactly these two keys.
+_TRIGGER_CONDITION_DESCRIPTION: Final[str] = (
+    "Boolean expression over row['batch_count'] and row['batch_age_seconds']; do not use end_of_source here."
+)
+
 
 class FailureRouteChoiceError(ValueError):
     """Owned, value-free feedback for an absent ordinary failure choice."""
