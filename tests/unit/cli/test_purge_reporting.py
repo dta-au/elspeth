@@ -1,5 +1,6 @@
 """Operator-visible progress from managed purge receipts."""
 
+import os
 import signal
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -132,3 +133,14 @@ def test_nested_stop_does_not_reenter_event_lock(monkeypatch: pytest.MonkeyPatch
         interrupt(signal.SIGINT, None)
         assert stop.is_set()
     assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_each_stop_signal_requests_a_stop_and_is_restored(signum: signal.Signals) -> None:
+    """A lost terminal stops the command at a safe boundary, as an interrupt does. It does not end the process."""
+    before = signal.getsignal(signum)
+    with stop_after_disposition() as stop:
+        assert not stop.is_set()
+        os.kill(os.getpid(), signum)
+        assert stop.is_set()
+    assert signal.getsignal(signum) == before

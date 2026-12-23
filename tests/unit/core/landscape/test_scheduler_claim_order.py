@@ -7,7 +7,7 @@ from sqlalchemy import text
 
 from elspeth.contracts.scheduler import TokenWorkStatus
 from tests.fixtures.landscape import make_recorder_with_run
-from tests.helpers.claim_queue import candidate_plan, claimer, seed_waiting_items
+from tests.helpers.claim_queue import CLAIM_INDEX, candidate_plan, claimer, seed_waiting_items
 from tests.helpers.sqlite_steps import sqlite_steps
 
 _WAITING = pytest.mark.parametrize("status", [TokenWorkStatus.READY, TokenWorkStatus.PENDING_SINK])
@@ -47,7 +47,7 @@ def test_a_claim_does_the_same_work_whatever_the_number_waiting(status: TokenWor
 
 
 @_WAITING
-def test_a_claim_reads_the_claim_order_index_without_a_sort(status: TokenWorkStatus) -> None:
+def test_a_claim_reads_the_index_of_its_waiting_items_without_a_sort(status: TokenWorkStatus) -> None:
     plans = []
     for indexed in (True, False):
         # A second store for the control: SQLite keeps the text of a plan it
@@ -56,8 +56,8 @@ def test_a_claim_reads_the_claim_order_index_without_a_sort(status: TokenWorkSta
         seed_waiting_items(setup, count=40, status=status)
         if not indexed:
             with setup.db.engine.begin() as conn:
-                conn.execute(text("DROP INDEX ix_token_work_items_claim_order"))
+                conn.execute(text(f"DROP INDEX {CLAIM_INDEX[status]}"))
         plans.append(candidate_plan(setup, status, "EXPLAIN QUERY PLAN"))
     plan, control = plans
-    assert "ix_token_work_items_claim_order" in plan and "TEMP B-TREE" not in plan, plan
+    assert f"{CLAIM_INDEX[status]} " in plan and "TEMP B-TREE" not in plan, plan
     assert "TEMP B-TREE" in control, control

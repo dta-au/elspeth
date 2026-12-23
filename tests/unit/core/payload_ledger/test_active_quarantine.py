@@ -116,10 +116,12 @@ def test_quarantine_allows_active_claims_and_fences_deletion(db: LandscapeDB, tm
 
 @pytest.mark.parametrize("deleted", [True, False])
 def test_quarantine_fences_new_incarnations(db: LandscapeDB, tmp_path: Path, deleted: bool) -> None:
-    writer = _writer(db, tmp_path, "new")
     if deleted:
-        assert _retired(db, tmp_path, DATA) == (writer.binding, (KEY,))
-        assert _execute(db, writer.binding).physical_removals == 1
+        binding, keys = _retired(db, tmp_path, DATA)
+        assert keys == (KEY,) and _execute(db, binding).physical_removals == 1
+    # The writer starts after the removal: purge leaves given-up content while a run that started earlier is live.
+    writer = _writer(db, tmp_path, "new")
+    assert not deleted or writer.binding == binding
     _quarantine(db, writer.binding)
     with pytest.raises(PayloadAttemptError, match="quarantined"):
         _store(writer).acquire(DATA, deadline=monotonic() + 10)
@@ -127,6 +129,18 @@ def test_quarantine_fences_new_incarnations(db: LandscapeDB, tmp_path: Path, del
         assert conn.execute(select(digests.c.state, digests.c.incarnation)).one_or_none() == (("DELETED", 1) if deleted else None)
         assert conn.execute(select(claims).where(claims.c.holder_id == "new")).first() is None
     assert not _file(writer.binding, KEY).exists()
+
+
+def test_given_up_content_waits_for_the_end_of_a_run_that_started_before_it_was_given_up(db: LandscapeDB, tmp_path: Path) -> None:
+    writer = _writer(db, tmp_path, "new")
+    assert _retired(db, tmp_path, DATA) == (writer.binding, (KEY,))
+    path = _file(writer.binding, KEY)
+    # The run may have stored the same bytes without a record so far, so nothing is removed while it lives.
+    assert _execute(db, writer.binding).physical_removals == 0
+    assert path.read_bytes() == DATA
+    _finish(writer)
+    assert _execute(db, writer.binding).physical_removals == 1
+    assert not path.exists()
 
 
 def test_borrow_after_confirmed_miss_requires_fresh_verification(db: LandscapeDB, tmp_path: Path) -> None:

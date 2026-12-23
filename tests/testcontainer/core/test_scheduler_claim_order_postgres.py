@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import partial
 
 import pytest
 from sqlalchemy import text
 from tests.fixtures.landscape import make_recorder_with_run
-from tests.helpers.claim_queue import candidate_plan, claimer, seed_waiting_items
+from tests.helpers.claim_queue import CLAIM_INDEX, candidate_plan, claimer, seed_waiting_items
 from tests.helpers.postgres_target import postgres_test_target
 
 from elspeth.contracts.scheduler import TokenWorkStatus
@@ -39,17 +40,39 @@ def test_claims_follow_the_whole_order_ties_included(db: LandscapeDB, status: To
 
 
 @_WAITING
-def test_a_claim_reads_the_claim_order_index_without_a_sort(db: LandscapeDB, status: TokenWorkStatus) -> None:
+@pytest.mark.parametrize("finished", [0, 4000], ids=["only-waiting-items", "beside-finished-items"])
+def test_a_claim_reads_the_index_of_its_waiting_items_without_a_sort(db: LandscapeDB, status: TokenWorkStatus, finished: int) -> None:
+    """Without statistics, with statistics from before the items waited, and with fresh ones."""
     with db.engine.begin() as conn:
         conn.execute(text("ALTER TABLE token_work_items SET (autovacuum_enabled = false)"))
     setup = make_recorder_with_run(run_id="run-claims", db=db)
-    seed_waiting_items(setup, count=4000, status=status)
+    if finished:
+        seed_waiting_items(setup, count=finished, status=TokenWorkStatus.READY)
+        with db.engine.begin() as conn:
+            conn.execute(text("UPDATE token_work_items SET status = 'terminal'"))
+    waiting = partial(seed_waiting_items, setup, status=status, start=finished)
+    plans = {}
+
+    def explain(state: str) -> None:
+        plans[state] = candidate_plan(setup, status, "EXPLAIN")
+        plans[f"{state}, generic"] = candidate_plan(setup, status, "EXPLAIN", generic=True)
+
+    analyze = text("ANALYZE token_work_items")
     with db.engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM pg_stats WHERE tablename = 'token_work_items'")).scalar_one() == 0
-    plans = {"no statistics": candidate_plan(setup, status, "EXPLAIN")}
+    if finished:
+        with db.engine.begin() as conn:
+            conn.execute(analyze)
+        waiting(count=2000)
+        explain("statistics from before")
+        with db.engine.begin() as conn:
+            conn.execute(text("DELETE FROM pg_statistic WHERE starelid = 'token_work_items'::regclass"))
+    else:
+        waiting(count=2000)
+    explain("no statistics")
     with db.engine.begin() as conn:
-        conn.execute(text("ANALYZE token_work_items"))
-    plans["analyzed"] = candidate_plan(setup, status, "EXPLAIN")
+        conn.execute(analyze)
+    explain("fresh statistics")
     for state, plan in plans.items():
         print(f"{status.value}, {state}:\n{plan}\n")
-        assert "ix_token_work_items_claim_order" in plan and "Sort" not in plan, f"{state}:\n{plan}"
+        assert f"{CLAIM_INDEX[status]} " in plan and "Sort" not in plan, f"{state}:\n{plan}"

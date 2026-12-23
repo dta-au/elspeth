@@ -491,7 +491,9 @@ class TestSchemaCompatibilityGuards:
             "updated_at",
         } <= required_token_work_columns
         assert {
-            ("token_work_items", "ix_token_work_items_claim_order"),
+            ("group_records", "ix_group_records_empty"),
+            ("token_work_items", "ix_token_work_items_ready"),
+            ("token_work_items", "ix_token_work_items_pending_sink"),
             ("token_work_items", "ix_token_work_items_intake"),
             ("token_work_items", "ix_token_work_items_lease"),
             ("token_work_items", "ix_token_work_items_recovery"),
@@ -668,8 +670,17 @@ class TestSchemaCompatibilityGuards:
         assert "Landscape database schema is outdated" in msg
         instance.close()
 
-    @pytest.mark.parametrize("index", ["ix_token_work_items_claim_order", "ix_token_work_items_intake"])
-    def test_a_store_without_an_index_of_the_work_queue_is_refused_on_open(self, tmp_path: Path, index: str) -> None:
+    @pytest.mark.parametrize(
+        ("table", "index"),
+        [
+            ("token_work_items", "ix_token_work_items_ready"),
+            ("token_work_items", "ix_token_work_items_pending_sink"),
+            ("token_work_items", "ix_token_work_items_intake"),
+            ("group_records", "ix_group_records_empty"),
+            ("group_losses", "ix_group_losses_unadopted"),
+        ],
+    )
+    def test_a_store_without_an_index_of_the_work_queue_is_refused_on_open(self, tmp_path: Path, table: str, index: str) -> None:
         db_path = tmp_path / "no_queue_index.db"
         engine = create_engine(f"sqlite:///{db_path}")
         metadata.create_all(engine)
@@ -679,7 +690,7 @@ class TestSchemaCompatibilityGuards:
             conn.execute(text(f"DROP INDEX {index}"))
         engine.dispose()
 
-        with pytest.raises(SchemaCompatibilityError, match=rf"token_work_items\.{index}"):
+        with pytest.raises(SchemaCompatibilityError, match=rf"{table}\.{index}"):
             LandscapeDB.from_url(f"sqlite:///{db_path}")
 
     def test_run_coordination_substrate_is_required_schema_contract(self) -> None:

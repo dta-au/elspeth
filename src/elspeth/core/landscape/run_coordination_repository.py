@@ -104,6 +104,7 @@ from elspeth.core.landscape.database import (
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.fenced_proofs import open_fenced_proofs
 from elspeth.core.landscape.lease_deadlines import (
     DeadlineKey,
     DeadlineKind,
@@ -836,6 +837,7 @@ def verify_membership_fence(
             worker_id=member_token.worker_id,
             verb=verb,
         )
+    open_fenced_proofs(conn)
 
 
 @contextmanager

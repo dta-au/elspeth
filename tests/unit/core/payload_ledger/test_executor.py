@@ -12,6 +12,7 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
+from time import monotonic
 from types import ModuleType
 from unittest.mock import DEFAULT, patch
 
@@ -1125,8 +1126,9 @@ class ExecutorCases:
             assert conn.execute(select(permits.c.issuance_id, permits.c.state)).all() == [(request.issuance_id, "RESOLVED")]
             assert conn.scalar(select(digests.c.state)) == "DELETING"
         borrower = staged(ledger_db, tmp_path, run_id="borrower")
+        # One try: a run waits here, because the process that holds the removal is this one and lives.
         with pytest.raises(PayloadProtectionError, match="frozen"):
-            borrower.store.store(b"original")
+            borrower.store._ledger._acquire({member.sha256: b"original"}, deadline=monotonic() + 20, deferred=False)
         with ledger_db.connection() as conn:
             for table in (attempts, claims, publications):
                 assert conn.scalar(select(table.c.holder_id).where(table.c.holder_id == "borrower")) is None

@@ -12,7 +12,8 @@ import typer
 
 from elspeth.core.payload_ledger.discovery import PurgeProjection
 from elspeth.core.payload_ledger.executor import PurgePass
-from elspeth.core.retention.report import purge_summary
+from elspeth.core.payload_ledger.leftovers import LeftoverProgress, LeftoverTotals
+from elspeth.core.retention.report import leftover_summary, purge_summary
 
 
 @contextmanager
@@ -31,7 +32,8 @@ def stop_after_disposition() -> Iterator[Event]:
 
     previous = {}
     try:
-        for signum in (signal.SIGINT, signal.SIGTERM):
+        # A lost terminal ends the command as an interrupt does: at a safe boundary.
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, request_stop)
         yield stop
     finally:
@@ -59,3 +61,57 @@ def report_purge(root_id: str, result: PurgePass) -> None:
         typer.echo(line)
     if warning is not None:
         typer.echo(warning, err=True)
+
+
+_LINE_LIMIT = 100
+
+
+class LeftoverReport:
+    """Print digests and counts as each page is decided. Never file content, never more than a bounded list."""
+
+    def __init__(self, root_id: str) -> None:
+        self._root_id = root_id
+        self._omitted = 0
+        self._printed = 0
+
+    def _line(self, text: str) -> None:
+        if self._printed < _LINE_LIMIT:
+            typer.echo(text)
+            self._printed += 1
+        else:
+            self._omitted += 1
+
+    def step(self, step: LeftoverProgress) -> None:
+        for key in step.leftovers:
+            self._line(f"Leftover file {key}")
+        for temp in step.temps:
+            self._line(f"Leftover temporary file {temp.sha256} {temp.temp_id}")
+        for key in step.young:
+            self._line(f"Too recent, left {key}")
+        for temp in step.young_temps:
+            self._line(f"Too recent, left temporary file {temp.sha256} {temp.temp_id}")
+        for key in step.unplaced:
+            self._line(f"No run on record at its time, left {key}")
+        for temp in step.unplaced_temps:
+            self._line(f"No run on record at its time, left temporary file {temp.sha256} {temp.temp_id}")
+        for key in step.held:
+            self._line(f"Left for a live run {key}")
+        for temp in step.held_temps:
+            self._line(f"Left for a live run, temporary file {temp.sha256} {temp.temp_id}")
+        for name in step.unknown:
+            # A name on disk is untrusted text. Print it escaped and bounded.
+            shown = ascii(name.name if name.shard is None else f"{name.shard}/{name.name}")
+            self._line(f"Not recognised, left {shown[:160]}")
+        for key in step.removed:
+            self._line(f"Removed file {key}")
+        for temp in step.removed_temps:
+            self._line(f"Removed temporary file {temp.sha256} {temp.temp_id}")
+
+    def finish(self, totals: LeftoverTotals, *, delete: bool = False) -> None:
+        if self._omitted:
+            typer.echo(f"{self._omitted} further lines not shown. The counts below include them.")
+        lines, warning = leftover_summary(self._root_id, totals, delete=delete)
+        for line in lines:
+            typer.echo(line)
+        if warning is not None:
+            typer.echo(warning, err=True)
