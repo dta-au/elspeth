@@ -73,7 +73,7 @@ def test_link_marker(raw: str, marker: str) -> None:
 @pytest.mark.parametrize("target", ["/n#part", "/n?a=x%20y#token=word", "#part", "https://a.example/#"])
 def test_fragment_of_a_link_is_left_out_of_the_record(target: str) -> None:
     kept = target.partition("#")[0]
-    raw = f"</p>; rel=prev,  <{target}>; rel=next, </l>; rel=last"
+    raw = f"</p>; rel=prev,  <{target}>; rel=next, </l>; rel=last, ,"
     assessment = fingerprinting.assess_links(raw)
     assert assessment.exact
     assert assessment.evidence[1] == fingerprinting.Retained(f"<{kept}>; rel=next")

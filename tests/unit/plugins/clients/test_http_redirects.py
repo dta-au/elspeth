@@ -611,6 +611,8 @@ def _without_sizes(*errors) -> None:
     [
         (lambda error, response: None, True),
         (lambda error, response: _without_sizes(error), False),
+        (lambda error, response: error.pop("refused_body_size"), False),
+        (lambda error, response: error.pop("body_limit"), False),
         (lambda error, response: error.update(refused_body_size=7), False),
         (lambda error, response: error.update(refused_body_size=5), False),
         (lambda error, response: error.update(body_limit=6), False),
@@ -627,6 +629,8 @@ def _without_sizes(*errors) -> None:
     ids=[
         "same",
         "no-sizes",
+        "no-size",
+        "no-limit",
         "other-size",
         "size-in-limit",
         "limit-over-size",
@@ -642,6 +646,14 @@ def _without_sizes(*errors) -> None:
     ],
 )
 def test_refused_body_replays_only_from_a_consistent_record(http_client, monkeypatch, damage, replays):
+    _replay_refused_body(http_client, monkeypatch, damage, replays=replays)
+
+
+def test_a_refused_body_is_never_a_recorded_success(http_client, monkeypatch):
+    _replay_refused_body(http_client, monkeypatch, lambda error, response: None, replays=False, status=CallStatus.SUCCESS)
+
+
+def _replay_refused_body(http_client, monkeypatch, damage, *, replays, status=CallStatus.ERROR) -> None:
     initial = _make_ssrf_request("https://example.com/large")
     http_client._test_ephemeral_client.queue_get(_refused_body())
     with pytest.raises(HTTPResponseBodyRefused):
@@ -649,9 +661,8 @@ def test_refused_body_replays_only_from_a_consistent_record(http_client, monkeyp
     (source,) = http_client._execution.calls
     error, response = source["error"].to_dict(), source["response_data"].to_dict()
     damage(error, response)
-    evidence = ReplayCallEvidence(
-        "source-1", source["status"], response, error, source["latency_ms"], limiter_wait_ms=source["limiter_wait_ms"]
-    )
+    assert source["status"] is CallStatus.ERROR
+    evidence = ReplayCallEvidence("source-1", status, response, error, source["latency_ms"], limiter_wait_ms=source["limiter_wait_ms"])
     replay = FakeCallRecorder()
     monkeypatch.setattr(http_client, "_execution", replay)
     monkeypatch.setattr(http_client, "_call_mode_session", SimpleNamespace(mode=RunMode.REPLAY, replay_call=lambda **_kwargs: evidence))
