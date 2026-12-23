@@ -1346,6 +1346,11 @@ class SchedulerDrainCoordinator:
 
         No-op when no claim is active or the interval has not yet elapsed.
 
+        The leader's peer wait counts a renewed lease as progress of the
+        claim, so nothing may renew an item lease on a timer, only at a node
+        boundary or after a plugin call
+        (``LeaderFollowerDrain.wait_for_peer_leases``).
+
         Raises:
             SchedulerLeaseLostError: the lease was reaped or reassigned by a
                 peer between the claim and this heartbeat. The caller (the

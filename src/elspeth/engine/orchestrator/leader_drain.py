@@ -90,7 +90,7 @@ def make_peer_drain(
     shutdown_event: threading.Event | None,
     check_coordination_latch: Callable[[], None] | None,
 ) -> LeaderFollowerDrain:
-    """Share one peer wait budget across EOF and finalization, including on resume."""
+    """Share one peer wait across EOF and finalization, including on resume."""
     run_id = loop_ctx.processor.run_id
 
     def _shutdown_during_wait() -> GracefulShutdownError:
@@ -502,8 +502,8 @@ def run_end_of_input_barrier_flush(
     later sink write) — otherwise a still-in-flight work item could deposit a
     barrier arrival AFTER the "final" batch flushed, silently splitting it.
     A peer may still own an earlier claim or take a continuation emitted by
-    this flush. Wait within the shared lease budget and repeat intake before
-    forcing any subsequent barrier.
+    this flush. Wait for as long as the workers advance, and repeat intake
+    before forcing any subsequent barrier.
 
     Step 3 — loop ``{ journal-first intake -> trigger evaluation
     (END_OF_SOURCE) -> flush }`` until no BLOCKED barrier holds remain and
@@ -531,13 +531,16 @@ def run_end_of_input_barrier_flush(
 
     def refuse_flush(unquiesced: int) -> None:
         summary = "; ".join(processor.summarize_unquiesced_scheduler_work()) or "<unknown>"
+        cause = "At N=1 the drain returns quiesced" if peer_drain is None else peer_drain.describe_stalled_peers()
         if not has_barriers:
-            raise OrchestrationInvariantError(f"Run '{processor.run_id}' left non-terminal scheduler work after peer wait: {summary}.")
+            raise OrchestrationInvariantError(
+                f"Run '{processor.run_id}' left non-terminal scheduler work after peer wait. {cause}; unquiesced work: {summary}."
+            )
         raise OrchestrationInvariantError(
             f"End-of-input barrier flush refused for run '{processor.run_id}': {unquiesced} journal work "
             "item(s) could still deposit new barrier arrivals (ADR-030 §D step 2 requires zero READY and "
-            "zero non-pending-sink LEASED rows before the final flush). At N=1 the drain returns quiesced; "
-            f"unquiesced work: {summary}."
+            "zero non-pending-sink LEASED rows before the final flush). "
+            f"{cause}; unquiesced work: {summary}."
         )
 
     unquiesced = processor.count_unquiesced_scheduler_work()

@@ -23,7 +23,7 @@ from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.member import member_payload_store
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.admission import AdmissionPermit
-from elspeth.engine.orchestrator.follower import build_follower_processor
+from elspeth.engine.orchestrator.follower import FollowerProcessor, build_follower_processor
 from elspeth.engine.processor import RowProcessor
 from elspeth.engine.scheduler_drain import SchedulerDrainCoordinator
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -72,11 +72,8 @@ def _pipeline(root: Path, schedule: _Schedule) -> dict[str, Any]:
         return _build(root, _SHAPE)
 
 
-def _joined_sibling(root: Path, pipe: Connection, schedule: _Schedule, lose: bool) -> None:
-    env = _pipeline(root, schedule)
-    pipe.send("ready")
-    assert pipe.poll(60)
-    run_id = pipe.recv()
+def join_as_follower(env: dict[str, Any], run_id: str, *, item_heartbeat_seconds: int = 60) -> tuple[FollowerProcessor, PluginContext]:
+    """Join a run as ``elspeth join`` does, up to the point where the follower starts to work."""
     config, settings, graph = env["config"], env["settings"], env["graph"]
     binding = require_ready_payload_root(env["db"], env["payload_store"].base_path)
     member = env["orchestrator"].join_run(run_id, settings, config=config, graph=graph, payload_binding=binding)
@@ -89,6 +86,7 @@ def _joined_sibling(root: Path, pipe: Connection, schedule: _Schedule, lose: boo
         config=config,
         payload_store=store,
         retry_config=RuntimeRetryConfig.from_settings(settings.retry),
+        scheduler_heartbeat_seconds=item_heartbeat_seconds,
     )
     ctx = PluginContext(
         run_id=run_id,
@@ -98,6 +96,18 @@ def _joined_sibling(root: Path, pipe: Connection, schedule: _Schedule, lose: boo
         shutdown_event=threading.Event(),
         member_token=member,
     )
+    for transform in config.transforms:
+        transform.on_start(ctx)
+    return processor, ctx
+
+
+def _joined_sibling(root: Path, pipe: Connection, schedule: _Schedule, lose: bool) -> None:
+    env = _pipeline(root, schedule)
+    pipe.send("ready")
+    assert pipe.poll(60)
+    processor, ctx = join_as_follower(env, pipe.recv())
+    assert ctx.member_token is not None
+    worker_id = ctx.member_token.worker_id
     original = ValueTransform.process
     drain = RowProcessor.drain_follower_ready_work
     claimed = False
@@ -106,7 +116,7 @@ def _joined_sibling(root: Path, pipe: Connection, schedule: _Schedule, lose: boo
         nonlocal claimed
         if self._operations[0].expression == "'b'":
             claimed = True
-            pipe.send(member.worker_id)
+            pipe.send(worker_id)
             assert pipe.poll(60) and pipe.recv() == "release"
             if lose:
                 return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
@@ -123,8 +133,6 @@ def _joined_sibling(root: Path, pipe: Connection, schedule: _Schedule, lose: boo
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ValueTransform, "process", hold)
         patch.setattr(RowProcessor, "drain_follower_ready_work", announce_disposition)
-        for transform in config.transforms:
-            transform.on_start(ctx)
         processor.run(ctx)
     env["db"].close()
 

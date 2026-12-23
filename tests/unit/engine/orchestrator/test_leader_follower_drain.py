@@ -20,6 +20,7 @@ test_adr030_follower_teardown and the e2e recovery multi-worker/follower suites.
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -27,7 +28,10 @@ from structlog.testing import capture_logs
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.errors import RunWorkerEvictedError
+from elspeth.contracts.scheduler import RemainingWork
 from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
+
+_LEASED_UNTIL = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class _FakeProcessor:
@@ -38,6 +42,8 @@ class _FakeProcessor:
         self.scheduled = scheduled
         self.wait_budget = wait_budget
         self.owners = ["peer-a"]
+        self.items_left = 1
+        self.claims = {"item-1": _LEASED_UNTIL}
         self.reap_count = 0
         self.on_reap: Callable[[_FakeProcessor], None] | None = None
 
@@ -58,6 +64,12 @@ class _FakeProcessor:
 
     def peer_active_lease_owners(self) -> list[str]:
         return list(self.owners)
+
+    def remaining_work(self) -> RemainingWork:
+        return RemainingWork(rows_entered=1, by_position={(1, False): (self.items_left, 0)}, sink_handoffs=0, peer_leases=1)
+
+    def peer_claim_deadlines(self) -> dict[str, datetime]:
+        return dict(self.claims)
 
 
 class _FakeClock:
@@ -111,32 +123,101 @@ def test_wait_returns_immediately_when_no_peer_leases() -> None:
     assert proc.reap_count == 0
 
 
-def test_successive_peer_claims_share_the_first_wait_deadline() -> None:
+def test_a_released_continuation_does_not_renew_the_wait() -> None:
+    """A peer lets one claim go and takes the next, and the work left stays the same."""
     proc = _FakeProcessor(peer_active=True, wait_budget=5.0)
     sleeps: list[float] = []
-    drain = _make(proc, monotonic=_FakeClock([0.0, 5.0, 6.0, 100.0]), sleeps=sleeps)
+    drain = _make(proc, monotonic=_FakeClock([0.0, 4.0, 5.0]), sleeps=sleeps)
 
-    def finished(peer: _FakeProcessor) -> None:
-        peer.peer_active = False
+    def let_go_after_two_polls(peer: _FakeProcessor) -> None:
+        peer.peer_active = peer.reap_count < 2
 
-    proc.on_reap = finished
+    proc.on_reap = let_go_after_two_polls
     assert drain.wait_for_peer_leases()
     proc.on_reap = None
     proc.peer_active = True
     assert not drain.wait_for_peer_leases()
-    assert sleeps == []
+    assert sleeps == [0.5, 0.5]
+
+
+def test_a_wait_without_a_peer_does_not_start_the_budget() -> None:
+    proc = _FakeProcessor(peer_active=False, wait_budget=5.0)
+    drain = _make(proc, monotonic=_FakeClock([1000.0]), sleeps=[])
+    assert drain.wait_for_peer_leases()
+
+    def finish(peer: _FakeProcessor) -> None:
+        peer.peer_active = peer.reap_count < 3
+
+    proc.peer_active = True
+    proc.on_reap = finish
+    assert drain.wait_for_peer_leases()
+
+
+def _wait_while(proc: _FakeProcessor, at: Callable[[float], None]) -> tuple[bool, float, LeaderFollowerDrain]:
+    """Wait with a clock that the sleeps move, and set the peers' state for each moment."""
+    now = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    proc.on_reap = lambda _peer: at(now)
+    drain = LeaderFollowerDrain(
+        processor=proc,
+        run_id="run-x",
+        shutdown_event=None,
+        check_coordination_latch=None,
+        make_shutdown_error=lambda: _ShutdownSentinel(),  # type: ignore[arg-type, return-value]
+        monotonic=lambda: now,
+        sleep=sleep,
+    )
+    return drain.wait_for_peer_leases(), now, drain
+
+
+def test_work_that_goes_down_renews_the_wait_and_a_stall_then_ends_it() -> None:
+    proc = _FakeProcessor(peer_active=True, wait_budget=5.0)
+
+    def finish_two_items(now: float) -> None:
+        proc.items_left = 3 if now < 4 else 2 if now < 9 else 1
+
+    finished, waited, drain = _wait_while(proc, finish_two_items)
+    assert not finished
+    assert waited == 15.0
+    assert drain.describe_stalled_peers().startswith("The leader waited for the claims of other workers (peer-a), and in 5 seconds")
+
+
+def test_a_claim_that_passes_nodes_renews_the_wait_and_a_stall_then_ends_it() -> None:
+    proc = _FakeProcessor(peer_active=True, wait_budget=5.0)
+
+    def pass_two_nodes(now: float) -> None:
+        proc.claims = {"item-1": _LEASED_UNTIL + timedelta(seconds=0 if now < 4 else 4 if now < 9 else 9)}
+
+    finished, waited, _ = _wait_while(proc, pass_two_nodes)
+    assert not finished
+    assert waited == 15.0
+
+
+def test_an_item_handed_out_again_does_not_renew_the_wait() -> None:
+    proc = _FakeProcessor(peer_active=True, wait_budget=5.0)
+
+    def hand_out_again(now: float) -> None:
+        proc.claims = {"item-1": _LEASED_UNTIL} if now < 4 else {"item-1-attempt-2": _LEASED_UNTIL + timedelta(seconds=4)}
+
+    finished, waited, _ = _wait_while(proc, hand_out_again)
+    assert not finished
+    assert waited == 5.0
 
 
 def test_wait_times_out_warns_and_returns_with_half_second_cadence() -> None:
     proc = _FakeProcessor(peer_active=True, wait_budget=5.0)  # never clears
     sleeps: list[float] = []
-    # deadline base=0 -> deadline=5; iter1 check 1.0 (<5) -> sleep; iter2 check 999 (>=5) -> timeout.
+    # iter1 sets the deadline to 5 -> sleep; iter2 check 1.0 (<5) -> sleep; iter3 check 999 (>=5) -> timeout.
     drain = _make(proc, monotonic=_FakeClock([0.0, 1.0, 999.0]), sleeps=sleeps)
 
     with capture_logs() as logs:
         drain.wait_for_peer_leases()
 
-    assert sleeps == [0.5]
+    assert sleeps == [0.5, 0.5]
     events = [e["event"] for e in logs]
     assert any(str(e).startswith("Bounded peer-lease wait timed out") for e in events)
 
