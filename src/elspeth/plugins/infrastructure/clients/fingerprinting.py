@@ -111,6 +111,12 @@ class NotRetained:
     request_side: bool = False
 
 
+# A reader ignores the parameters and relations that it does not know (RFC 8288).
+# ``retain_link`` gives these limits last, so nothing else is wrong with the link.
+IGNORED_LINK_LIMITS = frozenset({LinkRetention.LINK_PARAMETERS, LinkRetention.LINK_RELATION})
+_LEFT_OUT = "not-retained"
+
+
 @dataclass(frozen=True, slots=True)
 class LinkAssessment:
     raw: str
@@ -119,13 +125,13 @@ class LinkAssessment:
 
     @property
     def audited(self) -> str:
-        """The field for the audit record: as received, without the fragment of any target."""
+        """The field for the audit record, which leads to the same evidence as the received one."""
         if not isinstance(self.header, LinkHeader):
             return self.raw
         written, end = "", 0
         for item in self.header.values:
             start, stop = item.span
-            written += self.raw[end:start] + _without_fragment(item)
+            written += self.raw[end:start] + _audited_link(item)
             end = stop
         return written + self.raw[end:]
 
@@ -133,9 +139,9 @@ class LinkAssessment:
     def exact(self) -> bool:
         return (
             isinstance(self.header, LinkHeader)
-            and len(self.raw) <= MAX_AUDIT_QUERY_CHARS
+            and len(self.audited) <= MAX_AUDIT_QUERY_CHARS
             and not self.header.has_tab
-            and all(isinstance(item, Retained) for item in self.evidence)
+            and all(isinstance(item, Retained) or item.limit in IGNORED_LINK_LIMITS for item in self.evidence)
         )
 
 
@@ -144,27 +150,42 @@ def is_capability_query_param(name: str) -> bool:
     return name.lower() in _CAPABILITY_QUERY_KEYS
 
 
-def _without_fragment(item: LinkValue) -> str:
-    target = item.target
-    if target.fragment is None:
-        return item.raw
+def _has_other_parameters(item: LinkValue) -> bool:
+    # Only the first rel was screened. Never retain an ignored later parameter.
+    return len(item.params) != 1 or item.params[0].name != "rel" or not item.ascii_only
+
+
+def is_next_link(item: LinkValue) -> bool:
+    """Whether the link names the next page of this page; with ``anchor`` it belongs to another one."""
+    return not _is_anchored(item) and any(relation.name.casefold() == "next" for relation in item.relations)
+
+
+def _is_anchored(item: LinkValue) -> bool:
+    return any(param.name == "anchor" for param in item.params)
+
+
+def _audited_link(item: LinkValue) -> str:
+    """The link without its fragment, and with a marker for each parameter or relation left out."""
+    fragment = item.target.fragment
+    target = item.target.raw if fragment is None else item.target.raw[: -len(fragment) - 1]
+    relations = [relation.name if relation.name.isalpha() and not _is_anchored(item) else _LEFT_OUT for relation in item.relations]
+    if _has_other_parameters(item):
+        return f'<{target}>; rel="{" ".join(relations)}"; {_LEFT_OUT}'
+    if _LEFT_OUT in relations:
+        return f'<{target}>; rel="{" ".join(relations)}"'
     # The value starts with "<" and its target.
-    return "<" + target.raw[: -len(target.fragment) - 1] + item.raw[1 + len(target.raw) :]
+    return "<" + target + item.raw[1 + len(item.target.raw) :]
 
 
 def retain_link(item: LinkValue) -> Retained | NotRetained:
     """A navigable target must survive audit without a hidden part, in either client mode."""
-    # Only the first rel was screened. Never retain an ignored later parameter.
-    if len(item.params) != 1 or item.params[0].name != "rel" or not item.ascii_only:
-        return NotRetained(LinkRetention.LINK_PARAMETERS)
-    if any(not relation.name.isalpha() for relation in item.relations):
-        return NotRetained(LinkRetention.LINK_RELATION)
     if item.has_tab:
         return NotRetained(LinkRetention.LINK_WHITESPACE)
     uri = item.target
     if uri.host_kind == "scoped":
         return NotRetained(LinkRetention.REPLAY_UNSAFE)
-    if len(item.raw) > MAX_AUDIT_QUERY_CHARS:
+    audited = _audited_link(item)
+    if len(audited) > MAX_AUDIT_QUERY_CHARS:
         return NotRetained(LinkRetention.AUDIT_BOUND)
     if uri.field_count > MAX_AUDIT_QUERY_FIELDS:
         return NotRetained(LinkRetention.QUERY_FIELDS)
@@ -180,7 +201,11 @@ def retain_link(item: LinkValue) -> Retained | NotRetained:
     # The last part that ``audited_url`` hides. The checks above cover the others.
     if uri.userinfo is not None:
         return NotRetained(LinkRetention.REPLAY_UNSAFE, request_side=True)
-    return Retained(_without_fragment(item))
+    if _has_other_parameters(item):
+        return NotRetained(LinkRetention.LINK_PARAMETERS)
+    if any(not relation.name.isalpha() for relation in item.relations):
+        return NotRetained(LinkRetention.LINK_RELATION)
+    return Retained(audited)
 
 
 def assess_links(raw: str, response: httpx.Response | None = None, *, honor_development_mode: bool = True) -> LinkAssessment:

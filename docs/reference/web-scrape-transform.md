@@ -324,7 +324,10 @@ A well-formed `Link` field can contain a previous link the audit record
 cannot retain and a public next link the transform can follow. Each link
 gets either its retained value or a reason such as
 `not_retained.capability_query`. Multiple next targets stop pagination.
-Exact replay requires the entire original header to be retained.
+A parameter other than `rel`, and a relation the reader does not know, are
+ignored: the record leaves out their text and has `not-retained` in its place.
+A link with an `anchor` belongs to another page and is not followed. Exact
+replay requires every other part of the header to be retained.
 
 ### Unavailable authenticated and browser execution
 

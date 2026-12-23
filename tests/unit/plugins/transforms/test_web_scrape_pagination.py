@@ -761,8 +761,8 @@ def test_logical_url_requires_a_string() -> None:
         ('</page-2?token=secret>; rel="next"', "link.not_allowed"),
         ('</page-2?cursor=opaque>; rel="next"', "link.not_allowed"),
         ('<https://user:word@example.com/next>; rel="next"', "link.not_allowed"),
-        ('</page-2>; rel="next"; title="more"', "not_retained.link_parameters"),
-        ('<https://example.com/page-2>; rel="foo-bar next"', "not_retained.link_relation"),
+        ('</page-2>;\trel="next"; title="more"', "not_retained.link_whitespace"),
+        ('</page-2?=1>; rel="foo-bar next"', "not_retained.empty_query_key"),
         ('<https://example.com/page-2>; rel="foo_1 next"', "content.invalid"),
     ],
 )
@@ -879,8 +879,6 @@ def _cursor_link_with_remainder(size: int) -> str:
 _LINK_AUDIT_BOUND_MESSAGE = f"pagination Link header not retained: over our audit bound of {MAX_AUDIT_QUERY_CHARS} characters"
 _LINK_MESSAGES = {
     "not_retained.audit_bound": _LINK_AUDIT_BOUND_MESSAGE,
-    "not_retained.link_relation": "pagination Link header not retained: relation type outside our audit filter",
-    "not_retained.link_parameters": "pagination Link header not retained: additional parameters outside our audit filter",
     "not_retained.link_whitespace": "pagination Link header not retained: our audit filter excludes horizontal tabs",
     "not_retained.capability_query": "pagination Link header not retained: credential or capability query field",
     "not_retained.query_fields": f"pagination Link header not retained: over our audit bound of {MAX_AUDIT_QUERY_FIELDS} query fields",
@@ -1005,10 +1003,8 @@ _LINK_ITEM = st.builds(
 def test_link_retention_requires_ascii(value: str) -> None:
     assessed = fingerprinting.assess_links(value)
     if assessed.exact:
-        assert value.isascii()
-    if not value.isascii():
-        assert not assessed.exact
-    elif value == '</page-2>; rel="next"':
+        assert assessed.audited.isascii()
+    if value == '</page-2>; rel="next"':
         assert assessed.exact
 
 
@@ -1069,25 +1065,67 @@ def test_link_field_lines(context: PluginContext, suffix: str) -> None:
 def test_ignored_rel_never_retained(context: PluginContext, suffix: str) -> None:
     link = "</ok>; rel=next" + suffix
     respx.get(f"https://{_IP}:443/start").respond(200, headers={"content-type": "text/html", "link": link}, text="first")
-    if not suffix:
-        respx.get(f"https://{_IP}:443/ok").respond(200, headers={"content-type": "text/html"}, text="last")
+    respx.get(f"https://{_IP}:443/ok").respond(200, headers={"content-type": "text/html"}, text="last")
     with closing(_transform("link_header")) as transform, patch("socket.getaddrinfo", _dns):
         transform.on_start(context)
         result = transform.process(make_pipeline_row({"url": "https://example.com/start"}), context)
-    _assert_successful_calls(context, 1 if suffix else 2)
+    _assert_successful_calls(context, 2)
     assert isinstance(context.landscape, _Recorder)
     payload = context.landscape.recorded[0]["response_data"]
+    assert result.status == "success"
+    evidence = result.success_reason["metadata"]["pagination_pages"][0]["link_evidence"]
     if suffix:
-        assert result.status == "error"
-        [page] = result.reason["response"]["pagination_pages"]
-        assert page["stop"] == "not_retained.link_parameters"
-        assert page["link_evidence"] == [{"reason": "not_retained.link_parameters"}]
-        assert payload.headers["link"] == "<redacted-http-link>" and payload.transport is None
-        assert "cursor=TEST" not in repr(payload.to_dict()) + repr(result.reason)
+        assert evidence == [{"reason": "not_retained.link_parameters"}]
+        recorded = '</ok>; rel="next"; not-retained'
     else:
-        assert result.status == "success"
-        assert payload.headers["link"] == link and payload.transport is not None
-        assert result.success_reason["metadata"]["pagination_pages"][0]["link_evidence"] == [{"value": link}]
+        assert evidence == [{"value": link}]
+        recorded = link
+    assert payload.headers["link"] == recorded and payload.transport is not None
+    assert dict(payload.transport.headers)["link"] == recorded
+    assert "cursor=TEST" not in repr(payload.to_dict()) + repr(result.success_reason)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "recorded"),
+    [
+        ('; rel="version-history next"', '; rel="not-retained next"'),
+        ('; rel="https://example.com/rels/x next"', '; rel="not-retained next"'),
+        ('; rel="next"; title="more"', '; rel="next"; not-retained'),
+        ('; title="more"; rel=next', '; rel="next"; not-retained'),
+        ('; rel=next; title="caf\xe9"', '; rel="next"; not-retained'),
+        ('; rel=next; title="' + "x" * MAX_AUDIT_QUERY_CHARS + '"', '; rel="next"; not-retained'),
+    ],
+    ids=["relation", "relation-address", "title", "title-first", "title-non-ascii", "title-long"],
+)
+def test_ignored_part_of_a_link_is_left_out(context: PluginContext, parameters: str, recorded: str) -> None:
+    headers = {"content-type": "text/html"}
+    with respx.mock as router, closing(_transform("link_header")) as transform, patch("socket.getaddrinfo", _dns):
+        router.get(f"https://{_IP}:443/start").respond(
+            200, headers=[(b"content-type", b"text/html"), (b"link", f"</ok>{parameters}".encode("latin-1"))], text="first"
+        )
+        router.get(f"https://{_IP}:443/ok").respond(200, headers=headers, text="last")
+        transform.on_start(context)
+        result = transform.process(make_pipeline_row({"url": "https://example.com/start"}), context)
+        assert [call.request.url.path for call in router.calls] == ["/start", "/ok"]
+    assert result.status == "success"
+    assert isinstance(context.landscape, _Recorder)
+    payload = context.landscape.recorded[0]["response_data"]
+    assert payload.headers["link"] == f"</ok>{recorded}" and payload.transport is not None
+
+
+@pytest.mark.parametrize("anchor", ["a b", "a%20b", "", "/start"])
+def test_link_of_another_page_is_not_followed(context: PluginContext, anchor: str) -> None:
+    link = f'</ok>; rel=next; anchor="{anchor}"'
+    with respx.mock as router, closing(_transform("link_header")) as transform, patch("socket.getaddrinfo", _dns):
+        router.get(f"https://{_IP}:443/start").respond(200, headers={"content-type": "text/html", "link": link}, text="first")
+        transform.on_start(context)
+        result = transform.process(make_pipeline_row({"url": "https://example.com/start"}), context)
+        assert len(router.calls) == 1
+    assert result.status == "success"
+    [page] = result.success_reason["metadata"]["pagination_pages"]
+    assert (page["stop"], page["link_evidence"]) == ("no_next", [{"reason": "not_retained.link_parameters"}])
+    assert isinstance(context.landscape, _Recorder)
+    assert context.landscape.recorded[0]["response_data"].headers["link"] == '</ok>; rel="not-retained"; not-retained'
 
 
 def test_empty_reference_policy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1165,23 +1203,17 @@ def test_link_retained_at_join_bound(context: PluginContext, page: int) -> None:
         pytest.param(_sized_link_header("/next", MAX_AUDIT_QUERY_CHARS) + ", malformed", "content.invalid", id="malformed-over-limit"),
         pytest.param(_cursor_link_with_remainder(MAX_AUDIT_QUERY_CHARS), None, id="target-over-limit"),
         pytest.param(_cursor_link_with_remainder(MAX_AUDIT_QUERY_CHARS + 1), None, id="others-over-limit"),
-        pytest.param('</a>; rel="version-history next"', "not_retained.link_relation", id="target-relation"),
-        pytest.param('</a>; rel="https://example.com/rels/x next"', "not_retained.link_relation", id="extension-relation"),
         pytest.param('</a>; rel="foo_1 next"', "content.invalid", id="invalid-relation"),
-        pytest.param('</a>; rel="next"; title="more"', "not_retained.link_parameters", id="additional-parameter"),
-        pytest.param('</ok>; rel=next; anchor="a b"', "not_retained.link_parameters", id="opaque-anchor"),
-        pytest.param('</ok>; rel=next; anchor="a%20b"', "not_retained.link_parameters", id="encoded-anchor"),
         pytest.param("</a?=1>; rel=prev", "evidence.empty_query_key", id="other-empty-key"),
         pytest.param("</n?=1>; rel=next", "not_retained.empty_query_key", id="target-empty-key"),
         pytest.param(
             "</n?" + "&".join(["a=b"] * (MAX_AUDIT_QUERY_FIELDS + 1)) + ">; rel=next", "not_retained.query_fields", id="target-fields"
         ),
-        pytest.param("</n?q=" + "a" * 5000 + '>; rel="next version-history"', "not_retained.link_relation", id="long-relation"),
-        pytest.param("</n?q=" + "a" * 5000 + ">; rel=next; title=x", "not_retained.link_parameters", id="long-parameters"),
+        pytest.param("</n?q=" + "a" * 5000 + '>; rel="next version-history"', "not_retained.audit_bound", id="long-relation"),
+        pytest.param("</n?q=" + "a" * 5000 + ">; rel=next; title=x", "not_retained.audit_bound", id="long-parameters"),
         pytest.param("</n>;\xa0rel=next", "content.invalid", id="interior-nbsp"),
         pytest.param("</caf\xe9>; rel=next", "content.invalid", id="target-non-ascii"),
         pytest.param("</caf\xe9>; rel=prev, </n>; rel=next", "content.invalid", id="other-non-ascii"),
-        pytest.param('</n>; rel=next; title="caf\xe9"', "not_retained.link_parameters", id="title-non-ascii"),
         pytest.param('</n>; rel="next \xe9"', "content.invalid", id="relation-non-ascii"),
         pytest.param("</n>;\trel=next", "not_retained.link_whitespace", id="tab-ows"),
         pytest.param("</n>; rel=next,\t</p>; rel=prev", "evidence.link_whitespace", id="tab-separator"),
@@ -1193,7 +1225,7 @@ def test_link_retained_at_join_bound(context: PluginContext, page: int) -> None:
         pytest.param("</a?" + "&".join(["a=b"] * (MAX_AUDIT_QUERY_FIELDS + 1)) + ">; rel=prev", "evidence.query_fields", id="other-fields"),
         pytest.param("</a?cursor=x>; rel=prev, broken", "content.invalid", id="malformed-with-capability"),
         pytest.param("</a?cursor=x>; rel=prev, </n>; rel=next\xa0", "content.invalid", id="edge-with-capability"),
-        pytest.param('</a?cursor=x>; rel="next version-history"', "not_retained.link_relation", id="relation-with-cursor"),
+        pytest.param('</a?cursor=x>; rel="next version-history"', None, id="relation-with-cursor"),
         pytest.param("</a>; rel=version-history, " + _CURSOR, None, id="other-relation"),
         pytest.param("broken", "content.invalid", id="broken"),
         pytest.param("</n>; rel", "content.invalid", id="valueless"),
@@ -1207,7 +1239,7 @@ def test_link_retained_at_join_bound(context: PluginContext, page: int) -> None:
         pytest.param("</a>; rel=next, </b>; rel=next", "not_followed.multiple_next_targets", id="two-next"),
         pytest.param("</a>; rel=next, </b>; rel=next; title=x", "not_followed.multiple_next_targets", id="two-next-limited"),
         pytest.param("</a>; rel=next, </b>; rel=next, broken", "content.invalid", id="two-next-malformed"),
-        pytest.param('</n>; rel=next; title="a\tb"', "not_retained.link_parameters", id="title-tab"),
+        pytest.param('</n>; rel=next; title="a\tb"', "not_retained.link_whitespace", id="title-tab"),
         pytest.param("\xa0</n>; rel=next", "content.invalid", id="leading-nbsp"),
         pytest.param("</n>; rel=next\xa0", "content.invalid", id="trailing-nbsp"),
         pytest.param(f"{_CURSOR},{_PADDING}{_PREV}", None, id="cut-whitespace"),
@@ -1253,7 +1285,7 @@ def test_link_retention_verdict(context: PluginContext, page: int, link: str, re
     assert all(call["status"] is CallStatus.SUCCESS and call["error"] is None for call in recorder.recorded[:-1])
     last = recorder.recorded[-1]
     if reason == "not_followed.multiple_next_targets":
-        assert last["response_data"].headers["link"] == ("<redacted-http-link>" if "title=x" in link else link)
+        assert last["response_data"].headers["link"] == link.replace("rel=next; title=x", 'rel="next"; not-retained')
     if not link.isascii():
         assert last["response_data"].headers["link"] == fingerprinting.NOT_RETAINED_NON_ASCII_HEADER_VALUE
         assert last["response_data"].transport is None

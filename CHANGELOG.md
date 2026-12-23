@@ -434,6 +434,8 @@ or an image.
 - `change_substring` accepts only inline prompt targets. A stored or replayed call with a file target is refused at argument admission.
 - Accepting a pending proposal whose tool is never staged for approval returns HTTP 422 (`proposal_tool_not_eligible`) and rejects the proposal; a repeat accept returns 409.
 - Replay and verify refuse a run in which any quarantined source row needed a value replaced before it could be stored.
+- Replay refuses a run if the `Link` header of a response names a next address with a cursor or credential name. This
+  holds also for a row that succeeded and does not follow pages. Verify is not affected.
 - Replay may refuse an older run whose stored validation diagnostic contains a raw NUL character.
 - A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
 - Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
@@ -987,7 +989,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
   it used to write the query anew.
 - `web_scrape` follows a next page from a `Link` header with an address such as `?q=a%20b` or `?ids=1,2`. It used to fail
-  the row.
+  the row. It also ignores a further parameter such as `title="…"` and a relation that it does not know, as RFC 8288 asks.
 - A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
   Understanding whose `Operation-Location` names more than one address. A fragment in that address is not used.
 - When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects

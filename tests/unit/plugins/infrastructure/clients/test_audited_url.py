@@ -217,3 +217,9 @@ def test_a_retained_link_has_nothing_hidden(url: str, relative: bool) -> None:
     if assessment.exact:
         assert audited_url(target) == AuditedURL(target.partition("#")[0], withheld=False, rewritten=False)
         assert assessment.audited == f"<{target.partition('#')[0]}>; rel=next"
+    # An ignored parameter does not make a refused target acceptable.
+    other = assess_links(f'<{target}>; rel="next x-y"; title="{_VALUE}"')
+    assert other.exact is assessment.exact
+    if other.exact:
+        assert _VALUE not in other.audited.removeprefix(f"<{target.partition('#')[0]}>")
+        assert assess_links(other.audited).evidence == other.evidence

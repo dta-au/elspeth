@@ -191,9 +191,7 @@ def _link_next(assessment: fingerprinting.LinkAssessment, final_url: str, audit_
     if isinstance(header, LinkGrammarError):
         raise LinkGrammarError(_EVIDENCE_ERROR)
     candidates = [
-        (value, evidence)
-        for value, evidence in zip(header.values, assessment.evidence, strict=True)
-        if any(rel.name.casefold() == "next" for rel in value.relations)
+        (value, evidence) for value, evidence in zip(header.values, assessment.evidence, strict=True) if fingerprinting.is_next_link(value)
     ]
     if not candidates:
         return NoNext()
@@ -203,7 +201,7 @@ def _link_next(assessment: fingerprinting.LinkAssessment, final_url: str, audit_
             "pagination stopped: our paginator follows one next target; the page sent more than one",
         )
     value, verdict = candidates[0]
-    if isinstance(verdict, NotRetained):
+    if isinstance(verdict, NotRetained) and verdict.limit not in fingerprinting.IGNORED_LINK_LIMITS:
         if verdict.limit is LinkRetention.CAPABILITY_QUERY and any(
             is_disallowed_pagination_query_param(key) for key, _ in value.target.fields
         ):

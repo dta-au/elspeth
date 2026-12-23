@@ -52,8 +52,10 @@ def test_per_value_retention(limited: str, limit: str) -> None:
     verdict, kept = assessment.evidence
     assert isinstance(verdict, fingerprinting.NotRetained) and verdict.limit.name == limit
     assert kept == fingerprinting.Retained(control)
-    assert not assessment.exact
-    assert filter_response_headers({"Link": raw}.items()) == {"Link": "<redacted-http-link>"}
+    ignored = {"LINK_RELATION": '</x>; rel="not-retained"', "LINK_PARAMETERS": '</x>; rel="prev"; not-retained'}
+    assert assessment.exact is (limit in ignored)
+    expected = f"{ignored[limit]}, {control}" if limit in ignored else "<redacted-http-link>"
+    assert filter_response_headers({"Link": raw}.items()) == {"Link": expected}
 
 
 @pytest.mark.parametrize(
@@ -61,7 +63,7 @@ def test_per_value_retention(limited: str, limit: str) -> None:
     [
         ("</n>; rel", "<redacted-http-link>"),
         ("</é>; rel=next", "<not-retained-non-ascii-header-value>"),
-        ('</n>; rel=next; title="é"', "<not-retained-non-ascii-header-value>"),
+        ('</n>; rel=next; title="é"', '</n>; rel="next"; not-retained'),
     ],
 )
 def test_link_marker(raw: str, marker: str) -> None:
@@ -368,7 +370,6 @@ class TestFilterResponseHeaders:
         "link",
         [
             '<https://example.test/search?token=RAW_SECRET>; rel="next"',
-            '<https://example.test/search?page=2>; rel="next"; title="RAW_SECRET"',
             '<https://user:RAW_SECRET@example.test/search?page=2>; rel="next"',
             '<https://example.test/search?cursor=RAW_SECRET>; rel="next"',
         ],
@@ -377,6 +378,12 @@ class TestFilterResponseHeaders:
         result = filter_response_headers({"Link": link}.items())
         assert result == {"Link": "<redacted-http-link>"}
         assert "RAW_SECRET" not in str(result)
+
+    @pytest.mark.parametrize("part", ['>; rel="next"; title="RAW_SECRET"', '>; rel="next raw-secret:x"', '#RAW_SECRET>; rel="next"'])
+    def test_link_header_leaves_out_what_a_reader_ignores(self, part: str) -> None:
+        result = filter_response_headers({"Link": "<https://example.test/search?page=2" + part}.items())["Link"]
+        assert result.startswith('<https://example.test/search?page=2>; rel="next')
+        assert "secret" not in result.casefold()
 
 
 class TestFingerprintQueryBounds:

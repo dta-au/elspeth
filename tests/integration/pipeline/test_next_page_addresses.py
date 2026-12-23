@@ -19,8 +19,8 @@ def server() -> Iterator[respx.MockRouter]:
         yield router
 
 
-def _pipeline(tmp_path: Path, router: respx.MockRouter, target: str) -> _Pipeline:
-    router.get(f"https://{_IP}:443/first").respond(200, text="<p>one</p>", headers={**_HTML, "link": f"<{target}>; rel=next"})
+def _pipeline(tmp_path: Path, router: respx.MockRouter, target: str, parameters: str = "; rel=next") -> _Pipeline:
+    router.get(f"https://{_IP}:443/first").respond(200, text="<p>one</p>", headers={**_HTML, "link": f"<{target}>{parameters}"})
     router.get(url__regex=r".*").respond(200, text="<p>two</p>", headers=_HTML)
     options = {
         **_WEB_SCRAPE,
@@ -82,13 +82,40 @@ def test_refused_next_page_fails_only_its_row(tmp_path: Path, server: respx.Mock
     _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
 
 
-def test_fragment_of_a_next_page_is_not_recorded(tmp_path: Path, server: respx.MockRouter) -> None:
-    pipeline = _pipeline(tmp_path, server, "/next#private-part")
+@pytest.mark.parametrize(
+    ("target", "parameters"),
+    [
+        ("/next#private-part", "; rel=next"),
+        ("/next", '; rel="next"; title="private-part"'),
+        ("/next", '; title="private-part"; rel=next'),
+        ("/next", '; rel="next private-part"'),
+        ("/next", '; rel="next https://a.example/private-part"'),
+        ("/next", f'; rel=next; title="private-part{"x" * 5000}"'),
+        ("/next", "; rel=next, </style.css>; rel=preload; as=private-part"),
+    ],
+    ids=["fragment", "title", "title-first", "relation", "relation-address", "long-title", "other-link"],
+)
+def test_what_a_reader_ignores_is_not_recorded(tmp_path: Path, server: respx.MockRouter, target: str, parameters: str) -> None:
+    pipeline = _pipeline(tmp_path, server, target, parameters)
     live = pipeline.live(_NAMES)
     assert pipeline.failures(live) == []
+    assert [call.request.url.path for call in server.calls] == ["/ok", "/first", "/next", "/last"]
     kept = [path.read_bytes() for path in (tmp_path / "payloads").rglob("*") if path.is_file()]
-    assert any(b"rel=next" in content for content in kept)
+    assert any(b"not-retained" in content or b"rel=next" in content for content in kept)
     assert not any(b"private-part" in content for content in kept)
+    assert b"private-part" not in (tmp_path / "landscape.db").read_bytes()
+    _assert_same_run(pipeline, live, pipeline.replay())
+    _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
+
+
+@pytest.mark.parametrize("parameters", ['; rel=next; anchor="/other"', '; anchor="#part"; rel="next"'])
+def test_next_page_of_another_page_is_not_followed(tmp_path: Path, server: respx.MockRouter, parameters: str) -> None:
+    pipeline = _pipeline(tmp_path, server, "/next", parameters)
+    live = pipeline.live(_NAMES)
+    assert pipeline.failures(live) == []
+    assert [call.request.url.path for call in server.calls] == ["/ok", "/first", "/last"]
+    _assert_same_run(pipeline, live, pipeline.replay())
+    _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
 
 
 @pytest.mark.parametrize("target", ["https://user:word@found.example/next", "/next?token=word"])
