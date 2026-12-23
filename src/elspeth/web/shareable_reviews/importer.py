@@ -52,9 +52,11 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.state import CompositionMetadataNameError, CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
+from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.paths import normalise_session_relative_path
+from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineError
 from elspeth.web.sessions.creation import create_session_with_cancellation_cleanup
 from elspeth.web.sessions.protocol import SessionNotFoundError, SessionRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes.composer.state import (
@@ -393,7 +395,8 @@ async def _archive_orphans(repository: SessionImportRepository, session_service:
         except (SessionNotFoundError, SessionOperationConflictError):
             # A concurrent cleanup has already removed or claimed this draft.
             continue
-        except Exception as exc:
+        except (ArchiveQuarantineError, AuditIntegrityError, SessionOperationFenceLost, OSError) as exc:
+            # Damage or a disk fault of this one draft. A fault of the store still ends the import.
             # The error's own text can name a local path, so only its type is recorded.
             _log.error(
                 "shared_import_draft_cleanup_failed",

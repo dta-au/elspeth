@@ -73,11 +73,6 @@ class ImportPending(PayloadPinError):
     """The original pin remains unreleased and no acceptance has committed."""
 
 
-# What the evidence of one pin, grant or stage raises when it is damaged.
-# Contention, deadline, binding and commit faults are not among these.
-_DAMAGED_DECISION = (PayloadPinError, PayloadAuthorityError, PayloadAttemptError)
-
-
 def _report_refused_expiry(decision: str, identifier: str, error: PayloadLedgerError) -> None:
     _log.error("share_expiry_refused", decision=decision, identifier=identifier, error_type=type(error).__name__, reason=str(error))
 
@@ -496,7 +491,8 @@ class ShareGrants:
         """Settle at most one bounded page of expired SHARE decisions. Never remove payload bytes.
 
         A decision whose own evidence is damaged is reported and stays
-        unsettled. A fault of the store or the transaction ends the pass.
+        unsettled. Contention, deadline, binding and commit faults are of the
+        whole pass and end it.
         """
         if type(limit) is not int or not 1 <= limit <= _PAGE:
             raise PayloadPinError("Invalid share cleanup batch size")
@@ -542,7 +538,7 @@ class ShareGrants:
                 with self._transaction() as conn:
                     pin = _load_pin_on(conn, self.binding, pin_id)
                 self._release(pin, expired=True)
-            except _DAMAGED_DECISION as exc:
+            except (PayloadPinError, PayloadAuthorityError, PayloadAttemptError) as exc:
                 _report_refused_expiry("pin", pin_id, exc)
                 continue
             settled += 1
@@ -551,7 +547,7 @@ class ShareGrants:
                 with self._transaction() as conn:
                     grant = _grant_on(conn, grant_id, generation=generation)
                 self.close(grant, expired=True)
-            except _DAMAGED_DECISION as exc:
+            except (PayloadPinError, PayloadAuthorityError, PayloadAttemptError) as exc:
                 _report_refused_expiry("grant", grant_id, exc)
                 continue
             settled += 1
@@ -559,7 +555,7 @@ class ShareGrants:
             try:
                 key = HolderKey(PayloadHolderKind.SHARE, holder_id, generation)
                 self._retire(PayloadAuthority(key, owner_id, None, reservation_id=reservation), expired=True)
-            except _DAMAGED_DECISION as exc:
+            except (PayloadPinError, PayloadAuthorityError, PayloadAttemptError) as exc:
                 _report_refused_expiry("stage", holder_id, exc)
                 continue
             settled += 1

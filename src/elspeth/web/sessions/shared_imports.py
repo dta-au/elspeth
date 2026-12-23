@@ -33,6 +33,7 @@ from elspeth.contracts.payload_identity import (
 )
 from elspeth.core.payload_ledger.grants import ImportPending, ShareGrants
 from elspeth.web.coordination.database_clock import database_now
+from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -223,7 +224,7 @@ def _record(row: RowMapping) -> ImportRecord:
     """Read one stored record. A row that does not form one is damage, whatever column holds it."""
     try:
         return _parse_record(row)
-    except (PayloadLedgerError, ValueError) as exc:
+    except PayloadLedgerError as exc:
         raise AuditIntegrityError("Stored shared import record cannot be read") from exc
 
 
@@ -236,11 +237,17 @@ def _report_damaged(import_id: str, error: AuditIntegrityError) -> None:
     _log.error("shared_import_record_damaged", import_id=import_id, reason=str(error))
 
 
+def _stored_uuid(value: str) -> UUID:
+    if canonical_resource_uuid(value) is None:
+        raise AuditIntegrityError("Stored shared import identifier is not a UUID")
+    return UUID(value)
+
+
 def _parse_record(row: RowMapping) -> ImportRecord:
     manifest = CopyManifest(
-        ImportRequest(row["user_id"], row["auth_provider_type"], UUID(row["request_id"]), row["token_hash"], row["keyed"]),
+        ImportRequest(row["user_id"], row["auth_provider_type"], _stored_uuid(row["request_id"]), row["token_hash"], row["keyed"]),
         row["import_id"],
-        UUID(row["destination_id"]),
+        _stored_uuid(row["destination_id"]),
         ShareGrant(
             row["namespace"],
             HolderKey(PayloadHolderKind.SHARE, row["grant_id"], row["generation"]),
@@ -248,8 +255,8 @@ def _parse_record(row: RowMapping) -> ImportRecord:
             row["grant_hash"],
             restore_utc(row["grant_expires_at"]).astimezone(UTC),
         ),
-        UUID(row["source_session_id"]),
-        UUID(row["source_state_id"]),
+        _stored_uuid(row["source_session_id"]),
+        _stored_uuid(row["source_state_id"]),
         row["file_count"],
         row["size_bytes"],
     )
@@ -270,8 +277,8 @@ def _parse_record(row: RowMapping) -> ImportRecord:
         manifest,
         ImportStatus(row["status"]),
         receipt,
-        None if row["session_id"] is None else UUID(row["session_id"]),
-        None if row["state_id"] is None else UUID(row["state_id"]),
+        None if row["session_id"] is None else _stored_uuid(row["session_id"]),
+        None if row["state_id"] is None else _stored_uuid(row["state_id"]),
     )
 
 
