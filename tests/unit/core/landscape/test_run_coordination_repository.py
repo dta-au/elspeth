@@ -52,6 +52,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.core.landscape import database
 from elspeth.core.landscape import run_coordination_repository as coordination_module
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine, begin_write
 from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
@@ -858,7 +859,7 @@ class TestWriteLockHeld:
         assert caught.value is failure
 
     def test_acquire_raises_write_lock_held_with_structured_worker_forensics(
-        self, engines: tuple[Tier1Engine, Tier1Engine], repo: RunCoordinationRepository
+        self, engines: tuple[Tier1Engine, Tier1Engine], repo: RunCoordinationRepository, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         engine, holder_engine = engines
         _seed_run(engine, status="failed")
@@ -866,7 +867,10 @@ class TestWriteLockHeld:
         register_run_leader(repo, run_id=RUN_ID, worker_id=leader_a, window_seconds=WINDOW)
 
         # Shrink busy_timeout for the repo engine's FUTURE connections so the
-        # BEGIN IMMEDIATE poll fails fast instead of taking the full 5000 ms.
+        # BEGIN IMMEDIATE poll fails fast instead of taking the full 5000 ms,
+        # and the window for which the takeover asks again.
+        monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.2)
+
         @event.listens_for(engine, "connect")
         def _shrink_busy_timeout(dbapi_connection: object, _record: object) -> None:
             cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]

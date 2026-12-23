@@ -27,6 +27,19 @@ or an image.
 
 ### Upgrade notes
 
+- **Check the settings of the Landscape PostgreSQL server.** A run now
+  starts only if the server stores each commit durably. PostgreSQL needs
+  `fsync` and `full_page_writes` on, any `synchronous_commit` level except
+  `off`, and a connection to the primary. Aurora PostgreSQL needs
+  `synchronous_commit=on` and a connection to the writer. A refusal names the
+  setting and its value. The web deployment doctor reports the same check as
+  `landscape_commit_route`; update automation that expects an exact list of
+  checks. A commit is durable on the primary only: after a failover to a
+  standby, synchronous or not, recent commits can be missing. On PostgreSQL,
+  payload purge is refused while `synchronous_standby_names` is set. Finish a
+  pending purge before you set the names, because content it reserved refuses
+  the runs that write the same bytes. See
+  [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
 - **Expect the Composer MCP server to keep running past a damaged session.**
   The server used to refuse every call after one session's stored data
   proved damaged. It now refuses that session alone, with the code
@@ -37,6 +50,14 @@ or an image.
   `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
   the server stopping. Damage that the server cannot tie to one session, or
   cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
+- **Send the sign-in cookies with `POST /api/auth/sso/complete`.** A single
+  sign-on sign-in completes in the browser that started it, and an API
+  client completes it from that browser session,
+  [with its cookies](docs/reference/remote-desktop-api/0.8.21.md#complete-single-sign-on-in-the-browser-that-started-it).
+- **Sign in after verifying an email address.** With
+  `registration_mode: email_verified`, `POST /api/auth/verify-email` answers
+  [a status](docs/reference/remote-desktop-api/0.8.21.md#sign-in-after-an-email-address-is-verified),
+  and the person signs in with their password.
 - **Supply deployment values for connection options.** Saved pipelines with
   unfilled example values fail validation, including the marked table name
   in the database sink example. Replace them before starting a run. Finish
@@ -506,6 +527,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   only the requested JSON document or event stream. Verbose messages,
   `.env` warnings and console telemetry go to stderr, even when the console
   exporter selects stdout. Keep the two streams separate when parsing events.
+  With `--format json`, log records on stderr are JSON objects too, one per
+  line, as with `--json-logs`. Read stderr by line: an error event has `event`
+  and no `level`, and a log record always has `level`. The
+  `export_resume_refused` event is now one line, as every other error event.
+  Logs of a `--json` report stay text.
 - The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
 - A Composer tool effect receipt is settled only by the validated settlement path, which writes a settled marker in the same transaction. Readiness reports a receipt as settled only from that marker, and full export verifies it.
 - Composer private diagnostic evidence is written only through the typed evidence path and is located by its tool call. A diagnostic-evidence envelope from any other writer is refused with an audit integrity error.
@@ -602,7 +628,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   asks for it again for up to the run liveness window (80 seconds), where
   it used to fail after one 5-second wait. Nothing of the write has run
   while it waits, and a writer whose authority ended during the wait is
-  still refused by its fence. The first refusal is logged once as a warning,
+  still refused by its fence. The first refusal is logged once as a warning
+  (a separate JSON log record on stderr with `--format json`),
   and the error at the end of the window says how long the write waited and
   what to check before a resume. The heartbeat of a run, best-effort
   coordination events and the web sign-in audit keep the single 5-second
@@ -698,6 +725,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Loading the page or signing in while the server is briefly away no longer signs you out. The page says that the server
   could not be reached and offers "Try again" and "Sign out". Only a sign-in that the server rejects is removed.
 - When you sign out and the server cannot confirm it, the sign-in page now says so until you next sign in.
+- A page acts with the account it shows. A page takes the browser's latest sign-in when it loads and keeps it, also when
+  you sign in to another account in a second tab. Signing out ends the sign-in of that page, and of the other tabs that
+  opened with it. A tab whose sign-in has ended returns to the sign-in page at its next request. If the browser still
+  holds another account's sign-in after you sign out, the sign-in page names that account and offers to sign it out too.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
 - Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
 - Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.

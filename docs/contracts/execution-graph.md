@@ -519,7 +519,8 @@ While work queue is not empty:
     └── If no routing (fell through transforms):
         └── Route to sink specified by source or terminal transform's on_success option
 
-Iteration guard: MAX_WORK_QUEUE_ITERATIONS = 10,000
+Progress guard: every MAX_WORK_QUEUE_ITERATIONS = 100,000 iterations the
+remaining work in the journal must have gone down
 ```
 
 ### Fork Handling in the Work Queue

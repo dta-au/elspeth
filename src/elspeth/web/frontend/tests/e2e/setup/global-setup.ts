@@ -8,13 +8,13 @@ import { request } from "@playwright/test";
 // which spins up a fresh ELSPETH_WEB__data_dir per test session. Not a
 // real password; the hook's credential scanner flags any high-entropy
 // quoted string here, so keep this short and obviously synthetic.
-interface E2EUser {
+export interface E2EUser {
   username: string;
   password: string;
   display_name: string;
 }
 
-const TEST_USER: E2EUser = {
+export const TEST_USER: E2EUser = {
   username: "e2e-tester",
   password: "pw-placeholder", // secret-scan: allow-this-line
   display_name: "E2E Tester",
@@ -24,7 +24,7 @@ const TEST_USER: E2EUser = {
 // shared-graph import spec has e2e-tester share a link that this user opens
 // and imports. Registered, granted the workload role and kept out of the
 // tutorial exactly as TEST_USER is.
-const RECIPIENT_USER: E2EUser = {
+export const RECIPIENT_USER: E2EUser = {
   username: "e2e-recipient",
   password: "pw-placeholder-recipient", // secret-scan: allow-this-line
   display_name: "E2E Recipient",

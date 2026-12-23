@@ -859,10 +859,13 @@ _EXPECTED_DML_COUNT = 257
 # decision provenance together with the outcome. The write set is unchanged.
 # _adopt_committed_losses is the one new site. _transition_on also keeps the row of
 # a failed item whose children still need their work; same fenced update.
+# Returning reserved payloads before a refused purge moves four payload statements into
+# shared helpers: closure._unassign_seed and issuance._return_member. Same 257 sites and
+# write set; only the reservation update's disposition value has another name.
 # The publication insert writes one page of members in one statement: the fingerprint of
 # publication._write_on moves a47a619ce88571e1 -> f23d981adc719bdc. Measured by the gate's
 # scanner against an archive of the base: one moved, 257 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "7c7c40950f0c19a73f25aaa50ec3330af052973c0083c0231fd222a527b39602"
+_EXPECTED_DML_INVENTORY_SHA256 = "5fb58bd5645c296df39ab28821d09de210be51bf1286e4a5085145375409fa96"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1252,7 +1255,9 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f
 # An item outcome writes its member losses inside its own fenced transaction:
 # record_token_outcome -> record_group_losses. The close of that claim marks such
 # a loss adopted: record_group_losses -> _adopt_committed_losses. Two arrivals.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 247
+# Returning reserved payloads adds eight payload helper edges (closure: _save and
+# _unassign_seed, issuance: _return_member) and replaces three.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 252
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1283,8 +1288,8 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 247
 # the value it pinned (4cd17bd5…).
 # publication._publish_on passes a page of members to _write_on on the same connection:
 # b004e07fc78f2c5c -> cd0fbca9c150fabe. Measured by the gate's scanner against an archive
-# of the base: one moved, 247 edges remain.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "22927f8c6c7d87edc27a2b2f2f5a8aff61262a1b38f1bb8df673972f3062ebb0"
+# of the base: one moved, no arrivals or departures.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "02a2078c6c70d3fa78b2e83cf409ec487f8ab7a44ec2eff7e517d06c3ffbab73"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -18270,7 +18275,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # durable transaction that the store's three phases use. It calls durable_transaction
     # and changes nothing in it: the guard, the commit route and the confirmation are as
     # they were, and a failure at or after the commit is still never repeated.
-    _PAYLOAD_DURABILITY_PATH: "9225a14d4510862eb4ceec038c70da217b956a8cbd377d3da5823c3d17f847b9",
+    # The payload guard classifies Aurora storage commits as their own route. The
+    # rechecks at commit and confirmation and the last-statement exemption still apply.
+    _PAYLOAD_DURABILITY_PATH: "0a4bac89342dd89fc2e574b822b83698a797dc2e620d50aaa0c8ffae9edb5c50",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
@@ -29988,7 +29995,8 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     exclusive windows. Each window still checks current ownership.
     The executor groups by holder, acquires the observed terminal subject,
     binds the exact scoped fence, confirms on a fresh reader and releases on
-    both the success and failure paths. Its alternative opener takes the
+    both the success and failure paths. The qualification step reads the
+    server's settings and can only refuse. The alternative opener takes the
     holder lock before the namespace and cannot mark a RUN without a token.
     """
     required = {_PAYLOAD_EXECUTOR_PATH, _PAYLOAD_RETIREMENT_PATH, _RUN_COORDINATION_PATH}
@@ -29997,7 +30005,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "693019b1e410a4604cda8519a9a313a68e0703967d334250698b2f8aa13436d3"
+        "3d36b61e476e3be0fd6a89ca7cb535a30917c681f4b7442b9e461529fb992720"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):

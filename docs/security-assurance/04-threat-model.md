@@ -166,7 +166,8 @@ Controls:
 
 - Five providers behind one registry; ELSPETH is a confidential OIDC client
   with PKCE, the browser never receives IdP tokens, and a one-time handoff
-  code in the URL fragment is exchanged for an ELSPETH session token
+  code in the URL fragment is exchanged for an ELSPETH session token, only in
+  the browser that started the sign-in
   ([06 § 1.2](06-identity-and-access.md#12-sso-sign-in)) [EV-012] [EV-101].
 - ID-token algorithms are fixed per provider profile and never read from the
   token header; `exp`, `iat`, `iss`, `sub` and `aud` are required.
@@ -526,12 +527,13 @@ path can alter operator configuration.
 
 Local email verification stores only a hash in the lookup table, but stores
 the raw 24-hour bearer token and URL in both the `auth.db` outbox payload and
-mode-0600 JSONL for delivery. A transactionally successful claim is single-use,
-rate-limited and audit-coupled. Theft before claim lets the reader consume the
-recipient's one verification claim; any session-token issuance still passes
-the separate identity admission/active-state wall. Recipient correctness,
-delivery/mailbox security and outbox lifecycle remain deployment controls
-[EV-018].
+mode-0600 JSONL for delivery. A transactionally successful claim is single-use
+and rate-limited, and a refused one is audited. The claim verifies the address
+and does nothing else: it issues no session token, and the person then signs in
+with the account's password and passes the identity admission wall. Theft
+before claim lets the reader consume the recipient's one verification claim.
+Recipient correctness, delivery/mailbox security and outbox lifecycle remain
+deployment controls [EV-018].
 
 A share link is intentionally replayable by any active signed-in identity that
 holds it. HMAC integrity, expiry, rate limiting, no-referrer policy and a
@@ -639,7 +641,7 @@ controlled register.
 | T-028 | S, T, I, D, E | Unsafe deployment configuration undermines a product control | 4.12 | All deployment assets (C, I, A) | Fail-closed profiles, start-up checks and readiness | Deployment | Critical — the affected control may be a primary trust boundary | `R-016` if applicable |
 | T-029 | S, E | Reuse of a valid stolen session token | 4.1 | Identities and session tokens (C, I) | Bounded token/refresh lifetime and per-request identity-state check | Residual | High — the bearer can impersonate the identity until the credential loses authority | `R-001` |
 | T-030 | S, I | Stolen share capability replayed by another active identity | 4.14 | Frozen review content and participant privacy (C) | HMAC, sign-in/active check, expiry, rate limit, digest-bound read-only view, payload removal/global rotation | Residual | High — a bearer can repeatedly disclose sensitive review content during the capability lifetime | `R-017` |
-| T-031 | S, I, E | Email-verification token theft or substitution wins the one valid claim | 4.14 | Verification attribution and, when separately admitted, session authority (C, I) | 24-hour expiry, transactional single-use claim, rate limit, owner-only outbox, audit-coupled issuance and identity admission wall | Residual | High — the wrong actor can consume the verification claim and, if admitted, receive session authority | `R-018` |
+| T-031 | S, I | Email-verification token theft or substitution wins the one valid claim | 4.14 | Verification attribution (I) | 24-hour expiry, transactional single-use claim, rate limit, owner-only outbox; a claim issues no session token, and sign-in needs the password and admission | Residual | Medium — the wrong actor can mark an address as verified | `R-018` |
 | T-032 | T, I, D, E | Untrusted MCP host/model abuses trained-operator mutation authority | 4.15 | Composition state and generated pipeline (C, I, A) | Local stdio, closed schemas, path guards, no blob/secret tools; dedicated host/scratch is deployment-controlled | Deployment | High — no app identity separates the host from all sessions in its scratch directory | `R-019` if applicable |
 | T-033 | T, R, I | Filesystem actor coherently tampers with Composer MCP state or evidence | 4.15 | Composition and local event evidence (C, I) | CAS, atomic replacement and byte/hash consistency checks | Deployment | High — coherent state/hash rewriting or shared writers defeats the application checks | `R-020` if applicable |
 | T-034 | T, I, E | Tampered YAML, environment or template executes with CLI operator authority | 4.13 | Host files, secrets, network and sink targets (C, I) | Safe/strict parsing, targeted guards, explicit execution, graph/replay/effect preflight | Deployment | Critical — substituted configuration can exercise the operator account's full intended runtime authority | `R-021` if applicable |
