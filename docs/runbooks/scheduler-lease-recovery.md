@@ -256,9 +256,10 @@ fields.
 ## Step 4: Recover stuck leases by restarting the run
 
 The supported recovery path is `elspeth resume`. The resume command starts
-a fresh leader `RowProcessor` whose drain loop calls `recover_expired_leases`
-on every iteration; expired leases owned by dead/evicted/departed workers (or
-past the stall budget) are reaped automatically.
+a fresh leader `RowProcessor` that calls `recover_expired_leases` when it
+starts, at intervals while it works, and again when it finds no work left;
+expired leases owned by dead/evicted/departed workers (or past the stall
+budget) are reaped automatically.
 
 ```bash
 elspeth resume <RUN_ID>          # Dry run — check resume readiness
