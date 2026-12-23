@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import func, select
 
 from elspeth.contracts import TokenInfo, TransformResult
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, RunMembershipLostError
@@ -88,7 +89,7 @@ class _Worker:
             transform,
             TokenInfo(row_id=token.row_id, token_id=token.token_id, row_data=make_row({"id": index}, contract=_INPUT)),
             make_context(run_id=self.setup.run_id, coordination_token=self.leader, member_token=self.member),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
 
