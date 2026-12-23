@@ -32,6 +32,7 @@ from tests.unit.engine.orchestrator.test_join_run_admission import (
 )
 from tests.unit.engine.orchestrator.test_join_run_admission import _registered_graph_baseline as _registered_graph_baseline
 
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape import held_locks
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
@@ -198,6 +199,7 @@ def test_a_resume_waits_for_the_seat_that_another_session_has_locked(
 @pytest.mark.usefixtures("_registered_graph_baseline")
 def test_a_join_waits_for_the_seat_that_another_session_has_locked(database_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(held_locks, "_SERVER_WAIT", "SET LOCAL lock_timeout = '200ms'")
+    monkeypatch.setattr(join_admission, "RunPayloadPolicy", lambda: RunPayloadPolicy(operation_seconds=0.3))
     monkeypatch.setattr(join_admission, "resolve_config", lambda settings: {})
     monkeypatch.setattr(join_admission, "stable_hash", lambda config: _SENTINEL_HASH)
     holder = _Holder(database_url)

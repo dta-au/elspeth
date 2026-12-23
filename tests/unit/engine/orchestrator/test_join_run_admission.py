@@ -45,6 +45,7 @@ from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError, OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.routing import EdgeInfo
 from elspeth.contracts.types import NodeID
@@ -57,6 +58,7 @@ from elspeth.core.landscape.factory import DataFlowReadRepository, RunLifecycleR
 from elspeth.core.landscape.run_lifecycle_repository import RunSourceLifecycleRecord
 from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
 from elspeth.core.rate_limit import RateLimitRegistry
+from elspeth.engine.orchestrator import join_admission
 from elspeth.engine.orchestrator.core import Orchestrator
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import expire_leader_seat, make_landscape_db, make_recorder_with_run
@@ -711,8 +713,9 @@ class TestJoinWaitsForAHeldLock:
     def test_a_join_waits_as_long_as_the_lock_is_held_and_ctrl_c_ends_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
     ) -> None:
-        # In place of the shipped 80 s, so that a hold of two seconds outlasts it.
+        # In place of the shipped 80 s and 30 s, so that a hold of two seconds outlasts both.
         monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.3)
+        monkeypatch.setattr(join_admission, "RunPayloadPolicy", lambda: RunPayloadPolicy(operation_seconds=0.3))
         with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
             _begin_run_with_leader(db)
             holder = sqlite3.connect(tmp_path / "landscape.db", isolation_level=None, check_same_thread=False)

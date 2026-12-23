@@ -155,6 +155,8 @@ def test_a_stop_ends_the_wait_of_a_start_while_the_lock_is_still_held(
     _shorten_requests(monkeypatch, holder)
     stop: list[Callable[[], None]] = []
     stopped: list[float] = []
+    # Each of these would wait for the same lock again, with a limit of its own.
+    cleared: list[str] = []
 
     def ask() -> None:
         stopped.append(time.monotonic())
@@ -166,6 +168,8 @@ def test_a_stop_ends_the_wait_of_a_start_while_the_lock_is_still_held(
 
     try:
         with monkeypatch.context() as patch, _at(monkeypatch, *_STEPS[step], take):
+            patch.setattr(RunLifecycleCoordinator, "_retire_failed_staging", lambda *_: cleared.append("reservation"))
+            patch.setattr(run_lifecycle, "release_source_pin", lambda *_, **__: cleared.append("pin"))
             stop.append(_stop_by(way, patch))
             result = _invoke("run", settings=replay)
         ended = time.monotonic()
@@ -174,6 +178,7 @@ def test_a_stop_ends_the_wait_of_a_start_while_the_lock_is_still_held(
         holder.end()
     assert result.exit_code == 3, (result.output, result.exception)
     assert ended - stopped[0] < _AT_ONCE
+    assert cleared == []
     event = json.loads(result.stdout.splitlines()[-1])
     assert event["event"] == "interrupted"
     assert event["message"].startswith("Stopped before the run started; nothing was written")
