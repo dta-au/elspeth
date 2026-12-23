@@ -190,7 +190,7 @@ def test_checkpoint_advanced_before_cas_is_restored_under_new_authority(tmp_path
     assert manager is not None
     newer_sequence = point.sequence_number + 10
 
-    def advance_then_acquire(snapshot):
+    def advance_then_acquire(snapshot, *, resumed_by_admitting_service):
         previous = _coord(crashed).acquire_run_leadership(
             run_id=crashed.run_id,
             worker_id="advancing-owner",
@@ -206,7 +206,7 @@ def test_checkpoint_advanced_before_cas_is_restored_under_new_authority(tmp_path
             coordination_token=previous,
         )
         _coord(crashed).release_seat(token=previous)
-        return original_acquire(snapshot)
+        return original_acquire(snapshot, resumed_by_admitting_service=resumed_by_admitting_service)
 
     with (
         patch.object(coordinator, "_acquire_resume_leadership", side_effect=advance_then_acquire),

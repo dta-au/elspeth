@@ -418,6 +418,7 @@ class Orchestrator:
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
+        resumed_by_admitting_service: bool = False,
     ) -> RunResult:
         """Resume a failed run from a checkpoint.
 
@@ -429,6 +430,11 @@ class Orchestrator:
         repair writes. ``check_coordination_latch`` checks caller authority
         throughout processing. Refusal releases the seat without declaring
         the pipeline failed.
+
+        ``resumed_by_admitting_service`` is passed as True only by the service
+        that admitted the run with a start permit. Without it, a resume of
+        such a run that is still RUNNING is refused: the service continues
+        that run by itself, and ``elspeth abandon`` ends it first for anyone else.
         """
         runtime_mode = resolve_runtime_run_mode(config, settings)
         if runtime_mode.mode is not RunMode.LIVE:
@@ -451,6 +457,7 @@ class Orchestrator:
             shutdown_event=shutdown_event,
             pre_effect_guard=pre_effect_guard,
             check_coordination_latch=check_coordination_latch,
+            resumed_by_admitting_service=resumed_by_admitting_service,
         )
 
     def join_run(

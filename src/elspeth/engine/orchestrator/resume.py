@@ -526,6 +526,7 @@ class ResumeCoordinator:
         payload_policy: RunPayloadPolicy | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         on_resume_point_refreshed: Callable[[ResumePoint], None] | None = None,
+        resumed_by_admitting_service: bool = False,
     ) -> ResumeState:
         """Reconstruct state needed to process resumed rows.
 
@@ -577,7 +578,7 @@ class ResumeCoordinator:
         # ADR-030 §B.4 — TOCTOU closure). A CAS loser raises NonResumableRunError
         # with zero mutation. See _acquire_resume_leadership.
         reconstruction_start_time = time.perf_counter()
-        coordination_token = self._acquire_resume_leadership(snapshot)
+        coordination_token = self._acquire_resume_leadership(snapshot, resumed_by_admitting_service=resumed_by_admitting_service)
 
         if pre_effect_guard is not None:
             try:
@@ -771,7 +772,7 @@ class ResumeCoordinator:
             return require_ready_payload_root(self._db, payload_store.base_path)
         raise PayloadAdmissionError("Checkpoint resume requires the payload store admitted for this run")
 
-    def _acquire_resume_leadership(self, snapshot: _ResumeAuditSnapshot) -> CoordinationToken:
+    def _acquire_resume_leadership(self, snapshot: _ResumeAuditSnapshot, *, resumed_by_admitting_service: bool) -> CoordinationToken:
         """THE FIRST DURABLE ACT of resume (epoch 21, ADR-030 §B.4 — TOCTOU
         closure): the seat-acquisition CAS. One BEGIN IMMEDIATE transaction =
         seat takeover (leader_epoch+1) + the FAILED/INTERRUPTED→RUNNING
@@ -789,6 +790,7 @@ class ResumeCoordinator:
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             entry_point="resume",
             payload_binding=snapshot.payload_binding,
+            resumed_by_admitting_service=resumed_by_admitting_service,
         )
 
     def _repair_resume_batches(
@@ -885,6 +887,7 @@ class ResumeCoordinator:
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
+        resumed_by_admitting_service: bool = False,
     ) -> RunResult:
         """Resume a failed run from a checkpoint.
 
@@ -1071,6 +1074,7 @@ class ResumeCoordinator:
             payload_policy=payload_policy,
             pre_effect_guard=pre_effect_guard,
             on_resume_point_refreshed=accept_current_resume_point,
+            resumed_by_admitting_service=resumed_by_admitting_service,
         )
         run_id = state.run_id
         factory = state.factory

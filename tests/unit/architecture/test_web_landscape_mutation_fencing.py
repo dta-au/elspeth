@@ -1278,7 +1278,10 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 247
 # and so for seal and abort). Same helpers, same call fingerprints, same number of edges;
 # measured on the merge against an archive of the integration line, whose digest matched
 # the value it pinned (4cd17bd5…).
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "8dc0c82475338103b3432249e8a25fff33638bbe187a400b988f15bd0bdfe4a2"
+# acquire_run_leadership passes resumed_by_admitting_service to
+# _acquire_run_leadership_on (55783a5ca984586e -> 357e53ce5cafdd3d). Measured by the
+# gate's scanner against 7a1dd11f77: one moved, no arrivals/departures.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "83eb5016b26ce8b7198bd2200fa4eb793994b8f381425813077797b970130a36"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -5679,11 +5682,17 @@ def _establishment_call_shape_violation(method: str, call: ast.Call) -> str | No
         "ResumeCoordinator._acquire_resume_leadership",
     ):
         if (
-            set(arguments) != required | {"payload_binding"}
+            set(arguments) != required | {"payload_binding", "resumed_by_admitting_service"}
             or _dotted_name(arguments["payload_binding"]) != "snapshot.payload_binding"
             or ast.unparse(arguments["entry_point"]) != "'resume'"
         ):
             return "resume takeover must forward the exact snapshot payload binding"
+        # Whether the admitting service is the one resuming is the caller's
+        # statement. The takeover forwards it; it never decides it.
+        if _dotted_name(arguments["resumed_by_admitting_service"]) != "resumed_by_admitting_service" or _subject_rebound(
+            owner, "resumed_by_admitting_service"
+        ):
+            return "resume takeover must forward its caller's statement of who resumes"
     elif method == "acquire_run_leadership" and _EXACT_TAKEOVER_HELPERS.get(identity) == "abandon":
         if (
             set(arguments) != required | {"payload_binding"}
@@ -11749,7 +11758,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/resume.py",
             "ResumeCoordinator.reconstruct_resume_state",
-            "67a558d373270cfd1ff06999934d419d7841d740ad8fb18819bda91697b41a4b",
+            "480be491f374d72d6e16a3e97e9282caa3f17a7c8da57fcacc9400a14478e49d",
         ),
         (
             "src/elspeth/engine/orchestrator/resume.py",
@@ -19917,7 +19926,7 @@ def register_run_leader_on(self, conn: Connection, *, run_id: str, worker_id: st
     return token
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership"): """
-def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint, payload_binding: PayloadBinding | None=None) -> CoordinationToken:
+def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint, payload_binding: PayloadBinding | None=None, resumed_by_admitting_service: bool=False) -> CoordinationToken:
     if entry_point not in _TAKEOVER_ENTRY_POINTS:
         raise AuditIntegrityError(f'Unknown run-leadership takeover entry point {entry_point!r}')
 
@@ -19925,7 +19934,7 @@ def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds:
         return _confirmed_seat(conn, token, expires, export=False) and (invalidated is None or invalidated.matches_on(conn))
     try:
         with durable_engine_transaction(self._engine, confirm=confirm) as conn:
-            token = self._acquire_run_leadership_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+            token = self._acquire_run_leadership_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point, resumed_by_admitting_service=resumed_by_admitting_service)
             invalidated = invalidate_displaced_on(conn, token=token, binding=payload_binding)
             expires = self._finalize_leader_registration_on(conn, token=token, window_seconds=window_seconds)
         return token
@@ -19935,7 +19944,7 @@ def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds:
         raise WriteLockHeldError(run_id=run_id, workers=self._read_registered_workers(run_id)) from exc
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_run_leadership_on"): """
-def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint) -> CoordinationToken:
+def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint, resumed_by_admitting_service: bool=False) -> CoordinationToken:
     seat = conn.execute(select(run_coordination_table.c.leader_worker_id, run_coordination_table.c.leader_epoch, run_coordination_table.c.leader_heartbeat_expires_at).where(run_coordination_table.c.run_id == run_id).with_for_update()).one_or_none()
     if seat is None:
         raise AuditIntegrityError(f'Run {run_id!r} has no run_coordination seat row; at schema epoch 21 begin_run creates it atomically with the run. The audit DB is corrupt or was written by incompatible code.')
@@ -19955,6 +19964,11 @@ def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id
     if run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
         status_enum = RunStatus(run_status)
         raise AuditIntegrityError(f"Cannot acquire run leadership: cannot transition run {run_id} from {status_enum.name} ({status_enum.value!r}) to 'running'. Successful terminal runs are immutable. FAILED/INTERRUPTED runs can be resumed via seat takeover.")
+    if entry_point == 'resume' and run_status == RunStatus.RUNNING.value and (resumed_by_admitting_service is not True):
+        admitted_by_service = conn.execute(select(run_start_admissions_table.c.run_id).where(run_start_admissions_table.c.run_id == run_id)).one_or_none()
+        if admitted_by_service is not None:
+            from elspeth.core.checkpoint.recovery import NonResumableRunError
+            raise NonResumableRunError(run_id, 'this run was started by the web service and is still running there; the service continues it by itself. To take it over from the command line, end it first with `elspeth abandon`.', cause=ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE)
     cas = conn.execute(update(run_coordination_table).where(run_coordination_table.c.run_id == run_id, run_coordination_table.c.leader_worker_id.is_(None) | (run_coordination_table.c.leader_heartbeat_expires_at < database_now)).values(leader_worker_id=worker_id, leader_epoch=run_coordination_table.c.leader_epoch + 1, leader_heartbeat_expires_at=expires, updated_at=database_now))
     if cas.rowcount != 1:
         from elspeth.core.checkpoint.recovery import NonResumableRunError
@@ -21743,6 +21757,13 @@ def test_resume_uses_the_same_snapshot_for_payload_binding_and_coordination():
     assert source.count(target) == 1
     for replacement in ("", "payload_binding=other.payload_binding,", "payload_binding=None,"):
         assert shape(source.replace(target, replacement)) is not None
+    target = "resumed_by_admitting_service=resumed_by_admitting_service,"
+    start = source.index("    def _acquire_resume_leadership(")
+    end = source.index("\n    def ", start + 1)
+    takeover = source[start:end]
+    assert takeover.count(target) == 1
+    for replacement in ("", "resumed_by_admitting_service=True,", "resumed_by_admitting_service=snapshot.worker_id is not None,"):
+        assert shape(source[:start] + takeover.replace(target, replacement) + source[end:]) is not None
 
 
 def _web_permit_calls(unit: SourceUnit) -> dict[str, ast.Call]:
