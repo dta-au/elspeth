@@ -367,17 +367,35 @@ The run is waiting for the SQLite write lock of the Landscape database, which an
 If the holder does not finish, find it as in step 1. To end the wait, stop
 the run: Ctrl-C, or the cancel action of the web service. Nothing of the
 waiting write has run, and the run is recorded as interrupted when the
-database can be written. On PostgreSQL the lock of a holder whose machine has
+database can be written.
+
+The start of a run, a resume and a join wait in the same way. If you stop
+one of these, the command does not wait for the lock. It says how far the
+start came and exits with code 3:
+
+- `Stopped before the run started; nothing was written`: there is no such run.
+  Start it again.
+- `Stopped while the run was starting, before its first row`: the run is
+  recorded as interrupted.
+- `Stopped before the run was taken over; nothing was changed`: run the same
+  `elspeth resume` again.
+- `Stopped before this worker joined run <run>`: run the same `elspeth join`
+  again.
+
+The web service records a run that was cancelled during its start at its next
+recovery pass. A stopped start can leave a reservation of stored payloads. It
+does not affect the next start. The first purge after 10 minutes removes it.
+
+On PostgreSQL the lock of a holder whose machine has
 disappeared is released after about 60 seconds, because both ends probe a
 silent connection (30 seconds idle, then 3 probes 10 seconds apart; the
 `keepalives_*` values of the database URL win, but payload enrolment refuses
 a URL that carries them), or after up to about 15 minutes if an answer of the
 server was on its way to that machine.
 
-Before a run is at work (a takeover, or the admission of a new run) and while
-the end of a stopped or failed run is written, a write on SQLite asks for the
-lock again for up to the run liveness window (80 seconds) only. The first
-refusal is logged once as a warning:
+Outside a run, and while the end of a stopped or failed run is written, a
+write on SQLite asks for the lock again for up to the run liveness window (80
+seconds) only. The first refusal is logged once as a warning:
 
 ```text
 A Landscape write is waiting for the SQLite write lock. It asks again for up to 80 s.

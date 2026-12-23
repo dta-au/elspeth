@@ -10,6 +10,7 @@ writer only checks what another process can have changed since.
 from __future__ import annotations
 
 from collections import Counter
+from functools import partial
 from itertools import batched
 
 from sqlalchemy import Connection, select
@@ -28,6 +29,7 @@ from elspeth.core.payload_ledger.admission import (
     require_exact_borrowing_on,
     require_same_attempts_on,
 )
+from elspeth.core.payload_ledger.arbitration import start_transaction
 from elspeth.core.payload_ledger.attempts import require_recorded_seals_on
 from elspeth.core.payload_ledger.durability import durable_transaction
 
@@ -64,7 +66,7 @@ def check_admission(
             require_recorded_seals_on(conn, admission.binding, stage, page)
         if number % _PAGES_PER_RENEWAL == _PAGES_PER_RENEWAL - 1:
             # A renewal without an answer is settled by the RUN that is still staged: the next one moves the ends again.
-            with durable_transaction(db, confirm=staged) as conn:
+            with durable_transaction(db, transaction=partial(start_transaction, db), confirm=staged) as conn:
                 renew_preparation_on(conn, admission)
     # Two attempts of one run can hold the same payload.
     counts = Counter(member.sha256 for sealed in admission.sealed for member in sealed.members)

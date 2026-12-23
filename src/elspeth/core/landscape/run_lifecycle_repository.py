@@ -10,11 +10,12 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, get_args
 
 from sqlalchemy import ColumnElement, Select, func, or_, select, true
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from elspeth.contracts import (
     CallType,
@@ -90,8 +91,9 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
-from elspeth.core.payload_ledger.admission import admit_run_on, matches_admission_on, run_header_publication_keys
+from elspeth.core.payload_ledger.admission import CheckedManifest, admit_run_on, matches_admission_on, run_header_publication_keys
 from elspeth.core.payload_ledger.admission_check import check_admission
+from elspeth.core.payload_ledger.arbitration import is_repeated, start_transaction
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_staging, publish_staging_on, store_staged_rows_on
 
@@ -334,6 +336,7 @@ class RunLifecycleRepository:
         rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
         run_mode: RunMode = RunMode.LIVE,
         replay_from_run_id: str | None = None,
+        checked: CheckedManifest | None = None,
     ) -> Run:
         """Begin a new pipeline run.
 
@@ -371,6 +374,8 @@ class RunLifecycleRepository:
                 receipts, or an audit-only header with no payload authority.
             payload_associations: The header's embedded fields covered by those
                 seals. Source-load declarations belong to operation records.
+            checked: What ``check_admission`` returned for this admission. A
+                caller that repeats this call reads the payload records once.
 
         Returns:
             Run model with generated run_id
@@ -519,8 +524,9 @@ class RunLifecycleRepository:
         coordination = self._coordination_repo
         try:
             # Everything that grows with the payloads and cannot change any more is checked before the writer opens.
-            checked = check_admission(self._db, payload_admission, permit=run_start_permit)
-            with durable_transaction(self._db, confirm=confirm) as conn:
+            if checked is None:
+                checked = check_admission(self._db, payload_admission, permit=run_start_permit)
+            with durable_transaction(self._db, transaction=partial(start_transaction, self._db), confirm=confirm) as conn:
                 if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
                     store_staged_rows_on(
                         conn,
@@ -636,6 +642,8 @@ class RunLifecycleRepository:
                     observe(conn)
             raise
         except SQLAlchemyError as exc:
+            if isinstance(exc, DBAPIError) and is_repeated(self._db.engine, exc):
+                raise
             # Preserve the pre-epoch-21 error contract: begin_run surfaced
             # constraint violations (e.g. duplicate run_id) as
             # LandscapeRecordError via DatabaseOps.execute_insert.

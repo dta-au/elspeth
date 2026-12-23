@@ -27,7 +27,7 @@ from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import CoordinationSnapshot, CoordinationToken
 from elspeth.contracts.enums import NodeType, RunMode, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, OrchestrationInvariantError
 from elspeth.contracts.events import RunSummary
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_store import PayloadStore
@@ -303,18 +303,20 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
             heartbeat.return_value.start.side_effect = error
         elif failure_stage == "heartbeat-constructor":
             heartbeat.side_effect = error
-        with pytest.raises(type(error)) as raised:
+        # Ctrl-C is a stop: the run is interrupted, not failed.
+        stopped = isinstance(error, KeyboardInterrupt)
+        with pytest.raises(GracefulShutdownError if stopped else type(error)) as raised:
             orch.resume(
                 resume_point,
                 MagicMock(spec=PipelineConfig),
                 MagicMock(spec=ExecutionGraph),
                 payload_store=MockPayloadStore(),
             )
-        assert raised.value is error
+        assert (raised.value.__cause__ if stopped else raised.value) is error
 
     run = factory.run_lifecycle.get_run(run_id)
     assert run is not None
-    assert run.status == RunStatus.FAILED
+    assert run.status == (RunStatus.INTERRUPTED if stopped else RunStatus.FAILED)
     with db.engine.connect() as conn:
         seat = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one()
         worker = conn.execute(

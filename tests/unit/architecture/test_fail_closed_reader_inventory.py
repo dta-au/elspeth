@@ -218,6 +218,10 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
     ): "Source fetch errors wait for the pump to park and propagate unless a flush error takes priority.",
     (
         "src/elspeth/engine/orchestrator/resume.py",
+        "elspeth.engine.orchestrator.resume.ResumeCoordinator.reconstruct_resume_state",
+    ): "The caller takes over the refreshed resume point; the handler replaces only a stop, by the signal of an interrupted run.",
+    (
+        "src/elspeth/engine/orchestrator/resume.py",
         "elspeth.engine.orchestrator.resume.ResumeCoordinator.process_resumed_rows",
     ): "A coordination latch failure is chained to a failed run carrying the partial counters for cleanup.",
     (

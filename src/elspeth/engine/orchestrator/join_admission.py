@@ -28,11 +28,14 @@ from elspeth.contracts.coordination import (
 )
 from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import resolve_config
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
+from elspeth.core.landscape.held_locks import RunLockWaits
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState
+from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.engine.orchestrator.implementation_compatibility import check_implementation_compatibility
 from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 
@@ -278,14 +281,24 @@ class JoinAdmissionService:
             self._check_join_compatibility(read_factory, run, run_id, config, graph)
 
         factory = RecorderFactory(self._db, payload_store=None)
-        token = factory.run_coordination.admit_follower(
-            run_id=run_id,
-            worker_id=worker_id,
-            config_hash=joiner_config_hash,
-            rate_limit_policy=self._rate_limit_policy,
-            window_seconds=_window,
-            payload_binding=payload_binding,
-        )
+        # A joiner waits for a held lock as a run does. Ctrl-C ends the command, and nobody is admitted.
+        lock_waits = RunLockWaits(self._db.engine, stop=None)
+        lock_waits.start()
+        try:
+            token = repeat_while_held(
+                self._db,
+                lambda: factory.run_coordination.admit_follower(
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    config_hash=joiner_config_hash,
+                    rate_limit_policy=self._rate_limit_policy,
+                    window_seconds=_window,
+                    payload_binding=payload_binding,
+                ),
+                policy=RunPayloadPolicy(),
+            )
+        finally:
+            lock_waits.end()
         try:
             current_factory = RecorderFactory.read_only(self._db)
             current_run = current_factory.run_lifecycle.get_run(run_id)

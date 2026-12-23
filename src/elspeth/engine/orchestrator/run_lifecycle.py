@@ -27,6 +27,7 @@ import time
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 from elspeth.contracts import (
@@ -40,6 +41,7 @@ from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import (
     GracefulShutdownError,
     OrchestrationInvariantError,
+    RunStartStoppedError,
 )
 from elspeth.contracts.events import (
     PhaseAction,
@@ -60,9 +62,11 @@ from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
+from elspeth.core.landscape.held_locks import START_STOPS, LockWaitStopped, RunLockWaits, limit_waits
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.core.payload_ledger.admission import matches_admission_on
+from elspeth.core.payload_ledger.admission_check import check_admission
+from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inheritance import check_ephemeral_source, prepare_source_pin, release_source_pin
@@ -295,14 +299,23 @@ class RunLifecycleCoordinator:
                     # Do not issue another pin or read with stale staging authority.
                     pin = admission.source_pin
                 else:
-                    pin = prepare_source_pin(self._db, admission=admission, source_run_id=source_run_id, mode=mode)
+                    pin = repeat_while_held(
+                        self._db,
+                        lambda: prepare_source_pin(self._db, admission=admission, source_run_id=source_run_id, mode=mode),
+                        policy=context.store.policy,
+                    )
                     if pin is not None:
                         context = context.inherit(pin)
             yield context, committed
         except PayloadCommitUnknown:
             # A retry must establish whether the exact promotion committed.
             raise
+        except START_STOPS:
+            # The lock may still be held, and the stop does not wait for it.
+            # Retention clears the reservation and the pin after their end.
+            raise
         except BaseException:
+            limit_waits(self._db.engine)
             if locally_staged:
                 self._retire_failed_staging(context)
             if pin is not None and not committed and admission.source_pin is None:
@@ -310,7 +323,34 @@ class RunLifecycleCoordinator:
                     release_source_pin(self._db, admission=admission, pin=pin)
             raise
         if pin is not None:
-            release_source_pin(self._db, admission=admission, pin=pin)
+            # A stop is for the run, which has started. Retention then clears the pin.
+            with suppress(LockWaitStopped):
+                repeat_while_held(self._db, lambda: release_source_pin(self._db, admission=admission, pin=pin), policy=context.store.policy)
+
+    def _report_stopped_start(self, run_id: str, _type: type[BaseException] | None, exc: BaseException | None, _trace: object) -> None:
+        """Say how far a start came that a stop ended during a wait for a held lock."""
+        if isinstance(exc, START_STOPS):
+            recorded = RecorderFactory.read_only(self._db).run_lifecycle.get_run(run_id) is not None
+            raise RunStartStoppedError(run_id, stage="activation" if recorded else "start") from exc
+
+    def _record_stopped_start(
+        self, factory: RecorderFactory, token: CoordinationToken, start_time: float, *, permit: RunStartPermitBinding | None
+    ) -> None:
+        """Record that a stop interrupted a run whose header is written.
+
+        A run with a start permit stays prepared: the web's recovery cancels
+        or starts it, once its seat has lapsed.
+        """
+        if permit is not None:
+            return
+        finalization = RunFinalization()
+        try:
+            with best_effort("Record the stop of a starting run", run_id=token.run_id):
+                self._ceremony.emit_interrupted_ceremony(
+                    token.run_id, factory, interrupted_run(token.run_id), start_time, finalization=finalization, coordination_token=token
+                )
+        finally:
+            finalization.release(factory, coordination_token=token)
 
     @staticmethod
     def _release_startup_seat(factory: RecorderFactory, token: CoordinationToken) -> None:
@@ -418,24 +458,32 @@ class RunLifecycleCoordinator:
             worker_id = mint_worker_id(run_id)
             configured_mode = config.config["run_mode"] if "run_mode" in config.config else RunMode.LIVE
             replay_from_run_id = config.config["replay_from"] if "replay_from" in config.config else None
-            run = header_factory.run_lifecycle.begin_run(
-                config=config.config,
-                rate_limit_policy=self._rate_limit_policy,
-                run_mode=RunMode(configured_mode),
-                replay_from_run_id=replay_from_run_id,
-                canonical_version=self._canonical_version,
-                source_schema_json=source_schema_json,
-                run_id=run_id,
-                initiated_by_user_id=initiated_by_user_id,
-                auth_provider_type=auth_provider_type,
-                openrouter_catalog_sha256=openrouter_catalog_sha256,
-                openrouter_catalog_source=openrouter_catalog_source,
-                leader_worker_id=worker_id,
-                web_plugin_policy_evidence=web_plugin_policy_evidence,
-                run_prompt_inputs=run_prompt_inputs,
-                run_start_permit=run_start_permit,
-                payload_admission=payload_admission,
-                payload_associations=payload_associations,
+            policy = RunPayloadPolicy() if payload_context is None else payload_context.store.policy
+            admission_check = partial(check_admission, self._db, payload_admission, permit=run_start_permit)
+            checked = repeat_while_held(self._db, admission_check, policy=policy)
+            run = repeat_while_held(
+                self._db,
+                lambda: header_factory.run_lifecycle.begin_run(
+                    config=config.config,
+                    rate_limit_policy=self._rate_limit_policy,
+                    run_mode=RunMode(configured_mode),
+                    replay_from_run_id=replay_from_run_id,
+                    canonical_version=self._canonical_version,
+                    source_schema_json=source_schema_json,
+                    run_id=run_id,
+                    initiated_by_user_id=initiated_by_user_id,
+                    auth_provider_type=auth_provider_type,
+                    openrouter_catalog_sha256=openrouter_catalog_sha256,
+                    openrouter_catalog_source=openrouter_catalog_source,
+                    leader_worker_id=worker_id,
+                    web_plugin_policy_evidence=web_plugin_policy_evidence,
+                    run_prompt_inputs=run_prompt_inputs,
+                    run_start_permit=run_start_permit,
+                    payload_admission=payload_admission,
+                    payload_associations=payload_associations,
+                    checked=checked,
+                ),
+                policy=policy,
             )
             admissions = RunStartAdmissionRepository(self._db)
             if run_start_permit is not None:
@@ -454,12 +502,16 @@ class RunLifecycleCoordinator:
             elif run_start_permit is not None:
                 if payload_context is None:
                     raise PayloadAdmissionError("Prepared restart requires the promoted payload generation")
-                coordination_token = header_factory.run_coordination.acquire_run_leadership(
-                    run_id=run.run_id,
-                    worker_id=worker_id,
-                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                    entry_point="prepared-restart",
-                    payload_binding=payload_context.admission.binding,
+                coordination_token = repeat_while_held(
+                    self._db,
+                    lambda: header_factory.run_coordination.acquire_run_leadership(
+                        run_id=run.run_id,
+                        worker_id=worker_id,
+                        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                        entry_point="prepared-restart",
+                        payload_binding=payload_context.admission.binding,
+                    ),
+                    policy=policy,
                 )
             else:
                 raise PayloadAdmissionError(f"Run {run.run_id!r} already committed. Inspect or resume the existing run.")
@@ -478,7 +530,12 @@ class RunLifecycleCoordinator:
                     factory = header_factory
                 if run_start_permit is not None:
                     admissions.reset_prepared_initialization(run_start_permit, coordination_token=coordination_token)
+            except START_STOPS:
+                limit_waits(self._db.engine)
+                self._record_stopped_start(header_factory, coordination_token, phase_start, permit=run_start_permit)
+                raise
             except BaseException:
+                limit_waits(self._db.engine)
                 self._release_startup_seat(header_factory, coordination_token)
                 raise
 
@@ -495,7 +552,12 @@ class RunLifecycleCoordinator:
                 self._ceremony.emit_telemetry(started)
                 self._events.emit(started)
                 self._events.emit(PhaseCompleted(phase=PipelinePhase.DATABASE, duration_seconds=time.perf_counter() - phase_start))
+            except START_STOPS:
+                limit_waits(self._db.engine)
+                self._record_stopped_start(factory, coordination_token, phase_start, permit=run_start_permit)
+                raise
             except BaseException:
+                limit_waits(self._db.engine)
                 finalization = RunFinalization()
                 try:
                     with best_effort("Finalize failed database initialization", run_id=run.run_id):
@@ -506,7 +568,10 @@ class RunLifecycleCoordinator:
                     finalization.release(factory, coordination_token=coordination_token)
                 raise
         except BaseException as e:
-            if locally_staged and payload_context is not None and not isinstance(e, PayloadCommitUnknown):
+            limit_waits(self._db.engine)
+            # Retention clears what a stop leaves, as in _source_payloads.
+            clears = locally_staged and not isinstance(e, START_STOPS)
+            if clears and payload_context is not None and not isinstance(e, PayloadCommitUnknown):
                 self._retire_failed_staging(payload_context)
             self._ceremony.emit_phase_error(PipelinePhase.DATABASE, e)
             raise  # CRITICAL: Always re-raise - database connection failure is fatal
@@ -748,16 +813,35 @@ class RunLifecycleCoordinator:
             if isinstance(payload_store, FilesystemPayloadStore) or payload_context is not None
             else None
         )
-        staged = self._payload_context(
-            payload_store,
-            run_id=run_id,
-            permit=run_start_permit,
-            admission=payload_admission,
-            associations=payload_associations,
-            context=payload_context,
-            policy=payload_policy,
-        )
+        caller_authority = CallerAuthorityGuard(check_coordination_latch)
+        _heartbeat: RunHeartbeatThread | None = None
+
+        def _check_authority_while_waiting() -> None:
+            # Before the heartbeat starts, only the caller can lose the run.
+            if _heartbeat is not None:
+                _heartbeat.check_and_raise()
+            caller_authority.check()
+
+        # From here on the run waits for a lock that is held, until a stop. The
+        # end of a run that did not complete is written with ordinary limits.
+        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=_check_authority_while_waiting)
         with ExitStack() as startup_failure:
+            startup_failure.push(partial(self._report_stopped_start, run_id))
+            lock_waits.start()
+            startup_failure.callback(lock_waits.end)
+            staged = repeat_while_held(
+                self._db,
+                lambda: self._payload_context(
+                    payload_store,
+                    run_id=run_id,
+                    permit=run_start_permit,
+                    admission=payload_admission,
+                    associations=payload_associations,
+                    context=payload_context,
+                    policy=payload_policy,
+                ),
+                policy=payload_policy or RunPayloadPolicy(),
+            )
             with self._source_payloads(
                 staged,
                 mode=runtime_mode.mode,
@@ -798,6 +882,7 @@ class RunLifecycleCoordinator:
                     pre_effect_guard=pre_effect_guard if run_start_permit is not None else None,
                 )
                 startup_failure.callback(self._release_startup_seat, factory, coordination_token)
+                startup_failure.callback(lock_waits.limit)
             if payload_context is not None:
                 if factory.payload_store is None:
                     raise PayloadAdmissionError("RUN admission did not activate a payload store")
@@ -813,23 +898,11 @@ class RunLifecycleCoordinator:
             if pre_effect_guard is not None:
                 pre_effect_guard()
             startup_failure.pop_all()
-        _heartbeat: RunHeartbeatThread | None = None
-        caller_authority = CallerAuthorityGuard(check_coordination_latch)
         finalization = RunFinalization()
         completed_result: RunResult | None = None
         run_start_time = time.perf_counter()
         run_span_stack = ExitStack()
 
-        def _check_authority_while_waiting() -> None:
-            # Before the heartbeat starts, only the caller can lose the run.
-            if _heartbeat is not None:
-                _heartbeat.check_and_raise()
-            caller_authority.check()
-
-        # From here on the run waits for a lock that is held, until a stop. The
-        # end of a run that did not complete is written with ordinary limits.
-        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=_check_authority_while_waiting)
-        lock_waits.start()
         try:
             self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
             _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)

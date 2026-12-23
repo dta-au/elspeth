@@ -1077,6 +1077,21 @@ class GracefulShutdownError(Exception):
         )
 
 
+class RunStartStoppedError(GracefulShutdownError):
+    """A stop ended the start or the takeover of a run while it waited for a held lock. No row was read."""
+
+    _STAGES: ClassVar[Mapping[str, str]] = {
+        "start": "Stopped before the run started; nothing was written",
+        "activation": "Stopped while the run was starting, before its first row",
+        "takeover": "Stopped before the run was taken over; nothing was changed",
+    }
+
+    def __init__(self, run_id: str, *, stage: Literal["start", "activation", "takeover"]) -> None:
+        super().__init__(0, run_id)
+        self.stage = stage
+        self.args = (f"{self._STAGES[stage]} (run_id={run_id}).",)
+
+
 @tier_1_error(
     reason="ADR-008: audit trail corruption — permanent OPEN state",
     caller_module=__name__,

@@ -3,8 +3,8 @@
 While a run works, a lock that is held is a reason to wait and not to end the
 run. The run registers itself for its engine, and each wait then goes on until
 the lock is given back, the run loses its authority, or somebody asks it to
-stop. An engine without a registered run keeps each caller's own limit: a
-command that has not started its run yet, a web request, a purge.
+stop. That includes the start of the run, before its record exists. An engine
+without a registered run keeps each caller's own limit: a web request, a purge.
 """
 
 from __future__ import annotations
@@ -16,14 +16,26 @@ from contextlib import contextmanager
 from time import monotonic
 from weakref import WeakKeyDictionary
 
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
-__all__ = ["HeldLockWait", "LockWaitStopped", "RunLockWaits"]
+__all__ = [
+    "START_STOPS",
+    "HeldLockWait",
+    "LockWaitStopped",
+    "RunLockWaits",
+    "bound_server_waits",
+    "limit_waits",
+    "run_is_registered",
+    "stop_is_asked",
+]
 
 logger = logging.getLogger(__name__)
 
 # How often a wait that goes on is reported again.
 _REPORT_SECONDS = 60.0
+
+# One wait inside a PostgreSQL server, which sees no stop. Provisional until measured.
+_SERVER_WAIT = "SET LOCAL lock_timeout = '5000ms'"
 
 
 class LockWaitStopped(BaseException):
@@ -32,6 +44,10 @@ class LockWaitStopped(BaseException):
     A control-flow signal, as :class:`KeyboardInterrupt` is: no handler may
     record it as the failure of a row, a plugin or an output.
     """
+
+
+# What ends the start of a run on request. A command handles Ctrl-C itself only once rows are read.
+START_STOPS = (LockWaitStopped, KeyboardInterrupt)
 
 
 class RunLockWaits:
@@ -96,6 +112,36 @@ class RunLockWaits:
 
 _REGISTERED: WeakKeyDictionary[Engine, RunLockWaits] = WeakKeyDictionary()
 _REGISTERED_GUARD = threading.Lock()
+
+
+def run_is_registered(engine: Engine) -> bool:
+    """Whether a run uses this engine now, also one that is stopping or ending."""
+    with _REGISTERED_GUARD:
+        return engine in _REGISTERED
+
+
+def stop_is_asked(engine: Engine) -> bool:
+    """Whether the run that uses this engine has been asked to stop."""
+    with _REGISTERED_GUARD:
+        run = _REGISTERED.get(engine)
+    return run is not None and run.stopping
+
+
+def limit_waits(engine: Engine) -> None:
+    """Give the waits of the registered run their callers' own limits again, before the end of a failed start is written."""
+    with _REGISTERED_GUARD:
+        run = _REGISTERED.get(engine)
+    if run is not None:
+        run.limit()
+
+
+def bound_server_waits(conn: Connection) -> None:
+    """End each lock wait of this PostgreSQL transaction in a run's start after some seconds, so that its caller can ask again.
+
+    SQLite waits in the driver and needs nothing. Statements that work keep the server's own limit.
+    """
+    if conn.dialect.name == "postgresql" and run_is_registered(conn.engine):
+        conn.exec_driver_sql(_SERVER_WAIT)
 
 
 class HeldLockWait:

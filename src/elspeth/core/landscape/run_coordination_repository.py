@@ -107,6 +107,7 @@ from elspeth.core.landscape.database import (
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.fenced_proofs import open_fenced_proofs
+from elspeth.core.landscape.held_locks import bound_server_waits
 from elspeth.core.landscape.lease_deadlines import (
     DeadlineKey,
     DeadlineKind,
@@ -1252,6 +1253,7 @@ class RunCoordinationRepository:
 
         try:
             with durable_engine_transaction(self._engine, confirm=confirm) as conn:
+                bound_server_waits(conn)
                 token = self._acquire_run_leadership_on(
                     conn,
                     run_id=run_id,
@@ -2085,6 +2087,7 @@ class RunCoordinationRepository:
         and, in wave 2, its claim verbs. A caller never constructs one.
         """
         with begin_write(self._engine) as conn:
+            bound_server_waits(conn)
             # Serialize admission with takeover and finalization before reading
             # their predicates. In particular, a finalizer locks its follower
             # roster before token decisions; joining after that snapshot must

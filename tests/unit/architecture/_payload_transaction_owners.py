@@ -198,10 +198,10 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     # authority, as one bounded repeat: the phase form of the store's three, proven by ``_phase_owner``.
     "inline._settle": ("9a67fb2bedfe17f0df1db887", ("inline._register_on",)),
     "inheritance.prepare_source_pin": (
-        "53acfebcc03a08625e7d7bfa",
+        "b819fa74e32180ce98b2ef40",
         ("pins.store_drafted_pin_on", "authority.renew_staging_on"),
     ),
-    "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
+    "inheritance.release_source_pin": ("92648fe48b60855e586b442f", ("pins.release_pin_on",)),
     "rejections._save_refused": ("34cde7b9bcc2c7a078bb2fda", ("discrepancy._insert_event_on",)),
     "rejections._save_rejection": ("4dee675751eade2d6eb2b93d", ("discrepancy._insert_event_on",)),
     "runtime.RunPayloadContext.retire_staging": ("f0a2cb9cea251ea7d5bfe321", ("authority.retire_staging_on",)),
@@ -425,6 +425,7 @@ _FACTORIES = {
     "lock_run_admission_on": _PREFIX + "authority.lock_run_admission_on",
     "recheck_payload_binding": _PREFIX + "binding.recheck_payload_binding",
     "durable_transaction": _PREFIX + "durability.durable_transaction",
+    "start_transaction": _PREFIX + "arbitration.start_transaction",
     "durable_phase": _PREFIX + "durability.durable_phase",
     "durable_engine_transaction": _PREFIX + "durability.durable_engine_transaction",
     "_transaction": _PREFIX + "arbitration._transaction",
@@ -443,6 +444,7 @@ _ENDS_TRANSACTION = {
     "_transaction",
     "durable_transaction",
     "durable_phase",
+    "start_transaction",
     "write_connection",
     "read_only_connection",
 }

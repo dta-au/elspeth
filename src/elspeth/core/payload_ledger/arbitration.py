@@ -24,10 +24,10 @@ from sqlalchemy import Connection, Engine, Insert, Update, select
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
-from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, deadline_end
+from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, RunPayloadPolicy, deadline_end
 from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy, _shared_connection_lock, sqlite_busy_timeout, sqlite_result_code
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.held_locks import HeldLockWait
+from elspeth.core.landscape.held_locks import HeldLockWait, LockWaitStopped, bound_server_waits, run_is_registered, stop_is_asked
 from elspeth.core.landscape.journal import defer_journal_delivery
 from elspeth.core.landscape.refused_sessions import session_refused
 from elspeth.core.landscape.schema import payload_purge_intents_table as intents
@@ -56,7 +56,7 @@ class _StatementLimit(local):
 _statement_limit = _StatementLimit()
 
 
-def start_statement_limit(seconds: float) -> None:
+def start_statement_limit(seconds: float | None) -> None:
     """Note the statement limit that this thread's transaction is about to set. Call it just before the SET."""
     _statement_limit.seconds, _statement_limit.since = seconds, monotonic()
 
@@ -157,7 +157,7 @@ def _contention(exc: DBAPIError, engine: Engine) -> bool:
 
 
 # "settle" is for a caller outside this package that settles an earlier entry in a transaction of its own.
-type Phase = Literal["claim", "seal", "abort", "settle", "check", "confirmation"]
+type Phase = Literal["start", "claim", "seal", "abort", "settle", "check", "confirmation"]
 type _Reason = Literal["lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect", "connect"]
 
 # What is known about the ledger when a step's budget runs out. A write step
@@ -165,6 +165,7 @@ type _Reason = Literal["lock", "deadlock", "serialization", "statement_timeout",
 # an abort follows a claim that was confirmed. A confirmation read decides a
 # COMMIT that was sent: when the read runs out, the outcome is not known.
 _SAVED: dict[Phase, str] = {
+    "start": "This step saved nothing.",
     "claim": "This step saved nothing.",
     "settle": "This step saved nothing.",
     "check": "This step only reads.",
@@ -385,6 +386,45 @@ class PhaseWaits:
             self._exhausted(exc)
             raise exc
         _PHASE_RETRIES.add(1, labels)
+
+
+def repeat_while_held[T](db: LandscapeDB, step: Callable[[], T], *, policy: RunPayloadPolicy) -> T:
+    """Run one step of a run's start, and again from its beginning while somebody else holds a lock that it needs.
+
+    A step holds no lock between two attempts, and a failed one has saved
+    nothing. A commit without an answer is not repeated: it ends as
+    PayloadCommitUnknown. Outside a run the policy's time bounds the waits.
+    """
+    waits = PhaseWaits(db, policy.deadline(), "start")
+    while True:
+        try:
+            return step()
+        except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+            try:
+                waits.absorb(exc)
+            except (PayloadDeadlineError, PayloadContentionError, DBAPIError):
+                # A step that began after the stop has only its own limit.
+                if stop_is_asked(db.engine):
+                    raise LockWaitStopped("Stopped while the start of the run waited for a held lock") from exc
+                raise
+
+
+def is_repeated(engine: Engine, exc: DBAPIError) -> bool:
+    """Whether the start of a run repeats a step that failed like this, so the error must reach it as it is."""
+    return run_is_registered(engine) and transient_reason(exc, engine) is not None
+
+
+@contextmanager
+def start_transaction(db: LandscapeDB) -> Iterator[Connection]:
+    """A write transaction of a run's start. Each wait for a lock ends within its limit, so that a stop is noticed.
+
+    Its statements have no limit of the ledger, because some of them store the rows of all payloads.
+    """
+    with db.write_connection() as conn:
+        # This thread's transaction sets no statement limit of its own.
+        start_statement_limit(None)
+        bound_server_waits(conn)
+        yield conn
 
 
 _CONFIRMATION = "elspeth_payload_confirmation_budget"

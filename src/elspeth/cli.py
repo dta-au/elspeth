@@ -39,6 +39,7 @@ from elspeth.contracts.errors import (
     EmptyResumeStateError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    RunStartStoppedError,
     RunWorkerEvictedError,
     VerificationMismatchError,
     WriteLockHeldError,
@@ -2156,7 +2157,7 @@ def _emit_interrupted(
         _write_interrupted(exc, output_format, read_error, command=command)
     else:
         _write_interrupted(exc, output_format, failures, command=command)
-    if output_format == "console":
+    if output_format == "console" and not (isinstance(exc, RunStartStoppedError) and exc.stage == "takeover"):
         _emit_interrupted_resume_guidance(db, exc.run_id)
 
 
@@ -2165,6 +2166,11 @@ def _emit_interrupted_from_url(
 ) -> None:
     """Report an interrupted ``run``, whose shutdown handler has no open audit database. Never raises."""
     from elspeth.core.landscape import LandscapeDB
+
+    if isinstance(exc, RunStartStoppedError) and exc.stage == "start":
+        # There is no such run to look up.
+        _write_interrupted(exc, output_format, TransformFailureSummary(0, {}, ()), command="Pipeline")
+        return
 
     try:
         db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
@@ -2199,7 +2205,7 @@ def _write_interrupted(
             json.dumps({"event": "interrupted", "run_id": exc.run_id, "rows_processed": exc.rows_processed, "message": str(exc), **fields})
         )
         return
-    typer.echo(f"\n{command} interrupted after {exc.rows_processed} rows.")
+    typer.echo(f"\n{exc}" if isinstance(exc, RunStartStoppedError) else f"\n{command} interrupted after {exc.rows_processed} rows.")
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
@@ -5015,6 +5021,16 @@ def join(
             member_token = orchestrator.join_run(
                 run_id, settings_config, config=pipeline_config, graph=execution_graph, payload_binding=binding
             )
+        except KeyboardInterrupt:
+            # An admission that waits for a held lock waits until this.
+            stopped = f"Stopped before this worker joined run {run_id}"
+            if output_format == "json":
+                import json as json_mod
+
+                machine_document().write(json_mod.dumps({"event": "interrupted", "run_id": run_id, "message": stopped}))
+            else:
+                typer.echo(f"\n{stopped}.")
+            raise typer.Exit(3) from None
         except JoinRefusedError as e:
             if output_format == "json":
                 import json as json_mod

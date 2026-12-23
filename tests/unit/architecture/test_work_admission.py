@@ -257,6 +257,7 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("orchestrator/run_state.py", "interrupted_run", "shutdown signal built"): (2, _CALLERS_ARE_SITES),
     ("orchestrator/run_lifecycle.py", "run", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/resume.py", "resume", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/resume.py", "reconstruct_resume_state", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/runtime_preflight.py", "check_admission", "permit refused"): (1, _BEFORE_ANY_ROW),
     ("orchestrator/runtime_preflight.py", "check_admission", "shutdown raise"): (1, _BEFORE_ANY_ROW),
     ("orchestrator/runtime_preflight.py", "run_transform_runtime_preflights", "shutdown raise"): (1, _BEFORE_ANY_ROW),

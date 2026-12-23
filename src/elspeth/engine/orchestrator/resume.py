@@ -49,6 +49,7 @@ from elspeth.contracts.errors import (
     GracefulShutdownError,
     IncompleteSourceResumeError,
     OrchestrationInvariantError,
+    RunStartStoppedError,
 )
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_admission import PayloadAdmissionError
@@ -84,10 +85,11 @@ from elspeth.core.landscape.group_settlement import GroupSettlementReads
 # terminal" (the §H loser-after-winner contract), with the durable
 # immutable-success backstops retained beneath (the acquire_run_leadership
 # takeover CAS and the run_lifecycle conditional UPDATEs).
-from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
+from elspeth.core.landscape.held_locks import START_STOPS, LockWaitStopped, RunLockWaits, limit_waits
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table, run_start_admissions_table, runs_table
+from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -600,7 +602,10 @@ class ResumeCoordinator:
         # ADR-030 §B.4 — TOCTOU closure). A CAS loser raises NonResumableRunError
         # with zero mutation. See _acquire_resume_leadership.
         reconstruction_start_time = time.perf_counter()
-        coordination_token = self._acquire_resume_leadership(snapshot)
+        try:
+            coordination_token = self._acquire_resume_leadership(snapshot)
+        except START_STOPS as exc:
+            raise RunStartStoppedError(snapshot.run_id, stage="takeover") from exc
 
         if pre_effect_guard is not None:
             try:
@@ -671,7 +676,9 @@ class ResumeCoordinator:
                 batch_id_remap=batch_id_remap,
                 coordination_token=coordination_token,
             )
-        except BaseException:
+        except BaseException as caught:
+            limit_waits(self._db.engine)
+            stopped = interrupted_run(snapshot.run_id) if isinstance(caught, START_STOPS) else None
             # resume() cannot own this cleanup: no ResumeState has returned to
             # it yet. Direct reconstruction callers have the same obligation.
             # No heartbeat or trace scope has started during reconstruction.
@@ -679,17 +686,29 @@ class ResumeCoordinator:
             try:
                 try:
                     with best_effort("Failure ceremony during resume reconstruction", run_id=snapshot.run_id):
-                        self._ceremony.emit_failed_ceremony(
-                            snapshot.run_id,
-                            snapshot.factory,
-                            reconstruction_start_time,
-                            finalization=finalization,
-                            coordination_token=coordination_token,
-                        )
+                        if stopped is not None:
+                            self._ceremony.emit_interrupted_ceremony(
+                                snapshot.run_id,
+                                snapshot.factory,
+                                stopped,
+                                reconstruction_start_time,
+                                finalization=finalization,
+                                coordination_token=coordination_token,
+                            )
+                        else:
+                            self._ceremony.emit_failed_ceremony(
+                                snapshot.run_id,
+                                snapshot.factory,
+                                reconstruction_start_time,
+                                finalization=finalization,
+                                coordination_token=coordination_token,
+                            )
                 finally:
                     finalization.release(snapshot.factory, coordination_token=coordination_token)
             finally:
                 self._ceremony.safe_flush_telemetry()
+            if stopped is not None:
+                raise stopped from caught
             raise
 
     def _load_resume_audit_snapshot(
@@ -806,12 +825,16 @@ class ResumeCoordinator:
         a held WAL write lock surfaces as the operator-actionable
         WriteLockHeldError carrying structured registered-worker forensics.
         """
-        return snapshot.factory.run_coordination.acquire_run_leadership(
-            run_id=snapshot.run_id,
-            worker_id=snapshot.worker_id,
-            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-            entry_point="resume",
-            payload_binding=snapshot.payload_binding,
+        return repeat_while_held(
+            self._db,
+            lambda: snapshot.factory.run_coordination.acquire_run_leadership(
+                run_id=snapshot.run_id,
+                worker_id=snapshot.worker_id,
+                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                entry_point="resume",
+                payload_binding=snapshot.payload_binding,
+            ),
+            policy=RunPayloadPolicy(),
         )
 
     def _repair_resume_batches(
@@ -1091,35 +1114,8 @@ class ResumeCoordinator:
             resume_point = current
             self._checkpoints.rebase_sequence(current.sequence_number)
 
-        state = self.reconstruct_resume_state(
-            resume_point,
-            payload_store,
-            worker_id=resume_worker_id,
-            payload_dependencies=PayloadDependencyPlan.from_graph(graph) if isinstance(payload_store, FilesystemPayloadStore) else None,
-            payload_policy=payload_policy,
-            pre_effect_guard=pre_effect_guard,
-            on_resume_point_refreshed=accept_current_resume_point,
-        )
-        run_id = state.run_id
-        factory = state.factory
-        coordination_token = state.coordination_token
-        # acquire_run_leadership always returns a token (or raises), so
-        # coordination_token is never None at this point.  Assert here to
-        # narrow the type for the heartbeat thread constructor (which requires
-        # a non-optional CoordinationToken) and to surface bugs early.
-        if coordination_token is None:
-            raise OrchestrationInvariantError(
-                f"Resume for run '{state.run_id}': coordination_token is None after "
-                "reconstruct_resume_state — acquire_run_leadership must always return "
-                "a token or raise; a None result is an orchestration invariant violation."
-            )
-        resume_start_time = time.perf_counter()
-        finalization = RunFinalization()
-        _heartbeat: RunHeartbeatThread | None = None
-        resume_failure_counter_baseline: ExecutionCounters | None = None
-        prior_follower_results: Counter[FollowerResultFact] = Counter()
-        trace_stack = ExitStack()
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
+        _heartbeat: RunHeartbeatThread | None = None
 
         def check_authority_while_waiting() -> None:
             # Before the heartbeat starts, only the caller can lose the run.
@@ -1127,9 +1123,39 @@ class ResumeCoordinator:
                 _heartbeat.check_and_raise()
             caller_authority.check()
 
-        # The same wait policy as a fresh run.
+        # The same wait policy as a fresh run, from the takeover on.
         lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=check_authority_while_waiting)
-        lock_waits.start()
+        with ExitStack() as takeover_failure:
+            lock_waits.start()
+            takeover_failure.callback(lock_waits.end)
+            state = self.reconstruct_resume_state(
+                resume_point,
+                payload_store,
+                worker_id=resume_worker_id,
+                payload_dependencies=PayloadDependencyPlan.from_graph(graph) if isinstance(payload_store, FilesystemPayloadStore) else None,
+                payload_policy=payload_policy,
+                pre_effect_guard=pre_effect_guard,
+                on_resume_point_refreshed=accept_current_resume_point,
+            )
+            run_id = state.run_id
+            factory = state.factory
+            coordination_token = state.coordination_token
+            # acquire_run_leadership always returns a token (or raises), so
+            # coordination_token is never None at this point.  Assert here to
+            # narrow the type for the heartbeat thread constructor (which requires
+            # a non-optional CoordinationToken) and to surface bugs early.
+            if coordination_token is None:
+                raise OrchestrationInvariantError(
+                    f"Resume for run '{state.run_id}': coordination_token is None after "
+                    "reconstruct_resume_state — acquire_run_leadership must always return "
+                    "a token or raise; a None result is an orchestration invariant violation."
+                )
+            takeover_failure.pop_all()
+        resume_start_time = time.perf_counter()
+        finalization = RunFinalization()
+        resume_failure_counter_baseline: ExecutionCounters | None = None
+        prior_follower_results: Counter[FollowerResultFact] = Counter()
+        trace_stack = ExitStack()
         try:
             if isinstance(payload_store, FilesystemPayloadStore):
                 active = factory.payload_store

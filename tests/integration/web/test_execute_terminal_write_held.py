@@ -319,13 +319,15 @@ async def _run_with_a_held_write(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    hold: Literal["terminal status", "progress event"] = "terminal status",
+    hold: Literal["terminal status", "progress event", "nothing"] = "terminal status",
     slow_calls: _FakeCounter | None = None,
     give_up_seconds: float | None = None,
     deployment: ActivationTarget | None = None,
     snapshot_for_resume: bool = False,
 ) -> AsyncIterator[_HeldRun]:
     """Start a run whose first write of the ``hold`` kind is held until ``release`` is set.
+
+    With ``hold="nothing"`` the run is handed over as soon as it is started.
 
     ``give_up_seconds`` shortens the bridge's give-up bound only while the held
     write is waiting. Shortening it for the whole run would also cut an
@@ -506,7 +508,8 @@ async def _run_with_a_held_write(
             assert started.status_code == 202, started.text
             run.run_id = started.json()["run_id"]
             try:
-                await asyncio.wait_for(run.held.wait(), _BOUND_SECONDS)
+                if hold != "nothing":
+                    await asyncio.wait_for(run.held.wait(), _BOUND_SECONDS)
             except TimeoutError:
                 pytest.fail(f"the run did not reach the held write within {_BOUND_SECONDS:.0f} s; bridged calls so far: {run.bridged}")
         except BaseException as raised:

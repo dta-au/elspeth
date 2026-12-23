@@ -45,7 +45,7 @@ from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.retention import purge as retention_purge
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
-PHASES = frozenset({"claim", "seal", "abort", "settle", "check", "confirmation"})
+PHASES = frozenset({"start", "claim", "seal", "abort", "settle", "check", "confirmation"})
 REASONS = frozenset({"lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect", "connect"})
 
 
@@ -331,6 +331,25 @@ class PhaseRetryCases:
                 with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
                     store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
                 assert monotonic() - start < 4
+
+    @pytest.mark.parametrize("asked", [True, False], ids=["stopped", "no-stop"])
+    def test_a_step_of_the_start_that_begins_after_the_stop_ends_as_stopped(self, ledger_db: LandscapeDB, asked: bool) -> None:
+        """It has its own limit only. Without a stop the same failure keeps its own error."""
+        refused: list[OperationalError] = []
+
+        def step() -> None:
+            refused.append(retryable_before_commit(ledger_db))
+            raise refused[-1]
+
+        stop = Event()
+        waits = RunLockWaits(ledger_db.engine, stop=stop)
+        with waits.at_work():
+            stop.set() if asked else waits.limit()
+            with pytest.raises(LockWaitStopped if asked else (PayloadContentionError, OperationalError)) as ended:
+                arbitration.repeat_while_held(ledger_db, step, policy=RunPayloadPolicy(operation_seconds=1.0))
+        assert refused
+        if asked:
+            assert ended.value.__cause__ is not None
 
     def test_a_fixed_deadline_ends_the_wait_beside_a_run_at_work(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store = _store(ledger_db, tmp_path)

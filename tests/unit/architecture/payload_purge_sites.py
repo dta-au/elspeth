@@ -1524,8 +1524,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunLifecycleCoordinator._retire_failed_staging", "construct value", "context: RunPayloadContext"),
         ("RunLifecycleCoordinator._source_payloads", "construct value", "RunPayloadContext | None"),
         ("RunLifecycleCoordinator._source_payloads", "construct value", "RunPayloadContext | None"),
+        ("RunLifecycleCoordinator._source_payloads", "store value", "context.store.policy"),
+        ("RunLifecycleCoordinator._source_payloads", "store value", "context.store.policy"),
         ("RunLifecycleCoordinator.initialize_database_phase", "capability", "PayloadStore"),
         ("RunLifecycleCoordinator.initialize_database_phase", "construct value", "RunPayloadContext | None"),
+        ("RunLifecycleCoordinator.initialize_database_phase", "store value", "payload_context.store.policy"),
         ("RunLifecycleCoordinator.initialize_database_phase", "argument", "self._payload_context[0] = payload_store"),
         (
             "RunLifecycleCoordinator.initialize_database_phase",

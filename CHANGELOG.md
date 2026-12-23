@@ -781,8 +781,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   interrupted. The time that a payload step itself needs for its files and its
   transactions is not limited either, so large payloads, slow storage and a
   slow database do not end a run. Every other cause of a delay keeps its
-  limit, and so do commands that have not started their run, web requests and
-  purge.
+  limit, and so do web requests and purge.
+- The start of a run, a resume and a join wait in the same way, before the run
+  has its record or this process has its place in it. A stop or Ctrl-C ends
+  that wait without waiting for the lock. The command says how far the start
+  came and exits with code 3. A cancelled web run is recorded as cancelled by
+  the next recovery pass. What a stopped start had reserved does not affect
+  the next one; the first purge after 10 minutes removes it.
 - Both ends of a PostgreSQL connection to the Landscape database notice after
   about a minute that the machine at the other end is gone. Keepalive values in
   the database URL win.
