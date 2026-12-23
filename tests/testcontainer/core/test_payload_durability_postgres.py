@@ -52,14 +52,15 @@ class TestPostgresDurability(DurabilityCases):
     """Check the shared readback and rollback contract."""
 
 
-def test_fresh_read_only_confirmation_uses_remaining_arbitration_time(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+def test_fresh_read_only_confirmation_has_a_budget_of_its_own(ledger_db: LandscapeDB, tmp_path: Path) -> None:
     binding = provision_payload_root(ledger_db, tmp_path / "root")
 
     def confirm(reader: Connection) -> bool:
         assert writer.closed and reader is not writer and reader.in_transaction()
         assert reader.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
         assert reader.exec_driver_sql("SHOW lock_timeout").scalar_one() == "80ms"
-        assert reader.exec_driver_sql("SHOW statement_timeout").scalar_one() == "500ms"
+        # The writer has 500 ms left. The read is given the confirmation limit instead.
+        assert reader.exec_driver_sql("SHOW statement_timeout").scalar_one() == "1s"
         assert reader.exec_driver_sql("SHOW idle_in_transaction_session_timeout").scalar_one() == "3s"
         return exact_readback(reader)
 
@@ -155,10 +156,10 @@ def test_relaxed_last_statement_refuses_the_commit(ledger_db: LandscapeDB) -> No
         assert conn.exec_driver_sql("SHOW statement_timeout").scalar_one() == "12s"
 
 
-def test_synchronous_route_refuses_to_enter_work_without_standby_evidence(ledger_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(durability, "_postgres_route", lambda *args: _CommitRoute.POSTGRES_SYNCHRONOUS)
+def test_unqualified_route_refuses_to_enter_work(ledger_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(durability, "_postgres_route", lambda *args: _CommitRoute.UNQUALIFIED)
     with pytest.raises(PayloadDurabilityError), durable_transaction(ledger_db, confirm=exact_readback):
-        pytest.fail("unqualified standby reached body")
+        pytest.fail("unqualified route reached body")
 
 
 def test_even_visible_exact_local_readback_is_insufficient_after_route_change(
@@ -168,7 +169,7 @@ def test_even_visible_exact_local_readback_is_insufficient_after_route_change(
 
     def changed(*args: object) -> _CommitRoute:
         if committed:
-            return _CommitRoute.POSTGRES_SYNCHRONOUS
+            return _CommitRoute.UNQUALIFIED
         return classify(*args)
 
     committed = False

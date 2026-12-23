@@ -66,7 +66,7 @@
       },
       {
         "default": null,
-        "description": "mode 'select' only. What to do when the row's key value names no entry: fail the row (the default), write null, or write default_content.",
+        "description": "mode 'select' only. What to do when the row's key value names no entry: fail the row (the default), write null, or write default_content. To write null, give \"null\" (that string); a bare null means unset.",
         "enum": [
           "fail",
           "null",

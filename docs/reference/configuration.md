@@ -470,7 +470,9 @@ consulted.
 `registration_mode: email_verified` on a non-local host (anything other than
 `127.0.0.1`, `localhost` or `::1`) additionally requires a publicly reachable
 `public_base_url`, so that verification links are never derived from a request
-`Host` header.
+`Host` header. A verification link verifies the address and can be opened on any
+device. The user then signs in with their password. The account waits for an
+administrator from that first sign-in on.
 
 ### Confidential client (required by every identity provider)
 
@@ -1722,7 +1724,7 @@ single-table options remain supported, but cannot be mixed with `tables` and
 `lookups`.
 
 `on_miss: default` writes the configured `default_values` for unresolved output
-fields. `on_miss: null` writes null instead. The default, `on_miss: fail`, sends
+fields. `on_miss: "null"` (quoted) writes null instead. The default, `on_miss: fail`, sends
 the whole original row through the node's `on_error`; point that connection at
 a quarantine sink to retain it. A later failed lookup never emits earlier
 enrichment downstream. Audit metadata identifies the failed lookup by its
@@ -1788,7 +1790,7 @@ Top-level options:
 | `files` | both | Entry name → entry. At least one entry. |
 | `key_field` | `select` | Row field whose value names the entry. Required. |
 | `output_field` | `select` | New row field the selected content is written to. Required. |
-| `on_miss` | `select` | `fail` (default), `null`, or `default`. |
+| `on_miss` | `select` | `fail` (default), `"null"`, or `default`. Quote `"null"`: a bare YAML `null` means unset, which is `fail`. |
 | `default_content` | `select` | Value written on a miss when `on_miss: default`. Required then, refused otherwise. Not available in Composer. |
 
 Options of each `files` entry:
@@ -1850,7 +1852,7 @@ every row the node emits, so a downstream node may name it in
 - In `all`, a `text` entry declares `str`; any other format declares `any`.
 - In `select`, the field is `str` when every entry is `text` and
   `default_content`, if set, is a string. Otherwise it is `any`. It is nullable
-  when `on_miss: null`.
+  when `on_miss: "null"`.
 - In either mode a field is nullable when a bound JSON value is itself `null`.
 
 You may declare a written field in the node's `schema`. The declaration is
@@ -1862,7 +1864,7 @@ In `select`, a row's outcome depends on its key:
 | Row | Result |
 | --- | ------ |
 | Key names an entry | That entry's value is written. |
-| Key is a string naming no entry | `on_miss: fail` sends the original row through the node's `on_error`. `on_miss: null` writes null. `on_miss: default` writes `default_content`. |
+| Key is a string naming no entry | `on_miss: fail` sends the original row through the node's `on_error`. `on_miss: "null"` writes null. `on_miss: default` writes `default_content`. |
 | `key_field` is absent | Row error under every `on_miss`. |
 | Key is not a string, including null | Row error under every `on_miss`. |
 

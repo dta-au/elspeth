@@ -16,10 +16,10 @@ the flat delegators.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine import Row as SQLAlchemyRow
 
@@ -42,7 +42,7 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.engine import CoalesceParentCompletion, CommittedCollect
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
+from elspeth.contracts.scheduler import GroupLossSpec, SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.data_flow import (
@@ -78,6 +78,8 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.execution.node_states import NodeStateRepository
 
 __all__ = ["DataFlowRepository"]
+
+_GROUP_LINEAGE_PAGE_SIZE = 500
 
 
 class DataFlowRepository:
@@ -278,11 +280,27 @@ class DataFlowRepository:
         """Batch-load durable lineage paths for many tokens in one query."""
         return self.tokens.load_lineage_paths(run_id, token_ids)
 
-    def group_lineage_token_ids(self, *, run_id: str, group_id: str) -> tuple[str, ...]:
-        """Read every distinct token whose lineage carries the group."""
-        frames = token_lineage_frames_table
-        query = select(frames.c.token_id).where(frames.c.run_id == run_id, frames.c.group_id == group_id).distinct()
-        return tuple(str(row.token_id) for row in self._ops.execute_fetchall(query))
+    def group_lineage_token_pages(self, *, run_id: str, group_id: str) -> Iterator[tuple[str, ...]]:
+        """Page through the tokens whose lineage carries the group.
+
+        Every descendant of a member carries the group's frame, so the full
+        list grows with the data. Pages follow the group's frame index. A
+        token that carries the group twice appears once for each frame.
+        """
+        frames = token_lineage_frames_table.c
+        position = tuple_(frames.member_key, frames.token_id)
+        query = (
+            select(frames.member_key, frames.token_id)
+            .where(frames.run_id == run_id, frames.group_id == group_id)
+            .order_by(frames.member_key, frames.token_id)
+            .limit(_GROUP_LINEAGE_PAGE_SIZE)
+        )
+        page = self._ops.execute_fetchall(query)
+        while page:
+            yield tuple(dict.fromkeys(row.token_id for row in page))
+            if len(page) < _GROUP_LINEAGE_PAGE_SIZE:
+                return
+            page = self._ops.execute_fetchall(query.where(position > (page[-1].member_key, page[-1].token_id)))
 
     def coalesce_tokens(
         self,
@@ -378,6 +396,12 @@ class DataFlowRepository:
             verdict=verdict,
         )
 
+    def read_committed_expansion(
+        self, parent_ref: TokenRef, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem
+    ) -> tuple[list[PipelineRow], int]:
+        """The rows and the step of an expansion that a lost claim committed."""
+        return self.tokens.read_committed_expansion(parent_ref, member_token=member_token, work_item=work_item)
+
     def record_empty_expansion(self, parent_ref: TokenRef, *, member_token: WorkerMembershipToken) -> str:
         """Mint the durable member_count=0 group record for a zero-row expansion."""
         return self.tokens.record_empty_expansion(parent_ref, member_token=member_token)
@@ -452,8 +476,9 @@ class DataFlowRepository:
         batch_id: str | None = None,
         error_hash: str | None = None,
         context: Mapping[str, object] | None = None,
+        group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> str:
-        """Record a token's (outcome, path) audit terminal in the audit trail."""
+        """Record a token's (outcome, path) audit terminal, with the member losses it causes, in the audit trail."""
         return self.outcomes.record_token_outcome(
             ref,
             outcome,
@@ -466,6 +491,7 @@ class DataFlowRepository:
             batch_id=batch_id,
             error_hash=error_hash,
             context=context,
+            group_losses=group_losses,
         )
 
     def record_token_outcome_leader(

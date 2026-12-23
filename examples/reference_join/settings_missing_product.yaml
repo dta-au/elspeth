@@ -7,7 +7,7 @@
 # routed by on_error to the quarantine sink. The alternative — writing the
 # order with empty enrichment fields — would put a row in the output that is
 # indistinguishable from a correctly enriched one, which is the failure this
-# default exists to prevent. Use on_miss: null or on_miss: default only when
+# default exists to prevent. Use on_miss: "null" or on_miss: default only when
 # an unenriched row is a legitimate outcome you can tell apart downstream.
 
 sources:

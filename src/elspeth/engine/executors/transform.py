@@ -50,6 +50,7 @@ from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
+from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.data_flow.serialization import record_transform_reason
@@ -65,6 +66,7 @@ from elspeth.engine.executors.declaration_dispatch import (
 )
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
+from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
 from elspeth.engine.executors.payload_scope import payload_row_scope
 from elspeth.engine.executors.state_guard import NodeStateGuard
@@ -72,6 +74,7 @@ from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformErrorReason
+    from elspeth.contracts.evidence_fields_complete import CompleteFields
     from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.engine.batch_adapter import SharedBatchAdapter
 
@@ -107,6 +110,7 @@ def record_transform_error_with_routing(
     row: "dict[str, Any] | PipelineRow",
     error_details: "TransformErrorReason",
     on_error: str,
+    complete_fields: "CompleteFields | None" = None,
 ) -> tuple[RecordedReason, PendingDecisionRef | None]:
     """Record a transform error + its DIVERT routing_event (audit trail).
 
@@ -151,7 +155,7 @@ def record_transform_error_with_routing(
             ) from exc
         divert = (state_id, error_edge_id)
 
-    recorded_reason = record_transform_reason(error_details)
+    recorded_reason = record_transform_reason(error_details, complete_fields=complete_fields)
     receipt = ctx.record_transform_error(
         token_id=token.token_id,
         transform_id=node_id,
@@ -178,6 +182,16 @@ def record_transform_error_with_routing(
         )
         return recorded_reason, decision
     return recorded_reason, None
+
+
+def _no_bound_member(token: TokenInfo, reason: str) -> tuple[GroupLossSpec, ...]:
+    """The loss resolver of an executor built without group bindings: only an unbound token has no loss."""
+    if token.lineage_path:
+        raise OrchestrationInvariantError(
+            f"Token {token.token_id!r} belongs to a group, but this executor was built without a way to name the member "
+            f"lost with it (reason {reason!r})."
+        )
+    return ()
 
 
 class TransformExecutor:
@@ -215,6 +229,7 @@ class TransformExecutor:
         error_edge_ids: dict[NodeID, str] | None = None,
         before_terminal_audit: Callable[[], None] | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
+        member_loss_specs: Callable[[TokenInfo, str], tuple[GroupLossSpec, ...]] = _no_bound_member,
     ) -> None:
         """Initialize executor.
 
@@ -235,6 +250,10 @@ class TransformExecutor:
                 executors built for transforms that declare no input; a
                 transform that declares one and has no entry is refused on its
                 first row (``OrchestrationInvariantError``).
+            member_loss_specs: Names the group member lost with a token, for the
+                outcome this executor records itself
+                (``RowProcessor.member_loss_specs``). The default serves
+                executors whose tokens belong to no group and refuses any other.
         """
         self._execution = execution
         self._data_flow = data_flow
@@ -243,6 +262,7 @@ class TransformExecutor:
         self._max_workers = max_workers
         self._error_edge_ids = error_edge_ids or {}
         self._before_terminal_audit = before_terminal_audit
+        self._member_loss_specs = member_loss_specs
         # Adapter storage keyed by node_id — one SharedBatchAdapter per
         # row-pipelined batch transform, owned by the executor (not monkey-patched
         # onto the transform instance).
@@ -279,7 +299,8 @@ class TransformExecutor:
         The declaration-contract hierarchy is Tier 1 (elspeth-82d4c5146c): the
         run crashes, so nothing downstream will ever describe the token's fate
         and run accounting would otherwise report a pending token on a finished
-        run. This method writes that missing terminal record.
+        run. This method writes that missing terminal record, and with it the
+        loss of the token's group member: resume settles the group from it.
 
         THE PARAMETER TYPE IS THE GATE, and the question it answers is "does
         this violation END THE RUN?" — not "is it Tier 1?". The two are close
@@ -333,6 +354,7 @@ class TransformExecutor:
                 path=TerminalPath.UNROUTED,
                 error_hash=error_hash,
                 context=audit_context,
+                group_losses=self._member_loss_specs(token, "contract_violation"),
             )
         except LandscapeRecordError as record_failure:
             raise AuditIntegrityError(
@@ -1012,6 +1034,9 @@ class TransformExecutor:
                     input_hash=guard.state.input_hash,
                     duration_ms=duration_ms,
                 )
+                completion_metadata = require_bounded_evidence(
+                    result, producer=f"Transform '{transform.name}'", input_rows=(token.row_data,)
+                )
 
                 # Initialize error_sink - will be set if transform errors with on_error configured
                 error_sink: str | None = None
@@ -1034,8 +1059,7 @@ class TransformExecutor:
                         NodeStateStatus.COMPLETED,
                         output_data=output_data,
                         duration_ms=duration_ms,
-                        success_reason=result.success_reason,
-                        context_after=result.context_after,
+                        serialized_metadata=completion_metadata,
                     )
 
                     # Update token with new PipelineRow, preserving all lineage metadata
@@ -1090,6 +1114,7 @@ class TransformExecutor:
                         row=input_dict,  # Use extracted dict for Landscape recording
                         error_details=result.reason,
                         on_error=on_error,
+                        complete_fields=result.complete_fields,
                     )
                     result.reason = result.recorded_reason.reason
 

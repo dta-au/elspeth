@@ -619,7 +619,7 @@ def test_non_inline_marker_is_not_an_upload(blob_env: dict[str, Any], tool: str)
 
 def _assert_steers_away_from_default_content(message: str) -> None:
     assert "default_content is not accepted in the composer" in message
-    assert message.endswith("Use on_miss: null or on_miss: fail and handle the miss downstream.")
+    assert message.endswith('Use on_miss: "null" (that string) or on_miss: "fail" and handle the miss downstream.')
     # In mode select a miss names no entry, so an extra files entry is not a fallback.
     assert "files entry" not in message
     assert "dta-au/elspeth#361" not in message
@@ -643,7 +643,7 @@ def test_default_content_refused_for_file_inject(blob_env: dict[str, Any], tool:
     _assert_steers_away_from_default_content(message)
     assert "fallback wording" not in message
 
-    # The same node with on_miss: null is the path that works.
+    # The same node with on_miss: "null" is the path that works.
     repaired, _state_before, node_id = _run(tool, _options(uploaded, on_miss="null"), blob_env)
     _assert_uploaded_marker_stored(repaired, node_id, uploaded)
 
@@ -725,7 +725,7 @@ def test_planner_feedback_guidance_carries_the_working_path() -> None:
     assert "In the composer, file_inject content must be a file the user uploaded" in explanation
     assert "Tell the user to save the text as a file and upload it" in suggested_fix
     assert "list_blobs / get_blob_metadata" in suggested_fix
-    assert "wire_blob_inline_ref at node:<node_id>.options.files.<entry_name>.content" in suggested_fix
+    assert "wire_blob_inline_ref (where offered) at node:<node_id>.options.files.<entry_name>.content" in suggested_fix
     assert FILE_INJECT_UPLOAD_MARKER_SHAPE == _MARKER_SHAPE
     assert _MARKER_SHAPE in suggested_fix
-    assert "use on_miss: null or on_miss: fail" in suggested_fix
+    assert 'use on_miss: "null" (that string) or on_miss: "fail"' in suggested_fix

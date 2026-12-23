@@ -167,7 +167,7 @@ _EXCEPTIONS: dict[tuple[str, str, str], str] = {
     ): "Routes a just-forked child, whose innermost frame is its own fork.",
     (
         "engine/token_traversal.py",
-        "TokenTraversalEngine.handle_transform_node",
+        "TokenTraversalEngine._mint_expansion",
         _KIND_ACCESSOR,
     ): "Keeps the parent's own cursor on the children of an expansion; asks only whether they are on a branch.",
     (
@@ -359,7 +359,7 @@ _CURSOR_EXCEPTIONS: dict[tuple[str, str], str] = {
     ): "Routes a just-forked child, whose innermost frame is its own fork.",
     (
         "engine/token_traversal.py",
-        "TokenTraversalEngine.handle_transform_node",
+        "TokenTraversalEngine._mint_expansion",
     ): "Children of an expansion keep the parent's cursor, or take the collector bound to the scope just opened.",
     (
         "engine/processor.py",

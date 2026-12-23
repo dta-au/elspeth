@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -91,6 +92,7 @@ from elspeth.web.execution.schemas import (
     RunAccountingRouting,
     RunAccountingSource,
     RunAccountingTokens,
+    RunStatusResponse,
     ValidationCheck,
     ValidationError,
     ValidationReadiness,
@@ -113,6 +115,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateRecord,
     CompositionValidationError,
     MessageIngressFresh,
+    RunRecord,
 )
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -4816,6 +4819,7 @@ class TestSessionCRUDRoutes:
             "transform_errors": 1,
             "gate_errors": 0,
             "sink_discards": 1,
+            "transform_details_error": None,
             "stages": [
                 {
                     "stage": "source_validation",
@@ -4826,6 +4830,9 @@ class TestSessionCRUDRoutes:
                     "stage": "transform_validation",
                     "node_id": "transform",
                     "count": 1,
+                    "reason": "validation_failed",
+                    "reason_text": "The row failed validation.",
+                    "rows": [{"row_id": "row-transform", "source_row_index": 0, "token_id": "token-transform"}],
                 },
                 {
                     "stage": "sink_discard",
@@ -4834,6 +4841,74 @@ class TestSessionCRUDRoutes:
                 },
             ],
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["status", "results", "history"])
+    async def test_run_get_reports_unreadable_failure_details(
+        self, tmp_path: Path, endpoint: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from elspeth.web.execution.routes import create_execution_router
+
+        app, service = _make_app(tmp_path)
+        app.include_router(create_execution_router())
+
+        async def get_status(run_id: uuid.UUID, *, accounting: RunAccounting, run_record: RunRecord) -> RunStatusResponse:
+            return RunStatusResponse(
+                run_id=str(run_id),
+                status=run_record.status,
+                started_at=run_record.started_at,
+                finished_at=run_record.finished_at,
+                accounting=accounting,
+                error=run_record.error,
+                landscape_run_id=run_record.landscape_run_id,
+            )
+
+        app.state.execution_service.get_status = get_status
+        client = TestClient(app)
+        session_id = uuid.UUID(client.post("/api/sessions", json={"title": "Discarded rows"}).json()["id"])
+        state = await _save_test_composition_state(service, session_id, CompositionStateData(is_valid=True), provenance="session_seed")
+        async with _execute_session_operation_context(service, session_id) as context:
+            run = await service.create_run(session_id, state.id, session_operation_context=context)
+            landscape_id = str(run.id)
+            _insert_discard_audit_records(app.state.settings, landscape_id)
+            with LandscapeDB.from_url(app.state.settings.get_landscape_url(), create_tables=False) as db, db.write_connection() as conn:
+                # Keep the terminal outcomes valid so only the reason report fails.
+                conn.execute(runs_table.update().values(status="completed_with_failures"))
+                conn.execute(token_outcomes_table.update().values(error_hash="a" * 16))
+                conn.execute(
+                    token_outcomes_table.update()
+                    .where(token_outcomes_table.c.token_id == "token-transform")
+                    .values(path=TerminalPath.QUARANTINED_AT_SOURCE)
+                )
+                conn.execute(transform_errors_table.update().values(error_details_json='{"reason":[],"error":"private-value"}'))
+            await service.update_run_status(run.id, "running", session_operation_context=context)
+            await service.update_run_status(
+                run.id,
+                "completed_with_failures",
+                landscape_run_id=landscape_id,
+                rows_processed=2,
+                rows_succeeded=0,
+                rows_failed=2,
+                rows_routed_success=0,
+                rows_routed_failure=0,
+                rows_quarantined=1,
+                session_operation_context=context,
+            )
+        paths = {"status": f"/api/runs/{run.id}", "results": f"/api/runs/{run.id}/results", "history": f"/api/sessions/{session_id}/runs"}
+        caplog.clear()
+        response = client.get(paths[endpoint])
+        assert response.status_code == 200, response.text
+        body = response.json()[0] if endpoint == "history" else response.json()
+        assert body["status"] == "completed_with_failures"
+        assert body["accounting"]["tokens"]["failed"] == 2
+        summary = body["discard_summary"]
+        assert summary["total"] == 3 and summary["transform_errors"] == 1
+        assert [s["stage"] for s in summary["stages"]] == ["source_validation", "sink_discard"]
+        message = "Invalid transform failure details in the audit record."
+        assert summary["transform_details_error"] == {"error_type": "AuditIntegrityError", "message": message}
+        assert any(r.levelno == logging.ERROR and landscape_id in r.getMessage() and message in r.getMessage() for r in caplog.records)
+        for forbidden in ("private-value", "row-transform", "token-transform"):
+            assert forbidden not in response.text and forbidden not in caplog.text
 
     @pytest.mark.asyncio
     async def test_list_session_runs_skips_discard_summary_for_running_run(

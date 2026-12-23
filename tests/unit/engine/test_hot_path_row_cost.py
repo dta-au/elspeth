@@ -100,7 +100,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (985, 497),
+                "statements": (986, 497),
                 "commits": (90, 34),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -156,7 +156,7 @@ SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 1 1
 SELECT collector_group_failures 1 0
-SELECT group_losses 1 0
+SELECT group_losses 2 0
 SELECT node_states 8 7
 SELECT nodes 5 3
 SELECT operations 15 0
@@ -216,7 +216,7 @@ WITH <expression> 2 1
         },
         "fork": {
             "counters": {
-                "statements": (1022, 1173),
+                "statements": (1023, 1173),
                 "commits": (93, 85),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -279,7 +279,7 @@ SELECT checkpoints 1 1
 SELECT coalesce_effect_members 0 1
 SELECT coalesce_effects 0 3
 SELECT collector_group_failures 1 0
-SELECT group_losses 1 0
+SELECT group_losses 2 0
 SELECT group_records 0 2
 SELECT node_states 8 14
 SELECT nodes 5 8
@@ -343,7 +343,7 @@ WITH <expression> 2 2
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (896, 509),
+                "statements": (897, 509),
                 "commits": (90, 34),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -394,7 +394,7 @@ WITH <expression> 2 2
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (1, 1),
                 "SELECT collector_group_failures": (1, 0),
-                "SELECT group_losses": (1, 0),
+                "SELECT group_losses": (2, 0),
                 "SELECT node_states": (9, 7),
                 "SELECT nodes": (5, 3),
                 "SELECT operations": (15, 0),
@@ -456,7 +456,7 @@ WITH <expression> 2 2
         },
         "fork": {
             "counters": {
-                "statements": (924, 1114),
+                "statements": (925, 1114),
                 "commits": (93, 85),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -514,7 +514,7 @@ WITH <expression> 2 2
                 "SELECT coalesce_effect_members": (0, 1),
                 "SELECT coalesce_effects": (0, 3),
                 "SELECT collector_group_failures": (1, 0),
-                "SELECT group_losses": (1, 0),
+                "SELECT group_losses": (2, 0),
                 "SELECT group_records": (0, 2),
                 "SELECT node_states": (9, 15),
                 "SELECT nodes": (5, 8),
@@ -759,6 +759,12 @@ def _profiled_run(
         gc.collect()
         collector_was_enabled = gc.isenabled()
         gc.disable()
+        # The orchestrator emits progress every five seconds as well as by row count, and it
+        # reads time.perf_counter directly. The pipeline's own clock is a MockClock already.
+        # Hold the counter still, or a loaded host adds an event at whichever size runs long.
+        real_counter = time.perf_counter
+        window_start = real_counter()
+        time.perf_counter = lambda: window_start
         try:
             previous_profile = sys.getprofile()
             sys.setprofile(count_call)
@@ -768,6 +774,7 @@ def _profiled_run(
             finally:
                 sys.setprofile(previous_profile)
         finally:
+            time.perf_counter = real_counter
             if collector_was_enabled:
                 gc.enable()
         package_dir = Path(elspeth.__file__).resolve().parent
@@ -1089,6 +1096,34 @@ def test_profile_window_counts_only_the_main_thread(tmp_path: Path, monkeypatch:
     assert background_calls == [0, 1], "the planted thread did not run its per-row work; the test proves nothing"
     _assert_counted_the_run(calls)
     assert _counted_readiness_close(calls) == []
+
+
+def test_profile_window_counts_no_event_that_elapsed_time_drives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A progress event is due every five seconds as well as by row count, so a
+    # loaded host would add calls at whichever size runs long.
+    def calls_on(name: str) -> dict[str, int]:
+        db = LandscapeDB.from_url(f"sqlite:///{tmp_path / f'{name}.db'}")
+        try:
+            _counts, calls = _profiled_run("linear", 4, db, tmp_path / name)
+        finally:
+            db.close()
+        return calls
+
+    calls_on("warm-up")
+    usual = calls_on("usual")
+    readings: list[float] = []
+
+    def ten_seconds_later() -> float:
+        readings.append(10.0 * len(readings))
+        return readings[-1]
+
+    monkeypatch.setattr(time, "perf_counter", ten_seconds_later)
+    slow = calls_on("slow")
+
+    _assert_counted_the_run(usual)
+    assert {
+        site: (usual.get(site, 0), slow.get(site, 0)) for site in usual.keys() | slow.keys() if usual.get(site, 0) != slow.get(site, 0)
+    } == {}
 
 
 @pytest.mark.parametrize("shape", ("linear", "fork"))

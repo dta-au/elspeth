@@ -58,12 +58,13 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "closure._gate": ("closure._discrepancy", "closure._inspect"),
     "closure._inspect": ("closure._discrepancy",),
     "closure._move": (),
-    "closure._release": ("closure._move",),
+    "closure._release_page": ("closure._move", "issuance.return_page_on", "closure._unassign_seed"),
     "closure._save": (),
     "closure._settle_edge": (),
     "closure._settle_edges": ("closure._settle_edge",),
     "closure._settle_obligations": (),
     "closure._settle_receipts": (),
+    "closure._unassign_seed": (),
     "closure._verify": ("closure._discrepancy",) * 4 + ("closure._move", "closure._inspect", "closure._move"),
     "closure.admit_closure_on": ("closure.admit_page_on",),
     "closure.admit_page_on": (
@@ -74,7 +75,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
         "issuance.reserve_on",
         "closure._save",
     ),
-    "closure.advance_closure_on": ("closure._discover", "closure._verify", "closure._release", "closure._save"),
+    "closure.advance_closure_on": ("closure._discover", "closure._verify", "closure._release_page", "closure._save"),
     "closure.begin_closure_on": ("closure._begin",),
     "closure.begin_reconcile_on": ("closure._begin",),
     "closure.finish_closure_on": (
@@ -87,6 +88,8 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
         "closure._save",
     ),
     "closure.recover_closure_on": ("closure._save",),
+    "closure.return_closure_on": ("issuance.return_page_on", "closure._unassign_seed", "closure._save"),
+    "closure.withdraw_closure_on": ("closure._save",),
     "discrepancy._insert_event_on": (),
     "discrepancy._link_on": ("discrepancy._insert_event_on",),
     "discrepancy._original_on": ("discrepancy._insert_event_on",),
@@ -98,12 +101,14 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "issuance._dispose": ("issuance._decision",),
     "issuance._new_permit": ("issuance._decision",),
     "issuance._record_outcome": ("issuance._dispose",),
-    "issuance._return_unissued": ("issuance._decision",),
+    "issuance._return_member": ("issuance._decision",),
+    "issuance._return_unissued": ("issuance._return_member",),
     "issuance.certify_unsent_on": ("issuance._dispose",),
     "issuance.close_epoch_on": ("issuance._return_unissued",),
     "issuance.issue_on": ("issuance._new_permit",),
     "issuance.open_epoch_on": (),
     "issuance.reserve_on": ("issuance._decision",),
+    "issuance.return_page_on": ("issuance._return_member",),
     "issuance.retry_on": ("issuance._record_outcome", "issuance._new_permit"),
     "issuance.settle_on": ("issuance._record_outcome",),
     "issuance.transfer_on": ("issuance._dispose", "issuance._decision"),
@@ -141,7 +146,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "cleanup.expire_staging": ("55f77bf0f3cf9c73555ba74a", ("authority.retire_staging_on",)),
     "cleanup.reap_invalidated": ("ed4471ed8f49b685390c8a20", ("attempts.reap_on",)),
     "effects.PayloadIssuer.__init__": ("059e0363736498e932c3a3d4", ("issuance.open_epoch_on",)),
-    "effects.PayloadIssuer._record": ("640c3ee27ddcd03a0cdceb7a", ("issuance.issue_on", "issuance.retry_on")),
+    "effects.PayloadIssuer._record": ("fdba5814d3c6cc3364e5fb40", ("issuance.issue_on", "issuance.retry_on")),
     # A page retains admitted members. Close confirms their bounded return
     # on the fresh reader or leaves the corresponding authority unresolved.
     "executor._Batch._close": ("34d0aa20784c1a43eb7bce72", ("issuance.close_epoch_on",)),
@@ -153,6 +158,9 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "executor._Batch._recover": ("6c11896c7408c77fd44ec20a", ("closure.recover_closure_on",)),
     "executor._Batch._retire_member": ("1dcbe3e6f4b92539fc240f2e", ("retirement.retire_on", "discrepancy.record_discrepancy_on")),
+    # The two parts of a give-back. Each commits one page and reads it back.
+    "executor._Batch._return_page": ("14460716b258777015a41ad6", ("closure.return_closure_on",)),
+    "executor._Batch._start_withdrawal": ("82fc0a8fa8dda226af7cb90a", ("closure.withdraw_closure_on",)),
     "executor._Batch._settle": ("44448700a9ab4cdf5d82d369", ("issuance.settle_on", "issuance.certify_unsent_on")),
     # Unissued reservations move in the original decision. A prior issue
     # needs fresh supervision outside SQL followed by its own decision.
@@ -171,10 +179,13 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "rejections.record_refused_references": ("8c415467ec958ea019de8277", ("discrepancy._insert_event_on",)),
     "runtime.RunPayloadContext.retire_staging": ("0ada05fdbae1317741619f27", ("authority.retire_staging_on",)),
     "runtime.RunPayloadContext.stage": ("919038bfcf5e8aaaa0d8e68a", ("authority.reserve_holder_on",)),
-    "store.LedgerStore._abort": ("50771541d9727e6ba52ecc19", ("discrepancy.observe_on", "attempts.abort_on")),
-    "store.LedgerStore._claim": ("ea7b20541dec6f2da29db342", ("attempts.claim_on",)),
+    # The three phases of an acquisition are bounded repeats. Each hands a local
+    # body to ``durable_phase``, which opens the durable transaction itself;
+    # ``_phase_owner`` proves that form. Their routes are unchanged.
+    "store.LedgerStore._abort": ("e810114645a616fce7b590bf", ("discrepancy.observe_on", "attempts.abort_on")),
+    "store.LedgerStore._claim": ("f08d659ef047ed615eccd553", ("attempts.claim_on",)),
     "store.LedgerStore._record_miss": ("11876e4a37c74131cb81e5d8", ("discrepancy.observe_on",)),
-    "store.LedgerStore._seal": ("523fd27d88fe1b2a8a050270", ("attempts.seal_on", "discrepancy.record_repair_on")),
+    "store.LedgerStore._seal": ("4a2d36b4f848d40e35d46b4d", ("attempts.seal_on", "discrepancy.record_repair_on")),
 }
 
 # For these owners the statement binding depends on page order, repeated
@@ -192,15 +203,16 @@ _PAGED = {
     "attempts.seal_on": "b9dc517b119460059aa7fab6",
     "authority.reserve_holder_on": "780b75dcc5afd679a442fc8b",
     "closure._discover": "ed98a65f629b50ea84b5b050",
-    "closure._release": "b5058d31bbba5d0489ed8271",
+    "closure._release_page": "584b57e907cdaca93410d109",
     "closure._settle_edge": "374588c95ad89409cb1f1fb1",
     "closure._settle_edges": "fc0c291223e7ff7fb4c6ef3f",
     "closure._settle_obligations": "ef03d66d8338b728f08b97b5",
     "closure._settle_receipts": "4d67b8b4d5075e67a5e1c1a4",
     "closure.admit_page_on": "e0219f6c02547c06d22454d8",
-    "closure.advance_closure_on": "217bc0d5b323d5cc9efd9f00",
+    "closure.advance_closure_on": "ef5ba45b27a4439500b68e27",
     "closure.finish_closure_on": "ccfbb3e91abc02af51d4cdbb",
     "issuance.close_epoch_on": "66be4e91744f59b8a6c6644e",
+    "issuance.return_page_on": "7169c28a9513ab2fa0f4651f",
     "pins._issue": "c989bf818f25ed6d05d74358",
     "pins._release": "97216101c3ff263ccf7cc17e",
     "protection.refresh_hints_on": "24089a9a929765e013b25f78",
@@ -316,6 +328,7 @@ _FACTORIES = {
     "lock_run_admission_on": _PREFIX + "authority.lock_run_admission_on",
     "recheck_payload_binding": _PREFIX + "binding.recheck_payload_binding",
     "durable_transaction": _PREFIX + "durability.durable_transaction",
+    "durable_phase": _PREFIX + "durability.durable_phase",
     "durable_engine_transaction": _PREFIX + "durability.durable_engine_transaction",
     "_transaction": _PREFIX + "arbitration._transaction",
     "ArbitrationScope": _PREFIX + "arbitration.ArbitrationScope",
@@ -332,6 +345,7 @@ _ENDS_TRANSACTION = {
     "transaction",
     "_transaction",
     "durable_transaction",
+    "durable_phase",
     "write_connection",
     "read_only_connection",
 }
@@ -424,6 +438,11 @@ def _factory_problem(function: _Function, resolver: fence._Resolver) -> str | No
     return None
 
 
+def _phase_owner(call: ast.Call, resolver: fence._Resolver) -> _Function | None:
+    """Name the function whose bounded durable phase runs the local body that holds this call."""
+    return fence._durable_phase_owner(fence._lexical_scope(call), resolver)
+
+
 def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fence._Resolver) -> bool:
     if symbol in _FENCED:
         contexts = fence._fenced_contexts(function)
@@ -444,6 +463,9 @@ def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fe
         )
     if symbol in _FORWARD or symbol in _OPERATIONS:
         return True
+    if _phase_owner(call, resolver) is function:
+        # Only an acquisition of the store repeats its phases.
+        return symbol.startswith("store.")
     owners = [
         item.context_expr
         for ancestor in fence._ancestors(call)
@@ -492,7 +514,9 @@ def _shape_issue(symbol: str, fn: _Function, resolver: fence._Resolver, calls: l
     if symbol in _FORWARD and not _connection_parameter(fn, resolver):
         return "business relay requires a fixed Connection parameter"
     for call, _ in calls:
-        if fence._lexical_scope(call) is not fn or not _forwards(call) or fence._is_statically_dead(call, stop=fn):
+        if fence._lexical_scope(call) is not fn and _phase_owner(call, resolver) is not fn:
+            return f"unproven direct connection argument at {call.lineno}"
+        if not _forwards(call) or fence._is_statically_dead(call, stop=fn):
             return f"unproven direct connection argument at {call.lineno}"
         if symbol in _OPERATIONS and symbol not in _PAGED and fence._has_repeating_ancestor(call, stop=fn):
             return f"unreviewed loop at {call.lineno}"
@@ -600,7 +624,7 @@ def _unit_problems(unit: fence.SourceUnit) -> tuple[str, ...]:
         if not isinstance(parent, ast.Call) or parent.func is not node:
             problems.append(f"ledger callable escapes at {node.lineno}")
             continue
-        symbol = _canonical(unit.path, fence._symbol(parent))
+        symbol = _canonical(unit.path, fence._symbol(_phase_owner(parent, resolver) or parent))
         if symbol not in required:
             problems.append(f"unreviewed caller {symbol} of {target}")
             continue

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from elspeth.contracts.freeze import freeze_fields
@@ -21,6 +21,10 @@ class ToolProposalSummary:
 
     def __post_init__(self) -> None:
         freeze_fields(self, "affects", "arguments_redacted_json")
+
+    def with_notes(self, notes: tuple[str, ...]) -> ToolProposalSummary:
+        """State what the preview left unchecked, for the planner and whoever approves the call."""
+        return replace(self, summary=" ".join((self.summary, *notes))) if notes else self
 
 
 def _plural(count: int, singular: str) -> str:

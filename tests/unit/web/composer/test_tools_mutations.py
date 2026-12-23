@@ -166,7 +166,57 @@ def test_atomic_replacement_refuses_node_and_sink_sharing_an_identifier() -> Non
     result = execute_tool("set_pipeline", args, _empty_state(), _mock_catalog())
     assert not result.success
     assert result.updated_state == _empty_state()
-    assert "graph_namespace_collision" in result.validation.errors[0].message
+    (refusal,) = result.validation.errors
+    assert (refusal.error_code, refusal.rejected_component) == ("node_id_collides_with_source_or_sink", "node:main")
+    assert "The name 'main' is used by a node of type transform and an output." in refusal.message
+
+
+def _clash_args(clash: str) -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    node, sink, edge = args["nodes"][0], args["outputs"][0], args["edges"][0]
+    if clash == "node":
+        args["nodes"].append(dict(node))
+    elif clash == "output":
+        args["outputs"].append(dict(sink))
+    elif clash == "edge":
+        args["edges"].append(dict(edge))
+    else:
+        args["sources"] = {sink["sink_name"]: args.pop("source")}
+        edge["from_node"] = sink["sink_name"]
+    return args
+
+
+@pytest.mark.parametrize(
+    ("clash", "code", "component", "named"),
+    [
+        ("node", "duplicate_node_id", "node:t1", "More than one node has the ID 't1'"),
+        ("output", "duplicate_output_name", "output:main", "More than one output has the name 'main'"),
+        ("edge", "duplicate_edge_id", "edge:e1", "More than one edge has the ID 'e1'"),
+        ("source-and-output", "checkpoint_ineligible", "source:main", "The name 'main' is used by a source and an output."),
+    ],
+)
+def test_atomic_replacement_names_the_repeated_component(clash: str, code: str, component: str, named: str) -> None:
+    result = execute_tool("set_pipeline", _clash_args(clash), _empty_state(), _mock_catalog())
+    assert not result.success
+    assert result.updated_state == _empty_state()
+    (refusal,) = result.validation.errors
+    assert (refusal.error_code, refusal.rejected_component) == (code, component)
+    assert named in refusal.message
+
+
+def test_atomic_replacement_reports_every_clash_and_the_remaining_reason_at_once() -> None:
+    args = _valid_pipeline_args()
+    args["nodes"].append(dict(args["nodes"][0]))
+    args["edges"][0]["to_node"] = "absent"
+    args["edges"].append(args["edges"][0] | {"id": " ", "to_node": "t1"})
+    result = execute_tool("set_pipeline", args, _empty_state(), _mock_catalog())
+    assert not result.success
+    assert [(entry.error_code, entry.rejected_component) for entry in result.validation.errors] == [
+        ("duplicate_node_id", "node:t1"),
+        ("edge_unknown_node", "edge:e1"),
+        ("checkpoint_ineligible", None),
+    ]
+    assert "(edge_id_invalid)" in result.validation.errors[2].message
 
 
 def _unreachable_input_args() -> dict[str, Any]:

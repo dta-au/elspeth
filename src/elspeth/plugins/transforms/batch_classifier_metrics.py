@@ -11,14 +11,15 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr, field_validator, m
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_type
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError
+from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, attach_row_errors
 from elspeth.plugins.transforms._scalar_buckets import (
     ScalarBucketKey,
     append_unique_bucket_value,
@@ -177,7 +178,7 @@ class BatchClassifierMetrics(BaseTransform):
     name = "batch_classifier_metrics"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:444ccfe93d3a292a"
+    source_file_hash: str | None = "sha256:d8e62a0a28cafe50"
     config_model = BatchClassifierMetricsConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -328,12 +329,12 @@ class BatchClassifierMetrics(BaseTransform):
         # Raised here and converted once in `process` because this helper
         # returns a value, not a result. No coercion: a float label is rejected,
         # never rounded or stringified into one of the accepted types.
-        if type(value) not in (str, int, bool):
+        if not any(type(value) is scalar for scalar in (str, int, bool)):
             raise BatchRowTypeError(
                 field=field_name,
                 row_index=row_index,
                 expected="a scalar label (str, int, or bool)",
-                found=type(value).__name__,
+                found=evidence_type(value),
             )
         return cast(LabelValue, value)
 
@@ -478,12 +479,12 @@ class BatchClassifierMetrics(BaseTransform):
                 reason: TransformErrorReason = {
                     "reason": "validation_failed",
                     "cause": "positive_label_type_mismatch",
-                    "field": self._actual_field,
-                    "expected": type(positive).__name__,
-                    "actual_type": type(label).__name__,
+                    "field": evidence_field(self._actual_field),
+                    "expected": evidence_type(positive),
+                    "actual_type": evidence_type(label),
                     "error": (
-                        f"positive_label is a {type(positive).__name__} but the batch carries an equal "
-                        f"{type(label).__name__} label; labels match by exact type"
+                        f"positive_label is a {evidence_type(positive)} but the batch carries an equal "
+                        f"{evidence_type(label)} label; labels match by exact type"
                     ),
                 }
                 return TransformResult.error(reason, retryable=False)
@@ -598,15 +599,14 @@ class BatchClassifierMetrics(BaseTransform):
             # turns this into a whole-group failure.
             return TransformResult.error(exc.as_reason(), retryable=False)
         if not pairs:
-            row_errors: list[RowErrorEntry] = [{"row_index": row_index, "reason": "missing_label"} for row_index in missing_indices]
             reason: TransformErrorReason = {
                 "reason": "validation_failed",
                 "cause": "no_valid_label_pairs",
-                "batch_size": len(rows),
+                "batch_size": evidence_count(len(rows)),
                 "valid_count": 0,
-                "skipped_count": len(missing_indices),
-                "row_errors": row_errors,
+                "skipped_count": evidence_count(len(missing_indices)),
             }
+            attach_row_errors(reason, ("missing_label", missing_indices))
             return TransformResult.error(
                 reason,
                 retryable=False,

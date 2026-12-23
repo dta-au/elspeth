@@ -2181,7 +2181,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.admit",
         table="composer_async_operations",
         operation="insert",
-        fingerprint="661322c7334a6826",
+        fingerprint="9140d8145e7bda08",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
         connection_escape=False,
@@ -2191,7 +2191,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.claim_next",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="d7c108575869b67c",
+        fingerprint="6883b685aed6fd52",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
         connection_escape=False,
@@ -2201,7 +2201,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.claim_next",
         table="composer_async_operations",
         operation="update",
-        fingerprint="2bf41096ced2fb59",
+        fingerprint="1df63f3b047f4192",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
         connection_escape=False,
@@ -2231,7 +2231,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.request_cancel",
         table="composer_async_operations",
         operation="update",
-        fingerprint="f46c53eaff5fb60a",
+        fingerprint="60c9ab44b86b86d6",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
         connection_escape=False,
@@ -5227,7 +5227,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.count_nonterminal",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="a7fbf8af54359567",
+        fingerprint="c61bd7a4c24cf961",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5247,7 +5247,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.get_with_database_now",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="a903a711719fdf56",
+        fingerprint="d577e02ab5617c1f",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5257,7 +5257,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.list_expired_queued",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="836cf5ea6310670e",
+        fingerprint="c73f5de77ee32d22",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5267,7 +5267,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.list_expired_running",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="c4ba7d7b07d2ba04",
+        fingerprint="5d819e9d2326bfc6",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6572,35 +6572,39 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # connection acquisition and read-only authority are unchanged.
     ),
     # Re-pinned: the read gains optional group, unadopted and lineage-frame
-    # predicates; same acquisition, same read-only SELECT, no event.
+    # predicates, then the run's bindings to prove each loss's closer; same
+    # acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_unadopted_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "6bb7a56ecba2593d",
+        "ca40767912dd6f18",
         1,
         None,
     ),
     # Re-pinned: the read gains optional group, unadopted and lineage-frame
-    # predicates; same acquisition, same read-only SELECT, no event.
+    # predicates, then the run's bindings to prove each loss's closer; same
+    # acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "5e2a108d8b1f69cc",
+        "bb303085e0fa99ef",
         1,
         None,
     ),
     # The three peer queries read the scheduler journal under the same
     # shared-connection lock as the status checks. None exposes a connection.
+    # follower_results re-pinned: it also reads whether the failed item recorded
+    # the outcome itself; same acquisition, still one read-only SELECT.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.follower_results",
         "<non-session-write-connection>",
         "write_connection",
-        "054bb80f4b33e8ee",
+        "b15780bddc813036",
         1,
         None,
     ),
@@ -6664,6 +6668,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "<non-session-write-connection>",
         "write_connection",
         "162a10c17730aa7b",
+        1,
+        None,
+    ),
+    # The drain guard's progress measure: two read-only SELECTs over the journal
+    # under the same shared-connection lock. It exposes no connection.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.remaining_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        "e4318ce8ee77c43d",
         1,
         None,
     ),
@@ -6921,7 +6936,7 @@ _IDENTITY_LIFECYCLE_REGISTRY_SHA256 = "67f72b7de915319ba67966d764851268b122c9bde
 # a scalar decision only. Changing either source withdraws this grant.
 # These pins require semantic review and adversarial runtime controls;
 # computing a new hash alone does not review a changed transfer.
-_COMPOSER_QUOTA_CALLER_SHA256 = "187562009fd7e5a485e138bc891999d14f981d75771761fc9ce57ebb5c635e9f"
+_COMPOSER_QUOTA_CALLER_SHA256 = "13a08d5145ea97a37f863654d781b40a23a2088797213c3b1e40514300921318"
 _COMPOSER_QUOTA_MODULE_SHA256 = "1589d3e46b329b32619a87ccb9b984e5bf57b3d782d3602d2097b7fb6647c9db"
 _STORAGE_READ_HOP_FINGERPRINT = "2a7323eaf645d96a"
 # Creation delegates to a public validator in the same module. Bind both
@@ -7601,6 +7616,28 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             return True
         return self._call_roots_in_module(expression, use=use, depth=depth)
 
+    def _landscape_payload_handle(self, db: ast.expr, *, use: ast.AST, engine: bool = False) -> bool:
+        """``db``, the first argument of a payload ledger transaction or phase, is a Landscape handle of this package."""
+        if not self.declared_non_session_module:
+            return False
+        if self._expression_database_domain(db, use=use) == "non_sessions":
+            return True
+        return (
+            not engine
+            and isinstance(db, ast.Attribute)
+            and (
+                (isinstance(db.value, ast.Name) and self._self_binding_method(use, db.value.id) is not None)
+                or (
+                    db.attr == "db"
+                    and self._payload_handle_owner(db.value, use=use)
+                    in {
+                        _ARBITRATION_SCOPE,
+                        "elspeth.core.payload_ledger.store.LedgerStore",
+                    }
+                )
+            )
+        )
+
     def _landscape_payload_context(self, call: ast.Call, *, use: ast.AST, depth: int) -> bool:
         """Keep the payload ledger's context proof inside the package premise.
 
@@ -7620,24 +7657,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             }
             and call.args
         ):
-            db = call.args[0]
-            if self._expression_database_domain(db, use=use) == "non_sessions":
-                return True
-            return (
-                qualified != "elspeth.core.payload_ledger.durability.durable_engine_transaction"
-                and isinstance(db, ast.Attribute)
-                and (
-                    (isinstance(db.value, ast.Name) and self._self_binding_method(use, db.value.id) is not None)
-                    or (
-                        db.attr == "db"
-                        and self._payload_handle_owner(db.value, use=use)
-                        in {
-                            _ARBITRATION_SCOPE,
-                            "elspeth.core.payload_ledger.store.LedgerStore",
-                        }
-                    )
-                )
-            )
+            return self._landscape_payload_handle(call.args[0], use=use, engine=qualified.endswith(".durable_engine_transaction"))
         if not isinstance(call.func, ast.Attribute):
             return False
         receiver = call.func.value
@@ -10813,8 +10833,11 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             if definition.name == "_require_local":
                 return (
                     peer.path == "src/elspeth/core/payload_ledger/durability.py"
+                    # Rebound when the confirmation read gained its repeat
+                    # loop in _confirm, and again when durable_phase was added
+                    # beside it. _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "945a1fb153f233bd9d362c51ec7c195a6cd9ff940f7a7d5f0a068b60452a61a7"
+                    == "d76e391ced5a633a73e6ab81cdc95ad242eec4a698495e4a28d5db54233545a9"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -11999,6 +12022,14 @@ class _CallerSideProof:
                 continue
             if targets is None and self._receiver_cannot_hold(caller, call, collector, definition):
                 continue
+            if (
+                targets is None
+                and (isinstance(call.func, ast.Attribute) or caller is not collector)
+                and self._local_function_stays_in_its_scope(collector, definition, parameter)
+            ):
+                # ``owner.claim(x)`` elsewhere shares only the name of a
+                # function defined inside another function.
+                continue
             argument = caller._call_argument_for_parameter(
                 call,
                 definition,
@@ -12136,7 +12167,10 @@ class _CallerSideProof:
             if not isinstance(outer, ast.Call) or caller._imported_qualified_name(outer.func) != "functools.partial":
                 return None
             call = outer
-        if len(call.args) != 1 or len(call.keywords) != 1 or call.keywords[0].arg != "before_binding":
+        # The opener takes the preflight and, for a completion step, the time by
+        # which that step must end. Nothing else is bound here.
+        options = [keyword.arg for keyword in call.keywords]
+        if len(call.args) != 1 or options not in (["before_binding"], ["before_binding", "completing"]):
             return None
         opener = call.args[0]
         if (
@@ -12151,9 +12185,9 @@ class _CallerSideProof:
         transaction = _parent_node(option)
         if (
             not isinstance(transaction, ast.Call)
-            or caller._imported_qualified_name(transaction.func) != "elspeth.core.payload_ledger.durability.durable_transaction"
-            or not caller._landscape_payload_context(transaction, use=transaction, depth=0)
+            or not transaction.args
             or _ARBITRATION_SCOPE not in self._classes
+            or not self._opens_the_handed_transaction(caller, transaction, option)
         ):
             return None
         owner, klass = self._classes[_ARBITRATION_SCOPE]
@@ -12182,6 +12216,66 @@ class _CallerSideProof:
         ):
             return None
         return owner, invocation, invocation.args[0]
+
+    def _opens_the_handed_transaction(self, caller: _ProductionWriterCollector, call: ast.Call, option: ast.keyword) -> bool:
+        """``call`` opens the ``transaction=`` opener it is handed on the Landscape handle that is its first argument.
+
+        ``durable_transaction`` does so itself. ``durable_phase`` is followed
+        like any other callback: every use of the opener must end as the
+        ``transaction=`` option of ``durable_transaction`` on the same handle.
+        """
+        name = caller._imported_qualified_name(call.func)
+        if name == "elspeth.core.payload_ledger.durability.durable_transaction":
+            return caller._landscape_payload_context(call, use=call, depth=0)
+        if name != "elspeth.core.payload_ledger.durability.durable_phase" or not caller._landscape_payload_handle(call.args[0], use=call):
+            return False
+        resolved = self._resolve_callee(caller, call)
+        if resolved is None:
+            return False
+        owner, phase = resolved
+        return self._hands_on_to_durable_transaction(owner, phase, "db", option.arg or "", depth=0)
+
+    def _hands_on_to_durable_transaction(
+        self,
+        owner: _ProductionWriterCollector,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        handle: str,
+        opener: str,
+        *,
+        depth: int,
+    ) -> bool:
+        """Every use of the parameter ``opener`` forwards it, beside ``handle``, until ``durable_transaction`` takes both."""
+        if depth > 2 or owner._name_reassigned_in(function, opener) or owner._name_reassigned_in(function, handle):
+            return False
+        positional = [item.arg for item in (*function.args.posonlyargs, *function.args.args)]
+        if not positional or positional[0] != handle:
+            return False
+        uses = [node for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == opener]
+        if not uses:
+            return False
+        for node in uses:
+            parent = _parent_node(node)
+            call = _parent_node(parent) if isinstance(parent, ast.keyword) else parent
+            if (
+                not isinstance(call, ast.Call)
+                or call.func is node
+                or not call.args
+                or not (isinstance(call.args[0], ast.Name) and call.args[0].id == handle)
+                or any(isinstance(argument, ast.Starred) for argument in call.args)
+                or any(keyword.arg is None for keyword in call.keywords)
+            ):
+                return False
+            local = owner._local_callable_definition(call)
+            if local is None:
+                return False
+            if _symbol(local) == "durable_transaction" and owner.path == "src/elspeth/core/payload_ledger/durability.py":
+                if not (isinstance(parent, ast.keyword) and parent.arg == "transaction"):
+                    return False
+                continue
+            received = self._callee_parameter_receiving(call, local, owner, local, carried=opener)
+            if received is None or not self._hands_on_to_durable_transaction(owner, local, handle, received, depth=depth + 1):
+                return False
+        return True
 
     def _callback_passings(
         self,
@@ -12232,8 +12326,14 @@ class _CallerSideProof:
         sites: list[tuple[_ProductionWriterCollector, ast.Call, ast.expr]],
         *,
         depth: int,
+        carried: str | None = None,
     ) -> bool:
-        """Follow one passing of the callback into its callee; ``False`` when the callback's fate is unknowable."""
+        """Follow one passing of the callback into its callee; ``False`` when the callback's fate is unknowable.
+
+        ``carried`` is the parameter that holds the callback in the function
+        that forwards it: past the first hop the argument is that parameter's
+        name, which need not be the name of the definition.
+        """
 
         if depth > 4:
             return False
@@ -12241,7 +12341,7 @@ class _CallerSideProof:
         if resolved is None:
             return False
         callee_collector, callee = resolved
-        bound = self._callee_parameter_receiving(call, callee, callee_collector, definition)
+        bound = self._callee_parameter_receiving(call, callee, callee_collector, definition, carried)
         if bound is None or callee_collector._name_reassigned_in(callee, bound):
             return False
         for node in ast.walk(callee):
@@ -12267,6 +12367,7 @@ class _CallerSideProof:
                     parameter,
                     sites,
                     depth=depth + 1,
+                    carried=bound,
                 ):
                     return False
                 continue
@@ -12303,8 +12404,14 @@ class _CallerSideProof:
         callee: ast.FunctionDef | ast.AsyncFunctionDef,
         callee_collector: _ProductionWriterCollector,
         definition: ast.FunctionDef | ast.AsyncFunctionDef,
+        carried: str | None = None,
     ) -> str | None:
         """The callee parameter that this call binds to the callback ``definition``, or ``None`` when unknowable."""
+
+        def names(argument: ast.expr) -> bool:
+            if carried is None:
+                return _names_callback(argument, definition)
+            return isinstance(argument, ast.Name) and argument.id == carried
 
         if any(isinstance(argument, ast.Starred) for argument in call.args) or any(keyword.arg is None for keyword in call.keywords):
             return None
@@ -12312,10 +12419,10 @@ class _CallerSideProof:
         if callee_collector._is_instance_method(callee) and isinstance(call.func, ast.Attribute):
             positional = positional[1:]
         for index, argument in enumerate(call.args):
-            if _names_callback(argument, definition):
+            if names(argument):
                 return positional[index].arg if index < len(positional) else None
         for keyword in call.keywords:
-            if _names_callback(keyword.value, definition):
+            if names(keyword.value):
                 return keyword.arg
         return None
 
@@ -12361,6 +12468,54 @@ class _CallerSideProof:
                             added = True
             if not added:
                 return
+
+    def _local_function_stays_in_its_scope(
+        self,
+        collector: _ProductionWriterCollector,
+        definition: ast.FunctionDef | ast.AsyncFunctionDef,
+        parameter: str,
+    ) -> bool:
+        """``definition`` is defined inside a function and cannot be reached there by an attribute call elsewhere.
+
+        A function defined inside a function is no attribute of any object
+        unless something puts it there. It leaves the by-name candidates only
+        when it has no decorator, no ``global`` or ``nonlocal`` names it, and
+        every use of its name in the enclosing function is a direct call, or
+        an argument to a call whose callee resolves to one definition in which
+        the receiving parameter is again only called or forwarded
+        (``_callback_sites``). Returned, yielded, assigned, kept in a container
+        or an attribute, handed to an unresolved callee or to one that keeps
+        it: each leaves the by-name match in force.
+        """
+        scope = collector._next_lexical_scope(definition)
+        if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) or definition.decorator_list:
+            return False
+        handed_on = False
+        for node in ast.walk(scope):
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and definition.name in node.names:
+                return False
+            if not (isinstance(node, ast.Name) and node.id == definition.name):
+                continue
+            if not isinstance(node.ctx, ast.Load):
+                return False
+            reaching, complete, _ = collector._visible_reaching_bindings(node, node.id)
+            if not complete or not reaching:
+                return False
+            ours = [binding.value is None and binding.node is definition for binding in reaching]
+            if not any(ours):
+                continue
+            if not all(ours):
+                return False
+            parent = _parent_node(node)
+            if isinstance(parent, ast.Call) and parent.func is node:
+                continue
+            if isinstance(parent, ast.keyword) and parent.arg is not None:
+                parent = _parent_node(parent)
+            if not isinstance(parent, ast.Call) or any(isinstance(argument, ast.Starred) for argument in parent.args):
+                return False
+            handed_on = True
+        # Each hand-on must be one the callback proof follows to its calls.
+        return not handed_on or self._callback_sites(collector, definition, parameter) is not None
 
     def _receiver_cannot_hold(
         self,
@@ -18032,7 +18187,11 @@ def test_enrollment_read_requires_both_reviewed_helpers(tmp_path: Path) -> None:
     assert live[0].authority is None and not live[0].connection_escape
 
     for path, marker, replacement in (
-        (durability, "SELECT current_setting('fsync')", "DELETE FROM sessions RETURNING current_setting('fsync')"),
+        (
+            durability,
+            "SELECT pg_catalog.current_setting('fsync')",
+            "DELETE FROM sessions RETURNING pg_catalog.current_setting('fsync')",
+        ),
         (durability, "if driver.autocommit is not False:", "if store(driver):"),
         (schema, "return _connection_target_is_empty(bind)", "return store(bind)"),
         (schema, "SELECT 1 FROM pg_catalog.pg_namespace", "DELETE FROM sessions"),
@@ -18114,6 +18273,187 @@ def test_payload_arbitration_callback_proves_the_actual_invocation(tmp_path: Pat
         assert findings(changed, scope) == 1
     assert findings(caller, scope.replace("before_binding(conn)", "before_binding(other)")) == 1
     assert findings(caller, scope.replace("before_binding(conn)", "save(before_binding)")) == 1
+
+
+def test_a_ledger_phase_proves_its_body_and_its_preflight_through_the_repeat(tmp_path: Path) -> None:
+    """``durable_phase`` hands the opener and the body on under its own parameter names.
+
+    The body's connection is the one ``_attempt`` opens with
+    ``durable_transaction``; the preflight is invoked by
+    ``ArbitrationScope.transaction``, which the phase must open on the same
+    handle. Each hop is read from the real modules.
+    """
+    path = "src/elspeth/core/payload_ledger/store.py"
+    arbitration = "src/elspeth/core/payload_ledger/arbitration.py"
+    durability = "src/elspeth/core/payload_ledger/durability.py"
+    scope = (_repo_root() / arbitration).read_text()
+    repeat = (_repo_root() / durability).read_text()
+    caller = """\
+        from functools import partial
+        from elspeth.core.payload_ledger.durability import durable_phase
+        from elspeth.core.payload_ledger.arbitration import ArbitrationScope
+
+        class LedgerStore:
+            def _authorize(self, conn, *, admitting=False):
+                conn.execute(opaque_statement)
+
+            def _seal(self, scope: ArbitrationScope, confirm, completing):
+                def seal(conn):
+                    conn.execute(opaque_statement)
+
+                return durable_phase(
+                    self.db,
+                    completing,
+                    "seal",
+                    transaction=partial(scope.transaction, before_binding=self._authorize, completing=completing),
+                    body=seal,
+                    confirm=confirm,
+                )
+    """
+
+    def findings(body: str, phase: str = repeat) -> tuple[int, int]:
+        sites = _caller_side_findings(tmp_path, {path: body, arbitration: scope, durability: phase})
+        return (
+            sites[path, "LedgerStore._authorize", "<unresolved-session-write>"],
+            sites[path, "LedgerStore._seal.seal", "<unresolved-session-write>"],
+        )
+
+    assert findings(caller) == (0, 0)
+    assert findings(caller.replace(", completing=completing)", ")")) == (0, 0)
+    for changed in (
+        caller.replace("completing=completing)", "other=completing)"),
+        caller.replace("completing=completing)", "completing=completing, other=1)"),
+        caller.replace("self.db,", "other,"),
+        caller.replace("transaction=partial", "opener=partial"),
+    ):
+        assert findings(changed)[0] == 1, changed
+    opened = "with durable_transaction(db, transaction=transaction, confirm=committed) as conn:"
+    forwarded = "return _attempt(db, transaction, body, confirm)"
+    assert repeat.count(opened) == repeat.count(forwarded) == repeat.count("done.append(body(conn))") == 1
+    for before, after, expected in (
+        (opened, "with durable_transaction(other, transaction=transaction, confirm=committed) as conn:", (1, 1)),
+        (opened, "with durable_transaction(db, transaction=other, confirm=committed) as conn:", (1, 0)),
+        (opened, "with durable_transaction(db, confirm=committed, transaction=None) as conn:\n        keep(transaction)", (1, 0)),
+        (forwarded, "return _attempt(other, transaction, body, confirm)", (1, 0)),
+        (forwarded, "return _attempt(db, other, body, confirm)", (1, 0)),
+        (forwarded, "keep(transaction)\n            return _attempt(db, transaction, body, confirm)", (1, 0)),
+        (forwarded, "return _attempt(db, transaction, other, confirm)", (0, 1)),
+        (forwarded, "keep(body)\n            return _attempt(db, transaction, body, confirm)", (0, 1)),
+        ("done.append(body(conn))", "done.append(body(other))", (0, 1)),
+        ("done.append(body(conn))", "done.append(body(conn))\n        keep.append(body)", (0, 1)),
+    ):
+        assert findings(caller, repeat.replace(before, after)) == expected, after
+
+
+_LOCAL_FUNCTION_OWNER = """\
+class Owner:
+    def __init__(self, db):
+        self._db = db
+
+    def phase(self, stmt):
+        def claim(conn):
+            conn.execute(stmt)
+
+        with self._db.write_connection() as conn:
+            claim(conn)
+
+    def handed(self, stmt):
+        def seal(conn):
+            conn.execute(stmt)
+
+        self._run(seal)
+
+    def _run(self, body):
+        with self._db.write_connection() as conn:
+            body(conn)
+"""
+_SAME_NAME_ELSEWHERE = "def run(owner, capability):\n    owner.claim(capability)\n    owner.seal(capability)\n"
+
+
+def _local_function_findings(tmp_path: Path, owner: str) -> tuple[int, int]:
+    path = "src/elspeth/core/landscape/owner.py"
+    sites = _caller_side_findings(tmp_path, {path: owner, "src/elspeth/web/elsewhere.py": _SAME_NAME_ELSEWHERE})
+    return (
+        sites[path, "Owner.phase.claim", "<unresolved-session-write>"],
+        sites[path, "Owner.handed.seal", "<unresolved-session-write>"],
+    )
+
+
+def test_a_call_elsewhere_that_shares_a_local_function_name_is_not_its_call_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A function defined inside another function is reached by its name there, or as a value the proof follows."""
+    assert _local_function_findings(tmp_path, _LOCAL_FUNCTION_OWNER) == (0, 0)
+    # The proof of the connection still decides.
+    assert _local_function_findings(tmp_path, _LOCAL_FUNCTION_OWNER.replace("claim(conn)\n", "claim(other)\n")) == (1, 0)
+    assert _local_function_findings(tmp_path, _LOCAL_FUNCTION_OWNER.replace("body(conn)\n", "body(other)\n")) == (0, 1)
+    # A method is an attribute: the same call elsewhere stays a possible call site.
+    method = "class Owner:\n    def claim(self, conn):\n        conn.execute(opaque_statement)\n"
+    sites = _caller_side_findings(
+        tmp_path, {"src/elspeth/core/landscape/method.py": method, "src/elspeth/web/elsewhere.py": _SAME_NAME_ELSEWHERE}
+    )
+    assert sites["src/elspeth/core/landscape/method.py", "Owner.claim", "<unresolved-session-write>"] == 1
+    # Control: without the rule, the calls elsewhere keep both rows.
+    monkeypatch.setattr(_CallerSideProof, "_local_function_stays_in_its_scope", lambda *args: False)
+    assert _local_function_findings(tmp_path, _LOCAL_FUNCTION_OWNER) == (1, 1)
+
+
+_CALLED = "            claim(conn)\n"
+_DEFINED = "        def claim(conn):\n"
+_INVOKED = "            body(conn)\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (_CALLED, _CALLED + "            return claim\n", (1, 0)),
+        (_CALLED, _CALLED + "            yield claim\n", (1, 0)),
+        (_CALLED, "            again = claim\n            again(conn)\n", (1, 0)),
+        (_CALLED, _CALLED + "            kept = [claim]\n", (1, 0)),
+        (_CALLED, _CALLED + "            kept = {'claim': claim}\n", (1, 0)),
+        (_CALLED, _CALLED + "            self.claim = claim\n", (1, 0)),
+        (_CALLED, _CALLED + "            setattr(self, 'claim', claim)\n", (1, 0)),
+        (_CALLED, _CALLED + "            register(claim)\n", (1, 0)),
+        (_CALLED, _CALLED + "            register(*[claim])\n", (1, 0)),
+        (_CALLED, _CALLED + "            self._db.register(body=claim)\n", (1, 0)),
+        (_DEFINED, "        @registered\n" + _DEFINED, (1, 0)),
+        (_DEFINED, "        global claim\n\n" + _DEFINED, (1, 0)),
+        (_CALLED, _CALLED + "\n        def swap():\n            nonlocal claim\n            claim = other\n", (1, 0)),
+        (_CALLED, _CALLED + "\n        def later(conn):\n            claim(conn)\n\n        return later\n", (1, 0)),
+        # The callee keeps what it was handed, under the same name or any other.
+        (_INVOKED, _INVOKED + "        self.seal = body\n", (0, 1)),
+        (_INVOKED, _INVOKED + "        return body\n", (0, 1)),
+        (_INVOKED, _INVOKED + "        register(body)\n", (0, 1)),
+        ("self._run(seal)", "self._db.run(seal)", (0, 1)),
+        ("self._run(seal)", "self._run(partial(seal))", (0, 1)),
+    ],
+    ids=[
+        "returned",
+        "yielded",
+        "aliased",
+        "in-a-list",
+        "in-a-dict",
+        "on-an-attribute",
+        "setattr",
+        "unresolved-callee",
+        "starred",
+        "unresolved-method",
+        "decorated",
+        "global",
+        "nonlocal",
+        "captured-by-a-function-that-leaves",
+        "callee-keeps-it",
+        "callee-returns-it",
+        "callee-hands-it-to-an-unresolved-callee",
+        "handed-to-an-unresolved-callee",
+        "wrapped",
+    ],
+)
+def test_a_local_function_that_can_leave_its_scope_keeps_the_calls_elsewhere(
+    tmp_path: Path, before: str, after: str, expected: tuple[int, int]
+) -> None:
+    assert _LOCAL_FUNCTION_OWNER.count(before) == 1
+    changed = _LOCAL_FUNCTION_OWNER.replace(before, after)
+    ast.parse(changed)
+    assert _local_function_findings(tmp_path, changed) == expected
 
 
 def test_caller_side_proof_clears_a_helper_every_caller_binds_to_a_module_bound_connection(
@@ -21784,7 +22124,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 64
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 65
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
@@ -21839,7 +22179,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_inspect_via_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "cf7552be36f88c44",
+            "ad2ab72d9d62e206",
             1,
             None,
             connection_escape=True,
@@ -22650,14 +22990,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider._restore_retryable_verification",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/web/auth/local.py",
         "LocalAuthProvider.create_email_verification_token",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -22706,10 +23038,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider.verify_email_and_issue_token",
+        "LocalAuthProvider.verify_email",
         "<unresolved-session-write>",
         "unknown_execute",
-        3,
+        2,
     ),
     KnownDrift(
         "unexpected_writer",
@@ -23051,14 +23383,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider._restore_retryable_verification",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/web/auth/local.py",
         "LocalAuthProvider.create_email_verification_token",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -23107,10 +23431,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider.verify_email_and_issue_token",
+        "LocalAuthProvider.verify_email",
         "<unresolved-session-write>",
         "unknown_execute",
-        3,
+        2,
     ),
     KnownDrift(
         "writer_under_wrong_authority",

@@ -79,7 +79,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("join", "argument", "payload_policy[0] = settings_config.payload_store"),
         ("join", "pass", "RecorderFactory(payload_store=payload_store)"),
         ("join", "pass", "build_follower_processor(payload_store=payload_store)"),
-        ("join", "pass", "PluginContext(payload_store=payload_store)"),
+        ("join", "argument", "plugin_payload_port[0] = payload_store"),
+        ("join", "pass", "PluginContext(payload_store=plugin_payload_port(payload_store))"),
         ("join", "pass", "RecorderFactory(payload_store=None)"),
         ("health", "filesystem", "opener.open(web_url, timeout=5)"),
     ),
@@ -100,8 +101,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("open_run_store", "returns", "FilesystemPayloadStore"),
     ),
     "composer_mcp/audit.py": (
-        ("JsonlEventRecorder._append", "filesystem", "path.parent.mkdir(parents=True, exist_ok=True)"),
-        ("JsonlEventRecorder._append", "filesystem", "open(path, 'a', encoding='utf-8')"),
+        ("JsonlEventRecorder._write", "filesystem", "path.parent.mkdir(parents=True, exist_ok=True)"),
+        ("JsonlEventRecorder._write", "filesystem", "open(path, 'a', encoding='utf-8')"),
         ("verify_events_sidecar_integrity", "filesystem", "path.open('rb')"),
     ),
     "composer_mcp/session.py": (
@@ -208,6 +209,14 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RowTokenRepository.expand_token", "import", "elspeth.core.payload_ledger.member.for_member"),
         ("RowTokenRepository.expand_token", "route", "for_claim(store, member_token=member_token, work_item=work_item)"),
         ("RowTokenRepository.expand_token", "route", "for_member(store, member_token=member_token)"),
+        # Reads back the rows that a lost claim's expansion committed. The read cannot leave its claim:
+        # for_claim binds the store to this work item, whose token must be the parent, and each use checks
+        # the claim again. The references come only from the parent's committed children, and
+        # hold_published finds each one by this run's holder and generation and the child's own token.
+        ("RowTokenRepository.read_committed_expansion", "import", "elspeth.core.payload_ledger.member.for_claim"),
+        ("RowTokenRepository.read_committed_expansion", "alias", "reader: PayloadStore = self._payload_store"),
+        ("RowTokenRepository.read_committed_expansion", "route", "for_claim(store, member_token=member_token, work_item=work_item)"),
+        ("RowTokenRepository.read_committed_expansion", "store", "reader.retrieve(ref)"),
         ("_prepare_row_publication", "construct value", "store: RunPayloadStore"),
     ),
     "core/landscape/data_flow_repository.py": (
@@ -1134,8 +1143,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "files.repair_member(self.binding, pending, member, content=data, observation=observation, event_id=observation.event_id, policy=policy)",
         ),
         ("LedgerStore.acquire_many", "route", "files.verify_member(self.binding, pending, member, content=data, policy=policy)"),
-        ("LedgerStore._claim", "route", "claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)"),
-        ("LedgerStore._seal", "route", "seal_on(conn, self.binding, pending, verified=verified)"),
+        ("LedgerStore._claim.claim", "route", "claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)"),
+        ("LedgerStore._seal.seal", "route", "seal_on(conn, self.binding, pending, verified=verified)"),
         ("LedgerStore.read_held", "store", "files.read_held(self.binding, member, policy=self.reopen_policy, max_bytes=max_bytes)"),
     ),
     # Raw store. Root and shard creation, temporary writes, install, cleanup and direct shard unlink.

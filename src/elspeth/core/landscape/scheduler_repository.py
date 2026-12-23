@@ -31,6 +31,7 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
 )
 from elspeth.contracts.enums import FrameKind
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.pending_decision import PendingDecisionRef
 from elspeth.contracts.scheduler import (
@@ -738,10 +739,10 @@ class TokenSchedulerRepository:
     # ------------------------------------------------------------------
 
     def list_unadopted_group_losses(
-        self, *, run_id: str, verify_lineage: bool = False, frame_kinds: Mapping[str, FrameKind] | None = None
+        self, *, run_id: str, verify_lineage: bool = False, bindings: GroupBindingView | None = None
     ) -> list[GroupLoss]:
         """Group-loss rows not yet replayed into leader memory (SE.5 intake read)."""
-        return self.group_losses.list_unadopted_group_losses(run_id=run_id, verify_lineage=verify_lineage, frame_kinds=frame_kinds)
+        return self.group_losses.list_unadopted_group_losses(run_id=run_id, verify_lineage=verify_lineage, bindings=bindings)
 
     def list_group_losses(
         self,
@@ -751,10 +752,16 @@ class TokenSchedulerRepository:
         group_id: str | None = None,
         verify_lineage: bool = False,
         frame_kind: FrameKind | Mapping[str, FrameKind] | None = None,
+        bindings: GroupBindingView | None = None,
     ) -> list[GroupLoss]:
         """ALL group-loss rows, adopted or not (SE.4 takeover restore read); ``group_id`` narrows it to one group."""
         return self.group_losses.list_group_losses(
-            run_id=run_id, closer_names=closer_names, group_id=group_id, verify_lineage=verify_lineage, frame_kind=frame_kind
+            run_id=run_id,
+            closer_names=closer_names,
+            group_id=group_id,
+            verify_lineage=verify_lineage,
+            frame_kind=frame_kind,
+            bindings=bindings,
         )
 
     def adopt_group_losses(

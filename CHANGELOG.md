@@ -27,6 +27,37 @@ or an image.
 
 ### Upgrade notes
 
+- **Check the settings of the Landscape PostgreSQL server.** A run now
+  starts only if the server stores each commit durably. PostgreSQL needs
+  `fsync` and `full_page_writes` on, any `synchronous_commit` level except
+  `off`, and a connection to the primary. Aurora PostgreSQL needs
+  `synchronous_commit=on` and a connection to the writer. A refusal names the
+  setting and its value. The web deployment doctor reports the same check as
+  `landscape_commit_route`; update automation that expects an exact list of
+  checks. A commit is durable on the primary only: after a failover to a
+  standby, synchronous or not, recent commits can be missing. On PostgreSQL,
+  payload purge is refused while `synchronous_standby_names` is set. Finish a
+  pending purge before you set the names, because content it reserved refuses
+  the runs that write the same bytes. See
+  [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
+- **Expect the Composer MCP server to keep running past a damaged session.**
+  The server used to refuse every call after one session's stored data
+  proved damaged. It now refuses that session alone, with the code
+  `session_damaged` and a message that names it. Other sessions keep
+  working. Unsaved work that proves damaged is refused in the same way, with
+  a null `session_id`. So is a session whose event file refuses a record. The
+  server then keeps that session's records in
+  `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
+  the server stopping. Damage that the server cannot tie to one session, or
+  cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
+- **Send the sign-in cookies with `POST /api/auth/sso/complete`.** A single
+  sign-on sign-in completes in the browser that started it, and an API
+  client completes it from that browser session,
+  [with its cookies](docs/reference/remote-desktop-api/0.8.21.md#complete-single-sign-on-in-the-browser-that-started-it).
+- **Sign in after verifying an email address.** With
+  `registration_mode: email_verified`, `POST /api/auth/verify-email` answers
+  [a status](docs/reference/remote-desktop-api/0.8.21.md#sign-in-after-an-email-address-is-verified),
+  and the person signs in with their password.
 - **Supply deployment values for connection options.** Saved pipelines with
   unfilled example values fail validation, including the marked table name
   in the database sink example. Replace them before starting a run. Finish
@@ -238,6 +269,23 @@ or an image.
   hashes can differ and remain unchanged. An `expand_width_exceeded`
   refusal still hashes the Python rendering of the reason. It has no
   transform error row to compare.
+- **Review the size of transform diagnostics.** One error reason, one
+  success reason and one completion context may each hold 1 MiB of ordinary
+  detail. In an error reason above that, `budget` markers replace the largest
+  top-level values until the rest fits. A single text above 256 KiB is also
+  replaced by a marker. A success reason or context above the limit now fails
+  that row, batch or group through its error route, and the run continues. The
+  context of an error is replaced by a note instead, so the error keeps its
+  cause. An aggregation stores its own context, so it does not check the one
+  its transform returns. These lists do not count
+  toward the limit and are stored in full: the missing fields of a JSON
+  expansion, the colliding fields of a JSON or CSV expansion, field changes
+  that name fields of the row, unscanned field warnings, quarantined batch
+  positions, rejected LLM attempts and pagination pages.
+- **Read omission counts in batch diagnostics.** The shipped batch transforms
+  store at most 512 `row_errors` and report the rest in `row_errors_omitted`.
+  Other sampled lists use the same `_omitted` suffix. A configured baseline
+  label above 200 characters is cut in the error, with a note of its length.
 - **Check custom transform error details.** Return a dictionary with string
   keys and a valid `reason`. Use dictionaries for nested mappings and
   materialize set views such as `dict.keys()` as lists. The root fields
@@ -401,6 +449,8 @@ or an image.
   with an audit integrity error that names the run and token. Run diagnostics for a run with one such frame now fail
   as a whole instead of showing the frame as stored. `can_resume` raises that error instead of returning a result.
   Minting a token from a parent whose stored lineage has a gap stops with the same error.
+- Resume refuses a stored group loss filed under a different coalesce or collector than the one that owns the group,
+  and a stored member key that is empty or not text. No release writes either.
 - A run interrupted after a nested group failed, which earlier releases refused to resume, now resumes and settles the
   enclosing member.
 - ELSPETH now requires Python 3.14: `requires-python` is `>=3.14,<3.15`, so an installer refuses Python 3.15 or later
@@ -495,6 +545,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   only the requested JSON document or event stream. Verbose messages,
   `.env` warnings and console telemetry go to stderr, even when the console
   exporter selects stdout. Keep the two streams separate when parsing events.
+  With `--format json`, log records on stderr are JSON objects too, one per
+  line, as with `--json-logs`. Read stderr by line: an error event has `event`
+  and no `level`, and a log record always has `level`. The
+  `export_resume_refused` event is now one line, as every other error event.
+  Logs of a `--json` report stay text.
 - The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
 - A Composer tool effect receipt is settled only by the validated settlement path, which writes a settled marker in the same transaction. Readiness reports a receipt as settled only from that marker, and full export verifies it.
 - Composer private diagnostic evidence is written only through the typed evidence path and is located by its tool call. A diagnostic-evidence envelope from any other writer is refused with an audit integrity error.
@@ -528,10 +583,85 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
+  2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
+- The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
+  ended, with one line on stderr that says so.
+- One unreadable Composer MCP session file no longer breaks `list_sessions`.
+  `load_session` refuses the file and gives the reason.
+- A damaged stored Composer operation no longer counts toward
+  `composer_async_max_queued_operations`, so it blocks only its own session.
+  This holds after a restart and across processes. The worker passes over
+  such rows to reach the sound ones, logs each one once per process and reads
+  it again every minute in case it was repaired. Each scan still reads past
+  them, so remove or repair damaged rows if there are thousands.
+- One stored Composer operation whose text is not valid UTF-8 no longer stops
+  the worker and admission for every other session on SQLite. A lost or
+  locked database is still reported as before.
+- A session whose stored Composer operation is damaged now says so. Sending,
+  reading, stopping and streaming return HTTP 409 with the error type
+  `composer_operation_damaged`. Before, sending claimed that a request was in
+  progress, and reading or stopping returned a server error. The web page
+  stops waiting and offers no retry. You can archive the session.
+- When a full replacement gives one name to two components, or repeats a node,
+  output or edge ID, the refusal now names the component and the kinds that
+  share the name. It reports every clash and unknown edge endpoint at once.
 - Verification matches repeated LLM requests to the recorded attempts in
   order. The original request must still match before transport starts.
 - Web scrape validates the record source before address resolution or replay
   lookup and preserves the page that caused pagination to stop.
+- A payload write no longer ends the run after a short database stall. A
+  payload ledger transaction that meets a lock wait, a time limit or a lost
+  connection before its commit is repeated in a new transaction (on
+  PostgreSQL, a new session) until the operation's 30-second budget (was 10)
+  ends. A PostgreSQL server that refuses the new session while it restarts,
+  a host that does not answer the connect in time and a host name that does
+  not resolve count as such a wait; a refused password, role or database
+  does not. A connect that may not fit in what is left of the budget is not
+  started. A failure at the commit itself is decided by
+  a confirmation read, as before, and is never repeated. Once a claim has
+  committed, its seal or abort has 5 seconds of its own, so a claim that
+  succeeded late is still settled. If the web service is stopped while the
+  database has been stuck for more than about 30 seconds, the service is
+  ended hard and the run continues by takeover or resume. The ledger now waits 5
+  seconds for a lock, as other Landscape writes do (was 1), allows a
+  statement 6 seconds (was 2) and an idle transaction 10 seconds (was 3).
+  These values are provisional. The first wait of a step is logged once as a
+  warning, and the error that ends a step whose budget ran out says how long
+  and how often it waited, on which database, what is known about the step
+  (it saved nothing; it saved nothing but the claim before it is saved; or
+  it is not known whether it was saved), and what to check before
+  `elspeth resume`. The counters `payload_ledger_phase_waits_total`,
+  `payload_ledger_phase_retries_total` and
+  `payload_ledger_phase_budget_exhausted_total` report waits by phase and
+  reason where a metrics exporter is installed. A purge batch keeps its
+  10-second budget.
+- A SQLite run no longer ends with `database is locked` after a short stall
+  of the Landscape database. A write that finds the file's write lock held
+  asks for it again for up to the run liveness window (80 seconds), where
+  it used to fail after one 5-second wait. Nothing of the write has run
+  while it waits, and a writer whose authority ended during the wait is
+  still refused by its fence. The first refusal is logged once as a warning
+  (a separate JSON log record on stderr with `--format json`),
+  and the error at the end of the window says how long the write waited and
+  what to check before a resume. The heartbeat of a run, best-effort
+  coordination events and the web sign-in audit keep the single 5-second
+  wait. These writes are unchanged on PostgreSQL.
+- A run no longer ends because one heartbeat got no answer from the Landscape
+  database. A held lock on an encrypted SQLite database, and on PostgreSQL the
+  heartbeat's own 5-second statement limit, a lost connection, a server that
+  refuses new sessions, a connect that times out or a host name that does not
+  resolve, now count as a busy heartbeat, as other lock waits did. A connect
+  times out after the `connect_timeout` of the database URL; without one,
+  `psycopg` waits 130 seconds. The run's seat still lapses 80 seconds after its
+  last saved heartbeat, and a replaced worker is still refused every write. A
+  broken store or a refused credential still ends the run.
+- Three smaller changes to the heartbeat: a serialization failure, or a session
+  that PostgreSQL ended for being idle in a transaction, now counts as busy; a
+  statement cancelled by a user ends the run only in the first 5 seconds of the
+  heartbeat's transaction, and later counts as the statement limit; and
+  SQLite's `database table is locked` during a statement, a conflict inside
+  one connection, now ends the run.
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
 - In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.
@@ -578,10 +708,64 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Resuming a run whose pipeline forks into many groups now reads the audit trail in time proportional to the number of
   groups. Restore previously probed every lineage frame in the run for each completed node state, so resume time grew
   with the square of the group count.
+- A run whose process ended after a row's final outcome was recorded, but before the row's work item closed, can now be
+  resumed. A member's loss is recorded together with its outcome, and resume closes the item with the recorded outcome
+  instead of running the row again. Resume previously refused such a run, or failed on a second outcome for the row.
+  This adds one database statement per lost collector member and two per lost fork branch, which read the time and mark
+  the loss as applied. Rows that complete need no extra statement.
+- A run that ended because a transform broke its declared contract on a grouped row can now be resumed; resume
+  previously refused it.
+- A run that ended on an error while a failed branch was failing its enclosing groups can now be resumed; resume could
+  refuse it with "already marked lost". Only losses that were committed before the error are kept, as after a process
+  that died at that point. 0.8.20 could not resume some runs stopped at this point either.
+- A run that stopped, on an error or a process death, after a row routed to a sink had failed its nested group but
+  before that row's work was closed can now be resumed; resume previously ended with "bound-group members that never
+  settled", as in 0.8.20.
+- A run that ended on an error after a row was split into several rows, but before the new rows were queued, can now be
+  resumed; 0.8.20 also refused it. Resume queues the recorded rows once. A transform that returned several rows is
+  not called again. For a fork, the gate and any transform before it in the same claim can run again, as after a process
+  that died at that point.
+- When a run or resume ends with failures or is interrupted, the command line counts the rows whose transform failed
+  by step and reason, and lists at most five of them with source position, step and reason in plain words. JSON output
+  has the counts in `rows_not_completed_by_reason`, the list in `rows_not_completed` and the total in
+  `rows_not_completed_total`. The web run results show the same for discarded
+  rows, including a row that a stop ended after an earlier step had run. If a failure record cannot be read, the
+  output says so and the command exits 4; an interrupted command keeps exit code 3.
+- Resume with many surviving failed groups no longer reads the run's settled groups again for every 64 failures, and
+  reads the surviving groups in pages.
+- Checking a group's stored lineage reads its descendants in pages instead of loading them all at once.
 - Opening a session no longer leaves a stale "Jump to latest" control showing.
+- Loading the page or signing in while the server is briefly away no longer signs you out. The page says that the server
+  could not be reached and offers "Try again" and "Sign out". Only a sign-in that the server rejects is removed.
+- When you sign out and the server cannot confirm it, the sign-in page now says so until you next sign in.
+- A page acts with the account it shows. A page takes the browser's latest sign-in when it loads and keeps it, also when
+  you sign in to another account in a second tab. Signing out ends the sign-in of that page, and of the other tabs that
+  opened with it. A tab whose sign-in has ended returns to the sign-in page at its next request. If the browser still
+  holds another account's sign-in after you sign out, the sign-in page names that account and offers to sign it out too.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
 - Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
 - Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.
+- Composer: following a validation repair as written now clears its error in more cases. The guidance tells a planner to
+  trace a missing field to the step that creates it, to update readers of a nested merge when branches move, to compare
+  a numeric gate condition with a value, to use a query's own variable names, and to resend a rejected new component
+  instead of patching it. Guidance that a pipeline proposal can receive names a tool outside the planner's palette only
+  where it says so, and the LLM step's own option refusals no longer show an edit-tool call.
+- `file_inject`: the option help, refusals and documentation now write the null miss policy as `on_miss: "null"`. A bare
+  YAML or JSON `null` means unset, which fails the row. The policy itself is unchanged.
+- Composer: rebinding a source to another file keeps its configured options when the call omits them and the source
+  plugin is unchanged, and the result names the kept options. Options sent with the call replace all of them. When the
+  new file differs, `set_source_from_blob` checks the kept options against its header and refuses, naming the settings
+  that do not fit (`source_options_file_mismatch`). When the start of the file does not show whether they fit, the
+  options stay and the result says they were not checked. A change that waits for approval says so on its card.
+- Composer: the repairs for an invalid source, node, output, scope, connection or branch name state the exact length
+  limit, characters and reserved names. The repair for two producers of one connection now also names a queue. A coalesce with fewer than two different branches now gets a repair.
+- Composer: a pipeline proposal with an unknown node type, a reserved or invalid name, or a name shared between
+  components now receives its specific error code and repair.
+- Composer: adding, patching or inserting a step whose term review is not wired into the prompt now reports
+  `vague_term_unwired`, as a whole-pipeline proposal already did.
+- Composer: the planner instructions and tool descriptions now match the tools on review status in edit results, named
+  sources, oversized state reads, proposals made before the pipeline changed, model-choice reviews, gate-route
+  reviews and files the assistant wrote.
 - Scripts: during a merge, the trust-tier ratchet pre-commit hook compares the merged tree against every parent, so a merge is no longer refused for findings a merged branch already carries. A malformed merge record stops the hook without a verdict.
 - Scripts: the full-suite release gate quotes the interpreter, checkout and run-directory paths in its stage commands,
   so a checkout whose path holds spaces or shell pattern characters runs every stage with its own interpreter instead
@@ -606,11 +790,34 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   installed package carries none, at `/usr/share/doc/elspeth/third-party/tokenizers-0.22.2/LICENSE` (root-owned,
   read-only). A test binds the shipped text to its recorded version and digest, and the release workflow checks the
   text, its owner and mode in the application images.
+- A collector's plugin now gets the full lifecycle. A run and a resume call its `on_start`, `runtime_preflight` (when
+  the plugin requires it), `on_complete` and `close`, as for any other transform. Previously only `process` was called.
+- A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
+  row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
+  recorded row error.
 - The application and gateway images include a native dependency index and
   bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
   the installed files, references visible in the binaries and additional
   candidates from the build dependencies. The release workflow checks the
   generated files against the installed wheels in each selected image.
+- A run with an `output_mode: passthrough` aggregation no longer fails when its sink discards a row. With
+  `on_write_failure: discard`, a row the sink rejected (an encoding or schema refusal, for example) ended the whole run
+  with "recovered sink discard outcome is divergent" if a passthrough aggregation had held that row earlier. The row
+  is now discarded and counted as failed, the other rows are written, and the run ends `completed_with_failures`. A
+  failure sink (`on_write_failure: <sink>`) was not affected. 0.8.20 has the defect.
+- A stopped or failed run can be resumed when a row that one aggregation released is held by a later one. Two
+  aggregations in a row, the first with `output_mode: passthrough`, left each held row with two acceptance records, and
+  resume refused the run with "found duplicate live BUFFERED acceptances" (0.8.20 as well). No row was lost or counted
+  twice, but the run could not be resumed. Resume now accepts one acceptance per aggregation, of which at most one is
+  without its batch's result receipt. It still refuses two acceptances in one aggregation and two open holds.
+- Resume no longer takes the completed batch of an earlier passthrough aggregation for an unreleased result of the
+  aggregation that holds the row now ("has divergent completion identity").
+- A run stopped while an aggregation holds rows that a row union released can be resumed. Resume refused it with
+  "lineage journal/table divergence", because the row union removes the fork frame from the rows it releases.
+- A database output stores every field of every row, also when the rows of one write have different fields. A field that
+  a row does not have takes the column's default.
+- The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
+  `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
 
 ### Dependencies
 

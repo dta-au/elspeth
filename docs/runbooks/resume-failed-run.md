@@ -257,13 +257,21 @@ Otherwise:
    the queue, records a `resume_requeue_failed` scheduler event for it, and
    processes it again from the node where its work started, under a new
    attempt number. A row that already has an outcome, including one routed to
-   `on_error`, is not processed again.
+   `on_error`, is not processed again. The one exception is a row that had
+   split into several rows, described below.
 
 Notes:
 
 - The row is processed at least once more: an external call the failed
   attempt made before it raised may be made again, as when a crashed worker's
   row is taken over.
+- The error can come just after a row was split (a `fork` or a transform that
+  returns several rows) and before the new rows were queued. The original row
+  then already has a `fork_parent` or `expand_parent` outcome, and resume
+  still returns it to the queue. Resume queues the rows that were recorded and
+  creates no second set. A transform that returned several rows is not called
+  again. For a fork, the gate and any transform that ran before it in the same
+  claim can be called again, as after a process that died at that point.
 - If the cause is not fixed, resume fails the same way, the run stays
   `failed` and nothing is recorded as completed. Resume again after the fix.
   If that failed resume had already taken a row waiting for its sink, the row
@@ -296,6 +304,74 @@ departed, and the seat is vacated. Reprocess the source with a fresh run. If
 the dry run reports `Resumable: yes`, use `elspeth resume` instead.
 
 ---
+
+### The database was slow or stuck
+
+A payload ledger step that meets a lock wait, a time limit or a lost
+connection before its commit is repeated in a new transaction, for up to 30
+seconds per operation. The first wait of a step is logged once as a warning:
+
+```text
+The payload ledger is waiting for the Landscape database (<dialect> <host> <database>) in its <step> step: <reason>. It repeats the step within its time budget.
+```
+
+If the budget runs out, the run fails with the last database error, and a
+note on that error says how long and how often the ledger waited, on which
+database, and in which step. The note also says what is known about the
+step:
+
+- `This step saved nothing.` The step never sent its commit.
+- `This step saved nothing. The claim before it is saved; ...` The step was
+  a seal or an abort. The claim that it follows is saved, and its attempt
+  stays pending until a takeover or a resume settles it.
+- `It is not known whether the step that this read confirms was saved.` The
+  commit was sent and the read that confirms it ran out of time. The run
+  ends with `PayloadCommitUnknown`. A resume reads the ledger and decides.
+
+In each case a resume is safe: it writes nothing twice.
+
+1. Check the database for a long-held lock, a long transaction or heavy load
+   (PostgreSQL: `pg_stat_activity` and `pg_locks`; SQLite: another process
+   that holds the file's write lock, or storage that is slow to complete a
+   commit).
+2. When the database answers again, resume the run with `elspeth resume`.
+
+Where a metrics exporter is installed, the counters
+`payload_ledger_phase_waits_total`, `payload_ledger_phase_retries_total` and
+`payload_ledger_phase_budget_exhausted_total` show such waits by step and
+reason before a run fails.
+
+On SQLite, every other write of a run to the Landscape database also waits
+when another connection holds the file's write lock: it asks for the lock
+again for up to the run liveness window (80 seconds). The first refusal is
+logged once as a warning:
+
+```text
+A Landscape write is waiting for the SQLite write lock. It asks again for up to 80 s.
+```
+
+With `--format json` the warning is a log record on stderr, separate from the
+error event that may follow
+([Errors in JSON Mode](../guides/user-manual.md#errors-in-json-mode)).
+
+A write that is still refused at the end of the window fails the run with
+`database is locked`, and a note on that error says how long it waited and
+that nothing was written. Check as in step 1, then resume the run. A run
+that failed this way while its source was still being read, or before it
+recorded any work, is refused by the resume check with the reason, as for
+any other failure at that point: start a fresh run. The
+heartbeat of a run, best-effort coordination events and the web sign-in
+audit do not wait this long: they ask once, with the 5-second timeout of the
+connection.
+
+If the web service is stopped while the database has been stuck for more
+than about 30 seconds, the service is ended hard, because it gets 30 seconds
+to stop. A Landscape write that was waiting for the lock had written
+nothing. A ledger step that was waiting to be repeated had saved nothing;
+a step that was waiting for its confirmation may or may not be saved, and
+the takeover or resume reads the ledger and decides. The run continues by
+takeover or resume, as after any other process death, and the rules above
+for a run whose source was not read to its end apply.
 
 ## Prevention
 

@@ -72,6 +72,8 @@ _PAGE_STOPS: Final[frozenset[str]] = frozenset(
 )
 _LINK_REASONS: Final[frozenset[str]] = frozenset({*NOT_RETAINED_REASONS, MalformedResponseReason.CONTENT_INVALID})
 _PAGE_TEXT_FIELDS: Final = ("request_url", "final_url", "request_ref", "response_ref")
+# Twice the longest URL the scraper follows. Fingerprinting and encoding lengthen one.
+_MAX_PAGE_TEXT: Final = 16_384
 type _PageField = str | int | None | list[dict[str, str]]
 type ScrubbedTransformDetail = list[RejectedAttempt] | dict[str, list[dict[str, _PageField]]]
 
@@ -116,10 +118,12 @@ def _scrub_pagination_pages(pages: object) -> list[dict[str, _PageField]] | None
             or size < 0
             or type(source) is not str
             or source not in ("link_header", "next_link_css")
-            or (selected is not None and type(selected) is not str)
             or type(stop) is not str
             or stop not in _PAGE_STOPS
-            or any(type(page[key]) is not str for key in _PAGE_TEXT_FIELDS)
+            or any(
+                type(text) is not str or len(text) > _MAX_PAGE_TEXT
+                for text in (*(page[key] for key in _PAGE_TEXT_FIELDS), "" if selected is None else selected)
+            )
         ):
             return None
         links = _scrub_page_links(page["link_evidence"])

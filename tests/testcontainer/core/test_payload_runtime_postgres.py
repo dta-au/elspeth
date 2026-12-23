@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +12,7 @@ from tests.testcontainer.core import test_payload_arbitration_postgres as postgr
 from tests.unit.core.payload_ledger.test_runtime import RuntimeCases, promoted, staged
 
 from elspeth.contracts.enums import NodeType
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import operations_table, payload_attempts_table
 from elspeth.core.payload_ledger import files
@@ -33,7 +35,11 @@ class TestPostgresRuntime(RuntimeCases):
         with ThreadPoolExecutor(max_workers=1) as pool, ledger_db.write_connection() as conn:
             op = operations_table.c
             assert conn.scalar(select(op.status).where(op.operation_id == operation.operation_id).with_for_update()) == "open"
-            with patch.object(files, "verify_member", side_effect=AssertionError("admission blocked")):
+            # A short budget: the lock is never released, and the shipped budget would wait 30 s for it.
+            with (
+                patch.object(files, "verify_member", side_effect=AssertionError("admission blocked")),
+                patch.object(RunPayloadPolicy, "deadline", lambda policy: monotonic() + 2),
+            ):
                 blocked = pool.submit(scoped.store, b"blocked")
                 with pytest.raises(PayloadContentionError):
                     blocked.result(timeout=15)

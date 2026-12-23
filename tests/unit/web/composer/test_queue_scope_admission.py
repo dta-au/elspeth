@@ -76,8 +76,8 @@ def _queue_name_collision(args: dict[str, Any], context: ToolContext) -> ToolRes
     assert not refused.success
     assert refused.updated_state == _empty_state()
     (refusal,) = refused.validation.errors
-    assert refusal.error_code == "checkpoint_ineligible"
-    assert "graph_namespace_collision" in refusal.message
+    assert (refusal.error_code, refusal.rejected_component) == ("queue_name_collision", "node:inbound")
+    assert "The name 'inbound' is used by a source and a node of type queue." in refusal.message
 
     (queue,) = (node for node in args["nodes"] if node["node_type"] == "queue")
     saved = dispatch("set_pipeline", args | {"nodes": [n for n in args["nodes"] if n is not queue], "edges": []}, _empty_state(), context)
@@ -151,8 +151,9 @@ def test_queue_rename_updates_the_mapped_row_union_branch_and_first_input(tmp_pa
     sink = dispatch("set_pipeline", candidate("main", "main", "main"), state, context)
     assert not sink.success
     assert sink.updated_state is state
-    assert [entry.error_code for entry in sink.validation.errors] == ["checkpoint_ineligible"]
-    assert "graph_namespace_collision" in sink.validation.errors[0].message
+    (refusal,) = sink.validation.errors
+    assert (refusal.error_code, refusal.rejected_component) == ("node_id_collides_with_source_or_sink", "node:main")
+    assert "The name 'main' is used by a node of type queue and an output." in refusal.message
     stale_branch = dispatch("set_pipeline", candidate("combined", "inbound", "inbound"), state, context)
     assert any(entry.error_code == "queue_no_consumer" for entry in stale_branch.validation.errors)
     stale_input = dispatch("set_pipeline", candidate("combined", "combined", "inbound"), state, context)

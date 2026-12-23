@@ -1177,9 +1177,7 @@ class ResumeCoordinator:
                 # A loss no leader has adopted is replayed by the first intake
                 # pass, whatever its closer and whatever the group's policy.
                 has_unadopted_group_loss = bool(
-                    factory.scheduler.list_unadopted_group_losses(
-                        run_id=run_id, verify_lineage=True, frame_kinds=settlement_bindings.closer_frame_kinds
-                    )
+                    factory.scheduler.list_unadopted_group_losses(run_id=run_id, verify_lineage=True, bindings=settlement_bindings)
                 )
                 # A failed inner group whose enclosing member has no loss yet
                 # is owed one, and only the first intake pass parks and stages
@@ -1431,7 +1429,7 @@ class ResumeCoordinator:
                     run_transform_runtime_preflights(
                         factory,
                         run_id,
-                        config,
+                        run_ctx.transforms,
                         run_ctx.ctx,
                         retry_manager=preflight_retry_manager,
                         shutdown_event=shutdown_event,
@@ -1446,7 +1444,7 @@ class ResumeCoordinator:
                     self._checkpoints.checkpoint_interrupted_progress(loop_ctx, coordination_token=coordination_token)
                     raise
             except BaseException as pending_exc:
-                cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=pending_exc)
+                cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=pending_exc, started_transforms=run_ctx.transforms)
                 raise
 
             cleanup_pending_exc: BaseException | None = None
@@ -1602,7 +1600,9 @@ class ResumeCoordinator:
                 raise
 
             finally:
-                cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=cleanup_pending_exc)
+                cleanup_plugins(
+                    config, run_ctx.ctx, include_source=False, pending_exc=cleanup_pending_exc, started_transforms=run_ctx.transforms
+                )
 
             return loop_ctx.counters.to_run_result(run_id, status=RunStatus.RUNNING)
         finally:

@@ -797,6 +797,7 @@ def register_test_node(
     *,
     node_type: NodeType = NodeType.TRANSFORM,
     plugin_name: str = "transform",
+    sequence: int | None = None,
 ) -> str:
     """Register an additional test node with sensible defaults.
 
@@ -804,6 +805,8 @@ def register_test_node(
     after make_recorder_with_run() creates the source.
 
     Defaults plugin_version="1.0", config={}, schema_config=observed.
+    A run gives every node its place in the pipeline as ``sequence``; pass it
+    where the code under test reads that order.
     Returns the node_id for convenience.
     """
     node = data_flow.register_node(
@@ -814,6 +817,7 @@ def register_test_node(
         config={},
         node_id=node_id,
         schema_config=_OBSERVED_SCHEMA,
+        sequence=sequence,
     )
     return node.node_id
 

@@ -27,6 +27,7 @@ from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig, resolv
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.factories import make_context
+from tests.helpers.tree_gate import iter_gate_sources
 from tests.unit.core.landscape.test_call_payload_publication import _run
 from tests.unit.plugins.transforms.aws.test_textract_inline_analysis import FakeInlineClient, _transform_for_client
 from tests.unit.plugins.transforms.aws.test_textract_inline_analysis import _row as _textract_row
@@ -90,16 +91,15 @@ def _reading_modules() -> frozenset[Path]:
     assert package.__file__ is not None
     root = Path(package.__file__).parent
     found = set()
-    for path in root.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+    for parsed in iter_gate_sources(root):
         if any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in ("retrieve", "retrieve_bounded")
             and ast.unparse(node.func.value) != "self"
-            for node in ast.walk(tree)
+            for node in ast.walk(parsed.tree)
         ):
-            found.add(path)
+            found.add(parsed.path)
     return frozenset(found)
 
 

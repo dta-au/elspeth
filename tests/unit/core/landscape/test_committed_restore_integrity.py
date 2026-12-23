@@ -200,7 +200,7 @@ def _aggregation() -> RecorderSetup:
         ),
         expansion_parent_token_id="tok-0",
         duration_ms=1.0,
-        success_reason=None,
+        success_reason_json=None,
         context_after=AggregationFlushContext(
             trigger_type=TriggerType.END_OF_SOURCE.value,
             buffer_size=2,

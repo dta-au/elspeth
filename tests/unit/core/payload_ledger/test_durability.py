@@ -1,26 +1,32 @@
 """A stable payload operation returns only after exact, independent confirmation."""
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import Connection, event
+from sqlalchemy import Connection, event, select
+from sqlalchemy.dialects import postgresql
 
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, LeaseDeadlineExpiredError, record_issued_deadline
 from elspeth.core.payload_ledger import arbitration
 from elspeth.core.payload_ledger.durability import (
+    POSTGRES_DURABILITY_COLUMNS,
+    POSTGRES_DURABILITY_SQL,
     PayloadCommitUnknown,
     PayloadDurabilityError,
     _CommitRoute,
     _postgres_route,
     durable_transaction,
+    require_postgres_route,
+    require_removal_route,
 )
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -53,11 +59,8 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 class DurabilityCases:
-    @pytest.mark.parametrize("expire_before_read", [True, False])
     @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
-    def test_arbitration_confirmation_deadline_is_an_unknown_commit(
-        self, ledger_db: LandscapeDB, tmp_path: Path, expire_before_read: bool, mode: LockMode
-    ) -> None:
+    def test_arbitration_confirmation_outlasts_the_writers_budget(self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode) -> None:
         binding = provision_payload_root(ledger_db, tmp_path / "root")
         owners: list[Connection] = []
         reads: list[Connection] = []
@@ -65,8 +68,36 @@ class DurabilityCases:
         def readback(conn: Connection) -> bool:
             assert owners[0].closed and conn is not owners[0] and conn.in_transaction()
             reads.append(conn)
+            return exact_readback(conn)
+
+        with (
+            patch.object(arbitration, "monotonic", return_value=10.0) as clock,
+            arbitration.arbitrate(
+                ledger_db, binding, mode, limits=limits(), deadline=20.0, owner_id="cleanup" if mode is LockMode.EXCLUSIVE else None
+            ) as scope,
+        ):
+            with durable_transaction(
+                ledger_db, transaction=partial(scope.transaction, before_binding=owners.append), confirm=readback
+            ) as conn:
+                conn.exec_driver_sql(_INSERT)
+                # The writer's budget ends before COMMIT. Only the read can decide the commit.
+                clock.return_value = 20.0
+            assert len(owners) == 1 and len(reads) == 1
+            # Leave the scope inside the confirmation's own budget.
+            clock.return_value = 10.0
+
+    @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
+    def test_arbitration_confirmation_deadline_is_an_unknown_commit(self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode) -> None:
+        binding = provision_payload_root(ledger_db, tmp_path / "root")
+        owners: list[Connection] = []
+        reads: list[Connection] = []
+        ended = 20.0 + limits().confirmation_timeout_ms / 1000
+
+        def readback(conn: Connection) -> bool:
+            assert owners[0].closed and conn is not owners[0] and conn.in_transaction()
+            reads.append(conn)
             found = exact_readback(conn)
-            clock.return_value = 20.0
+            clock.return_value = ended
             return found
 
         with (
@@ -78,10 +109,9 @@ class DurabilityCases:
             durable_transaction(ledger_db, transaction=partial(scope.transaction, before_binding=owners.append), confirm=readback) as conn,
         ):
             conn.exec_driver_sql(_INSERT)
-            if expire_before_read:
-                clock.return_value = 20.0
+            clock.return_value = 20.0
         assert isinstance(unknown.value.__cause__, arbitration.PayloadDeadlineError)
-        assert len(owners) == 1 and len(reads) == (0 if expire_before_read else 1)
+        assert len(owners) == 1 and len(reads) == 1
         with ledger_db.read_only_connection() as check:
             assert exact_readback(check)
 
@@ -124,6 +154,14 @@ class DurabilityCases:
         with ledger_db.connection() as conn:
             assert conn.exec_driver_sql("SELECT COUNT(*) FROM stable_cases").scalar_one() == 1
 
+    def test_a_refused_readback_names_its_reason(self, ledger_db: LandscapeDB) -> None:
+        def refused(conn: Connection) -> bool:
+            raise PayloadDurabilityError("synchronous_commit=off (required: on)")
+
+        with pytest.raises(PayloadCommitUnknown) as unknown, durable_transaction(ledger_db, confirm=refused) as conn:
+            conn.exec_driver_sql(_INSERT)
+        assert str(unknown.value) == "Payload authority confirmation unavailable: synchronous_commit=off (required: on)"
+
     def test_unknown_on_failed_readback(self, ledger_db: LandscapeDB) -> None:
         def unavailable(conn: Connection) -> bool:
             assert exact_readback(conn)
@@ -132,6 +170,7 @@ class DurabilityCases:
         with pytest.raises(PayloadCommitUnknown) as unknown, durable_transaction(ledger_db, confirm=unavailable) as conn:
             conn.exec_driver_sql(_INSERT)
         assert isinstance(unknown.value.__cause__, OSError)
+        assert str(unknown.value) == "Payload authority confirmation unavailable"
 
     def test_body_error_propagates_without_readback(self, ledger_db: LandscapeDB) -> None:
         def forbidden(conn: Connection) -> bool:
@@ -288,10 +327,14 @@ def test_postcommit_delivery_failure_is_not_swallowed(ledger_db: LandscapeDB) ->
     [
         ("on", "on", "on", "", False, _CommitRoute.POSTGRES_LOCAL),
         ("on", "on", "local", "", False, _CommitRoute.POSTGRES_LOCAL),
-        ("on", "on", "on", "ANY 1 (a,b)", False, _CommitRoute.POSTGRES_SYNCHRONOUS),
-        ("on", "on", "remote_apply", "*", False, _CommitRoute.POSTGRES_SYNCHRONOUS),
-        ("on", "on", "local", "*", False, _CommitRoute.UNQUALIFIED),
-        ("on", "on", "remote_write", "*", False, _CommitRoute.UNQUALIFIED),
+        ("on", "on", "on", "ANY 1 (a,b)", False, _CommitRoute.POSTGRES_LOCAL),
+        ("on", "on", "remote_apply", "*", False, _CommitRoute.POSTGRES_LOCAL),
+        ("on", "on", "local", "*", False, _CommitRoute.POSTGRES_LOCAL),
+        ("on", "on", "remote_write", "*", False, _CommitRoute.POSTGRES_LOCAL),
+        ("on", "on", "off", "*", False, _CommitRoute.UNQUALIFIED),
+        ("off", "on", "on", "*", False, _CommitRoute.UNQUALIFIED),
+        ("on", "off", "on", "*", False, _CommitRoute.UNQUALIFIED),
+        ("on", "on", "on", "*", True, _CommitRoute.UNQUALIFIED),
         ("on", "on", "off", "", False, _CommitRoute.UNQUALIFIED),
         ("off", "on", "on", "", False, _CommitRoute.UNQUALIFIED),
         ("on", "off", "on", "", False, _CommitRoute.UNQUALIFIED),
@@ -304,4 +347,115 @@ def test_postcommit_delivery_failure_is_not_swallowed(ledger_db: LandscapeDB) ->
 def test_postgres_route_classification(
     fsync: str, pages: str, level: str, standby: str | None, recovery: object, expected: _CommitRoute
 ) -> None:
-    assert _postgres_route(fsync, pages, level, standby, recovery) is expected
+    assert _postgres_route(fsync, pages, level, standby, recovery, False) is expected
+
+
+@pytest.mark.parametrize("fsync", ["on", "off"])
+@pytest.mark.parametrize("pages", ["on", "off"])
+@pytest.mark.parametrize("standby", ["", "ANY 1 (a,b)"])
+def test_aurora_route_does_not_read_local_disk_or_standby_settings(fsync: str, pages: str, standby: str) -> None:
+    assert _postgres_route(fsync, pages, "on", standby, False, True) is _CommitRoute.AURORA_STORAGE
+    assert require_postgres_route(fsync, pages, "on", standby, False, True) is _CommitRoute.AURORA_STORAGE
+
+
+@pytest.mark.parametrize(
+    ("settings", "named"),
+    [
+        # Recognised service: only the commit level, the role and the value types count.
+        (("on", "off", "off", "", False, True), "synchronous_commit=off (required: on)"),
+        (("on", "off", "local", "", False, True), "synchronous_commit=local (required: on)"),
+        (("on", "off", "remote_write", "", False, True), "synchronous_commit=remote_write (required: on)"),
+        (("on", "off", "remote_apply", "", False, True), "synchronous_commit=remote_apply (required: on)"),
+        (("on", "off", "surprise", "", False, True), "synchronous_commit=unrecognised (required: on)"),
+        (("on", "off", "on", "", True, True), "in_recovery=true (required: false)"),
+        (("on", "off", "on", "", 0, True), "in_recovery=unrecognised (required: false)"),
+        (("on", "off", "on", None, False, True), "synchronous_standby_names=unrecognised (required: text)"),
+        (("on", "on", "on", "", False, 1), "service=unrecognised (required: a recognised service)"),
+        (("on", "on", "on", "", False, None), "service=unrecognised (required: a recognised service)"),
+        (("on", "on", "on", "", False, "true"), "service=unrecognised (required: a recognised service)"),
+        # Ordinary PostgreSQL keeps every requirement.
+        (("off", "on", "on", "", False, False), "fsync=off (required: on)"),
+        (("on", "off", "on", "", False, False), "full_page_writes=off (required: on)"),
+        (("on", "on", "off", "", False, False), "synchronous_commit=off (required: on or local or remote_apply or remote_write)"),
+        (
+            ("on", "on", "surprise", "", False, False),
+            "synchronous_commit=unrecognised (required: on or local or remote_apply or remote_write)",
+        ),
+        (("on", "on", "off", "*", False, False), "synchronous_commit=off (required: on or local or remote_apply or remote_write)"),
+        (("on", "on", "on", "", True, False), "in_recovery=true (required: false)"),
+        (("on", "on", "on", None, False, False), "synchronous_standby_names=unrecognised (required: text)"),
+    ],
+)
+def test_postgres_refusal_names_the_setting_and_value(settings: tuple[object, ...], named: str) -> None:
+    assert _postgres_route(*settings) is _CommitRoute.UNQUALIFIED
+    with pytest.raises(PayloadDurabilityError) as refused:
+        require_postgres_route(*settings)
+    requirement, observed = str(refused.value).split(" Observed: ")
+    assert requirement.startswith("Landscape database cannot confirm durable commits: ")
+    assert named in requirement
+    assert "Commit requirements" in observed
+
+
+def test_the_fixed_profile_statement_selects_exactly_the_shared_columns() -> None:
+    compiled = select(*POSTGRES_DURABILITY_COLUMNS).compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    assert " ".join(str(compiled).split()) == POSTGRES_DURABILITY_SQL
+    assert re.findall(r"(?<!pg_catalog\.)\b\w+\(", POSTGRES_DURABILITY_SQL.replace("'pg_catalog.aurora_version()'", "''")) == []
+
+
+def test_postgres_refusal_lists_every_failed_setting_and_the_whole_profile() -> None:
+    with pytest.raises(PayloadDurabilityError) as refused:
+        require_postgres_route("off", "off", "on", "", False, False)
+    assert str(refused.value) == (
+        "Landscape database cannot confirm durable commits: fsync=off (required: on), full_page_writes=off (required: on). "
+        "Observed: service=postgresql, fsync=off, full_page_writes=off, synchronous_commit=on, synchronous_standby_names=empty, "
+        'in_recovery=false. See docs/runbooks/database-maintenance.md, "Commit requirements".'
+    )
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ("on", "off", "on", "private_standby", False, False),
+        ("on", "on", "off", "private_standby", False, False),
+        ("private_a", "private_b", "private_c", "private_d", "private_e", "private_f"),
+        ("on", "on", "private_c", "private_d", True, True),
+    ],
+)
+def test_postgres_refusal_never_prints_raw_values(settings: tuple[object, ...]) -> None:
+    with pytest.raises(PayloadDurabilityError) as refused:
+        require_postgres_route(*settings)
+    assert "private" not in str(refused.value)
+
+
+def _reporting(settings: tuple[object, ...]) -> MagicMock:
+    conn = MagicMock(spec_set=("dialect", "exec_driver_sql"))
+    conn.dialect.name = "postgresql"
+    conn.exec_driver_sql.return_value.one.return_value = settings
+    return conn
+
+
+@pytest.mark.parametrize(
+    ("settings", "allowed"),
+    [
+        (("on", "on", "on", "", False, False), True),
+        (("on", "on", "local", "", False, False), True),
+        (("on", "on", "on", "private_standby", False, False), False),
+        (("on", "on", "local", "private_standby", False, False), False),
+        # A failover on Aurora keeps the same storage volume, so names there decide nothing.
+        (("on", "off", "on", "private_standby", False, True), True),
+    ],
+)
+def test_only_an_ordinary_server_with_standbys_refuses_a_removal(settings: tuple[object, ...], allowed: bool) -> None:
+    conn = _reporting(settings)
+    if allowed:
+        require_removal_route(conn)
+        return
+    with pytest.raises(PayloadDurabilityError, match=r"^Payload removal is refused while .*synchronous_standby_names=set") as refused:
+        require_removal_route(conn)
+    assert "private" not in str(refused.value)
+
+
+def test_a_removal_needs_every_requirement_of_a_run() -> None:
+    conn = _reporting(("on", "off", "on", "", False, False))
+    with pytest.raises(PayloadDurabilityError, match="full_page_writes=off"):
+        require_removal_route(conn)

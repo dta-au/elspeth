@@ -8,14 +8,16 @@ strays and failed claims without a decision must stay loud.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from sqlalchemy import insert, update
 
-from elspeth.contracts import TokenInfo
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts import RowResult, TokenInfo
+from elspeth.contracts.audit import _TERMINAL_PAIR_FIELD_CONSTRAINTS, TokenRef
 from elspeth.contracts.coordination import mint_worker_id
-from elspeth.contracts.enums import TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import BarrierEmission, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -176,6 +178,72 @@ def test_peer_reaped_while_child_is_pending(scenario: str) -> None:
         with pytest.raises(OrchestrationInvariantError, match="Stranded"):
             processor._drain_scheduler_claims(ctx=ctx, pending_items=pending, recover_pending_sinks=False)
         assert original in pending
+
+
+_LOST_CLAIM_PAIRS = sorted(
+    pair
+    for pair in _LEGAL_TERMINAL_PAIRS - {(TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT)}
+    if "batch_id" not in _TERMINAL_PAIR_FIELD_CONSTRAINTS[pair].required
+)
+
+
+@pytest.mark.parametrize("recoveries", [1, 2])
+@pytest.mark.parametrize(("outcome", "path"), _LOST_CLAIM_PAIRS)
+def test_a_reclaimed_item_takes_a_lost_claims_outcome_alike_at_its_close_and_after_an_error(
+    outcome: TerminalOutcome, path: TerminalPath, recoveries: int
+) -> None:
+    """The re-claim that closes an item and the reader of one that ended on an error accept the same outcomes.
+
+    They differ in two ways. The re-claim holds the item, so its fence proves the chain; the reader has only
+    the events and checks each link. The reader also takes what the failed claim recorded itself, which a
+    claim that is still running returns on its own. An expansion's parent is left out: the re-claim finishes
+    it with its children, and the reader counts nothing until then. So is a batch's member, which its barrier
+    decides and not a claim.
+    """
+    processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
+    leader = leader_coordination_token(setup.factory, setup.run_id)
+    peer = member_token_for(setup.db.engine, worker_id=PEER_OWNER, run_id=setup.run_id)
+    _original, token = _enqueue_ready(setup, scheduler, clock, sequence=0)
+    claim = scheduler.claim_ready(member_token=peer, lease_owner=PEER_OWNER, lease_seconds=300)
+    assert claim is not None
+    constraints = _TERMINAL_PAIR_FIELD_CONSTRAINTS[(outcome, path)]
+    fields = {"error_hash": fake_error_hash("lost"), "sink_name": "out"}
+    # Written directly: some pairs need a sink's record as their witness, which neither side reads.
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            token_outcomes_table.insert().values(
+                outcome_id="lost",
+                run_id=setup.run_id,
+                token_id=token.token_id,
+                outcome=outcome.value,
+                path=path.value,
+                completed=1,
+                recorded_at=datetime.now(UTC),
+                **{**{field: fields[field] for field in constraints.required}, **constraints.exact},
+            )
+        )
+    for _ in range(recoveries):
+        expire_lease(setup.db.engine, claim.work_item_id, seconds_ago=900)
+        assert scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=60) == 1
+        claim = scheduler.claim_ready(member_token=peer, lease_owner=PEER_OWNER, lease_seconds=300)
+        assert claim is not None
+
+    ctx = PluginContext(run_id=setup.run_id, config={}, landscape=None, member_token=peer, work_item=claim)
+    closing = processor._result_recorded_by_lost_claim(token, ctx, coalesce_name=None, row_union_name=None)
+    at_the_close = []
+    if closing is not None:
+        result, children = closing
+        assert isinstance(result, RowResult) and children == []
+        at_the_close = [(result.outcome, result.path)]
+
+    scheduler.mark_failed(member_token=peer, work_item_id=claim.work_item_id, expected_lease_owner=PEER_OWNER)
+    try:
+        after_an_error = [(fact.outcome, fact.path) for fact in scheduler.reads.follower_results(run_id=setup.run_id)]
+    except AuditIntegrityError as exc:
+        assert "Unproven follower retry" in str(exc)
+        after_an_error = []
+
+    assert after_an_error == at_the_close
 
 
 def test_n1_stranded_ready_still_raises() -> None:

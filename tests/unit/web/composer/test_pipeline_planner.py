@@ -4278,7 +4278,7 @@ def test_gate_on_error_repair_feedback_carries_sink_connectivity_and_guidance() 
         "declared_sinks": ["cleaned"],
     }
     assert "gate" in entry["explanation"].lower()
-    assert "upsert_node" in entry["suggested_fix"]
+    assert "Set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks" in entry["suggested_fix"]
     assert "private_error_sink_canary" not in entry.get("explanation", "")
     assert "private_error_sink_canary" not in entry.get("suggested_fix", "")
 

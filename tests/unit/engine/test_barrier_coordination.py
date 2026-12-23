@@ -25,7 +25,6 @@ is the coordinator-level contract net.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event
@@ -39,6 +38,7 @@ from elspeth.contracts.barrier_scalars import BarrierScalars, CoalescePendingSca
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome, TerminalPath, TriggerType
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.results import RowResult, failed_barrier_group_results
 from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkItem, TokenWorkStatus
@@ -157,7 +157,7 @@ class RecordingScheduler:
         return len(tuple(token_ids))
 
     def list_unadopted_group_losses(
-        self, *, run_id: str, verify_lineage: bool = False, frame_kinds: Mapping[str, FrameKind] | None = None
+        self, *, run_id: str, verify_lineage: bool = False, bindings: GroupBindingView | None = None
     ) -> list[object]:
         return list(self.losses)
 
@@ -220,6 +220,9 @@ class RecordingCoalesceExecutor:
 
     def notify_branch_lost(self, **kwargs: object) -> CoalesceOutcome | None:
         return None
+
+    def closed_by_failure(self, coalesce_name: str, fork_group_id: str) -> bool:
+        return False
 
 
 class RecordingRowUnionExecutor:
@@ -1019,6 +1022,9 @@ class TestGroupLossReplayAndRestore:
             def notify_branch_lost(self, **kwargs: object) -> None:
                 notified.append(kwargs)
                 return None
+
+            def closed_by_failure(self, coalesce_name: str, fork_group_id: str) -> bool:
+                return False
 
         loss = SimpleNamespace(
             loss_id="loss-1",

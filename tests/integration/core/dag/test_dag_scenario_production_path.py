@@ -61,6 +61,7 @@ from tests.fixtures.dag_scenario_corpus.schema import (
     SinkOutputProjection,
     SummaryRunExpectation,
 )
+from tests.helpers.group_loss_facts import group_loss_facts
 
 MANIFEST = load_manifest()
 RUN_CASES = [
@@ -2809,6 +2810,16 @@ def test_row_union_recovery_preserves_exact_complete_group_release(
     assert proof.effect_count_before == proof.effect_count_after == 1
     assert proof.artifact_count_before == proof.publication_count_before == 0
     assert proof.artifact_count_after == proof.publication_count_after == 1
+    # The projection above leaves the loss ledger out, so compare it here.
+    ledgers = []
+    for leg in ("uninterrupted", "recovery"):
+        database = LandscapeDB(f"sqlite:///{tmp_path / leg / 'audit.db'}")
+        try:
+            with database.connection() as conn:
+                ledgers.append(group_loss_facts(conn))
+        finally:
+            database.close()
+    assert ledgers[0] == ledgers[1]
 
 
 def test_recovery_durable_oracle_rejects_shared_serializer_record_family_omission(

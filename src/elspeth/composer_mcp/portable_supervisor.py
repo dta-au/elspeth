@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,7 +29,12 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "contracts"))
     from process_watchdog_wire import GRACE_NS, FrameKind, FrameReader, WatchdogFrame, WatchdogProtocolError, encode_frame
 
-STARTUP_NS = 2_000_000_000
+# From launch to the child's authenticated HELLO. Provisional: chosen generously so
+# that a slow or busy machine still starts, not calibrated against measurements.
+STARTUP_NS = 30_000_000_000
+# The same span once a stop is requested. Nothing is loaded or running before HELLO,
+# so a longer start never lets a child stay on after its owner has gone.
+STOPPED_STARTUP_NS = 2_000_000_000
 EXIT_NS = 2_000_000_000
 POLL_SECONDS = 0.02
 PEER_LIMIT = 8
@@ -143,7 +149,7 @@ class _Supervisor:
             control: socket.socket | None = None
             outgoing = bytearray()
             attempts = 0
-            startup_deadline = self.clock() + STARTUP_NS
+            launched_at = self.clock()
             shutdown_sent = False
             listener_open = True
 
@@ -185,9 +191,24 @@ class _Supervisor:
                     if status is not None:
                         return status if status != 0 else 0 if self.completed and not self.failed else 2
                     now = self.clock()
+                    if listener_open and self.dedicated_cli and os.getppid() != self._controller_parent:
+                        # The controller died. Only Linux delivers a signal for this,
+                        # and a child that is still starting does not read stdin yet.
+                        self.stop_requested = True
+                    stopped = self.stop_requested
+                    startup_deadline = launched_at + (STOPPED_STARTUP_NS if stopped else STARTUP_NS)
                     if control is None and not self.completed and listener_open and now >= startup_deadline:
                         self.failed = True
-                        return self._kill_and_reap() or 2
+                        status = self._kill_and_reap() or 2
+                        if not stopped and sys.stderr is not None:
+                            # Last, so that a client that does not read stderr cannot delay the kill.
+                            # A client that closed stderr misses the line; the status stays the same.
+                            with suppress(OSError):
+                                sys.stderr.write(
+                                    "Composer MCP server ended: it did not complete its start within "
+                                    f"{STARTUP_NS // 1_000_000_000} seconds (slow or busy machine, or a failed start)\n"
+                                )
+                        return status
                     if self.deadline is not None and now >= self.deadline:
                         self.failed = True
                         return self._kill_and_reap() or 2

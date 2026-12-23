@@ -28,7 +28,8 @@ guarantee (§A.2).
 All write transactions use the slice-1 write-intent discipline
 (:func:`~elspeth.core.landscape.database.begin_write` — ``BEGIN IMMEDIATE``,
 WAL write lock at BEGIN, ``OperationalError("database is locked")`` after the
-5000 ms ``busy_timeout`` poll).
+run liveness window; heartbeats and best-effort events ask once, for the
+5000 ms ``busy_timeout``).
 
 Slice ownership of the §G verb surface (this module is slice 2):
 
@@ -66,7 +67,7 @@ from typing import Literal, Never, TypeIs, get_args
 
 from sqlalchemy import ColumnElement, and_, case, insert, select, update
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy
 from elspeth.contracts.coordination import (
@@ -82,6 +83,7 @@ from elspeth.contracts.coordination import (
 from elspeth.contracts.enums import CallStatus, CallType, RunStatus
 from elspeth.contracts.errors import (
     AuditIntegrityError,
+    HeartbeatUnansweredError,
     JoinRefusedError,
     RunLeadershipLostError,
     RunMembershipLostError,
@@ -94,9 +96,11 @@ from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.database import (
     WRITE_INTENT_OPTION,
+    SQLiteBeginBusy,
     Tier1Engine,
     _maybe_serialize_shared_connection,
     begin_write,
+    sqlite_standing_wait,
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -114,7 +118,13 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     runs_table,
 )
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError
+from elspeth.core.payload_ledger.arbitration import (
+    ArbitrationScope,
+    PayloadContentionError,
+    PayloadDeadlineError,
+    start_statement_limit,
+    transient_reason,
+)
 from elspeth.core.payload_ledger.authority import require_joinable_run_on
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.durability import durable_engine_transaction
@@ -144,6 +154,7 @@ def _bound_heartbeat_statement_waits(conn: Connection) -> None:
     if conn.dialect.name == "postgresql":
         # A lock timeout must precede the whole-statement limit, otherwise
         # PostgreSQL reports generic cancellation instead of lock contention.
+        start_statement_limit(5.0)
         conn.exec_driver_sql("SET LOCAL lock_timeout = '4000ms'")
         conn.exec_driver_sql("SET LOCAL statement_timeout = '5000ms'")
 
@@ -159,7 +170,7 @@ def fenced_heartbeat_transaction(engine: Tier1Engine, *, member_token: WorkerMem
     """
     if not isinstance(member_token, WorkerMembershipToken):
         raise TypeError("worker heartbeat requires a WorkerMembershipToken")
-    with begin_write(engine) as conn:
+    with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine)) as conn:
         _bound_heartbeat_statement_waits(conn)
         locked_seat = conn.execute(
             select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == member_token.run_id).with_for_update()
@@ -543,14 +554,19 @@ def _record_best_effort_event(
     on the ``record_heartbeat_degraded`` path it would crash the heartbeat thread
     before it latches coordination-lost. So every DB-layer write fault is recorded
     (logged) and surfaced as the declared ``LOST_TO_DB_FAULT`` result instead of
-    raising. Transient write contention ("database is locked") logs at WARNING;
+    raising. Transient write contention ("database is locked", or
+    ``SQLiteBeginBusy`` from a SQLCipher Landscape) logs at WARNING;
     any other DB fault (FK miss on a vanished run, ``event_id`` dedup collision,
     real corruption) logs at ERROR so it stays visible and alarmable without
     crashing the leader. Non-DB faults (e.g. a ``canonical_json`` ``TypeError``)
     are not ``SQLAlchemyError`` and still surface as the programmer errors they are.
     """
     try:
-        with begin_write(engine) if arbitration is None else arbitration.coordination_transaction(engine) as conn:
+        # Best effort: keep the standing lock wait, never the patient default.
+        standing = sqlite_standing_wait(engine)
+        with (
+            begin_write(engine, sqlite_busy_timeout_ms=standing) if arbitration is None else arbitration.coordination_transaction(engine)
+        ) as conn:
             if arbitration is None:
                 _bound_heartbeat_statement_waits(conn)
             record_coordination_event(
@@ -562,8 +578,8 @@ def _record_best_effort_event(
                 recorded_at=recorded_at,
                 context=context,
             )
-    except (SQLAlchemyError, PayloadContentionError, PayloadDeadlineError) as exc:
-        busy = isinstance(exc, (PayloadContentionError, PayloadDeadlineError)) or _is_database_locked(exc)
+    except (SQLAlchemyError, SQLiteBeginBusy, PayloadContentionError, PayloadDeadlineError) as exc:
+        busy = isinstance(exc, (SQLiteBeginBusy, PayloadContentionError, PayloadDeadlineError)) or _is_database_locked(exc)
         level = logging.WARNING if busy else logging.ERROR
         logger.log(
             level,
@@ -1878,6 +1894,11 @@ class RunCoordinationRepository:
         A token for a row that does not exist at all is not a coordination
         outcome: registration precedes the heartbeat thread by construction,
         so a vanished row is audit corruption (``AuditIntegrityError``).
+
+        A database that does not answer raises ``HeartbeatUnansweredError``,
+        by the payload ledger's rules for a wait. A broken store raises its
+        own error. A beat whose COMMIT was lost may have been saved; the next
+        one renews the same deadlines, so nothing depends on which.
         """
         if not isinstance(member_token, WorkerMembershipToken):
             raise TypeError("worker heartbeat requires a WorkerMembershipToken")
@@ -1950,6 +1971,13 @@ class RunCoordinationRepository:
                 context={"verb": "worker_heartbeat", "fence": "membership"},
             )
             return WorkerMembershipLost(member_token=member_token)
+        except SQLiteBeginBusy as exc:
+            raise HeartbeatUnansweredError("lock") from exc
+        except DBAPIError as exc:
+            reason = transient_reason(exc, self._engine)
+            if reason is None:
+                raise
+            raise HeartbeatUnansweredError(reason) from exc
         return CoordinationSnapshot(
             leader_worker_id=seat.leader_worker_id,
             leader_epoch=int(seat.leader_epoch),

@@ -20,7 +20,7 @@ only on the parameters passed in.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts import errors as contract_errors
@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from elspeth.contracts import TransformProtocol
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.core.landscape.factory import RecorderFactory
-    from elspeth.engine.orchestrator.types import PipelineConfig
     from elspeth.engine.retry import RetryManager
 
 
@@ -75,7 +74,7 @@ def _invoke_runtime_preflight(permit: AdmissionPermit, transform: TransformProto
 def run_transform_runtime_preflights(
     factory: RecorderFactory,
     run_id: str,
-    config: PipelineConfig,
+    transforms: Sequence[TransformProtocol],
     ctx: PluginContext,
     *,
     retry_manager: RetryManager | None = None,
@@ -91,7 +90,7 @@ def run_transform_runtime_preflights(
         return permit
 
     check_admission()
-    for transform in config.transforms:
+    for transform in transforms:
         if not transform.requires_runtime_preflight:
             continue
         check_admission()

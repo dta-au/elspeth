@@ -19,13 +19,11 @@ from elspeth.contracts.contexts import LifecycleContext
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
-from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
-from elspeth.plugins.infrastructure.manager import PluginManager
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_replicate import BatchReplicate
 from elspeth.plugins.transforms.blob_text_expand import BlobTextExpand
 from tests.fixtures.plugins import _TestSchema
-from tests.integration.pipeline.payload_reference_harness import OBSERVED, PayloadPipeline
+from tests.integration.pipeline.payload_reference_harness import OBSERVED, PayloadPipeline, install_transform
 
 _LATE = b"registered later\n"
 _ABSENT = sha256(_LATE).hexdigest()
@@ -213,16 +211,9 @@ class ReadReference(BaseTransform):
         return TransformResult.success(row, success_reason={"action": "read"})
 
 
-def _install(monkeypatch: pytest.MonkeyPatch, plugin: type[BaseTransform]) -> None:
-    manager = PluginManager()
-    manager.register_builtin_plugins()
-    manager.register(create_dynamic_hookimpl([plugin], "elspeth_get_transforms"))
-    monkeypatch.setattr("elspeth.plugins.infrastructure.manager.get_shared_plugin_manager", lambda: manager)
-
-
 @pytest.mark.parametrize("register_before_resume", [False, True])
 def test_custom_step_returns_its_own_row_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, register_before_resume: bool) -> None:
-    _install(monkeypatch, ReadReference)
+    install_transform(monkeypatch, ReadReference)
     pipeline = PayloadPipeline.create(tmp_path, sinks=("out", "failed"))
     present = pipeline.register(b"usable text\n")
     pipeline.source_rows(
@@ -251,8 +242,8 @@ class ReadBatchReferences(ReadReference):
     is_batch_aware = True
 
     def process(self, rows: Any, ctx: Any) -> TransformResult:
-        # A run starts its transforms, but not a collector's plugin.
-        payloads = self._payloads if self._payloads is not None else ctx.payload_store
+        payloads = self._payloads
+        assert payloads is not None
         found = []
         for row in rows:
             try:
@@ -268,7 +259,7 @@ class ReadBatchReferences(ReadReference):
 def test_custom_batch_step_finds_the_same_references_after_a_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, register_before_resume: bool
 ) -> None:
-    _install(monkeypatch, ReadBatchReferences)
+    install_transform(monkeypatch, ReadBatchReferences)
     pipeline = PayloadPipeline.create(tmp_path, sinks=("out", "failed"))
     references = [pipeline.register(b"text a\n"), _ABSENT, pipeline.register(b"text c\n")]
     if shape == "aggregation":
@@ -323,7 +314,10 @@ def test_registered_payload_with_damaged_bytes_still_ends_the_run(tmp_path: Path
 @pytest.mark.parametrize("registered_later", [False, True])
 @pytest.mark.parametrize("mode", ["replay", "verify"])
 def test_replay_gives_the_refused_row_its_recorded_error(tmp_path: Path, mode: str, registered_later: bool) -> None:
-    pipeline = PayloadPipeline.create(tmp_path, sinks=("out", "failed"))
+    exercise_replayed_refusals(PayloadPipeline.create(tmp_path, sinks=("out", "failed")), mode, registered_later=registered_later)
+
+
+def exercise_replayed_refusals(pipeline: PayloadPipeline, mode: str, *, registered_later: bool) -> None:
     present = pipeline.register(b"usable text\n")
     pipeline.source_rows(
         {"name": "absent", "blob_ref": _ABSENT}, {"name": "text", "blob_ref": "n/a"}, {"name": "good", "blob_ref": present}
@@ -344,8 +338,11 @@ def test_replay_gives_the_refused_row_its_recorded_error(tmp_path: Path, mode: s
 
 @pytest.mark.parametrize("mode", ["replay", "verify"])
 def test_replay_keeps_each_rows_own_decision_about_one_reference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    exercise_replayed_row_decisions(PayloadPipeline.create(tmp_path, sinks=("out", "failed")), monkeypatch, mode)
+
+
+def exercise_replayed_row_decisions(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """The bytes arrive between two rows that name them, so the run refuses the first row's reference only."""
-    pipeline = PayloadPipeline.create(tmp_path, sinks=("out", "failed"))
     pipeline.source_rows({"name": "early", "blob_ref": _ABSENT}, {"name": "late", "blob_ref": _ABSENT})
     _expand(pipeline, "rows", on_error="failed")
     pipeline.config["concurrency"] = {"max_workers": 1}

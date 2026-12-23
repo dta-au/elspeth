@@ -48,6 +48,7 @@ from tests.fixtures.exception_diagnostic_consumers import (
     exercise_plugin_retryable_decision,
     exercise_plugin_status_code,
 )
+from tests.fixtures.exception_session_damage_consumer import exercise_damaged_session_id, exercise_damaged_session_state
 from tests.helpers.exception_diagnostics import DiagnosticCase
 
 
@@ -489,6 +490,13 @@ DIAGNOSTIC_CASES = (
         "Actual failed-turn producer to registered web response.",
         exercise_audit_failed_turn,
     ),
+    DiagnosticCase(
+        errors.AuditIntegrityError,
+        frozenset({"damaged_session_state"}),
+        "control",
+        "The actual MCP server refuses one session for damage inside it, and stops for damage of unknown reach.",
+        exercise_damaged_session_state,
+    ),
     *_text_cases(
         errors.SchedulerLeaseLostError,
         {"work_item_id": "fixed-work", "lease_owner": "fixed-owner", "run_id": "fixed-run"},
@@ -496,6 +504,7 @@ DIAGNOSTIC_CASES = (
         "lease_owner",
         "run_id",
     ),
+    *_text_cases(errors.HeartbeatUnansweredError, {"reason": "lock"}, "reason"),
     *_text_cases(
         errors.RunLeadershipLostError,
         {"run_id": "fixed-run", "worker_id": "fixed-worker", "leader_epoch": 7, "verb": "fixed-verb"},
@@ -909,6 +918,13 @@ DIAGNOSTIC_CASES = (
         {"requested_session_id": "fixed-requested", "active_session_id": "fixed-active"},
         "requested_session_id",
         "active_session_id",
+    ),
+    DiagnosticCase(
+        session.DamagedSessionError,
+        frozenset({"session_id"}),
+        "structured",
+        "The actual MCP refusal names the damaged session.",
+        exercise_damaged_session_id,
     ),
     *_text_cases(session.SessionNotFoundError, {"session_id": "fixed-session"}, "session_id"),
     *_inherited_cases(),

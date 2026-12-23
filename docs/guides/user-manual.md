@@ -150,6 +150,35 @@ trail later, use `--format json` — the `run_completed` and `execution_result`
 events both carry `run_id` — or query the most recent run with
 `elspeth explain --run latest`.
 
+### Errors in JSON Mode
+
+`run`, `resume`, `export-resume`, `abandon` and `join` take `--format json`.
+Standard output then carries only the result document or event stream. Error
+events go to stderr, one JSON object per line, and share that stream with
+diagnostics. Read stderr line by line:
+
+- An **error event** is a line with a JSON object that has `event` and no
+  `level`. One failure can write more than one, such as `phase_error` and then
+  `error` from `run`.
+- A **log record** is a JSON object with `event`, `level` and `timestamp`. It
+  can come before or after an error event.
+- **Skip every other line.** Console telemetry has its own format, and a
+  library or Python itself can write a warning as text.
+
+```bash
+elspeth run --settings settings.yaml --execute --format json 2>run.err
+jq -cR 'fromjson? | objects | select(has("event") and (has("level") | not))' run.err
+```
+
+A failure found before the work starts, such as a missing settings file or an
+invalid setting, is still reported as text with a nonzero exit code and no
+error event.
+
+A write that finds the audit database locked waits for up to 80 seconds. The
+command logs that it is waiting: as a text line in console mode, and as a log
+record with `"level": "warning"` in JSON mode. See
+[Resume a failed run](../runbooks/resume-failed-run.md).
+
 ### Exit Codes
 
 `elspeth run --execute` (and `elspeth resume --execute`) exit with the
@@ -815,7 +844,7 @@ What Composer will not do:
   so is a copy, in a forked session, of a file the LLM created.
 - **Use `default_content`.** A fallback value for rows that match no entry is
   not available in Composer. Ask for unmatched rows to fail and go to an error
-  output (`on_miss: fail`, the default) or to carry a null (`on_miss: null`).
+  output (`on_miss: fail`, the default) or to carry a null (`on_miss: "null"`, quoted).
 - **Import literal content.** **Import YAML** refuses a `file_inject` node
   whose `content` is written out as text, or that sets `default_content`. The
   message names the node and the option. Remove that option from the YAML,

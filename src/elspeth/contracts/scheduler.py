@@ -43,17 +43,27 @@ class SchedulerEventType(StrEnum):
     RESUME_REQUEUE_FAILED = "resume_requeue_failed"
 
 
-FOLLOWER_RESULT_PAIRS = frozenset(
+# A row that ends inside its claim: the outcome is recorded and nothing is left
+# to write or run. A sink-bound row, a barrier arrival and a parent whose
+# children still need their work items are not finished by their claim.
+FINISHED_IN_CLAIM_PAIRS = frozenset(
     {
         (TerminalOutcome.SUCCESS, TerminalPath.GATE_DISCARDED),
         (TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED),
         (TerminalOutcome.FAILURE, TerminalPath.GATE_ERROR_DISCARDED),
         (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE),
         (TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
+    }
+)
+# A parent whose children committed with its outcome. Its claim's close creates
+# their work items, so the outcome does not finish the claim.
+CHILDREN_OWED_PAIRS = frozenset(
+    {
         (TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT),
         (TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT),
     }
 )
+FOLLOWER_RESULT_PAIRS = FINISHED_IN_CLAIM_PAIRS | CHILDREN_OWED_PAIRS
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +180,10 @@ class GroupLossSpec:
     # leaves the loss for the intake replay, which is then its only
     # application.
     applied_in_memory_epoch: int | None = None
+    # The loss is already in the ledger: it committed with the outcome of the
+    # token this claim holds. The claim's close then writes nothing for it
+    # except the adoption above.
+    committed_with_outcome: bool = False
 
 
 @dataclass(frozen=True)
@@ -395,3 +409,36 @@ class ResumeCoverageRefusal:
             )
         if list(self.first_token_ids) != sorted(set(self.first_token_ids)):
             raise ValueError("first_token_ids must be sorted and distinct")
+
+
+@dataclass(frozen=True, slots=True)
+class RemainingWork:
+    """The work a run still owes, in an order every legal step moves down.
+
+    ``by_position`` maps a pipeline position to its (claimable, blocked) item
+    counts. Work only moves forward through the graph: finishing or blocking an
+    item lowers its own position, and whatever it emits lands at a later one.
+    Compared from the first position on, the counts therefore fall whatever the
+    size of a fan-out, and cannot fall for ever. A merged token continues at the
+    step of its own coalesce, so it takes a position after that barrier's
+    arrivals.
+    """
+
+    rows_entered: int
+    by_position: Mapping[tuple[int, bool], tuple[int, int]]
+    sink_handoffs: int
+    peer_leases: int
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "by_position")
+
+    def advanced_since(self, earlier: RemainingWork) -> bool:
+        """Whether another source row entered the queue or the run got closer to its end."""
+        if self.rows_entered != earlier.rows_entered:
+            return self.rows_entered > earlier.rows_entered
+        for position in sorted({*self.by_position, *earlier.by_position}):
+            now = self.by_position[position] if position in self.by_position else (0, 0)
+            before = earlier.by_position[position] if position in earlier.by_position else (0, 0)
+            if now != before:
+                return now < before
+        return (self.sink_handoffs, self.peer_leases) < (earlier.sink_handoffs, earlier.peer_leases)

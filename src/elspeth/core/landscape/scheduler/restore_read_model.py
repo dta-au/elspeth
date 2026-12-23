@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol, TypeGuard
 
-from sqlalchemy import String, and_, case, column, func, literal, or_, select, tuple_, values
+from sqlalchemy import String, and_, case, column, false, func, literal, or_, select, true, values
 from sqlalchemy.sql import ColumnElement, FromClause, Select, Subquery
 from sqlalchemy.sql.selectable import Exists
 
@@ -50,15 +50,15 @@ from elspeth.contracts.enums import (
     TerminalPath,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.identity import LineageFrame, innermost_own_frame
-from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem
+from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame
+from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem, TokenWorkStatus
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import RecordedCollectorGroupFailureHold, parse_collector_group_failure_hold
 from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
-from elspeth.core.landscape.lineage_frames import load_lineage_frame
+from elspeth.core.landscape.lineage_frames import load_lineage_frame, load_member_keys
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
 from elspeth.core.landscape.scheduler.collector_residual import read_collector_residual
 from elspeth.core.landscape.scheduler.group_losses import (
@@ -83,6 +83,7 @@ from elspeth.core.landscape.schema import (
     group_losses_table,
     group_records_table,
     node_states_table,
+    nodes_table,
     routing_events_table,
     runs_table,
     token_lineage_frames_table,
@@ -94,7 +95,7 @@ from elspeth.core.landscape.schema import (
 )
 
 _TOKEN_ID_CHUNK_SIZE = 500
-_FAILURE_CANDIDATE_BATCH_SIZE = 64
+_FAILURE_CANDIDATE_PAGE_SIZE = 1000
 
 
 def _branch_names(value: object) -> TypeGuard[list[str]]:
@@ -314,20 +315,56 @@ class BarrierRestoreReadModel:
         decoded lineage_path must equal the token's token_lineage_frames rows
         exactly (both directions — a frames row absent from the codec path
         and a codec frame absent from the table are BOTH AuditIntegrityError).
+
+        One divergence is sanctioned (ruling 27, as in
+        ``RowTokenRepository._assert_parent_lineage``): a row_union releases
+        the original token with its FORK frame popped, and the frames table
+        keeps the mint path, so a token a later barrier holds after that
+        release carries its mint frames minus that ONE FORK frame. The
+        durable witness is the token's own journal row at the row_union
+        barrier (``barrier_key`` equal to ``row_union_name``) having left
+        BLOCKED; a row of the same token at any other barrier is not one.
         """
         table_paths = self._load_lineage_paths(run_id, [item.token_id for item in items])
-        for item in items:
-            if item.lineage_path != table_paths[item.token_id]:
-                raise AuditIntegrityError(
-                    f"lineage journal/table divergence for token {item.token_id!r} (run {run_id!r}): "
-                    f"journal={item.lineage_path!r} table={table_paths[item.token_id]!r}"
+        divergent = [item for item in items if item.lineage_path != table_paths[item.token_id]]
+        if not divergent:
+            return
+        released: set[str] = set()
+        for chunk in bind_budget_chunks(sorted({item.token_id for item in divergent})):
+            released.update(
+                str(row.token_id)
+                for row in self._ops.execute_fetchall(
+                    select(token_work_items_table.c.token_id)
+                    .where(token_work_items_table.c.run_id == run_id)
+                    .where(token_work_items_table.c.token_id.in_(chunk))
+                    # Every journal row of a branch token carries the union's
+                    # name; the union's own barrier row is the one keyed by it.
+                    .where(token_work_items_table.c.row_union_name.is_not(None))
+                    .where(token_work_items_table.c.barrier_key == token_work_items_table.c.row_union_name)
+                    .where(token_work_items_table.c.status != TokenWorkStatus.BLOCKED.value)
+                    .distinct()
                 )
+            )
+        for item in divergent:
+            mint = table_paths[item.token_id]
+            if item.token_id in released and any(
+                frame.kind is FrameKind.FORK and item.lineage_path == pop_fork_frame(mint, group_id=frame.group_id) for frame in mint
+            ):
+                continue
+            raise AuditIntegrityError(
+                f"lineage journal/table divergence for token {item.token_id!r} (run {run_id!r}): "
+                f"journal={item.lineage_path!r} table={mint!r}"
+            )
 
-    def list_live_buffered_outcomes(self, ref: TokenRef) -> list[TokenOutcome]:
-        """All live BUFFERED outcomes for one token.
+    def list_live_buffered_outcomes(self, ref: TokenRef, *, aggregation_node_id: str | None = None) -> list[TokenOutcome]:
+        """All live BUFFERED outcomes for one token, or only those of one aggregation node.
 
         "Live" means the token has no completed outcome; a flushed token's
-        BUFFERED row is dead history and exempt. Multiple live rows signal a
+        BUFFERED row is dead history and exempt. A passthrough aggregation
+        releases the token it held, so a live token carries one BUFFERED row
+        for every aggregation that has held it. ``aggregation_node_id`` keeps
+        the rows accepted into that node's batches, a retried batch included:
+        a token reaches a node once, so more than one of those rows signals a
         duplicate barrier acceptance that restore must refuse loudly.
         """
         terminal = token_outcomes_table.alias("terminal_outcomes")
@@ -347,6 +384,15 @@ class BarrierRestoreReadModel:
             .where(~terminal_witness)
             .order_by(token_outcomes_table.c.recorded_at, token_outcomes_table.c.outcome_id)
         )
+        if aggregation_node_id is not None:
+            query = query.where(
+                select(batches_table.c.batch_id)
+                .where(batches_table.c.batch_id == token_outcomes_table.c.batch_id)
+                .where(batches_table.c.run_id == ref.run_id)
+                .where(batches_table.c.aggregation_node_id == aggregation_node_id)
+                .correlate(token_outcomes_table)
+                .exists()
+            )
         return [self._token_outcome_loader.load(row) for row in self._ops.execute_fetchall(query)]
 
     def get_max_node_state_attempts(
@@ -778,7 +824,7 @@ class BarrierRestoreReadModel:
             .distinct()
         )
         rows = self._ops.execute_fetchall(query)
-        return frozenset(row.member_key for row in rows)
+        return load_member_keys(rows, run_id=run_id, group_id=group_id)
 
     def get_group_member_ordinals(self, *, run_id: str, opener_token_id: str) -> dict[str, int]:
         """member token_id -> opener expansion ordinal (spec §5 flush order, decision 11).
@@ -1114,41 +1160,116 @@ class BarrierRestoreReadModel:
         check_group_lineage: Callable[[str], None],
         best_effort_by_opener: Mapping[str, str] | None = None,
     ) -> Iterator[tuple[str, str]]:
-        """Yield potential enclosing losses in bounded pages. Point reads prove the exact roster."""
+        """Yield potential enclosing losses in closer and group order. Point reads prove the exact roster.
+
+        Each page takes the next group ids that carry failure evidence at one
+        closer and then tests only those, so memory holds one page and no page
+        reads the settled history before its cursor again. Only the groups that
+        may owe a loss are fetched, and the last id of a full page.
+        """
+        nodes_by_collector: dict[str, list[str]] = {}
+        for node_id, name in collector_by_node.items():
+            nodes_by_collector.setdefault(name, []).append(node_id)
+        for closer_name in sorted({*coalesce_closer_nodes, *nodes_by_collector}):
+            after: str | None = None
+            while True:
+                page = self._ops.execute_fetchall(
+                    self._failure_candidate_page(
+                        run_id=run_id,
+                        closer_name=closer_name,
+                        collector_nodes=nodes_by_collector.get(closer_name, ()),
+                        after=after,
+                        coalesce_closer_nodes=coalesce_closer_nodes,
+                        collector_by_node=collector_by_node,
+                        empty_collector_by_opener=empty_collector_by_opener,
+                        scope_opener_nodes=scope_opener_nodes,
+                        fork_branch_closers=fork_branch_closers,
+                        enclosing_fork_closers=enclosing_fork_closers,
+                        best_effort_by_opener=best_effort_by_opener,
+                    )
+                )
+                for row in page:
+                    if row.delivery_unproven is None:
+                        # The last id of a full page, of a group that owes nothing.
+                        continue
+                    group_id = str(row.group_id)
+                    if row.delivery_unproven:
+                        check_group_lineage(group_id)
+                        raise AuditIntegrityError(
+                            f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}."
+                        )
+                    yield closer_name, group_id
+                if not page or page[-1].position != _FAILURE_CANDIDATE_PAGE_SIZE:
+                    break
+                after = str(page[-1].group_id)
+
+    def _failure_candidate_page(
+        self,
+        *,
+        run_id: str,
+        closer_name: str,
+        collector_nodes: Sequence[str],
+        after: str | None,
+        coalesce_closer_nodes: Mapping[str, str],
+        collector_by_node: Mapping[str, str],
+        empty_collector_by_opener: Mapping[str, str],
+        scope_opener_nodes: Sequence[str],
+        fork_branch_closers: Mapping[str, str],
+        enclosing_fork_closers: Mapping[str, str] | None,
+        best_effort_by_opener: Mapping[str, str] | None,
+    ) -> Select[tuple[str, int, bool | None]]:
+        """The groups that may owe an enclosing loss among the next ones with failure evidence at one closer.
+
+        ``position`` counts the tested groups. The group at the page size is
+        returned in any case: it shows that the page is full, and the next page
+        starts after it. ``delivery_unproven`` is NULL if that group owes nothing,
+        and true for a group whose enclosing loss is on record while its member
+        lineage is not valid.
+        """
         failures = collector_group_failures_table
-        coalesce_candidates = (
-            select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
-            .where(group_losses_table.c.run_id == run_id, group_losses_table.c.closer_name.in_(coalesce_closer_nodes))
-            .distinct()
-        )
-        if collector_by_node:
-            recorded = select(case(dict(collector_by_node), value=failures.c.collector_node_id), failures.c.group_id).where(
-                failures.c.run_id == run_id, failures.c.collector_node_id.in_(collector_by_node)
-            )
-            if best_effort_by_opener:
+        losses = group_losses_table.c
+
+        def next_groups(evidence: Select[tuple[str]], group_id: ColumnElement[str]) -> Select[tuple[str]]:
+            """One arm of the page: seek past the cursor, and never read more than a page."""
+            if after is not None:
+                evidence = evidence.where(group_id > after)
+            return evidence.order_by(group_id).limit(_FAILURE_CANDIDATE_PAGE_SIZE)
+
+        arms: list[Select[tuple[str]]] = []
+        if closer_name in coalesce_closer_nodes:
+            lost = select(losses.group_id).where(losses.run_id == run_id, losses.closer_name == closer_name).distinct()
+            arms.append(next_groups(lost, losses.group_id))
+        if collector_nodes:
+            recorded = select(failures.c.group_id).where(failures.c.run_id == run_id, failures.c.collector_node_id.in_(collector_nodes))
+            arms.append(next_groups(recorded, failures.c.group_id))
+            if best_effort_by_opener and closer_name in best_effort_by_opener.values():
                 # No verdict is written when a best_effort collector loses every member.
                 # Losses are unique by member. Include inconsistent counts and let the
                 # point read refuse conflicting evidence, even if a verdict also exists.
-                losses = group_losses_table.c
                 groups = group_records_table.c
+                declared = func.max(groups.member_count)
                 all_lost = (
-                    select(losses.closer_name, losses.group_id)
+                    select(losses.group_id)
                     .outerjoin(group_records_table, and_(groups.run_id == losses.run_id, groups.group_id == losses.group_id))
-                    .where(losses.run_id == run_id, losses.closer_name.in_(tuple(best_effort_by_opener.values())))
-                    .group_by(losses.closer_name, losses.group_id, groups.member_count)
-                    .having(or_(groups.member_count.is_(None), func.count() >= groups.member_count))
+                    .where(losses.run_id == run_id, losses.closer_name == closer_name)
+                    .group_by(losses.group_id)
+                    .having(or_(declared.is_(None), func.count() >= declared))
                 )
-                candidates = coalesce_candidates.union(recorded, all_lost).subquery()
-            else:
-                candidates = coalesce_candidates.union_all(recorded).subquery()
-        else:
-            candidates = coalesce_candidates.subquery()
-        key = tuple_(candidates.c.closer_name, candidates.c.group_id)
-        query = (
-            select(candidates.c.closer_name, candidates.c.group_id)
-            .order_by(candidates.c.closer_name, candidates.c.group_id)
-            .limit(_FAILURE_CANDIDATE_BATCH_SIZE)
+                arms.append(next_groups(all_lost, losses.group_id))
+        found = [arm.subquery() for arm in arms]
+        first, *rest = (select(arm.c.group_id) for arm in found)
+        evidence = first.union(*rest).subquery() if rest else found[0]
+        candidates = (
+            select(
+                literal(closer_name).label("closer_name"),
+                evidence.c.group_id,
+                func.row_number().over(order_by=evidence.c.group_id).label("position"),
+            )
+            .order_by(evidence.c.group_id)
+            .limit(_FAILURE_CANDIDATE_PAGE_SIZE)
+            .subquery()
         )
+        survives: list[ColumnElement[bool]] = []
         delivered: ColumnElement[bool] | None = None
         if enclosing_fork_closers:
             delivered = self._has_delivered_enclosing_loss(
@@ -1179,10 +1300,10 @@ class BarrierRestoreReadModel:
             invalid_lineage = self._has_invalid_group_member_lineage(
                 run_id=run_id, group_id=candidates.c.group_id, dialect_name=self._dialect_name
             )
-            # CASE gates the member scan on delivery, before the page limit.
-            query = query.where(case((delivered, invalid_lineage), else_=True)).add_columns(delivered.label("delivered"))
+            # CASE gates the member scan on delivery.
+            survives.append(case((delivered, invalid_lineage), else_=True))
         if coalesce_closer_nodes and fork_branch_closers:
-            query = query.where(
+            survives.append(
                 ~self._has_released_coalesce_candidate(
                     run_id=run_id,
                     candidates=candidates,
@@ -1199,23 +1320,30 @@ class BarrierRestoreReadModel:
                 .scalar_subquery()
             )
             expected_node = case(dict(empty_collector_by_opener), value=opener)
-            query = query.where(
+            survives.append(
                 ~self._empty_collector_verdict_query(run_id=run_id, group_id=candidates.c.group_id, node_id=expected_node)
                 .where(candidates.c.closer_name.in_(tuple(collector_by_node.values())))
                 .correlate(candidates)
                 .exists()
             )
-        page = self._ops.execute_fetchall(query)
-        while page:
-            for row in page:
-                group_id = str(row.group_id)
-                if delivered is not None and row.delivered:
-                    check_group_lineage(group_id)
-                    raise AuditIntegrityError(f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}.")
-                yield str(row.closer_name), group_id
-            if len(page) < _FAILURE_CANDIDATE_BATCH_SIZE:
-                return
-            page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
+        delivery_unproven = false() if delivered is None else func.coalesce(delivered, false())
+        # The limit removes nothing. It keeps the database from merging this
+        # query into the outer one, which would test each group twice.
+        tested = (
+            select(
+                candidates.c.group_id,
+                candidates.c.position,
+                case((and_(true(), *survives), delivery_unproven)).label("delivery_unproven"),
+            )
+            .order_by(candidates.c.group_id)
+            .limit(_FAILURE_CANDIDATE_PAGE_SIZE)
+            .subquery()
+        )
+        return (
+            select(tested.c.group_id, tested.c.position, tested.c.delivery_unproven)
+            .where(or_(tested.c.delivery_unproven.is_not(None), tested.c.position == _FAILURE_CANDIDATE_PAGE_SIZE))
+            .order_by(tested.c.group_id)
+        )
 
     @staticmethod
     def _has_invalid_group_member_lineage(*, run_id: str, group_id: str | ColumnElement[str], dialect_name: str) -> ColumnElement[bool]:
@@ -1352,14 +1480,33 @@ class BarrierRestoreReadModel:
             .exists()
         )
         closer_node = case(dict(coalesce_closer_nodes), value=candidates.c.closer_name)
-        # Build the released set once per page, independent of the candidate.
-        released = _completed_group_pairs(run_id, frozenset(coalesce_closer_nodes.values())).where(
-            node_states_table.c.status == NodeStateStatus.COMPLETED.value
+        # Probe each candidate's own carriers. A set of the run's released
+        # groups would be built again for every page.
+        carriers = token_lineage_frames_table.alias("released_carrier")
+        states = node_states_table.c
+        released = (
+            select(1)
+            .where(
+                carriers.c.run_id == run_id,
+                carriers.c.group_id == candidates.c.group_id,
+                select(1)
+                .where(
+                    states.token_id == carriers.c.token_id,
+                    (states.run_id == carriers.c.run_id).is_(True),
+                    states.node_id == closer_node,
+                    states.completed_at.is_not(None),
+                    states.status == NodeStateStatus.COMPLETED.value,
+                )
+                .correlate(carriers, candidates)
+                .exists(),
+            )
+            .correlate(candidates)
+            .exists()
         )
         return (
             select(1)
             .where(
-                tuple_(closer_node, candidates.c.group_id).in_(released),
+                released,
                 records.c.run_id == run_id,
                 records.c.group_id == candidates.c.group_id,
                 records.c.kind == FrameKind.FORK.value,
@@ -2105,9 +2252,19 @@ class BarrierRestoreReadModel:
                             aggregation_results_table.c.batch_id == batch_members_table.c.batch_id,
                             aggregation_results_table.c.run_id == batch_members_table.c.run_id,
                         ),
+                    ).join(
+                        batches_table,
+                        and_(
+                            aggregation_results_table.c.batch_id == batches_table.c.batch_id,
+                            aggregation_results_table.c.run_id == batches_table.c.run_id,
+                        ),
                     )
                 )
                 .where(aggregation_results_table.c.run_id == run_id)
+                # A member that an earlier passthrough aggregation released
+                # also belongs to that node's completed batch; only this
+                # node's receipts can still owe these members a release.
+                .where(batches_table.c.aggregation_node_id == aggregation_node_id)
                 .where(batch_members_table.c.token_id.in_(chunk))
                 .distinct()
             )
@@ -2268,7 +2425,9 @@ class BarrierRestoreReadModel:
                 )
             )
             for member_id in member_ids:
-                live = self.list_live_buffered_outcomes(TokenRef(token_id=member_id, run_id=run_id))
+                live = self.list_live_buffered_outcomes(
+                    TokenRef(token_id=member_id, run_id=run_id), aggregation_node_id=aggregation_node_id
+                )
                 if len(live) != 1 or live[0].batch_id not in lineage_batch_ids:
                     raise AuditIntegrityError(
                         f"Aggregation result receipt {batch_id!r} lacks one live BUFFERED outcome per member within the batch retry lineage"
@@ -2507,23 +2666,174 @@ class BarrierRestoreReadModel:
         return frozenset(result)
 
     def find_duplicate_live_buffered_acceptances(self, run_id: str) -> list[tuple[str, int]]:
-        """Run-wide sweep for tokens with more than one live BUFFERED outcome."""
+        """Run-wide sweep for tokens with conflicting live BUFFERED acceptances.
+
+        A passthrough aggregation releases the token it held, so a later
+        aggregation may hold the same token again and a live token legally
+        carries one BUFFERED row per hold. Two rules separate that history
+        from a double write:
+
+        - one row per aggregation node. A token reaches a node once and a
+          retried batch keeps its members' original acceptance rows, so two
+          rows whose batches belong to one node are a duplicate whatever
+          those batches are;
+        - at most one OPEN hold. A hold is settled only by its batch's result
+          receipt: the ``continue_passthrough`` member row that
+          ``complete_aggregation_result`` commits together with the COMPLETED
+          batch, on the acceptance batch or on a retry of it. The token's
+          journal row leaves the barrier only after that commit, so every
+          hold before the latest one has the receipt, and a hold without it
+          still owns the token;
+        - the open hold is the token's LATEST hold. Holds are ordered by
+          ``nodes.sequence_in_pipeline`` of the hold's aggregation node. The
+          run registers each node once (the key is node and run, so a resume
+          cannot renumber) with its position in one topological order of the
+          graph: every edge goes from a lower number to a higher one, no two
+          nodes of a run share a number, and a token only moves along edges.
+          Two holds of a token therefore have the same number only at the
+          same node, which the first rule reports. ``recorded_at`` is not
+          used: it is a wall clock, the accept time is backdated, and two
+          rows can tie. A hold at a node without a number cannot be ordered
+          and is reported.
+
+        Returns ``(token_id, conflicting row count)`` in token order.
+        """
         terminal = token_outcomes_table.alias("terminal_outcomes")
         terminal_witness = (
             select(terminal.c.outcome_id)
             .where(terminal.c.token_id == token_outcomes_table.c.token_id)
             .where(terminal.c.run_id == run_id)
             .where(terminal.c.completed == 1)
+            .correlate(token_outcomes_table)
             .exists()
         )
-        query = (
-            select(token_outcomes_table.c.token_id, func.count())
-            .where(token_outcomes_table.c.run_id == run_id)
-            .where(token_outcomes_table.c.completed == 0)
-            .where(token_outcomes_table.c.path == TerminalPath.BUFFERED.value)
-            .where(~terminal_witness)
+        receipt = aggregation_result_members_table
+        holds = (
+            token_outcomes_table.outerjoin(
+                batches_table,
+                and_(batches_table.c.batch_id == token_outcomes_table.c.batch_id, batches_table.c.run_id == token_outcomes_table.c.run_id),
+            )
+            .outerjoin(
+                receipt,
+                and_(
+                    receipt.c.batch_id == token_outcomes_table.c.batch_id,
+                    receipt.c.run_id == token_outcomes_table.c.run_id,
+                    receipt.c.token_id == token_outcomes_table.c.token_id,
+                    receipt.c.action == AggregationMemberAction.CONTINUE_PASSTHROUGH.value,
+                ),
+            )
+            .outerjoin(
+                nodes_table,
+                and_(nodes_table.c.node_id == batches_table.c.aggregation_node_id, nodes_table.c.run_id == batches_table.c.run_id),
+            )
+        )
+        hold_step = nodes_table.c.sequence_in_pipeline
+        live = and_(
+            token_outcomes_table.c.run_id == run_id,
+            token_outcomes_table.c.completed == 0,
+            token_outcomes_table.c.path == TerminalPath.BUFFERED.value,
+            ~terminal_witness,
+        )
+        # Every token whose rows are not all at different nodes, that has more
+        # than one row without a receipt on its own acceptance batch, whose
+        # row without such a receipt is not its latest hold, or that has a
+        # row at a node without a sequence number. A hold settled on a RETRY of its batch
+        # has no receipt on its own batch either, so these are suspects; the
+        # retry chain decides below.
+        suspect_query = (
+            select(token_outcomes_table.c.token_id)
+            .select_from(holds)
+            .where(live)
             .group_by(token_outcomes_table.c.token_id)
-            .having(func.count() > 1)
+            .having(
+                or_(
+                    func.count() > func.count(batches_table.c.aggregation_node_id.distinct()),
+                    func.count() - func.count(receipt.c.batch_id) > 1,
+                    func.max(case((receipt.c.batch_id.is_(None), hold_step))) < func.max(hold_step),
+                    func.count(hold_step) < func.count(),
+                )
+            )
             .order_by(token_outcomes_table.c.token_id)
         )
-        return [(str(row[0]), int(row[1])) for row in self._ops.execute_fetchall(query)]
+        suspects = [str(row.token_id) for row in self._ops.execute_fetchall(suspect_query)]
+        retries_of: dict[str, tuple[str, ...]] = {}
+        duplicates: list[tuple[str, int]] = []
+        for chunk in bind_budget_chunks(suspects):
+            rows_by_token: dict[str, list[tuple[str | None, str | None, bool]]] = {token_id: [] for token_id in chunk}
+            steps_by_token: dict[str, list[int | None]] = {token_id: [] for token_id in chunk}
+            for row in self._ops.execute_fetchall(
+                select(
+                    token_outcomes_table.c.token_id,
+                    token_outcomes_table.c.batch_id,
+                    batches_table.c.aggregation_node_id,
+                    receipt.c.batch_id.label("receipt_batch_id"),
+                    hold_step.label("hold_step"),
+                )
+                .select_from(holds)
+                .where(live)
+                .where(token_outcomes_table.c.token_id.in_(chunk))
+            ):
+                rows_by_token[str(row.token_id)].append((row.batch_id, row.aggregation_node_id, row.receipt_batch_id is not None))
+                steps_by_token[str(row.token_id)].append(row.hold_step)
+            for token_id in chunk:
+                token_rows = rows_by_token[token_id]
+                steps = steps_by_token[token_id]
+                nodes = [node_id for _batch_id, node_id, _settled in token_rows]
+                open_rows = [
+                    index
+                    for index, (batch_id, node_id, settled) in enumerate(token_rows)
+                    if not settled
+                    and (
+                        batch_id is None
+                        or node_id is None
+                        or not self._continued_on_a_retry(run_id, token_id, batch_id=batch_id, node_id=node_id, retries_of=retries_of)
+                    )
+                ]
+                conflicting = set(open_rows) if len(open_rows) > 1 else set()
+                conflicting.update(index for index, (_batch_id, node_id, _settled) in enumerate(token_rows) if node_id is None)
+                conflicting.update(index for index, step in enumerate(steps) if step is None)
+                if len(open_rows) == 1 and (open_step := steps[open_rows[0]]) is not None:
+                    # The one open hold and every hold the journal places after it.
+                    later = [index for index, step in enumerate(steps) if step is not None and step > open_step]
+                    if later:
+                        conflicting.update([open_rows[0], *later])
+                conflicting.update(index for index, (_batch_id, node_id, _settled) in enumerate(token_rows) if nodes.count(node_id) > 1)
+                if conflicting:
+                    duplicates.append((token_id, len(conflicting)))
+        return duplicates
+
+    def _continued_on_a_retry(
+        self, run_id: str, token_id: str, *, batch_id: str, node_id: str, retries_of: dict[str, tuple[str, ...]]
+    ) -> bool:
+        """Whether a retry of ``batch_id`` committed a receipt that continued ``token_id``."""
+        if batch_id not in retries_of:
+            chain: list[str] = []
+            ancestor_id = batch_id
+            while True:
+                retry = self._ops.execute_fetchone(
+                    select(batches_table.c.batch_id, batches_table.c.aggregation_node_id)
+                    .where(batches_table.c.retry_of_batch_id == ancestor_id)
+                    .where(batches_table.c.run_id == run_id)
+                )
+                if retry is None:
+                    break
+                if retry.batch_id == batch_id or retry.batch_id in chain or retry.aggregation_node_id != node_id:
+                    raise AuditIntegrityError(
+                        f"aggregation batch {batch_id!r} has a cyclic or wrong-node retry {retry.batch_id!r} — audit corruption"
+                    )
+                chain.append(str(retry.batch_id))
+                ancestor_id = str(retry.batch_id)
+            retries_of[batch_id] = tuple(chain)
+        retry_ids = retries_of[batch_id]
+        if not retry_ids:
+            return False
+        return (
+            self._ops.execute_fetchone(
+                select(aggregation_result_members_table.c.batch_id)
+                .where(aggregation_result_members_table.c.batch_id.in_(retry_ids))
+                .where(aggregation_result_members_table.c.run_id == run_id)
+                .where(aggregation_result_members_table.c.token_id == token_id)
+                .where(aggregation_result_members_table.c.action == AggregationMemberAction.CONTINUE_PASSTHROUGH.value)
+            )
+            is not None
+        )

@@ -714,7 +714,8 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # The ledger's remaining writes, cancellation seat and paired renewal add
 # 85 net sites. The two operation completion paths share a single CAS.
 # Both empty and nonempty releases use the same group_records insert.
-_EXPECTED_DML_COUNT = 256
+# record_group_losses marks a loss adopted once its claim has told the closer.
+_EXPECTED_DML_COUNT = 257
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -856,7 +857,12 @@ _EXPECTED_DML_COUNT = 256
 # Include each ledger writer and its callers' receipt-bound mutations.
 # Pending sink transitions in the journal and disposition writers persist
 # decision provenance together with the outcome. The write set is unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "c8e3c17585addb4e1b97d930246a83beca78d0358069c9c4b49fc4c7a2f9e082"
+# _adopt_committed_losses is the one new site. _transition_on also keeps the row of
+# a failed item whose children still need their work; same fenced update.
+# Returning reserved payloads before a refused purge moves four payload statements into
+# shared helpers: closure._unassign_seed and issuance._return_member. Same 257 sites and
+# write set; only the reservation update's disposition value has another name.
+_EXPECTED_DML_INVENTORY_SHA256 = "e4acaba918d2f0e6c6c29c124827fbffe90beb8a56b0b06ba963228a0590b133"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1181,7 +1187,9 @@ _EXPECTED_CALL_COUNT = 272
 # Sink member dispatch raised the caller count to 274 as detailed above.
 # Creation and initial seat observation use the same header factory. The
 # activated store is installed on a separate factory only after acquisition.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f89195641102558f09800e4dde215c5f"
+# expand_token moves from handle_transform_node to _mint_expansion with the same
+# authority arguments: a re-claim after an expansion mints through it too.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f521084e80f1d790d283af4"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1241,7 +1249,12 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f891956411
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
 # A refused payload reference records its decision under the caller's worker fence:
 # record_refused_references -> _insert_event_on. One arrival.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 245
+# An item outcome writes its member losses inside its own fenced transaction:
+# record_token_outcome -> record_group_losses. The close of that claim marks such
+# a loss adopted: record_group_losses -> _adopt_committed_losses. Two arrivals.
+# Returning reserved payloads adds eight payload helper edges (closure: _save and
+# _unassign_seed, issuance: _return_member) and replaces three.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 252
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1265,7 +1278,12 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 245
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "fd4a309e3443e7a131aaaa2beb1756984d9f3cc0a0098ea8645da813895898ec"
+# The three store phases call claim_on, seal_on and abort_on from their phase bodies:
+# the caller symbols gain the body's name (LedgerStore._claim -> LedgerStore._claim.claim,
+# and so for seal and abort). Same helpers, same call fingerprints, same number of edges;
+# measured on the merge against an archive of the integration line, whose digest matched
+# the value it pinned (4cd17bd5…).
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "bef8960e9b46cab0251ae711a3df4aa46c78c59c719a0f755894ba47c92d2499"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -6190,13 +6208,18 @@ def _refusal_opener_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     owner = owners[0]
     index = _function_index((owner,))
     definition = index.get((_RUN_COORDINATION_PATH, "_record_best_effort_event"))
+    # The plain opener asks for the SQLite write lock once, with the connection's standing
+    # wait: a best-effort event never waits as long as an ordinary write. Same engine.
+    # Its handler also takes SQLiteBeginBusy, a refused BEGIN on SQLCipher, as the declared
+    # lost result. The transaction and the event it writes are unchanged.
     if definition is None or hashlib.sha256(_finalization_recipe_dump(definition).encode()).hexdigest() != (
-        "d7be729495c4fd388da0d5b5fb908dcf7427db1985fb52a53ffae2e08500a3c0"
+        "774b84eb59bca751896f4fc25720ff74d0aa99c64fca51de331322ee50be0b1d"
     ):
         return False
     resolver = _resolver_for_unit(owner)
     dependencies = {
         "begin_write": _BEGIN_WRITE_QUALIFIED,
+        "sqlite_standing_wait": "elspeth.core.landscape.database.sqlite_standing_wait",
         "ArbitrationScope": "elspeth.core.payload_ledger.arbitration.ArbitrationScope",
         "record_coordination_event": "elspeth.core.landscape.run_coordination_repository.record_coordination_event",
     }
@@ -6564,7 +6587,7 @@ _reserve_FULL_SOURCE_PATHS = (
 )
 
 _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operations.py"
-_reserve_CANCEL_ROUTE_SHA256 = "04f8b27323e16ba9c21551911316e915158cd6ac7d4e662da17a81b18bf87187"
+_reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
@@ -6662,20 +6685,30 @@ _reserve_CANCEL_USES = {
 }
 _reserve_CANCEL_ROUTE_OUTLINES = {
     "_authority": "return cast(ComposerAsyncOperationAuthority, request.app.state.composer_async_operation_authority)",
+    # It can only turn the damage error into a refusal: it never suppresses one.
+    "_damage_refuses_only_its_session": """
+        try:
+            yield
+        except ComposerOperationDamagedError as exc:
+            slog.error(...)
+            raise HTTPException(...) from exc
+    """,
     "cancel_composer_operation": """
         try:
             await _verify_session_ownership(session_id, user, request)
         except HTTPException as exc:
             raise HTTPException(...) from exc
-        row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
+        with _damage_refuses_only_its_session(session_id):
+            row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
         if row is None or row.actor_user_id != user.user_id:
             raise HTTPException(status_code=404, detail=..., headers=...)
-        await run_sync_in_worker(
-            _authority(request).request_cancel,
-            session_id=session_id,
-            operation_id=str(operation_id),
-            cancelled_failure=request_cancelled_error,
-        )
+        with _damage_refuses_only_its_session(session_id):
+            await run_sync_in_worker(
+                _authority(request).request_cancel,
+                session_id=session_id,
+                operation_id=str(operation_id),
+                cancelled_failure=request_cancelled_error,
+            )
         ...
         if result.status in ("queued", "running"):
             request.app.state.composer_async_worker.signal_local_cancel(session_id=session_id, operation_id=str(operation_id))
@@ -10966,7 +10999,8 @@ def _reserve_local_owner_call_receipts(units):
 
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
-    "ExecutionRepository": "153b5d4f708ac5a903b2857239d60dfc084d891d820bdc692da33b1b2abbc37e",
+    # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
+    "ExecutionRepository": "462e9c8760034ee5485ac8c734340e2f9764ba2bf3480eb7b43baa2894953545",
     "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
     "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
     "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
@@ -16106,7 +16140,11 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Locked inspection changes read-only SQLite URIs only. Schema stamping still needs the empty-store proof.
     # Journal override validation compares file destinations before recovery and does not open the store.
     # Required pending decision columns and their CHECK leave locked empty-store stamping unchanged.
-    "src/elspeth/core/landscape/database.py": "097bb911672a40edcd250109941adf84eeb68b3da6988747ce34668589aaa47d",
+    # A SQLite writer without a budget of its own asks again for a busy write lock before
+    # its transaction begins. Locked EMPTY admission, occupancy and stamping are unchanged.
+    # Engines report the state of a refused psycopg2 connect, and an SQLite error without a result
+    # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "988b26e29ecb9b25a04330db27c8554a74ba41b06633430adbf12db208cd44d6",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18030,7 +18068,7 @@ def _heartbeat_fence_implementation_violations(units: tuple[SourceUnit, ...]) ->
         textwrap.dedent("""\
         if not isinstance(member_token, WorkerMembershipToken):
             raise TypeError("worker heartbeat requires a WorkerMembershipToken")
-        with begin_write(engine) as conn:
+        with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine)) as conn:
             _bound_heartbeat_statement_waits(conn)
             locked_seat = conn.execute(
                 select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == member_token.run_id).with_for_update()
@@ -18084,11 +18122,32 @@ def _non_run_writer_context(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tup
         and _helper_receiver_owner(item.context_expr.func.value, resolver, item.context_expr)
         == "elspeth.core.landscape.database.LandscapeDB"
         and not item.context_expr.args
-        and not item.context_expr.keywords
+        and _only_the_standing_lock_wait(item.context_expr, resolver)
     ]
     if len(contexts) != 1 or not isinstance(contexts[0][1].optional_vars, ast.Name):
         return None
     return contexts[0][0], contexts[0][1].optional_vars.id
+
+
+def _only_the_standing_lock_wait(opener: ast.Call, resolver: _Resolver) -> bool:
+    """No argument, or only the standing SQLite lock wait of the same database's engine.
+
+    A non-run writer may ask for the write lock once instead of waiting as a
+    run's writes do. It may pass nothing else to its opener.
+    """
+    if not opener.keywords:
+        return True
+    if len(opener.keywords) != 1 or not isinstance(opener.func, ast.Attribute):
+        return False
+    wait = opener.keywords[0]
+    return (
+        wait.arg == "sqlite_busy_timeout_ms"
+        and isinstance(wait.value, ast.Call)
+        and resolver.qualified_name(wait.value.func, use=wait.value) == "elspeth.core.landscape.database.sqlite_standing_wait"
+        and not wait.value.keywords
+        and len(wait.value.args) == 1
+        and ast.unparse(wait.value.args[0]) == f"{ast.unparse(opener.func.value)}.engine"
+    )
 
 
 def _non_run_writer_violation(node: ast.FunctionDef | ast.AsyncFunctionDef, dml: Sequence[DmlIdentity]) -> str | None:
@@ -18196,10 +18255,44 @@ _REVIEWED_REGISTRY_MODULES = {
     # transaction, final durability check and PostgreSQL commit exemption.
     # Journal override validation leaves the engine constructors and deadline guard order unchanged.
     # Pending decision schema admission leaves deadline guard installation and clock issuance unchanged.
-    "src/elspeth/core/landscape/database.py": "ff5fa8ffb569dc23947f41929b6811ddc46f5659876c487db7ed91cefaf41100",
-    _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
+    # begin_write asks again for a busy SQLite write lock, up to the run liveness window,
+    # before the transaction begins. Guard installation, write intent and clock issuance are unchanged.
+    # Both writable constructors call report_refused_sessions right after the ownership guard: it
+    # listens on a psycopg2 connect only. sqlite_result_code reads an error that carries no code.
+    # Guard installation and order, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "ab81531c40596206858621b3ae9a81fdb33a02b93922952cbe6127f1f05a09e5",
+    # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
+    # its own is repeated in a loop inside the confirmation. The guard, the commit route
+    # checks, the independent transaction and the required lookup are unchanged, and the
+    # write is still never repeated here.
+    # fdf443ad… -> the value below: adds durable_phase, the bounded repeat of one whole
+    # durable transaction that the store's three phases use. It calls durable_transaction
+    # and changes nothing in it: the guard, the commit route and the confirmation are as
+    # they were, and a failure at or after the commit is still never repeated.
+    # The payload guard classifies Aurora storage commits as their own route. The
+    # rechecks at commit and confirmation and the last-statement exemption still apply.
+    _PAYLOAD_DURABILITY_PATH: "0a4bac89342dd89fc2e574b822b83698a797dc2e620d50aaa0c8ffae9edb5c50",
     # Arbitration and purge preflight now share the same entry checks before checkout.
-    _PAYLOAD_ARBITRATION_PATH: "ca7eeb79237ea0ab282a4d96a236c5b113d4dbc8662fd53f088a551e280eaa0b",
+    # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
+    # the bounded repeat of one whole transaction, its three counters and the confirmation
+    # reader. A failed PostgreSQL attempt closes its session. The openers, the SET LOCAL
+    # budgets and their readback, and the binding recheck are unchanged.
+    # 45e16c5f… -> the value below: the repeat moves to durability.durable_phase and this
+    # module keeps its bookkeeping (waits, counters, one warning, the final note). The
+    # classification gains a refused new session and the WAL protocol give-up, and a
+    # statement limit is recognised by the limit that _set_local recorded for the thread.
+    # A committed claim gets a completion deadline for its seal or abort. The openers and
+    # the three SET LOCAL statements are unchanged.
+    # 32a6891b… -> the value below: the note on an exhausted budget takes its statement of
+    # what was saved from a table by step. No executable path of a transaction changed.
+    # fbe7e167… -> the value below: the classification takes the engine and not the whole
+    # LandscapeDB, and is public with the note of the statement limit, so that the run
+    # heartbeat uses the same rules. No rule, opener or SET LOCAL statement changed.
+    # 117a1b46… -> the value below: the rule for a refused session moves to refused_sessions.py
+    # and also takes a connect that timed out, a name that did not resolve and psycopg2. A repeat
+    # after a failed connect must fit in what is left of the budget. The openers, the SET LOCAL
+    # statements, the binding recheck and "never repeat after COMMIT was sent" are unchanged.
+    _PAYLOAD_ARBITRATION_PATH: "5c91c713119eaaac38d148edac80b34aa22c79e0ec191ee93d59bf1232341820",
 }
 
 
@@ -19489,7 +19582,12 @@ _DEADLINE_REGISTRY_NAMESPACES = frozenset(
 _PAYLOAD_CONTRACTS = {
     "src/elspeth/contracts/payload_identity.py": "89b40a5308fc25376f70e0baa08cd384e3bb44dc05d88a261fe8a1f9078367d1",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
-    "src/elspeth/contracts/payload_policy.py": "506712bb14002c3aa011ae5e5c81a8de1082b91cb03c3cf92ea871addb82f042",
+    # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
+    # shipped lock, statement, idle and operation limits are longer. No field that names
+    # an authority, a holder or a storage class changed.
+    # 4c3d1cb2… -> the value below: ArbitrationLimits gains completion_timeout_ms, the time
+    # that a committed claim has for its seal or abort. Nothing else changed.
+    "src/elspeth/contracts/payload_policy.py": "3b644d4383ec395160b6cb17bf5a40b31d02c3c3d3333aa7066b161d0d449944",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
@@ -20653,6 +20751,7 @@ _COORDINATION_FINALIZATION_DEPENDENCIES[
 _COORDINATION_FINALIZATION_RECIPES[(_RUN_COORDINATION_PATH, "_bound_heartbeat_statement_waits")] = """
 def _bound_heartbeat_statement_waits(conn: Connection) -> None:
     if conn.dialect.name == 'postgresql':
+        start_statement_limit(5.0)
         conn.exec_driver_sql("SET LOCAL lock_timeout = '4000ms'")
         conn.exec_driver_sql("SET LOCAL statement_timeout = '5000ms'")
 """
@@ -20682,6 +20781,7 @@ _COORDINATION_FINALIZATION_RECIPES[(_RUN_COORDINATION_PATH, "RunCoordinationRepo
 
 _COORDINATION_FINALIZATION_DEPENDENCIES[(_RUN_COORDINATION_PATH, "_bound_heartbeat_statement_waits")] = {
     "Connection": "sqlalchemy.engine.Connection",
+    "start_statement_limit": "elspeth.core.payload_ledger.arbitration.start_statement_limit",
 }
 _COORDINATION_FINALIZATION_DEPENDENCIES[(_RUN_COORDINATION_PATH, "_refuse_purged_run")] = {
     "NonResumableRunError": "elspeth.core.checkpoint.recovery.NonResumableRunError",
@@ -21312,7 +21412,10 @@ def test_optional_pin_page_is_inert_only_in_deferred_annotations(future: bool):
         ("arbitration.binding != payload_binding", "False"),
         ("self._engine, confirm=confirm, arbitration=arbitration", "self._engine, confirm=confirm"),
         ("                    arbitration.recheck_on(conn)", "                    arbitration.recheck_on(other)"),
-        ("from elspeth.core.payload_ledger.arbitration import ArbitrationScope", "from foreign import ArbitrationScope"),
+        (
+            "from elspeth.core.payload_ledger.arbitration import (\n    ArbitrationScope,",
+            "from foreign import ArbitrationScope\nfrom elspeth.core.payload_ledger.arbitration import (",
+        ),
         ("from elspeth.core.payload_ledger.seat import invalidate_displaced_on", "from foreign import invalidate_displaced_on"),
         ("invalidated.matches_on(conn)", "True"),
         ("invalidate_displaced_on(conn, token=token, binding=payload_binding)", "invalidate_displaced_on(conn, token=token, binding=None)"),
@@ -22244,7 +22347,10 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.core.landscape.scheduler.payloads', names=[alias(name='SchedulerPayloads')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.pending_decisions', names=[alias(name='validate_pending_decisions')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.work_items', names=[alias(name='insert_work_items_idempotent'), alias(name='item_from_mapping'), alias(name='ready_work_item_values'), alias(name='validate_work_item_references')], level=0)",
-        "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='pending_sink_bundle_clause'), alias(name='run_workers_table'), alias(name='token_outcomes_table'), alias(name='token_work_items_table'), alias(name='work_item_token_decided_clause')], level=0)",
+        # failed_work_finished_clause replaced work_item_token_decided_clause. Both only
+        # read; they differ only for a FAILED item, whose payload the close keeps or
+        # purges by it. No insert uses either, so the proof of the inserts is the same.
+        "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='failed_work_finished_clause'), alias(name='pending_sink_bundle_clause'), alias(name='run_workers_table'), alias(name='token_outcomes_table'), alias(name='token_work_items_table')], level=0)",
     ),
     "src/elspeth/core/landscape/scheduler/barrier.py": (
         "ImportFrom(module='__future__', names=[alias(name='annotations')], level=0)",
@@ -23034,16 +23140,16 @@ _PREPARATION_TRANSACTIONS = {
         "987be93c6ec05c21784d2d252d5f812f8e6076dcd81c2d4363455767163f91ae",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
-        "durable_transaction",
-        "ea7b20541dec6f2da29db3424a326f1ef329c44a1a10ac0b7715393a2397123c",
+        "durable_phase",
+        "f08d659ef047ed615eccd553865791039f761e225c7075efd415ba50e3a2ded7",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._abort"): (
-        "durable_transaction",
-        "50771541d9727e6ba52ecc1902f1d5ff7f4e1bb5b174c1b8d441dba13b480ce3",
+        "durable_phase",
+        "e810114645a616fce7b590bf7a059517926e049c5257a845f983e586d64a64cb",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._seal"): (
-        "durable_transaction",
-        "523fd27d88fe1b2a8a0502709650039c18c9825e996ece98f4b56a0269091d25",
+        "durable_phase",
+        "4a2d36b4f848d40e35d46b4d715a5aaf18de42bc2e8c9d47aa7dd5b16b4eecc1",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._record_miss"): (
         "durable_transaction",
@@ -23068,9 +23174,122 @@ _PREPARATION_TRANSACTIONS = {
 }
 
 
+_DURABLE_PHASE = "elspeth.core.payload_ledger.durability.durable_phase"
+# A phase body works on the connection it is handed. It opens, ends or hands on nothing of its own.
+_PHASE_BODY_CLOSED_CALLS = frozenset(
+    {
+        "begin",
+        "begin_write",
+        "close",
+        "commit",
+        "connect",
+        "dispose",
+        "durable_phase",
+        "durable_transaction",
+        "invalidate",
+        "read_only_connection",
+        "rollback",
+        "transaction",
+        "_transaction",
+        "write_connection",
+    }
+)
+
+
+def _durable_phase_owner(body: ast.AST, resolver: _Resolver) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """Name the function whose bounded durable phase runs this local body.
+
+    A repeated phase opens its transaction itself and hands the connection to
+    a body. The body is a plain function defined directly in the owner. It
+    takes only that connection, opens nothing, and is named once: as the
+    ``body`` of the ``durable_phase`` call that is the owner's last statement,
+    after local functions only. No other form is used, so no other form is
+    accepted. A body with an effect outside its transaction (a second
+    connection, a stored or returned reference to itself) is refused here or
+    by the owner's fingerprint, so a repeat can only repeat what the
+    transaction rolls back.
+    """
+    if not isinstance(body, ast.FunctionDef) or body.decorator_list:
+        return None
+    owner = next(_ancestors(body), None)
+    if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) or body not in owner.body:
+        return None
+    arguments = body.args
+    if (
+        [arg.arg for arg in arguments.args] != ["conn"]
+        or arguments.posonlyargs
+        or arguments.kwonlyargs
+        or arguments.vararg
+        or arguments.kwarg
+        or arguments.defaults
+        or arguments.args[0].annotation is None
+        or resolver.qualified_name(arguments.args[0].annotation, use=arguments.args[0])
+        not in {"sqlalchemy.Connection", "sqlalchemy.engine.Connection"}
+        or _parameter_rebound(body, "conn")
+    ):
+        return None
+    if any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.With, ast.AsyncWith))
+        or (isinstance(node, ast.Call) and _call_name(node) in _PHASE_BODY_CLOSED_CALLS)
+        for node in ast.walk(body)
+        if node is not body
+    ):
+        return None
+    named = [node for node in ast.walk(owner) if isinstance(node, ast.Name) and node.id == body.name]
+    rebound = [
+        node
+        for node in ast.walk(owner)
+        if node is not body
+        and (
+            (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == body.name)
+            or (isinstance(node, ast.arg) and node.arg == body.name)
+        )
+    ]
+    if len(named) != 1 or rebound or not isinstance(named[0].ctx, ast.Load):
+        return None
+    parents = _ancestors(named[0])
+    keyword = next(parents, None)
+    phase = next(parents, None)
+    statement = next(parents, None)
+    if (
+        not isinstance(keyword, ast.keyword)
+        or keyword.arg != "body"
+        or not isinstance(phase, ast.Call)
+        or resolver.qualified_name(phase.func, use=phase) != _DURABLE_PHASE
+        # The phase is the owner's last act: only local functions come before it.
+        or not isinstance(statement, (ast.Return, ast.Expr))
+        or statement.value is not phase
+        or statement is not owner.body[-1]
+        or not all(isinstance(earlier, ast.FunctionDef) for earlier in owner.body[:-1])
+        or any(item.arg is None for item in phase.keywords)
+        or any(isinstance(item, ast.Starred) for item in phase.args)
+    ):
+        return None
+    return owner
+
+
+def _owned_preparation_phase(body: ast.AST, resolver: _Resolver) -> bool:
+    """Whether ``body`` is the body of a reviewed independent phase of the ledger."""
+    owner = _durable_phase_owner(body, resolver)
+    if owner is None:
+        return False
+    recipe = _PREPARATION_TRANSACTIONS.get((resolver.unit.path, _symbol(owner)))
+    return (
+        recipe is not None
+        and recipe[0] == "durable_phase"
+        and hashlib.sha256(_finalization_recipe_dump(owner).encode()).hexdigest() == recipe[1]
+        and all(
+            resolver.qualified_name(node, use=node) == "functools.partial"
+            for node in _walk_same_scope(owner)
+            if isinstance(node, ast.Name) and node.id == "partial"
+        )
+    )
+
+
 def _owned_preparation_block(context: ast.With, resolver: _Resolver) -> bool:
     recipe = _PREPARATION_TRANSACTIONS.get((resolver.unit.path, _symbol(context)))
-    if recipe is None:
+    if recipe is None or recipe[0] == "durable_phase":
+        # A phase has no block of its own: ``_owned_preparation_phase`` proves its body.
         return False
     owner = _owner_function(context)
     method, digest = recipe
@@ -23120,6 +23339,15 @@ def test_payload_preparation_proves_only_the_reviewed_private_transactions() -> 
                 continue
             observed.add((key, symbol))
             resolver = _resolver_for_unit(unit)
+            if _PREPARATION_TRANSACTIONS[(key, symbol)][0] == "durable_phase":
+                assert [node for node in owner.body if _owned_preparation_phase(node, resolver)], symbol
+                changed = _parse_source(path, unit.source.replace("durable_phase(", "other("))
+                assert not any(
+                    _owned_preparation_phase(node, _resolver_for_unit(changed))
+                    for node in ast.walk(changed.tree)
+                    if isinstance(node, ast.FunctionDef)
+                ), symbol
+                continue
             contexts = [node for node in _walk_same_scope(owner) if isinstance(node, ast.With) and _owned_preparation_block(node, resolver)]
             assert contexts, symbol
             opener = contexts[0].items[-1].context_expr
@@ -23187,6 +23415,7 @@ def _pre_admission_helper_effect_violations(units: tuple[SourceUnit, ...]) -> tu
     memo: dict[int, bool] = {}
     established = _proven_coordination_deadline_writers(units)
     independent: dict[ast.With, bool] = {}
+    phases: dict[ast.FunctionDef, bool] = {}
 
     def executes_database(call, resolver, seen):
         if (resolver.unit.path, _symbol(call)) in _PREPARATION_TRANSACTIONS:
@@ -23198,6 +23427,12 @@ def _pre_admission_helper_effect_violations(units: tuple[SourceUnit, ...]) -> tu
                         independent[block] = _owned_preparation_block(block, resolver)
                     if independent[block]:
                         return False
+        body = _lexical_scope(call)
+        if isinstance(body, ast.FunctionDef):
+            if body not in phases:
+                phases[body] = _owned_preparation_phase(body, resolver)
+            if phases[body]:
+                return False
         if resolver.qualified_name(call.func, use=call) in {
             _FRESH_CLOCK,
             "elspeth.core.landscape.database_clock.read_landscape_transaction_time",
@@ -24826,7 +25061,7 @@ def _heartbeat_guard_source() -> str:
         from sqlalchemy import select
         from elspeth.contracts.coordination import WorkerMembershipToken
         from elspeth.contracts.errors import AuditIntegrityError
-        from elspeth.core.landscape.database import begin_write
+        from elspeth.core.landscape.database import begin_write, sqlite_standing_wait
         from elspeth.core.landscape.schema import run_coordination_table, runs_table
         from elspeth.core.landscape.run_coordination_repository import verify_membership_fence
 
@@ -24834,7 +25069,7 @@ def _heartbeat_guard_source() -> str:
         def fenced_heartbeat_transaction(engine, *, member_token: WorkerMembershipToken, verb: str):
             if not isinstance(member_token, WorkerMembershipToken):
                 raise TypeError("worker heartbeat requires a WorkerMembershipToken")
-            with begin_write(engine) as conn:
+            with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine)) as conn:
                 _bound_heartbeat_statement_waits(conn)
                 locked_seat = conn.execute(
                     select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == member_token.run_id).with_for_update()
@@ -24865,8 +25100,20 @@ def test_heartbeat_guard_admits_the_exact_seat_then_member_implementation() -> N
         ("yield conn", "yield other_conn"),
         ("yield conn", "conn.execute(runs_table.delete())\n        yield conn"),
         ("_bound_heartbeat_statement_waits(conn)", "pass"),
+        ("begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine))", "begin_write(engine)"),
+        ("sqlite_standing_wait(engine))", "sqlite_standing_wait(other))"),
     ],
-    ids=["removed-verifier", "removed-seat", "removed-seat-lock", "wrong-member", "wrong-yield", "extra-dml", "removed-wait-bound"],
+    ids=[
+        "removed-verifier",
+        "removed-seat",
+        "removed-seat-lock",
+        "wrong-member",
+        "wrong-yield",
+        "extra-dml",
+        "removed-wait-bound",
+        "long-lock-wait",
+        "wait-of-another-engine",
+    ],
 )
 def test_heartbeat_guard_rejects_implementation_drift(before: str, after: str) -> None:
     source = _heartbeat_guard_source()
@@ -24941,6 +25188,29 @@ def test_auth_event_guard_admits_the_exact_insert_on_its_database_connection() -
 def test_auth_event_guard_rejects_write_set_or_connection_drift(statement: str) -> None:
     unit = _auth_writer_guard_source(statement)
     assert _non_run_guard_reason(unit, "AuthAuditRepository._insert_auth_events") is not None
+
+
+@pytest.mark.parametrize(
+    ("opener", "admitted"),
+    [
+        ("self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine))", True),
+        ("self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(other.engine))", False),
+        ("self._db.write_connection(sqlite_busy_timeout_ms=lambda: 0)", False),
+        ("self._db.write_connection(sqlite_busy_timeout_ms=foreign_wait(self._db.engine))", False),
+        ("self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine), other=1)", False),
+        ("self._db.write_connection(other=sqlite_standing_wait(self._db.engine))", False),
+        ("self._db.write_connection(sqlite_standing_wait(self._db.engine))", False),
+    ],
+    ids=["standing-wait", "another-engine", "own-wait", "foreign-wait", "extra-argument", "other-keyword", "positional"],
+)
+def test_auth_event_guard_admits_only_the_standing_lock_wait_on_its_opener(opener: str, admitted: bool) -> None:
+    plain = _auth_writer_guard_source("conn.execute(auth_events_table.insert(), values)")
+    assert "self._db.write_connection()" in plain.source
+    source = plain.source.replace("self._db.write_connection()", opener).replace(
+        "import LandscapeDB\n", "import LandscapeDB, sqlite_standing_wait\n"
+    )
+    unit = _parse_source(plain.path, source)
+    assert (_non_run_guard_reason(unit, "AuthAuditRepository._insert_auth_events") is None) is admitted
 
 
 def test_auth_event_guard_rejects_payload_execution_outside_its_transaction() -> None:
@@ -29542,8 +29812,9 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
         ("_set_local(conn, limits, deadline)", "_set_local(other, limits, deadline)"),
         ("if actual !=", "if actual =="),
         ("from elspeth.contracts.payload_policy import ArbitrationLimits", "from foreign import ArbitrationLimits"),
-        ("statement - 1", "statement + 1"),
-        ('diag.sqlstate == "57014"', "True"),
+        ("statement - gap", "statement + gap"),
+        (' diag.sqlstate == "57014"', " True"),
+        ('"57014" and ran_out', '"57014"'),
         ("SET LOCAL lock_timeout", "SET lock_timeout"),
         ("current_setting('lock_timeout')", "current_setting('statement_timeout')"),
         ("(lock, statement, idle)", "(statement, lock, idle)"),
@@ -29552,13 +29823,13 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
         ("_owner.active is not self", "False"),
         ("engine is not self.db.engine or self.lock_report.mode is not LockMode.EXCLUSIVE", "False"),
         ("self.limits, self.deadline, read_only=read_only", "self.limits, self.deadline, read_only=True"),
-        ("self.recheck_on(conn)", "self.recheck_on(other)"),
+        ("self._recheck(conn, deadline)", "self._recheck(other, deadline)"),
         ("if conn.engine is not self.db.engine:", "if False:"),
         ("recheck_payload_binding(conn, self.binding)", "recheck_payload_binding(other, self.binding)"),
         ("yield conn\n            if read_only:", "yield other\n            if read_only:"),
         ("budget.db.engine is not writer.engine", "False"),
         ("_ConfirmationBudget(db, limits, deadline)", "_ConfirmationBudget(other, limits, deadline)"),
-        ("return budget.reader", "return ordinary"),
+        ("return ConfirmationReader(budget)", "return ordinary"),
     ):
         assert source.count(before) == 1
         changed = _parse_source(path, source.replace(before, after))
@@ -29716,7 +29987,8 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     exclusive windows. Each window still checks current ownership.
     The executor groups by holder, acquires the observed terminal subject,
     binds the exact scoped fence, confirms on a fresh reader and releases on
-    both the success and failure paths. Its alternative opener takes the
+    both the success and failure paths. The qualification step reads the
+    server's settings and can only refuse. The alternative opener takes the
     holder lock before the namespace and cannot mark a RUN without a token.
     """
     required = {_PAYLOAD_EXECUTOR_PATH, _PAYLOAD_RETIREMENT_PATH, _RUN_COORDINATION_PATH}
@@ -29725,7 +29997,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "693019b1e410a4604cda8519a9a313a68e0703967d334250698b2f8aa13436d3"
+        "3d36b61e476e3be0fd6a89ca7cb535a30917c681f4b7442b9e461529fb992720"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):

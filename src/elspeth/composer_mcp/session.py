@@ -28,6 +28,7 @@ if importlib.util.find_spec("fcntl") is None:  # pragma: no cover - Windows fall
 else:
     import fcntl as fcntl_module
 
+from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 
 # Tier-3 boundary: session_id arrives as an LLM-controlled MCP argument.
@@ -69,6 +70,42 @@ class CorruptSessionFileError(ValueError):
         super().__init__(f"Corrupt session file for {session_id}: {reason}")
         self.session_id = session_id
         self.reason = reason
+
+
+def _damaged_data(session_id: str) -> str:
+    return (
+        f"Session {session_id} holds damaged stored data, so this server refuses to use it. "
+        "Other sessions still work: call load_session or new_session to continue. "
+        f"Inspect {session_id}.json and {session_id}.events.jsonl before you restart the Composer server "
+        "and load this session again."
+    )
+
+
+def _unwritable_events(session_id: str) -> str:
+    return (
+        f"The event file of session {session_id} cannot be written, so this server refuses to use the session. "
+        "Other sessions still work: call load_session or new_session to continue. "
+        f"The records it refused are in {session_id}.events.recovered.jsonl. Inspect both files "
+        "before you restart the Composer server and load this session again."
+    )
+
+
+_DAMAGED_UNSAVED_WORK = (
+    "The unsaved work holds damaged data, so this server refuses to use it. "
+    "Saved sessions still work: call load_session or new_session to continue."
+)
+
+
+class DamagedSessionError(Exception):
+    """Raised when a call would use a session, or unsaved work, that this server refuses as damaged."""
+
+    def __init__(self, session_id: str | None, reason: str) -> None:
+        super().__init__(reason)
+        self.session_id = session_id
+
+    @classmethod
+    def for_unsaved_work(cls) -> DamagedSessionError:
+        return cls(None, _DAMAGED_UNSAVED_WORK)
 
 
 class StaleSessionVersionError(ValueError):
@@ -176,6 +213,32 @@ class SessionManager:
 
     def __init__(self, scratch_dir: Path) -> None:
         self._dir = scratch_dir
+        # Each refused session with the reason that its refusals give.
+        self._damaged: dict[str, str] = {}
+
+    def mark_damaged(self, session_id: str) -> None:
+        """Refuse this session for the life of the manager, and keep its file as evidence."""
+        self._refuse(session_id, _damaged_data(session_id))
+
+    def mark_events_unwritable(self, session_id: str) -> None:
+        """Refuse a session whose event file no longer takes records."""
+        self._refuse(session_id, _unwritable_events(session_id))
+
+    def _refuse(self, session_id: str, reason: str) -> None:
+        _validate_session_id(session_id)
+        # The first reason stands, so every refusal of a session reads the same.
+        if session_id not in self._damaged:
+            self._damaged[session_id] = reason
+
+    def refusal(self, session_id: str) -> DamagedSessionError | None:
+        """Return the refusal of a session marked damaged."""
+        return DamagedSessionError(session_id, self._damaged[session_id]) if session_id in self._damaged else None
+
+    def require_undamaged(self, session_id: str) -> None:
+        """Raise when a session was marked damaged."""
+        refusal = self.refusal(session_id)
+        if refusal is not None:
+            raise refusal
 
     def new_session(self, *, name: str = "Untitled Pipeline") -> tuple[str, CompositionState]:
         """Create a new empty session. Does not persist until save() is called."""
@@ -310,6 +373,7 @@ class SessionManager:
         # Chokepoint guard — every filesystem-touching method (save, load,
         # delete) routes here, so validating once covers all three.
         _validate_session_id(session_id)
+        self.require_undamaged(session_id)
         return self._dir / f"{session_id}.json"
 
     def _lock_path(self, session_id: str) -> Path:
@@ -361,8 +425,18 @@ class SessionManager:
             data = json.loads(decoded)
         except json.JSONDecodeError as exc:
             raise CorruptSessionFileError(session_id, f"invalid JSON: {exc.msg}") from exc
+        except RecursionError as exc:
+            raise CorruptSessionFileError(session_id, "invalid JSON: nested too deeply") from exc
+        except ValueError as exc:
+            raise CorruptSessionFileError(session_id, "invalid JSON: a number is too long") from exc
         if type(data) is not dict:
             raise CorruptSessionFileError(session_id, "top-level JSON value must be an object")
+        # Every tool result is recorded as canonical JSON, so a value outside
+        # that form would fail the call that returns it, including a listing.
+        try:
+            canonical_json(data)
+        except (RecursionError, TypeError, ValueError) as exc:
+            raise CorruptSessionFileError(session_id, "not canonical JSON") from exc
         try:
             state = CompositionState.from_dict(data)
         except (KeyError, TypeError, ValueError) as exc:

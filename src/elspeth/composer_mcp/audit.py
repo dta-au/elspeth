@@ -84,6 +84,11 @@ def events_sidecar_path(scratch_dir: Path, session_id: str) -> Path:
     return scratch_dir / f"{session_id}.events.jsonl"
 
 
+def recovery_sidecar_path(scratch_dir: Path, session_id: str) -> Path:
+    """Return the file that takes a session's records once its events sidecar refuses one."""
+    return scratch_dir / f"{session_id}.events.recovered.jsonl"
+
+
 def _check_digest(label: str, canonical: str, digest: str) -> None:
     try:
         expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -146,6 +151,12 @@ class JsonlEventRecorder(ComposerToolRecorder):
         self._buffer: list[str] = []
         self._buffer_lock = threading.Lock()
         self._append_failed = False
+        self._unwritable_sessions: set[str] = set()
+
+    def events_unwritable(self, session_id: str) -> bool:
+        """Report whether this session's events sidecar refused a record."""
+        with self._buffer_lock:
+            return session_id in self._unwritable_sessions
 
     def _require_writable(self) -> None:
         if self._append_failed:
@@ -225,10 +236,28 @@ class JsonlEventRecorder(ComposerToolRecorder):
         audit always fires first, synchronously.
         """
         # All callers hold the recorder lock. Only a successful close can
-        # confirm the batch. Propagate the first failure unchanged and
+        # confirm the batch. When neither file of the session takes it, the
+        # directory is at fault: propagate the first failure unchanged and
         # refuse every subsequent attempt, even if the provider changes.
         self._append_failed = True
-        path = events_sidecar_path(self._dir, session_id)
+        recovery_path = recovery_sidecar_path(self._dir, session_id)
+        if session_id in self._unwritable_sessions:
+            self._write(payload, recovery_path, session_id)
+        else:
+            try:
+                self._write(payload, events_sidecar_path(self._dir, session_id), session_id)
+            except OSError as exc:
+                # The next file in the same directory tells one bad file from
+                # a bad store, and keeps the batch with its own session. The
+                # sidecar may hold part of the batch or all of it.
+                try:
+                    self._write(payload, recovery_path, session_id)
+                except OSError:
+                    raise exc from None
+                self._unwritable_sessions.add(session_id)
+        self._append_failed = False
+
+    def _write(self, payload: str, path: Path, session_id: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Open / write / fsync / close pattern — one durability barrier
         # per batch. ``"a"`` mode positions the file pointer at EOF on
@@ -240,7 +269,6 @@ class JsonlEventRecorder(ComposerToolRecorder):
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        self._append_failed = False
 
 
 def _verify_sidecar_line(line: bytes) -> None:

@@ -51,7 +51,14 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.plugin_context import plugin_context_scope
 from elspeth.contracts.results import FailureInfo
-from elspeth.contracts.scheduler import BARRIER_EMISSION_ATTEMPT, FollowerResultFact, GroupLossSpec, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.scheduler import (
+    BARRIER_EMISSION_ATTEMPT,
+    FollowerResultFact,
+    GroupLossSpec,
+    RemainingWork,
+    TokenWorkItem,
+    TokenWorkStatus,
+)
 from elspeth.core.landscape.data_flow.serialization import restore_recorded_reason
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler.work_items import work_item_id
@@ -77,10 +84,9 @@ if TYPE_CHECKING:
     from elspeth.engine.spans import SpanFactory
     from elspeth.engine.work_items import WorkItem
 
-# Iteration guard to prevent infinite loops from bugs.
-# This counts dequeued work items, so it must exceed the largest supported
-# single-row fan-out; otherwise legal expansion trips the safety valve before
-# the final child runs.
+# How many iterations a drain runs before it must show progress in the journal,
+# and between later checks. It limits no run: work of any size that moves
+# forward passes every check. Only a loop that does not is ended.
 MAX_WORK_QUEUE_ITERATIONS = 100_000
 SCHEDULER_MAINTENANCE_INTERVAL = 64
 logger = logging.getLogger(__name__)
@@ -101,6 +107,39 @@ def _raise_tier_1_error_in_chain(coordination_signal: BaseException) -> None:
         f"claim coordination raised while this error was propagating: {type(coordination_signal).__name__}: {coordination_signal}"
     )
     raise_keeping_own_links(tier_1_error)
+
+
+class _DrainProgressGuard:
+    """Ends a drain that keeps iterating while the work left in the journal does not go down.
+
+    The journal is read halfway to the limit, at the limit, and then once per
+    limit, so a drain that ends before half the limit never reads it.
+    """
+
+    def __init__(self, scheduler: TokenSchedulerRepository, *, run_id: str, caller_owner: str, message: str) -> None:
+        self._scheduler = scheduler
+        self._run_id = run_id
+        self._caller_owner = caller_owner
+        self._message = message
+        self._limit = MAX_WORK_QUEUE_ITERATIONS
+        self._iterations = 0
+        self._next_check = self._limit // 2 + 1
+        self._last: RemainingWork | None = None
+
+    def next_iteration(self) -> int:
+        """Count one iteration and return its number; raise if the drain has stopped advancing."""
+        self._iterations += 1
+        if self._iterations < self._next_check:
+            return self._iterations
+        remaining = self._scheduler.reads.remaining_work(run_id=self._run_id, caller_owner=self._caller_owner)
+        if self._last is None:
+            self._next_check = self._limit + 1
+        elif remaining.advanced_since(self._last):
+            self._next_check += self._limit
+        else:
+            raise RuntimeError(self._message.format(limit=self._limit))
+        self._last = remaining
+        return self._iterations
 
 
 class RowResultError(Exception):
@@ -533,7 +572,12 @@ class SchedulerDrainCoordinator:
         if recover_pending_sinks:
             self._drain_preexisting_pending_sinks(results)
 
-        iterations = 0
+        guard = _DrainProgressGuard(
+            self._scheduler,
+            run_id=self._run_id,
+            caller_owner=self._scheduler_lease_owner,
+            message="Work queue exceeded {limit} iterations and its remaining work is not going down. Possible infinite loop in pipeline.",
+        )
         maintenance_iteration = 0
         preclaimed_queue = list(preclaimed_items or ())
 
@@ -541,9 +585,7 @@ class SchedulerDrainCoordinator:
             self.run_maintenance()
 
         while True:
-            iterations += 1
-            if iterations > MAX_WORK_QUEUE_ITERATIONS:
-                raise RuntimeError(f"Work queue exceeded {MAX_WORK_QUEUE_ITERATIONS} iterations. Possible infinite loop in pipeline.")
+            iterations = guard.next_iteration()
             if before_claim is not None:
                 before_claim()
 
@@ -761,11 +803,17 @@ class SchedulerDrainCoordinator:
                         self._preserve_unstarted_claim(claimed)
                         return results
                     except Exception as processing_exc:
+                        # As after a process death, only what the claim committed
+                        # stands. A member's own loss committed with its outcome.
+                        # A staged loss whose group did not finish failing must
+                        # not reach the ledger as applied: resume would apply it
+                        # and then derive it a second time.
+                        self._discard_claim_state(claimed)
                         try:
                             self._scheduler.mark_failed(
                                 work_item_id=claimed.work_item_id,
                                 expected_lease_owner=claimed_lease_owner,
-                                group_losses=self.take_claim_group_losses(claimed),
+                                group_losses=(),
                                 member_token=self._member_token,
                             )
                         except SchedulerLeaseLostError as exc:
@@ -995,10 +1043,9 @@ class SchedulerDrainCoordinator:
         ``recover_expired_leases`` is run on every iteration so that a prior
         worker's expired sink-bound lease (recovered as PENDING_SINK by
         scheduler_repository.recover_expired_leases) is picked up in the same
-        drain pass. Iteration is bounded by ``MAX_WORK_QUEUE_ITERATIONS``
-        because real fault-injected runs can produce hundreds of stranded
-        pending-sinks; the cap prevents an unbounded loop if some other code
-        path keeps recreating PENDING_SINK rows behind us.
+        drain pass. Any number of stranded pending sinks is recovered. The
+        progress guard ends the loop only if the number left does not go down,
+        as when some other code path keeps recreating PENDING_SINK rows behind us.
 
         Only the resume entry point (``drain_scheduled_work``) calls into this
         path. Inside the main claim_ready loop, PENDING_SINK rows produced by
@@ -1006,14 +1053,15 @@ class SchedulerDrainCoordinator:
         ``drain_claims`` docstring.
         """
         coordination_token = self._require_coordination_token()
-        iterations = 0
+        guard = _DrainProgressGuard(
+            self._scheduler,
+            run_id=self._run_id,
+            caller_owner=self._scheduler_lease_owner,
+            message="Pending-sink recovery exceeded {limit} iterations and its remaining work is not going down. "
+            "Possible infinite loop in PENDING_SINK recovery.",
+        )
         while True:
-            iterations += 1
-            if iterations > MAX_WORK_QUEUE_ITERATIONS:
-                raise RuntimeError(
-                    f"Pending-sink recovery exceeded {MAX_WORK_QUEUE_ITERATIONS} iterations. "
-                    "Possible infinite loop in PENDING_SINK recovery."
-                )
+            guard.next_iteration()
 
             self._scheduler.recover_expired_leases(
                 coordination_token=coordination_token,

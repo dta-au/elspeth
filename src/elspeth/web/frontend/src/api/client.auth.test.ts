@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchAuthConfig, logoutSession, verifyEmail } from "./client";
+import { completeSsoLogin, fetchAuthConfig, logoutSession, verifyEmail } from "./client";
 import { useAuthStore } from "@/stores/authStore";
 import { resetStore } from "@/test/store-helpers";
 
@@ -81,5 +81,22 @@ describe("api/client auth helpers", () => {
     expect(globalThis.fetch).toHaveBeenCalledWith("/api/auth/config", {
       cache: "no-store",
     });
+  });
+
+  it("sends this browser's cookies when completing a single sign-on sign-in", async () => {
+    (globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      new Response(JSON.stringify({ access_token: "t", token_type: "bearer" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    await expect(completeSsoLogin("handoff")).resolves.toMatchObject({ access_token: "t" });
+
+    expect(globalThis.fetch).toHaveBeenCalledWith("/api/auth/sso/complete", expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ code: "handoff" }),
+      credentials: "same-origin",
+    }));
   });
 });

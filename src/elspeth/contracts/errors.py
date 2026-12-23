@@ -829,6 +829,7 @@ class TransformErrorReason(TypedDict):
 
     # Field collision context
     collisions: NotRequired[list[str]]  # Field names that would be overwritten
+    collisions_omitted: NotRequired[int]  # Additional colliding fields beyond the diagnostic sample
     fields: NotRequired[list[str]]
     canonical_fields: NotRequired[list[str]]  # Canonical names of header-spelled declarations, aligned with `fields`
 
@@ -847,7 +848,9 @@ class TransformErrorReason(TypedDict):
     total_count: NotRequired[int]  # Total number of queries attempted
 
     # LLM response context
-    available_fields: NotRequired[list[str]]  # Fields present in LLM JSON response (for missing_output_field)
+    available_fields: NotRequired[list[str]]  # Diagnostic labels for fields present in the JSON record or response
+    available_fields_count: NotRequired[int]  # Total available fields before diagnostic sampling
+    available_fields_omitted: NotRequired[int]  # Available field labels beyond the retained sample
     content_length: NotRequired[int]  # Length of LLM response content
     max_tokens: NotRequired[int]
     completion_tokens: NotRequired[int | None]
@@ -943,7 +946,8 @@ class TransformErrorReason(TypedDict):
     malformed_count: NotRequired[int]  # Count of malformed batch lines
     errors: NotRequired[list[str | ErrorDetail]]  # Error messages or structured errors
     skipped_non_finite: NotRequired[int]  # Count of NaN/Inf values skipped
-    skipped_non_finite_indices: NotRequired[list[int]]  # Row indices with non-finite values
+    skipped_non_finite_indices: NotRequired[list[int]]  # Retained row indices with non-finite values
+    skipped_non_finite_indices_omitted: NotRequired[int]  # Additional indices beyond the diagnostic sample
 
 
 @dataclass(frozen=True, slots=True)
@@ -1092,15 +1096,23 @@ class AuditIntegrityError(Exception):
 
     Recovery: These errors are NOT recoverable. The pipeline must stop
     and the database must be investigated for corruption or tampering.
+
+    ``damaged_session_state`` is set only where the damaged value belongs to
+    one Composer session: its stored composition, or the interpretation
+    events and drafts that the web reads with the same parsers. A server that
+    holds many sessions can then refuse that session alone. Leave it unset
+    when the damage could belong to anything else.
     """
 
     def __init__(
         self,
         *args: object,
         failed_turn: FailedTurnMetadata | None = None,
+        damaged_session_state: bool = False,
     ) -> None:
         super().__init__(*args)
         self.failed_turn = failed_turn
+        self.damaged_session_state = damaged_session_state
 
 
 def carries_audit_integrity_failure(error: BaseException) -> bool:
@@ -1108,6 +1120,16 @@ def carries_audit_integrity_failure(error: BaseException) -> bool:
     return isinstance(error, AuditIntegrityError) or (
         isinstance(error, BaseExceptionGroup) and error.subgroup(AuditIntegrityError) is not None
     )
+
+
+def is_confined_to_session_state(error: BaseException) -> bool:
+    """Report whether every audit fault in ``error`` is damage to one session's stored data."""
+    if isinstance(error, AuditIntegrityError):
+        return error.damaged_session_state
+    if not isinstance(error, BaseExceptionGroup):
+        return False
+    faults = [member for member in error.exceptions if carries_audit_integrity_failure(member)]
+    return bool(faults) and all(is_confined_to_session_state(member) for member in faults)
 
 
 # TIER-2: An earlier release could legitimately record this format. AuditIntegrityError still stops resume.
@@ -1310,6 +1332,24 @@ class RunWorkerEvictedError(Exception):
             f"{summary} Worker identities are single-use; abandon "
             f"in-flight work and re-admit under a fresh identity if appropriate.{detail}"
         )
+
+
+# TIER-2: The database did not answer one heartbeat; it says nothing about the audit trail or this worker's authority.
+class HeartbeatUnansweredError(Exception):
+    """The Landscape database did not answer a heartbeat, for a reason that a later one can outlive.
+
+    Raised by ``worker_heartbeat`` for a lock wait, a time limit, a lost
+    connection or a session that the server refused to open. Whether the beat
+    was saved is not known. Liveness is then unknown too: this is never
+    evidence of eviction, and a store that is broken is never reported so.
+
+    Attributes:
+        reason: The wait, from the payload ledger's closed set of names.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"The Landscape database did not answer a heartbeat ({reason}).")
 
 
 # Joining this run is not currently admissible (run terminal, config-hash

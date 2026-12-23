@@ -1308,8 +1308,8 @@ def test_failure_bookkeeping_refused_by_the_membership_fence(kind: str, processi
     """A membership refusal of the failure bookkeeping supersedes an ordinary processing error, never a Tier-1 one.
 
     Either way the claim row and its scheduler events are unchanged, and a
-    group loss staged for the claim's own lineage is taken into the refused
-    bookkeeping call and no longer staged.
+    group loss staged for the claim's own lineage is dropped: the bookkeeping
+    call names none and none stays staged.
     """
     processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER)
     work_item_id, token = _enqueue_ready(
@@ -1361,8 +1361,7 @@ def test_failure_bookkeeping_refused_by_the_membership_fence(kind: str, processi
         assert refusal.__context__ is processing_error
     assert len(claim_images) == 1
     assert _durable_claim_image(setup, work_item_id)[:2] == claim_images[0][:2]
-    assert len(delivered_losses) == 1
-    assert [(loss.group_id, loss.member_key, loss.token_id) for loss in delivered_losses[0]] == [("fg-merge", "left", token.token_id)]
+    assert delivered_losses == [()]
     assert processor._pending_group_losses == []
 
 

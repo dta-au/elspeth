@@ -15,10 +15,19 @@ from types import MappingProxyType
 
 from sqlalchemy import ColumnElement, and_, case, func, or_, select
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.sql import FromClause
 
 from elspeth.contracts.enums import TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.scheduler import FOLLOWER_RESULT_PAIRS, FollowerResultFact, SchedulerEventType, TokenWorkStatus
+from elspeth.contracts.scheduler import (
+    CHILDREN_OWED_PAIRS,
+    FINISHED_IN_CLAIM_PAIRS,
+    FOLLOWER_RESULT_PAIRS,
+    FollowerResultFact,
+    RemainingWork,
+    SchedulerEventType,
+    TokenWorkStatus,
+)
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
@@ -35,6 +44,112 @@ from elspeth.core.landscape.schema import (
 # The vocabulary is fixed. Build it once for all runs and retry snapshots.
 _FOLLOWER_FACTS = tuple(FollowerResultFact(outcome, path) for outcome, path in FOLLOWER_RESULT_PAIRS)
 _FOLLOWER_BY_CONTEXT = MappingProxyType({canonical_json(fact.event_context()): fact for fact in _FOLLOWER_FACTS})
+_FINISHED_BY_PAIR = MappingProxyType(
+    {(fact.outcome, fact.path): fact for fact in _FOLLOWER_FACTS if (fact.outcome, fact.path) in FINISHED_IN_CLAIM_PAIRS}
+)
+
+
+def _recorded_by_the_item(disposition: FromClause, claimed_by: FromClause) -> ColumnElement[bool]:
+    """Whether the claim ``claimed_by`` of ``disposition``, or a lost claim of the same item, recorded the token's outcome.
+
+    An outcome does not name its claim, and only a claim's holder can record
+    a finished row's outcome. A hold at a barrier and a return to the queue on
+    resume both prove that the token was undecided at that point. Every claim
+    after the last such event, or after the token's start, could have recorded
+    the outcome. A token has one open item at a time, so no claim of it stays
+    open across such an event; this check does not detect a history in which
+    one does. For the same reason an outcome of the token that was written
+    before a barrier hold is counted as well: nothing places an outcome before
+    or after that hold.
+
+    The re-claim of a lost item closes it with the outcome the lost claim
+    recorded, and that close is the item's one result. An error in place of the
+    close leaves the same evidence. Each other claim must therefore lead to the
+    next claim of the item through its own ``recover_expired_lease`` event, which
+    ended its right to write, and each such event must belong to one of them.
+    """
+    undecided = scheduler_events_table.alias("follower_undecided")
+    other = scheduler_events_table.alias("follower_other_claim")
+    recovery = scheduler_events_table.alias("follower_recovery")
+    following = scheduler_events_table.alias("follower_next_claim")
+    recoverer = run_workers_table.alias("follower_recoverer")
+    e, claim, o, x, n = disposition.c, claimed_by.c, other.c, recovery.c, following.c
+    claimed, recovered = SchedulerEventType.CLAIM_READY.value, SchedulerEventType.RECOVER_EXPIRED_LEASE.value
+    last_undecided = (
+        select(func.coalesce(func.max(undecided.c.seq), 0))
+        .where(
+            undecided.c.run_id == e.run_id,
+            undecided.c.token_id == e.token_id,
+            undecided.c.seq < claim.seq,
+            undecided.c.event_type.in_((SchedulerEventType.MARK_BLOCKED.value, SchedulerEventType.RESUME_REQUEUE_FAILED.value)),
+        )
+        # Used inside other subqueries, where SQLAlchemy does not correlate it
+        # by itself: it would read every token's events instead.
+        .correlate(disposition, claimed_by)
+        .scalar_subquery()
+    )
+
+    def count_since_undecided(event_type: str) -> ColumnElement[int]:
+        found = scheduler_events_table.alias(f"follower_{event_type}")
+        return (
+            select(func.count())
+            .select_from(found)
+            .where(
+                found.c.run_id == e.run_id,
+                found.c.token_id == e.token_id,
+                found.c.event_type == event_type,
+                found.c.seq > last_undecided,
+            )
+            .correlate(disposition, claimed_by)
+            .scalar_subquery()
+        )
+
+    leads_to_the_next_claim = (
+        select(x.seq)
+        .select_from(
+            recovery.join(following, and_(n.run_id == x.run_id, n.work_item_id == x.work_item_id)).join(
+                recoverer, and_(recoverer.c.run_id == x.run_id, recoverer.c.worker_id == x.caller_owner)
+            )
+        )
+        .where(
+            x.run_id == o.run_id,
+            x.token_id == o.token_id,
+            x.node_id.is_not_distinct_from(o.node_id),
+            x.event_type == recovered,
+            x.seq > o.seq,
+            x.context_json == '{"previous_work_item_id":"' + o.work_item_id + '"}',
+            x.from_status == TokenWorkStatus.LEASED.value,
+            x.to_status == TokenWorkStatus.READY.value,
+            x.from_lease_owner == o.to_lease_owner,
+            x.to_lease_owner.is_(None),
+            x.to_lease_expires_at.is_(None),
+            x.from_attempt == o.to_attempt,
+            x.to_attempt == o.to_attempt + 1,
+            recoverer.c.role == "leader",
+            n.token_id == x.token_id,
+            n.node_id.is_not_distinct_from(x.node_id),
+            n.event_type == claimed,
+            n.seq > x.seq,
+            n.from_attempt == x.to_attempt,
+            n.to_attempt == x.to_attempt,
+        )
+        .correlate(other)
+        .exists()
+    )
+    return and_(
+        count_since_undecided(claimed) == count_since_undecided(recovered) + 1,
+        ~select(o.seq)
+        .where(
+            o.run_id == e.run_id,
+            o.token_id == e.token_id,
+            o.event_type == claimed,
+            o.seq != claim.seq,
+            o.seq > last_undecided,
+            ~leads_to_the_next_claim,
+        )
+        .correlate(disposition, claimed_by)
+        .exists(),
+    )
 
 
 def _sink_handoff(park: RowMapping, suffix: Sequence[RowMapping]) -> bool:
@@ -272,8 +387,10 @@ class SchedulerReadModel:
 
         The disposition carries what the follower actually returned. Its
         prior claim proves ownership. A completed token outcome is independent
-        evidence to check, never the source of an increment. Leader-handled
-        sinks and barrier holds use different transition types.
+        evidence to check. It is the source of an increment in one case only:
+        an error ended the claim after the row was finished and before its
+        disposition, which then carries nothing. Leader-handled sinks and
+        barrier holds use different transition types.
         """
         events = scheduler_events_table
         e = events.c
@@ -301,6 +418,19 @@ class SchedulerReadModel:
                 leaders.c.role.label("retry_role"),
                 outcomes.outcome,
                 outcomes.path,
+                # Read for a failure that an outcome follows, once for each token.
+                case(
+                    (
+                        and_(
+                            e.event_type == SchedulerEventType.MARK_FAILED.value,
+                            e.context_json == "{}",
+                            r.work_item_id.is_(None),
+                            outcomes.outcome.is_not(None),
+                        ),
+                        _recorded_by_the_item(events, claims),
+                    ),
+                    else_=False,
+                ).label("own_outcome"),
             )
             .select_from(events)
             .outerjoin(run_workers_table, and_(workers.run_id == e.run_id, workers.worker_id == e.from_lease_owner))
@@ -368,11 +498,17 @@ class SchedulerReadModel:
                     raise AuditIntegrityError(f"Unproven follower disposition for token {row.token_id!r} in run {run_id!r}.")
                 previous_seq = row.seq
                 if row.context_json == "{}" and row.event_type == SchedulerEventType.MARK_FAILED:
-                    # An exception decided nothing. A later outcome belongs to
-                    # a different attempt only after a proven leader requeue.
+                    # An exception decided nothing, or left a parent whose
+                    # children have no work items, or came after the item had
+                    # finished its row. Any other outcome belongs to a
+                    # different attempt, only after a proven leader requeue.
                     if row.to_status != TokenWorkStatus.FAILED:
                         raise AuditIntegrityError(f"Inconsistent follower failure for token {row.token_id!r} in run {run_id!r}.")
-                    if row.outcome is None and row.retry_id is None:
+                    if row.retry_id is None and (row.outcome is None or (row.outcome, row.path) in CHILDREN_OWED_PAIRS):
+                        continue
+                    if row.own_outcome and (row.outcome, row.path) in _FINISHED_BY_PAIR:
+                        previous = row.token_id
+                        yield _FINISHED_BY_PAIR[(row.outcome, row.path)]
                         continue
                     if (
                         row.retry_role != "leader"
@@ -597,6 +733,60 @@ class SchedulerReadModel:
                 .where(token_work_items_table.c.status.in_(active_statuses))
             ).scalar_one()
         return int(result)
+
+    def remaining_work(self, *, run_id: str, caller_owner: str) -> RemainingWork:
+        """Measure the work left in the journal, for a drain that checks its own progress.
+
+        Reads every item of the run, so a drain asks once in many claims. The
+        leader can queue more source rows, new or left over from before a resume,
+        while a follower drains: they count as rows entered, not as lost progress.
+        A sink handoff that ``caller_owner`` holds is done as far as its drain is
+        concerned: it waits only for the sink write.
+        """
+        items = token_work_items_table.c
+        claimable = unquiesced_work_predicate()
+        held = and_(items.status == TokenWorkStatus.LEASED.value, items.lease_owner.is_distinct_from(caller_owner))
+        handoff = or_(
+            items.status == TokenWorkStatus.PENDING_SINK.value,
+            and_(held, items.pending_sink_name.is_not(None)),
+        )
+        merged = items.join_group_id.is_not(None)
+        active = (
+            TokenWorkStatus.READY.value,
+            TokenWorkStatus.LEASED.value,
+            TokenWorkStatus.BLOCKED.value,
+            TokenWorkStatus.PENDING_SINK.value,
+        )
+
+        def count(condition: ColumnElement[bool]) -> ColumnElement[int]:
+            return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
+
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            rows_entered = conn.execute(select(func.count(items.row_id.distinct())).where(items.run_id == run_id)).scalar_one()
+            groups = (
+                conn.execute(
+                    select(
+                        items.step_index,
+                        merged,
+                        count(claimable),
+                        count(items.status == TokenWorkStatus.BLOCKED.value),
+                        count(handoff),
+                        count(held),
+                    )
+                    .where(items.run_id == run_id, items.status.in_(active))
+                    .group_by(items.step_index, merged)
+                )
+                .tuples()
+                .all()
+            )
+        return RemainingWork(
+            rows_entered=int(rows_entered),
+            by_position={
+                (int(step), bool(after)): (int(ready), int(blocked)) for step, after, ready, blocked, _, _ in groups if ready or blocked
+            },
+            sink_handoffs=sum(int(group[4]) for group in groups),
+            peer_leases=sum(int(group[5]) for group in groups),
+        )
 
     def count_unquiesced_work(self, *, run_id: str) -> int:
         """Count work items still able to deposit new barrier arrivals (§D step 2)."""

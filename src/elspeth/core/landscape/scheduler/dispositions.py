@@ -47,11 +47,11 @@ from elspeth.core.landscape.scheduler.work_items import (
     validate_work_item_references,
 )
 from elspeth.core.landscape.schema import (
+    failed_work_finished_clause,
     pending_sink_bundle_clause,
     run_workers_table,
     token_outcomes_table,
     token_work_items_table,
-    work_item_token_decided_clause,
 )
 
 if TYPE_CHECKING:
@@ -94,9 +94,9 @@ class FailedImage:
     """Column image of a FAILED disposition; the lease is cleared.
 
     The row payload is purged to ``purged_row_payload_json`` only when the
-    token already carries a completed outcome (a routed failure records it
-    before ``mark_failed``). A token with none is undecided: the claim died on
-    an exception mid-row, and resume re-drives the item from this payload
+    token's outcome finished it (a routed failure records one before
+    ``mark_failed``; see ``failed_work_finished_clause``). Otherwise the claim
+    died on an exception mid-row, and resume re-drives the item from this payload
     (``requeue_undecided_failed_work``), exactly as a hard-killed LEASED item
     keeps its payload for lease recovery. The choice is made in the UPDATE
     itself, from the Tier-1 record, not by the caller.
@@ -1042,7 +1042,7 @@ class SchedulerDispositionRepository:
                     status=status.value,
                     updated_at=database_now,
                     row_payload_json=case(
-                        (work_item_token_decided_clause(), image.purged_row_payload_json),
+                        (failed_work_finished_clause(), image.purged_row_payload_json),
                         else_=token_work_items_table.c.row_payload_json,
                     ),
                     lease_owner=None,

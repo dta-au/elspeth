@@ -495,30 +495,30 @@ def parse_source_data_contract_accepted_fields(value: str) -> tuple[str, ...]:
     try:
         payload = json.loads(value)
     except (TypeError, ValueError) as exc:
-        raise AuditIntegrityError("source data contract draft is not valid JSON") from exc
+        raise AuditIntegrityError("source data contract draft is not valid JSON", damaged_session_state=True) from exc
     if not isinstance(payload, dict):
-        raise AuditIntegrityError("source data contract draft must be a JSON object")
+        raise AuditIntegrityError("source data contract draft must be a JSON object", damaged_session_state=True)
     if frozenset(payload) != _SOURCE_DATA_CONTRACT_DRAFT_KEYS:
-        raise AuditIntegrityError("source data contract draft has invalid keys")
+        raise AuditIntegrityError("source data contract draft has invalid keys", damaged_session_state=True)
     raw_version = payload["contract_version"]
     if type(raw_version) is not int or raw_version != SOURCE_DATA_CONTRACT_DRAFT_VERSION:
-        raise AuditIntegrityError("source data contract draft has unsupported version")
+        raise AuditIntegrityError("source data contract draft has unsupported version", damaged_session_state=True)
     if payload["kind"] != SOURCE_DATA_CONTRACT_USER_TERM:
-        raise AuditIntegrityError("source data contract draft has invalid kind")
+        raise AuditIntegrityError("source data contract draft has invalid kind", damaged_session_state=True)
     demanded = payload["demanded_fields"]
     if not isinstance(demanded, list) or not all(isinstance(field, str) for field in demanded):
-        raise AuditIntegrityError("source data contract demanded_fields must be a string list")
+        raise AuditIntegrityError("source data contract demanded_fields must be a string list", damaged_session_state=True)
     if not demanded or demanded != sorted(set(demanded)):
-        raise AuditIntegrityError("source data contract demanded_fields must be nonempty, sorted and unique")
+        raise AuditIntegrityError("source data contract demanded_fields must be nonempty, sorted and unique", damaged_session_state=True)
     sample_header = payload["sample_header"]
     if sample_header is not None and (not isinstance(sample_header, list) or not all(isinstance(field, str) for field in sample_header)):
-        raise AuditIntegrityError("source data contract sample_header must be a string list or null")
+        raise AuditIntegrityError("source data contract sample_header must be a string list or null", damaged_session_state=True)
     missing_from_sample = payload["missing_from_sample"]
     if not isinstance(missing_from_sample, list) or not all(isinstance(field, str) for field in missing_from_sample):
-        raise AuditIntegrityError("source data contract missing_from_sample must be a string list")
+        raise AuditIntegrityError("source data contract missing_from_sample must be a string list", damaged_session_state=True)
     expected_missing = [] if sample_header is None else sorted(set(demanded) - set(sample_header))
     if missing_from_sample != expected_missing:
-        raise AuditIntegrityError("source data contract sample evidence is inconsistent")
+        raise AuditIntegrityError("source data contract sample evidence is inconsistent", damaged_session_state=True)
     return tuple(demanded)
 
 
@@ -529,5 +529,5 @@ def source_data_contract_fields_for_demand_recompute(
     """Read acknowledged fields only from an intact current artifact/hash pair."""
     fields = parse_source_data_contract_accepted_fields(value)
     if artifact_hash != source_data_contract_artifact_hash(fields):
-        raise AuditIntegrityError("source data contract acknowledged artifact hash is inconsistent")
+        raise AuditIntegrityError("source data contract acknowledged artifact hash is inconsistent", damaged_session_state=True)
     return fields

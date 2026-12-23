@@ -141,8 +141,8 @@ def test_doctor_detail() -> None:
     with pytest.raises(InvalidDatabaseURL) as caught:
         parse_database_url(_URL)
     _assert_detail(doctor.sanitize_error("inspection failed", caught.value))
-    _, check, _ = doctor._inspect_database("session_schema", _URL, schema_probe.probe_session_schema, require_authenticated_tls=False)
-    _assert_detail(check.detail)
+    inspection = doctor._inspect_database("session_schema", _URL, schema_probe.probe_session_schema, require_authenticated_tls=False)
+    _assert_detail(inspection.schema.detail)
     initialized = doctor._initialize_database("session_schema", _URL, schema_probe.probe_session_schema, schema_probe.init_session_schema)
     _assert_detail(initialized.detail)
 
