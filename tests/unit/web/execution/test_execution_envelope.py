@@ -40,7 +40,7 @@ from elspeth.web.execution.envelope import (
 )
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.retained_inputs import retain_execution_inputs, retain_source_file
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 
 
@@ -265,6 +265,96 @@ def test_restore_refuses_changed_admission(change: str, reason: EnvelopeRecovery
             secret_wiring_hash="f" * 64 if change == "wiring" else EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is reason
+
+
+_SHIELD, _LLM = PluginId("transform", "shield"), PluginId("transform", "llm")
+
+
+def _offer(*, shield: PluginUnavailableReason | None = None, aliases: tuple[str, ...] = ("house", "spare")) -> PluginAvailabilitySnapshot:
+    """What a server offers: a plugin with a key of its own, and one with the operator's profiles ``aliases``."""
+    away = [] if shield is None else [PluginAvailability(_SHIELD, shield)]
+    if not aliases:
+        away.append(PluginAvailability(_LLM, PluginUnavailableReason.PROFILE_UNAVAILABLE))
+    return PluginAvailabilitySnapshot.create(
+        policy_hash="b" * 64,
+        principal_scope="oidc:user",
+        available=frozenset({_SHIELD, _LLM} - {item.plugin_id for item in away}),
+        unavailable=tuple(away),
+        selected=(),
+        usable_profile_aliases=((_LLM, aliases),),
+        selected_profile_aliases=(),
+        binding_generation_fingerprint=("c" if not away and len(aliases) == 2 else "e") * 64,
+    )
+
+
+_KEY_MISSING = PluginUnavailableReason.CREDENTIAL_MISSING
+
+
+@pytest.mark.parametrize(
+    ("admitted", "current", "configured", "reason"),
+    [
+        pytest.param(_offer(), _offer(shield=_KEY_MISSING), ("house", "spare"), "secret_version_unavailable", id="key-of-a-plugin"),
+        pytest.param(_offer(), _offer(aliases=("spare",)), ("house", "spare"), "secret_version_unavailable", id="key-of-one-profile"),
+        pytest.param(_offer(), _offer(aliases=()), ("house", "spare"), "secret_version_unavailable", id="key-of-every-profile"),
+        pytest.param(_offer(), _offer(aliases=("spare",)), ("spare",), "admitted_binding_changed", id="profile-removed"),
+        pytest.param(
+            _offer(),
+            _offer(shield=_KEY_MISSING, aliases=("spare",)),
+            ("spare",),
+            "admitted_binding_changed",
+            id="profile-removed-and-key-away",
+        ),
+        pytest.param(
+            _offer(),
+            _offer(shield=PluginUnavailableReason.NOT_INSTALLED),
+            ("house", "spare"),
+            "admitted_binding_changed",
+            id="plugin-not-installed",
+        ),
+        pytest.param(
+            _offer(shield=_KEY_MISSING), _offer(), ("house", "spare"), "admitted_binding_changed", id="key-that-was-missing-at-the-start"
+        ),
+        pytest.param(
+            _offer(shield=_KEY_MISSING, aliases=("spare",)),
+            _offer(shield=_KEY_MISSING),
+            ("house", "spare"),
+            "admitted_binding_changed",
+            id="key-missing-then-and-now",
+        ),
+        pytest.param(
+            _offer(),
+            replace(_offer(), binding_generation_fingerprint="f" * 64),
+            ("house", "spare"),
+            "admitted_binding_changed",
+            id="replaced",
+        ),
+    ],
+)
+def test_a_missing_credential_is_told_from_a_changed_binding(
+    admitted: PluginAvailabilitySnapshot, current: PluginAvailabilitySnapshot, configured: tuple[str, ...], reason: str
+) -> None:
+    envelope = capture_execution_envelope(
+        FrozenRunSettings(admitted, {}, {}, None),
+        user_id="user",
+        auth_provider_type="oidc",
+        resolver=None,
+        implementation_fingerprint="d" * 64,
+        deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+    )
+    with pytest.raises(ExecutionEnvelopeRefused) as caught:
+        restore_execution_envelope(
+            envelope.to_json(),
+            current_snapshot=current,
+            user_id="user",
+            auth_provider_type="oidc",
+            resolver=None,
+            implementation_fingerprint="d" * 64,
+            deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+            configured_profiles=frozenset((_LLM, alias) for alias in configured),
+        )
+    assert caught.value.reason == reason
 
 
 def test_restore_refuses_missing_version_metadata_before_dispatch() -> None:

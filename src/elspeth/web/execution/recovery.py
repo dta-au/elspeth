@@ -40,7 +40,7 @@ from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
 from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
-from elspeth.web.execution.settlement import RecoverySettlement, select_recovery_settlement
+from elspeth.web.execution.settlement import RecoverySettlement, select_recovery_settlement, waits_for_a_secret
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     RecoverySettlementSupersededError,
@@ -453,6 +453,9 @@ class RunRecoveryCoordinator:
         self._landscape_url = landscape_url
         self._create_tables = create_tables
         self._landscape_passphrase = landscape_passphrase
+        # Runs whose credential is missing: found by this pass, and logged so far.
+        self._secret_away: set[str] = set()
+        self._logged_secret_away: set[str] = set()
 
     async def recover(self) -> None:
         """Visit every recoverable run, then re-raise one failure.
@@ -468,6 +471,7 @@ class RunRecoveryCoordinator:
         Cancellation (a BaseException) still ends the pass at once.
         """
         candidates = await self._sessions.list_recoverable_run_records()
+        self._secret_away.clear()
         failures: list[tuple[str, Exception]] = []
         for candidate in candidates:
             if str(candidate.id) in self._execution.get_live_run_ids():
@@ -482,6 +486,7 @@ class RunRecoveryCoordinator:
                     error_type=type(failure).__name__,
                     retryable=is_retryable_recovery_failure(failure),
                 )
+        self._log_changed_waits()
         reraised = _failure_to_reraise([recorded for _, recorded in failures])
         if reraised is not None:
             reraised_run_id = next(run_id for run_id, recorded in failures if recorded is reraised)
@@ -493,6 +498,19 @@ class RunRecoveryCoordinator:
                 failed_runs=len(failures),
             )
             raise reraised
+
+    def _log_changed_waits(self) -> None:
+        """Log each run whose wait for a credential began or ended with this pass."""
+        for run_id in self._secret_away - self._logged_secret_away:
+            slog.warning(
+                "run_recovery_deferred",
+                run_id=run_id,
+                cause="secret_unavailable",
+                operator_action="restore the missing credential; each recovery pass looks at this run again",
+            )
+        for run_id in self._logged_secret_away - self._secret_away:
+            slog.info("run_recovery_no_longer_deferred", run_id=run_id, cause="secret_unavailable")
+        self._logged_secret_away = set(self._secret_away)
 
     async def _rebind(self, run: RunRecord, lease: SessionOperationLease) -> bool:
         try:
@@ -775,6 +793,9 @@ class RunRecoveryCoordinator:
                 user_intent=False,
             )
             if settlement is None:
+                if waits_for_a_secret(refused.reason):
+                    self._secret_away.add(str(run.id))
+                    return True
                 return False
             await self._settle_recovery(run, observation, lease, settlement)
             return True

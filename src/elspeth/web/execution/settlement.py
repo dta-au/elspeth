@@ -132,13 +132,16 @@ class RecoveryWait(StrEnum):
     """Why a refusal has no ending of its own, and what ends the wait.
 
     A running or queued run refused for such a cause is marked
-    recovery-required. No later pass visits it, and only its user's cancel
-    ends it.
+    recovery-required, except one that waits for a secret. No later pass visits
+    a marked run, and only its user's cancel ends it.
     """
 
-    # Ending the run could be wrong: a source or a secret that is away can come
-    # back, a remote effect may have happened, a damaged record must be looked
-    # at, and a run of another principal is not this one's to end.
+    # A credential or a key is missing now. Nothing is written for the run:
+    # each pass looks again and continues it once the credential is back.
+    FOR_THE_SECRET = "for_the_secret"
+    # Ending the run could be wrong: a source that is away can come back, a
+    # remote effect may have happened, a damaged record must be looked at, and
+    # a run of another principal is not this one's to end.
     FOR_THE_USER = "for_the_user"
     # The run has ended, or another process owns or has moved it. Its observed
     # state decides it before this cause is asked, and the next pass looks at
@@ -163,7 +166,7 @@ _RECOVERY_DECISIONS: Mapping[DriftCause, RecoverySettlement | RecoveryWait] = Ma
         EnvelopeRecoveryReason.POLICY_CHANGED: POLICY_CHANGED,
         EnvelopeRecoveryReason.BINDING_CHANGED: BINDING_CHANGED,
         EnvelopeRecoveryReason.SECRET_VERSION_CHANGED: SECRET_CHANGED,
-        EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE: RecoveryWait.FOR_THE_USER,
+        EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE: RecoveryWait.FOR_THE_SECRET,
         EnvelopeRecoveryReason.SOURCE_UNAVAILABLE: RecoveryWait.FOR_THE_USER,
         EnvelopeRecoveryReason.PRINCIPAL_CHANGED: RecoveryWait.FOR_THE_USER,
         EnvelopeRecoveryReason.INVALID_ENVELOPE: RecoveryWait.FOR_THE_USER,
@@ -214,6 +217,11 @@ def select_recovery_settlement(*, sources_complete: bool | None, cause: DriftCau
         return None
     decision = _RECOVERY_DECISIONS[cause]
     return decision if isinstance(decision, RecoverySettlement) else None
+
+
+def waits_for_a_secret(cause: DriftCause) -> bool:
+    """Whether recovery leaves a run refused for ``cause`` as it is and looks at it again in the next pass."""
+    return _RECOVERY_DECISIONS[cause] is RecoveryWait.FOR_THE_SECRET
 
 
 SettlementGate = Literal["stopped_by_system"]

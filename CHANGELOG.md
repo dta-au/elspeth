@@ -30,7 +30,8 @@ or an image.
 - **Finish or cancel running runs before you change the allowed plugins, their
   credentials or the rate limits.** A run that is interrupted across such a
   change ends, also when it does not use the changed plugin or credential. Run
-  it again.
+  it again. A credential that is only missing ends no run: the run waits and
+  continues once the credential is back, or until its user cancels it.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except
@@ -606,6 +607,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   next server allows other plugins, has other credentials or rate limits, finds
   a changed secret, or cannot use the saved progress. The run ends with a
   message that says what changed, and what it has written is kept. Run it again.
+- An interrupted run continues by itself when a credential or the fingerprint
+  key was missing on the next server and is back. Until then the run waits, the
+  server log says so once, and its user can cancel it.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.

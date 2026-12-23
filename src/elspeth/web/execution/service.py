@@ -3897,6 +3897,9 @@ class ExecutionServiceImpl:
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
             secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
+            configured_profiles=frozenset()
+            if self._operator_profile_registry is None
+            else self._operator_profile_registry.configured_profiles,
             blob_verifier=verify_blob,
         )
 

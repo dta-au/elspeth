@@ -107,7 +107,7 @@ def test_run_manifest_refusals_select_their_own_settlement() -> None:
 
 # The causes that keep a run waiting on purpose, each with what ends the wait.
 _WAITS = {
-    EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE: RecoveryWait.FOR_THE_USER,
+    EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE: RecoveryWait.FOR_THE_SECRET,
     EnvelopeRecoveryReason.SOURCE_UNAVAILABLE: RecoveryWait.FOR_THE_USER,
     EnvelopeRecoveryReason.PRINCIPAL_CHANGED: RecoveryWait.FOR_THE_USER,
     EnvelopeRecoveryReason.INVALID_ENVELOPE: RecoveryWait.FOR_THE_USER,
