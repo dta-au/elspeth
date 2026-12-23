@@ -12,6 +12,7 @@ import pytest
 from elspeth.contracts import (
     TokenInfo,
 )
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.enums import (
     NodeStateStatus,
     RoutingKind,
@@ -223,7 +224,7 @@ class TestGateExecutor:
 
         executor.execute_config_gate(config, "cg_1", token, make_context(), attempt_offset=claim_offset)
 
-        assert factory.execution.begin_node_state.call_args.kwargs["attempt"] == expected_attempt
+        assert factory.execution.begin_node_state.call_args.kwargs["attempt"] == NodeAttempt.begins_claim(expected_attempt)
         assert factory.execution.begin_node_state.call_args.kwargs["resume_checkpoint_id"] == checkpoint_id
 
     @pytest.mark.parametrize("handled_error", [False, True], ids=["routed", "handled_error"])

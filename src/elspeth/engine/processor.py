@@ -33,7 +33,7 @@ from elspeth.contracts import (
     TransformCompleted,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.barrier_scalars import BarrierScalars, CoalescePendingScalars
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
@@ -2390,7 +2390,7 @@ class RowProcessor:
         exc: InterruptedError,
         transform: TransformProtocol,
         token: TokenInfo,
-        attempt: int,
+        attempt: NodeAttempt,
     ) -> str:
         """Record the failed node visit for shutdown before plugin invocation."""
         node_id = transform.node_id
@@ -2403,7 +2403,7 @@ class RowProcessor:
             member_token=self._require_member_token(),
             step_index=self.resolve_node_step(NodeID(node_id)),
             input_data=token.row_data.to_dict(),
-            attempt=token.resume_attempt_offset + attempt,
+            attempt=attempt.raised_by(token.resume_attempt_offset),
             resume_checkpoint_id=token.resume_checkpoint_id,
             auto_fail_phase="retry_pre_attempt_shutdown",
         ) as guard:
@@ -2468,14 +2468,16 @@ class RowProcessor:
                     transform=transform,
                     token=token,
                     ctx=ctx,
-                    attempt=attempt_offset,
+                    attempt=NodeAttempt.begins_claim(attempt_offset),
                 )
             except InterruptedError as e:
                 state_id = stamped_node_state_id(e)
                 if isinstance(e, WorkAdmissionRefused) and state_id is None:
                     if allow_unstarted_shutdown:
                         raise UnstartedWorkInterrupted from e
-                    state_id = self._record_pre_attempt_shutdown_state(exc=e, transform=transform, token=token, attempt=attempt_offset)
+                    state_id = self._record_pre_attempt_shutdown_state(
+                        exc=e, transform=transform, token=token, attempt=NodeAttempt.begins_claim(attempt_offset)
+                    )
                 return self._convert_retryable_to_error_result(
                     e,
                     transform,
@@ -2539,7 +2541,7 @@ class RowProcessor:
                     transform=transform,
                     token=token,
                     ctx=ctx,
-                    attempt=attempt,
+                    attempt=NodeAttempt(number=attempt, claim_first=attempt_offset),
                 )
             except BaseException as e:
                 if isinstance(e, MalformedGenerationError):
@@ -2593,7 +2595,7 @@ class RowProcessor:
                     exc=e,
                     transform=transform,
                     token=token,
-                    attempt=next_attempt,
+                    attempt=NodeAttempt(number=next_attempt, claim_first=attempt_offset),
                 )
             return self._convert_retryable_to_error_result(
                 e,

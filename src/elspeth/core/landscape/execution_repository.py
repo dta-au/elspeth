@@ -57,7 +57,7 @@ from elspeth.contracts import (
     TerminalPath,
     TriggerType,
 )
-from elspeth.contracts.audit import CallVerification, TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, CallVerification, NodeAttempt, TokenRef
 from elspeth.contracts.call_data import CallPayload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CollectorGroupFailureReason
@@ -217,7 +217,7 @@ class ExecutionRepository:
         *,
         member_token: WorkerMembershipToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         resume_checkpoint_id: str | None = None,
     ) -> NodeStateOpen:
@@ -245,7 +245,7 @@ class ExecutionRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
@@ -278,7 +278,7 @@ class ExecutionRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,

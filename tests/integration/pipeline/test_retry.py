@@ -28,6 +28,7 @@ from elspeth.contracts import (
     TokenInfo,
     TransformResult,
 )
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import MaxRetriesExceeded
@@ -626,7 +627,7 @@ class TestRetryAuditTrail:
                 transform=transform,
                 token=token,
                 ctx=ctx,
-                attempt=attempt,
+                attempt=NodeAttempt(number=attempt, claim_first=0),
             )
 
         def is_retryable(e: BaseException) -> bool:
@@ -735,7 +736,7 @@ class TestRetryAuditTrail:
                 transform=transform,
                 token=token,
                 ctx=ctx,
-                attempt=attempt,
+                attempt=NodeAttempt(number=attempt, claim_first=0),
             )
 
         def is_retryable(e: BaseException) -> bool:
@@ -840,7 +841,7 @@ class TestRetryAuditTrail:
             transform=transform,
             token=token,
             ctx=ctx,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
         # Should succeed immediately

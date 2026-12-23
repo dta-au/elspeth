@@ -21,6 +21,7 @@ def _failed_source(error: dict[str, object]) -> NodeStateFailed:
         node_id="source-node",
         step_index=1,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.FAILED,
         input_hash="input",
         started_at=now,

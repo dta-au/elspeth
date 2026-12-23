@@ -248,6 +248,8 @@ or an image.
 - **Preserve the old Landscape store and provision a new epoch-55 Landscape store.**
   Epoch 55 has these changes:
   - A run that is being prepared keeps its hold on stored payloads for as long as it makes progress.
+  - Each attempt of a row at a node records the attempt at which that piece of work began. The audit export carries it
+    as `claim_first_attempt` in each `node_state` record: 0 for a row that was never interrupted.
 
   Epoch 54 links pending sink work to the decision that routed the row.
   Recovery checks the original decision and the recorded error before

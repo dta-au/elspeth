@@ -17,7 +17,7 @@ from elspeth.contracts import (
     TokenInfo,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.barrier_scalars import AggregationNodeScalars
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import (
@@ -819,7 +819,7 @@ class AggregationExecutor:
                 member_token=ctx.require_member_token(),
                 step_index=step,
                 input_data=batch_input,
-                attempt=snapshot.representative_token.resume_attempt_offset,
+                attempt=NodeAttempt.begins_claim(snapshot.representative_token.resume_attempt_offset),
                 resume_checkpoint_id=snapshot.representative_token.resume_checkpoint_id,
                 auto_fail_phase="aggregation_flush",
             ) as guard,

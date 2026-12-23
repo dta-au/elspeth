@@ -21,7 +21,7 @@ from pydantic import ConfigDict
 from sqlalchemy import update
 
 from elspeth.contracts import PluginSchema, TokenInfo
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, TokenRef
 from elspeth.contracts.enums import FrameKind, GroupSettlementReason, NodeStateStatus, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -1328,7 +1328,7 @@ class TestFlushAudit:
             member_token=env.setup.coordination_token.membership,
             step_index=1,
             input_data=members[1].row_data.to_dict(),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         items = [env.blocked_item_for(member, collector_name="stitch") for member in members]
@@ -1907,7 +1907,7 @@ class TestRestore:
             member_token=env.setup.coordination_token.membership,
             step_index=1,
             input_data=members[1].row_data.to_dict(),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         items = [env.blocked_item_for(m, collector_name="stitch") for m in reversed(members)]
@@ -2068,7 +2068,7 @@ class TestRestore:
                 member_token=env.setup.coordination_token.membership,
                 step_index=1,
                 input_data=member.row_data.to_dict(),
-                attempt=0,
+                attempt=FIRST_NODE_ATTEMPT,
                 resume_checkpoint_id=None,
             )
         return members, group_id
@@ -2204,7 +2204,7 @@ class TestRestore:
             member_token=env.setup.coordination_token.membership,
             step_index=1,
             input_data=members[1].row_data.to_dict(),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         items = [env.blocked_item_for(m, collector_name="stitch") for m in members]
@@ -2244,7 +2244,7 @@ class TestRestore:
             member_token=env.setup.coordination_token.membership,
             step_index=1,
             input_data={"batch_rows": []},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         items = [env.blocked_item_for(m, collector_name="stitch") for m in (members[1], members[2])]
@@ -2372,7 +2372,7 @@ class TestRestore:
             member_token=env.setup.coordination_token.membership,
             step_index=step_index,
             input_data=member.row_data.to_dict(),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         env.factory.execution.complete_node_state(

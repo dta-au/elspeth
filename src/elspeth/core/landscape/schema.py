@@ -521,6 +521,8 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        losses that no leader replayed have an index.
 #   55 → the end of a payload pin and of a RUN reservation may move later
 #        while its owner makes progress. It never moves back.
+#        node_states records the attempt at which the claim of each attempt
+#        began, so that a row taken up again is told from a retried one.
 SQLITE_SCHEMA_EPOCH = 55
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -3525,6 +3527,11 @@ node_states_table = Table(
     Column("node_id", String(NODE_ID_COLUMN_LENGTH), nullable=False),
     Column("step_index", Integer, nullable=False),
     Column("attempt", Integer, nullable=False, default=0),
+    # The attempt at which the claim that wrote this state began at its nodes
+    # (contracts.audit.NodeAttempt). Equal numbers at one node are retries
+    # inside one claim; only the highest one belongs to the claim that ended
+    # the token there. No default: the writer has to know its claim.
+    Column("claim_first_attempt", Integer, nullable=False),
     Column("status", String(32), nullable=False),
     Column("input_hash", String(64), nullable=False),
     Column("output_hash", String(64)),
@@ -3558,6 +3565,7 @@ node_states_table = Table(
     ForeignKeyConstraint(["token_id", "run_id"], ["tokens.token_id", "tokens.run_id"]),
     # Composite FK to nodes (node_id, run_id)
     ForeignKeyConstraint(["node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
+    CheckConstraint("claim_first_attempt >= 0 AND claim_first_attempt <= attempt", name="ck_node_states_claim_first_attempt"),
     CheckConstraint(_LowerHex64Check("input_hash"), name="ck_node_states_input_hash_hex"),
     CheckConstraint(_OptionalLowerHex64Check("output_hash"), name="ck_node_states_output_hash_hex"),
 )

@@ -41,6 +41,7 @@ from sqlalchemy import delete, select, update
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import Determinism, PluginSchema, RunStatus
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
@@ -331,6 +332,17 @@ class _Run:
                 .order_by(node_states_table.c.attempt)
             ).all()
         return [(int(row.attempt), str(row.status)) for row in rows]
+
+    def claim_starts(self, transform: BaseTransform) -> list[int]:
+        """For each attempt at the node, the attempt at which its claim began."""
+        with self.db.connection() as conn:
+            starts = conn.execute(
+                select(node_states_table.c.claim_first_attempt)
+                .where(node_states_table.c.token_id == self.token_id)
+                .where(node_states_table.c.node_id == transform.node_id)
+                .order_by(node_states_table.c.attempt)
+            ).scalars()
+            return [int(start) for start in starts]
 
     def node_state_errors(self, transform: BaseTransform) -> list[Any]:
         with self.db.connection() as conn:
@@ -892,6 +904,7 @@ def scenario_follower_reclaim_after_an_in_claim_retry(tmp_path: Path, reclaimer:
     # Attempt 1 stays OPEN: the lost claim abandoned it on purpose. The
     # re-claim writes attempt 2, not a second attempt 1.
     assert run.node_states(transform) == [(0, "failed"), (1, "open"), (2, "completed")]
+    assert run.claim_starts(transform) == [0, 0, 2]
     assert run.work_items() == [(TokenWorkStatus.PENDING_SINK.value, 2, "output", "success")]
     assert run.transform_errors() == []
     assert transform.calls == 3
@@ -917,6 +930,7 @@ def scenario_leader_reclaims_a_rotated_follower_item(tmp_path: Path, *, db_url: 
 
     assert [result.token.token_id for result in results] == [run.token_id]
     assert run.node_states(transform) == [(0, "failed"), (1, "open"), (2, "completed")]
+    assert run.claim_starts(transform) == [0, 0, 2]
     assert run.work_items() == [(TokenWorkStatus.PENDING_SINK.value, 2, "output", "success")]
     _assert_retry_handoff(run)
 
@@ -956,6 +970,7 @@ def scenario_reclaim_after_upstream_retries_and_downstream_loss(tmp_path: Path, 
     # taken from M (max 0 -> 1) would re-insert attempt 1 at N.
     assert run.node_states(upstream) == [(0, "failed"), (1, "completed"), (2, "completed")]
     assert run.node_states(downstream) == [(0, "open"), (2, "completed")]
+    assert (run.claim_starts(upstream), run.claim_starts(downstream)) == ([0, 0, 2], [0, 2])
     assert run.work_items() == [(TokenWorkStatus.PENDING_SINK.value, 2, "output", "success")]
 
 
@@ -992,7 +1007,7 @@ def test_the_claim_attempt_base_is_derived_from_the_recorded_attempts(
         if attempt == 0:
             continue  # _begin_run recorded the source's attempt 0
         run.factory.execution.record_completed_node_state(
-            run.token_id, source_id, 0, data, data, 0.0, coordination_token=run.leader, attempt=attempt
+            run.token_id, source_id, 0, data, data, 0.0, coordination_token=run.leader, attempt=NodeAttempt.begins_claim(attempt)
         )
     processor, _ctx = run.leader_processor()
     claimed = run.factory.scheduler.claim_ready(member_token=run.leader.membership, lease_owner=run.leader.worker_id, lease_seconds=300)

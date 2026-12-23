@@ -20,7 +20,7 @@ from elspeth.contracts import (
     TransformProtocol,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, TokenRef
 from elspeth.contracts.declaration_contracts import _attach_contract_name_from_dispatcher
 from elspeth.contracts.engine import CommittedAggregationOutputReceipt
 from elspeth.contracts.enums import (
@@ -222,7 +222,7 @@ class TestConstructorErrorEdgeMap:
 
         processor._execute_transform_with_retry(transform, token, ctx, attempt_offset=1)
 
-        assert executor.execute_transform.call_args.kwargs["attempt"] == 1
+        assert executor.execute_transform.call_args.kwargs["attempt"] == NodeAttempt.begins_claim(1)
 
     def test_extracts_error_edges_from_edge_map(self) -> None:
         """Error edges (labels like __error_0__) are extracted into error_edge_ids."""
@@ -307,7 +307,7 @@ class TestConstructorErrorEdgeMap:
                 node_id=str(agg_node),
                 step_index=1,
                 input_data=payload.to_dict(),
-                attempt=0,
+                attempt=FIRST_NODE_ATTEMPT,
                 member_token=leader_coordination_token(factory, "test-run").membership,
             )
             # Journal: production-shaped BLOCKED row (mark_blocked stamps

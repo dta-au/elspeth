@@ -51,7 +51,7 @@ import pytest
 from sqlalchemy import delete, insert, select, update
 
 from elspeth.contracts import RowResult, TokenInfo
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, TokenRef
 from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
@@ -509,7 +509,7 @@ def _error_sink_bound_result(setup: RecorderSetup, token: TokenInfo, ctx: Plugin
         step_resolver=lambda _: ctx.require_work_item().step_index,
         error_edge_ids={NodeID(NODE_ID): edge_id},
     )
-    result, token, sink = executor.execute_transform(transform, token, ctx, attempt=0)
+    result, token, sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
     assert sink == "errors"
     assert result.recorded_reason is not None and result.pending_decision is not None
     return RowResult(

@@ -372,6 +372,7 @@ class NodeStateExportRecord(TypedDict):
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: str
     input_hash: str | None
     output_hash: str | None

@@ -19,7 +19,7 @@ import structlog
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import BatchTransformProtocol, PipelineRow, TokenInfo
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.engine import CollectorArrival
 from elspeth.contracts.enums import (
@@ -405,7 +405,7 @@ class CollectorExecutor:
             member_token=ctx.require_member_token(),
             step_index=step,
             input_data=token.row_data.to_dict(),
-            attempt=token.resume_attempt_offset,
+            attempt=NodeAttempt.begins_claim(token.resume_attempt_offset),
             resume_checkpoint_id=token.resume_checkpoint_id,
         )
         # I-5 (fix round 2) + residual (fix round 3): the install moves all
@@ -1219,7 +1219,7 @@ class CollectorExecutor:
             # (UniqueConstraint(token_id, node_id, attempt)). Both fields
             # now come from _PendingGroup, derived once by _open_group from
             # the opener's own durable node_state history at this node.
-            attempt=flush_attempt,
+            attempt=NodeAttempt.begins_claim(flush_attempt),
             resume_checkpoint_id=pending.flush_resume_checkpoint_id,
             auto_fail_phase="collector_flush",
         ) as guard:

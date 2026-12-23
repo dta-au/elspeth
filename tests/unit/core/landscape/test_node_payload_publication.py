@@ -13,6 +13,7 @@ from sqlalchemy import event as sql_event
 from sqlalchemy import select
 
 from elspeth.contracts import Determinism, NodeStateStatus, NodeType, RoutingMode, RoutingSpec
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason, TransformSuccessReason
 from elspeth.contracts.schema import SchemaConfig
@@ -295,7 +296,15 @@ class NodePublicationCases:
         with pytest.raises(ValueError):
             if immediate:
                 run.factory.execution.record_completed_node_state(
-                    "token", "blob", 2, {}, {"bad": float("nan")}, 1.0, coordination_token=run.leader, success_reason=reason, attempt=1
+                    "token",
+                    "blob",
+                    2,
+                    {},
+                    {"bad": float("nan")},
+                    1.0,
+                    coordination_token=run.leader,
+                    success_reason=reason,
+                    attempt=NodeAttempt(number=1, claim_first=0),
                 )
             else:
                 run.factory.execution.complete_node_state(
