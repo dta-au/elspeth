@@ -845,7 +845,7 @@ async def test_a_run_stopped_in_order_is_ended_with_its_reason_when_this_build_c
     assert (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason) == (
         "cancelled",
         "terminal",
-        BUILD_CHANGED_IMPLEMENTATION.message,
+        BUILD_CHANGED_IMPLEMENTATION.told_with(rows_written=False).message,
         "reconciler",
         BUILD_CHANGED_IMPLEMENTATION.reason.value,
     )
@@ -957,7 +957,7 @@ async def test_drained_mid_read_run_settles_interrupted_mid_read(world_factory, 
     assert (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason) == (
         "cancelled",
         "terminal",
-        MID_READ.message,
+        MID_READ.told_with(rows_written=False).message,
         "reconciler",
         "incomplete_source",
     )
@@ -1065,7 +1065,12 @@ async def test_run_taken_over_in_the_same_pass_keeps_its_outputs(world_factory, 
     )
 
     row = world.row()
-    assert (row.status, row.saga_state, row.error, row.cancellation_source) == ("cancelled", "terminal", MID_READ.message, "reconciler")
+    assert (row.status, row.saga_state, row.error, row.cancellation_source) == (
+        "cancelled",
+        "terminal",
+        MID_READ.told_with(rows_written=False).message,
+        "reconciler",
+    )
     world.blobs.finalize_run_output_blobs.assert_not_awaited()
 
 
@@ -1130,7 +1135,12 @@ async def test_mid_read_settlement_invalidates_pending_payload_attempt(
 ) -> None:
     world = await _recover_pending_writer(world_factory, execution_fixture, tmp_path, failed=False)
     row = world.row()
-    assert (row.status, row.saga_state, row.error, row.cancellation_source) == ("cancelled", "terminal", MID_READ.message, "reconciler")
+    assert (row.status, row.saga_state, row.error, row.cancellation_source) == (
+        "cancelled",
+        "terminal",
+        MID_READ.told_with(rows_written=False).message,
+        "reconciler",
+    )
     world.blobs.finalize_run_output_blobs.assert_not_awaited()
 
 
@@ -1318,7 +1328,7 @@ async def test_interrupted_mid_read_run_settles_only_when_its_owner_interrupted_
     row = world.row()
     outcome = (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason)
     if settles:
-        assert outcome == ("cancelled", "terminal", MID_READ.message, "reconciler", "incomplete_source")
+        assert outcome == ("cancelled", "terminal", MID_READ.told_with(rows_written=False).message, "reconciler", "incomplete_source")
     else:
         assert outcome == ("cancelled", "terminal", None, None, None)
         assert stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source) is None
@@ -1368,7 +1378,7 @@ async def test_interrupted_mid_read_run_settles_only_under_an_owner_leadership(
     row = world.row()
     outcome = (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason)
     if settles:
-        assert outcome == ("cancelled", "terminal", MID_READ.message, "reconciler", "incomplete_source")
+        assert outcome == ("cancelled", "terminal", MID_READ.told_with(rows_written=False).message, "reconciler", "incomplete_source")
     else:
         assert outcome == ("cancelled", "terminal", None, None, None)
 
@@ -2125,7 +2135,7 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
     row = world.row()
     assert (row.status, row.saga_state, row.cancellation_source) == ("cancelled", "terminal", "reconciler")
     assert row.recovery_required_reason == RecoveryRequiredReason.IMPLEMENTATION_DRIFT.value
-    assert row.error == BUILD_CHANGED_IMPLEMENTATION.message
+    assert row.error == BUILD_CHANGED_IMPLEMENTATION.told_with(rows_written=False).message
     assert recovery_module.observe_run(world.landscape_url, run_id, create_tables=False).status is RunStatus.INTERRUPTED
 
 
@@ -2225,7 +2235,7 @@ async def test_each_worker_refusal_arm_takes_the_refusal_decision(
         assert (row.status, row.saga_state, row.error, row.cancellation_source) == (
             "cancelled",
             "terminal",
-            ENGINE_CANNOT_CONTINUE.message,
+            ENGINE_CANNOT_CONTINUE.told_with(rows_written=False).message,
             "reconciler",
         )
         assert deferred == []

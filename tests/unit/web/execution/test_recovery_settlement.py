@@ -120,11 +120,14 @@ def test_prepared_admission_restarts_but_executing_mid_read_settles() -> None:
     [MID_READ, BUILD_CHANGED_IMPLEMENTATION, BUILD_CHANGED_GENERATION, RUNTIME_CHANGED, ENGINE_CANNOT_CONTINUE, CONTINUATIONS_USED_UP],
     ids=lambda settlement: f"{settlement.kind.value}-{settlement.reason.value}",
 )
-def test_every_text_that_asks_for_a_new_run_says_when_that_writes_rows_again(settlement: RecoverySettlement) -> None:
+def test_every_text_that_asks_for_a_new_run_says_what_is_in_the_output(settlement: RecoverySettlement) -> None:
     assert settlement.message.lower().endswith("run it again.")
-    written = settlement.with_written_rows()
+    written = settlement.told_with(rows_written=True)
     assert written.message == (f"{settlement.message} Rows that were already written stay in the output, and a new run writes them again.")
     assert replace(written, message=settlement.message) == settlement
+    unwritten = settlement.told_with(rows_written=False)
+    assert unwritten.message == f"{settlement.message} No rows were written to the output."
+    assert replace(unwritten, message=settlement.message) == settlement
 
 
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."

@@ -687,6 +687,8 @@ class _BridgedRun:
     ended: bool = False
     #: Whether the run's session lease holds. While it does, the run's calls wait for a free worker.
     lease_holds: Callable[[], bool] | None = None
+    #: Asked once, when the server stops: whether the run is left as it is, for the next server to continue.
+    left_as_it_is: bool | None = None
 
 
 def _lease_holds(raise_if_lost: Callable[[], None], seconds_left: Callable[[], float | None]) -> bool:
@@ -5338,7 +5340,9 @@ class ExecutionServiceImpl:
                         settings=settings,
                         shutdown_event=shutdown_event,
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
-                        check_coordination_latch=session_operation_lease.guard_running_pipeline,
+                        check_coordination_latch=lambda: self._check_run_goes_on_here(
+                            bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
+                        ),
                         stop_cause=partial(self._stop_cause, run_id),
                         resumed_by_admitting_service=True,
                     )
@@ -5370,7 +5374,9 @@ class ExecutionServiceImpl:
                             admission_decision=admission_decision,
                         ),
                         run_prompt_inputs=_run_prompt_input_evidence(prompt_snapshots),
-                        check_coordination_latch=session_operation_lease.guard_running_pipeline,
+                        check_coordination_latch=lambda: self._check_run_goes_on_here(
+                            bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
+                        ),
                         stop_cause=partial(self._stop_cause, run_id),
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         run_start_permit=run_start_permit,
@@ -5631,10 +5637,10 @@ class ExecutionServiceImpl:
                 # The stop was the loss of the run's authority: it leaves as
                 # itself, as from every other step of this worker.
                 raise_keeping_own_links(loss)
-            # The engine has not begun, so there is nothing to end in order.
-            # Record nothing: the run stays as it is, its lease is released,
-            # and a recovery pass starts or continues it, or settles a cancel
-            # the user asked for.
+            # The engine has not begun, or the next server continues the run
+            # from what is stored. Record nothing: the run stays as it is, its
+            # lease is released, and a recovery pass starts or continues it,
+            # or settles a cancel the user asked for.
             slog.info(
                 "run_left_to_the_next_process",
                 run_id=run_id,
@@ -6233,6 +6239,29 @@ class ExecutionServiceImpl:
             return
         with self._shutdown_events_lock:
             self._left_to_recovery[obligation] = run_id
+
+    def _check_run_goes_on_here(
+        self, run: _BridgedRun, check_ownership: Callable[[], None], landscape_db: LandscapeDB, shutdown_event: threading.Event
+    ) -> None:
+        """The engine's coordination check: this worker owns the run, and does not leave it to the next server.
+
+        Which run is left is recovery's answer, asked once. Any other run, and
+        one whose audit store gives no clear answer, is ended in order.
+        """
+        check_ownership()
+        if not shutdown_event.is_set() or self._stop_cause(run.run_id) is not StopCause.HOST:
+            return
+        if run.left_as_it_is is None:
+            from elspeth.core.landscape.errors import LandscapeRecordError
+            from elspeth.web.execution.recovery import leaves_it_to_the_next_server
+
+            try:
+                run.left_as_it_is = leaves_it_to_the_next_server(landscape_db, run.run_id)
+            except (SQLAlchemyError, LandscapeRecordError) as unread:
+                slog.warning("run_audit_record_not_read", run_id=run.run_id, exc_class=type(unread).__name__)
+                run.left_as_it_is = False
+        if run.left_as_it_is:
+            raise _WorkerStopping
 
     def _run_is_asked_to_stop(self, run_id: str, shutdown_event: threading.Event) -> bool:
         """Whether its user stops this run before the engine begins; any other stop ends only this worker."""
@@ -6874,7 +6903,7 @@ _RUN_PIPELINE_GRACEFUL_SHUTDOWN_HANDLED: Literal["graceful_shutdown_handled"] = 
 
 
 class _WorkerStopping(Exception):
-    """A worker that has not reached the engine is stopped, and nobody asked its run to stop: it lets go of the run."""
+    """A worker stops, and nobody asked its run to stop: it records nothing and lets go of the run."""
 
 
 class _RunRecoveryRequired(Exception):

@@ -11898,7 +11898,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
                 ("payload_store", "payload_store"),
                 (route, route),
                 ("pre_effect_guard", "session_operation_lease.guard_running_pipeline"),
-                ("check_coordination_latch", "session_operation_lease.guard_running_pipeline"),
+                (
+                    "check_coordination_latch",
+                    "lambda: self._check_run_goes_on_here(bridged_run, session_operation_lease.guard_running_pipeline, "
+                    "landscape_db, shutdown_event)",
+                ),
             )
         ):
             return ["sink-effect Web store or latch dispatch changed"], {}

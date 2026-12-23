@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -30,6 +30,7 @@ from elspeth.core.landscape.schema import (
     scheduler_events_table,
     sink_effects_table,
     token_outcomes_table,
+    token_work_items_table,
 )
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
@@ -52,6 +53,7 @@ from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedDa
 from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
 from elspeth.web.execution.settlement import (
     CONTINUATIONS_USED_UP,
+    MID_READ,
     RecoveryDeferralCause,
     RecoverySettlement,
     RunRecoveryDeferred,
@@ -120,6 +122,14 @@ _ADVANCED_WORK_STATES = (TokenWorkStatus.BLOCKED.value, TokenWorkStatus.PENDING_
 # itself a reason to try once more.
 HANDOVERS_AT_ONE_EPOCH_LIMIT = 3
 
+# A server that stops writes at most this many finished rows of a run to the
+# output first; with more, it leaves the run as it is. The watchdog ends a
+# stopping server after 30 s, and a write cut off there costs the next server
+# the rest of that write's lease. On a loaded machine the write of 300 rows took
+# 4.9 s and that of 100 rows 8.5 s; the figure is to be measured again on a
+# quiet one.
+ROWS_WRITTEN_AT_A_STOP = 300
+
 
 def should_settle_mid_read(observation: RecoveryObservation) -> bool:
     """A prepared admission can restart even though its sources are all ready."""
@@ -128,6 +138,23 @@ def should_settle_mid_read(observation: RecoveryObservation) -> bool:
         and observation.sources_complete is False
         and not observation.admission_prepared
     )
+
+
+def ends_instead_of_continuing(observation: RecoveryObservation, *, handovers: int) -> RecoverySettlement | None:
+    """How a run that is running, or was stopped in order, ends when it cannot go on; None when it can be continued.
+
+    The one answer for the recovery pass and for a server that stops: a run
+    is left to the next server only when that server will take it.
+    ``handovers`` counts the hand-overs at the run's present epoch that this
+    process made in a row. The leadership ceiling bounds those that took the
+    engine seat and brought the run no further; the count bounds those that
+    did not take it.
+    """
+    if should_settle_mid_read(observation):
+        return MID_READ
+    if not observation.advances or handovers >= HANDOVERS_AT_ONE_EPOCH_LIMIT:
+        return CONTINUATIONS_USED_UP
+    return None
 
 
 # Terminal-status leaderships (``acquire_export_leadership`` /
@@ -272,68 +299,92 @@ def _advanced_in_the_last_leaderships(conn: Connection, run_id: str, leaderships
     return conn.execute(first_arrival.limit(1)).first() is not None
 
 
+def _observe_continuation(db: LandscapeDB, run_id: str, status: RunStatus) -> RecoveryObservation:
+    """What the audit record says about going on with the run; its seat, its calls and its counters are not read."""
+    sources_complete = check_source_lifecycle_resumable(db, run_id).check.can_resume
+    with db.engine.connect() as conn:
+        admission_state = conn.execute(
+            select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
+        ).scalar_one_or_none()
+        # Every leadership is recorded with its epoch, so the newest record has the run's present one.
+        leader_epoch = conn.execute(
+            select(run_coordination_events_table.c.leader_epoch)
+            .where(
+                run_coordination_events_table.c.run_id == run_id,
+                run_coordination_events_table.c.event_type == "leader_acquire",
+            )
+            .order_by(run_coordination_events_table.c.seq.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        advances = (
+            status not in {RunStatus.RUNNING, RunStatus.INTERRUPTED}
+            or leader_epoch is None
+            or leader_epoch < RESUME_LEADER_EPOCH_CEILING
+            or _advanced_in_the_last_leaderships(conn, run_id, RESUME_LEADER_EPOCH_CEILING)
+        )
+    return RecoveryObservation(
+        status,
+        False,
+        None,
+        sources_complete=sources_complete,
+        admission_prepared=admission_state == "prepared",
+        leader_epoch=leader_epoch,
+        advances=advances,
+    )
+
+
+def leaves_it_to_the_next_server(db: LandscapeDB, run_id: str) -> bool:
+    """Whether a server that stops leaves a live run as it is, instead of ending it in order.
+
+    It does when recovery can continue the run and many finished rows still
+    wait for the output. Ending it in order writes those rows first, and a run
+    is continued just as well after that, so with few of them that is better:
+    a next server of another build cannot continue the run, and its user then
+    has the finished rows. A write that has begun is finished: its lease
+    outlives the worker, and the next server would wait for it.
+
+    A store that hangs in these reads ends as a killed server does: the
+    watchdog ends the process, nothing has been written, and the next server
+    continues the run.
+    """
+    run = RecorderFactory(db).run_lifecycle.get_run(run_id)
+    if run is None or run.status != RunStatus.RUNNING:
+        return False
+    if ends_instead_of_continuing(_observe_continuation(db, run_id, run.status), handovers=0) is not None:
+        return False
+    # A write has a lease while it is prepared and while it is published, and at no other time.
+    begun = select(sink_effects_table.c.effect_id).where(
+        sink_effects_table.c.run_id == run_id, sink_effects_table.c.lease_expires_at.is_not(None)
+    )
+    # A finished row has the output it goes to; a continued run claims it before it writes, and it is leased then.
+    waiting = select(token_work_items_table.c.work_item_id).where(
+        token_work_items_table.c.run_id == run_id,
+        token_work_items_table.c.status.in_((TokenWorkStatus.PENDING_SINK.value, TokenWorkStatus.LEASED.value)),
+        token_work_items_table.c.pending_sink_name.is_not(None),
+    )
+    with db.engine.connect() as conn:
+        if conn.execute(begun.limit(1)).first() is not None:
+            return False
+        return conn.execute(waiting.offset(ROWS_WRITTEN_AT_A_STOP).limit(1)).first() is not None
+
+
 def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> RecoveryObservation:
     with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db:
         repositories = RecorderFactory(db)
         run = repositories.run_lifecycle.get_run(run_id)
         if run is None:
             return RecoveryObservation(None, False, None)
-        entries = _run_token_usage_entries(db, landscape_run_id=run_id)
-        sources_complete = check_source_lifecycle_resumable(db, run_id).check.can_resume
-        with db.engine.connect() as conn:
-            admission_state = conn.execute(
-                select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
-            ).scalar_one_or_none()
-            # Every leadership is recorded with its epoch, so the newest record has the run's present one.
-            leader_epoch = conn.execute(
-                select(run_coordination_events_table.c.leader_epoch)
-                .where(
-                    run_coordination_events_table.c.run_id == run_id,
-                    run_coordination_events_table.c.event_type == "leader_acquire",
-                )
-                .order_by(run_coordination_events_table.c.seq.desc())
-                .limit(1)
-            ).scalar_one_or_none()
-            advances = (
-                run.status not in {RunStatus.RUNNING, RunStatus.INTERRUPTED}
-                or leader_epoch is None
-                or leader_epoch < RESUME_LEADER_EPOCH_CEILING
-                or _advanced_in_the_last_leaderships(conn, run_id, RESUME_LEADER_EPOCH_CEILING)
-            )
-            rows_written = run.status == RunStatus.INTERRUPTED and _rows_reached_an_output(conn, run_id)
-        admission_prepared = admission_state == "prepared"
-        if run.status == RunStatus.RUNNING:
-            return RecoveryObservation(
-                run.status,
-                repositories.run_coordination.live_leader(run_id=run_id) is not None,
-                None,
-                entries,
-                sources_complete,
-                admission_prepared=admission_prepared,
-                leader_epoch=leader_epoch,
-                advances=advances,
-            )
-        if run.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
-            return RecoveryObservation(
-                run.status,
-                repositories.run_coordination.live_leader(run_id=run_id) is not None,
-                load_run_accounting_from_db(db, landscape_run_id=run_id),
-                entries,
-                sources_complete,
-                admission_prepared=admission_prepared,
-                leader_epoch=leader_epoch,
-                advances=advances,
-                rows_written=rows_written,
-            )
-        return RecoveryObservation(
-            run.status,
-            False,
-            load_run_accounting_from_db(db, landscape_run_id=run_id),
-            entries,
-            sources_complete,
-            admission_prepared=admission_prepared,
-            leader_epoch=leader_epoch,
+        observation = replace(
+            _observe_continuation(db, run_id, run.status), token_usage_entries=_run_token_usage_entries(db, landscape_run_id=run_id)
         )
+        if run.status in {RunStatus.RUNNING, RunStatus.FAILED, RunStatus.INTERRUPTED}:
+            observation = replace(observation, live_leader=repositories.run_coordination.live_leader(run_id=run_id) is not None)
+        if run.status == RunStatus.RUNNING:
+            return observation
+        if run.status == RunStatus.INTERRUPTED:
+            with db.engine.connect() as conn:
+                observation = replace(observation, rows_written=_rows_reached_an_output(conn, run_id))
+        return replace(observation, accounting=load_run_accounting_from_db(db, landscape_run_id=run_id))
 
 
 def project_terminal(
@@ -708,16 +759,6 @@ class RunRecoveryCoordinator:
             return 0
         at_epoch, count = self._handed_over[run_id]
         return count if at_epoch == leader_epoch else 0
-
-    def _continuations_used_up(self, run_id: str, observation: RecoveryObservation) -> bool:
-        """Whether a run has been handed over for continuation as often as it may be.
-
-        The ceiling bounds the hand-overs that took the engine seat and
-        brought the run no further; the count bounds those that did not take it.
-        """
-        if not observation.advances:
-            return True
-        return self._handovers_at(run_id, observation.leader_epoch) >= HANDOVERS_AT_ONE_EPOCH_LIMIT
 
     def _count_handover(self, run_id: str, observation: RecoveryObservation) -> None:
         self._handed_over[run_id] = (observation.leader_epoch, self._handovers_at(run_id, observation.leader_epoch) + 1)
@@ -1117,8 +1158,7 @@ class RunRecoveryCoordinator:
             # takes the deferral below, and the next pass reconciles it to
             # ``failed`` as base does.
             if observation.status == RunStatus.INTERRUPTED:
-                if observation.rows_written:
-                    settlement = settlement.with_written_rows()
+                settlement = settlement.told_with(rows_written=observation.rows_written)
                 task = lease.create_task(
                     asyncio.to_thread(
                         self._reconcile_resumable_terminal,
@@ -1332,11 +1372,10 @@ class RunRecoveryCoordinator:
             goes_on = observation.status == RunStatus.RUNNING or (
                 observation.status == RunStatus.INTERRUPTED and await self._interrupted_by_its_owner(str(run.id))
             )
-            if goes_on and should_settle_mid_read(observation):
-                settlement = select_recovery_settlement(sources_complete=False, cause=None, user_intent=False)
-                if settlement is None:
-                    raise AuditIntegrityError("An interrupted read must select a recovery settlement")
-                await self._settle_recovery(run, observation, lease, settlement)
+            handovers = self._handovers_at(str(run.id), observation.leader_epoch)
+            ending = ends_instead_of_continuing(observation, handovers=handovers) if goes_on else None
+            if ending is MID_READ:
+                await self._settle_recovery(run, observation, lease, ending)
                 return
             # The drift verdict is the envelope refusal at ``recover_run``'s own
             # restore sites, so a run reaches it only after the checks base
@@ -1347,7 +1386,7 @@ class RunRecoveryCoordinator:
             # assesses admission in that mode, so the verdict precedes
             # admission there. A run refused by any of these checks takes
             # base's route unchanged.
-            if goes_on and self._continuations_used_up(str(run.id), observation):
+            if ending is not None:
                 # Every earlier hand-over ended without the audit record
                 # ending. Stop handing the run over: end it in the audit
                 # record first, then in Sessions, and tell its user to run it
@@ -1358,10 +1397,10 @@ class RunRecoveryCoordinator:
                     run_id=str(run.id),
                     leader_epoch=observation.leader_epoch,
                     leader_epoch_ceiling=RESUME_LEADER_EPOCH_CEILING,
-                    handovers_at_this_epoch=self._handovers_at(str(run.id), observation.leader_epoch),
+                    handovers_at_this_epoch=handovers,
                     handovers_limit=HANDOVERS_AT_ONE_EPOCH_LIMIT,
                 )
-                await self._settle_recovery(run, observation, lease, CONTINUATIONS_USED_UP)
+                await self._settle_recovery(run, observation, lease, ending)
                 return
             if early and goes_on and str(run.id) in self._handed_over_since_periodic:
                 slog.info("run_recovery_left_to_the_periodic_pass", run_id=str(run.id), leader_epoch=observation.leader_epoch)

@@ -45,6 +45,7 @@ class RecoverySettlementKind(StrEnum):
 
 
 WRITTEN_AGAIN = "Rows that were already written stay in the output, and a new run writes them again."
+NOTHING_WRITTEN = "No rows were written to the output."
 
 
 @dataclass(frozen=True)
@@ -54,9 +55,9 @@ class RecoverySettlement:
     message: str
     abandon_running: bool
 
-    def with_written_rows(self) -> RecoverySettlement:
-        """This settlement for a run that has written rows: every message asks for a new run, which starts from the beginning."""
-        return replace(self, message=f"{self.message} {WRITTEN_AGAIN}")
+    def told_with(self, *, rows_written: bool) -> RecoverySettlement:
+        """This settlement with what its user finds in the output; every message asks for a new run, which starts from the beginning."""
+        return replace(self, message=f"{self.message} {WRITTEN_AGAIN if rows_written else NOTHING_WRITTEN}")
 
 
 MID_READ = RecoverySettlement(
