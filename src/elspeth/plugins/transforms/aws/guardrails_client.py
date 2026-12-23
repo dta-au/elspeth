@@ -76,6 +76,11 @@ _APPLIED_GUARDRAIL_ARN = re.compile(r"arn:aws(?:-[^:]+)?:bedrock:[a-z0-9-]{1,20}
 _GUARDRAIL_ORIGINS = frozenset({"REQUEST", "ACCOUNT_ENFORCED", "ORGANIZATION_ENFORCED"})
 _GUARDRAIL_OWNERSHIP = frozenset({"SELF", "CROSS_ACCOUNT"})
 SDK_TOTAL_MAX_ATTEMPTS = 3
+_CONNECT_TIMEOUT_SECONDS = 5
+_READ_TIMEOUT_SECONDS = 15
+# botocore's standard mode pauses at most 20 s before each retry.
+_MAX_RETRY_PAUSE_SECONDS = 20
+LONGEST_GUARDRAIL_CALL_SECONDS = SDK_TOTAL_MAX_ATTEMPTS * (_CONNECT_TIMEOUT_SECONDS + _READ_TIMEOUT_SECONDS + _MAX_RETRY_PAUSE_SECONDS)
 
 
 class _SendAttempts(threading.local):
@@ -861,8 +866,8 @@ def build_bedrock_runtime_client(region: str) -> BedrockRuntimeClient:
         region_name=region,
         config=Config(
             retries={"mode": "standard", "total_max_attempts": SDK_TOTAL_MAX_ATTEMPTS},
-            connect_timeout=5,
-            read_timeout=15,
+            connect_timeout=_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=_READ_TIMEOUT_SECONDS,
         ),
     )
     client.meta.events.register("before-send.bedrock-runtime", _record_send_attempt)

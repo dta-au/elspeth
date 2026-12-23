@@ -2964,6 +2964,9 @@ Epoch 54 records the decision that routed a failed row to a sink. The
 scheduler stores the decision kind, reference and, for a transform error,
 the state ID of the attempt in `token_work_items`. Recovery checks this
 evidence before it retries delivery. Earlier stores lack these references.
+Waiting work items are indexed in claim order and held rows in intake order.
+Groups without members and losses that no leader has replayed have an index. A
+store without these indexes is refused; start with a fresh store.
 
 Epoch 53 introduced the payload ledger. A Landscape database and its payload
 store form a pair. For a fresh installation choose an empty payload
@@ -3866,16 +3869,19 @@ failure is retried the same way whichever process claimed the row, and each
 attempt is recorded as its own node state.
 
 **Retry time and the row's lease.** A row's attempts and backoff waits run
-inside one claim. The claim's lease (300 seconds) is refreshed after an
-attempt only once a heartbeat interval (60 seconds) has passed since the last
-refresh, so a stretch without a refresh can reach almost the heartbeat
-interval plus one attempt plus one backoff wait. Another worker reclaims a live
-worker's row only when a stretch outlasts the lease plus the stall budget
-(300 + 600 seconds). The reclaimed row then runs again from its node under a
-new attempt number, and its external calls are made again, so keep
-`max_delay_seconds` plus your slowest attempt well under 15 minutes.
-`max_delay_seconds` has no upper bound. A follower waiting out a backoff
-notices that its leader has gone or that the run has finished only when the
+inside one claim, whose lease lasts 300 seconds. The worker renews it at most
+once a minute: after each attempt, during a backoff wait and while it waits
+for a rate limit. It cannot renew it during a call to a plugin. Another worker
+therefore takes over the row of a live worker only when the lease has been
+expired for longer than 600 seconds plus the longest time that a transform of
+the pipeline states for one row, for example the `timeout` of a web request or
+the batch wait of an LLM transform. A valid call within that time keeps its
+row. The end of input has no time limit of its own: the leader waits as long
+as another live worker holds a row, and logs a warning every 15 minutes. The
+row of a worker that has died comes back within a few minutes, whatever the
+transforms state.
+`max_delay_seconds` has no upper bound. A follower waiting out a backoff may
+notice that its leader has gone or that the run has finished only when the
 wait ends, at most `max_delay_seconds` later.
 
 **An error that is neither retryable nor a row error.** When a transform

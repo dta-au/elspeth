@@ -6671,14 +6671,14 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
-    # The drain guard's progress measure: two read-only SELECTs over the journal
+    # The drain guard's progress measure: one read-only SELECT over the journal
     # under the same shared-connection lock. It exposes no connection.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.remaining_work",
         "<non-session-write-connection>",
         "write_connection",
-        "e4318ce8ee77c43d",
+        "03967b3b349f2fd8",
         1,
         None,
     ),
@@ -6878,8 +6878,10 @@ _PRAGMA_ASSIGNMENT = re.compile(r"PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z0
 # establishes its receiver. The limiter passes its SQLite connection into
 # the bucket, whose put and leak methods reserve the writer before counting.
 _REVIEWED_SQLITE_CONNECTION_CONTROLS: dict[str, tuple[str, frozenset[tuple[str, str]]]] = {
+    # A wait for the limiter renews the row's claim between its polls. The bucket, its
+    # connection and its transaction statements are unchanged.
     "src/elspeth/core/rate_limit/limiter.py": (
-        "276c3a1f1f596a31b4afeacabf2bc335a491ef331b395ef391eb91738dabf7b1",
+        "df7f48616402f55f66b04f8b4fec235707ff0b1444788566fa483e8e98455234",
         frozenset(
             {
                 ("RateLimiter.__init__", "self._conn.execute('PRAGMA synchronous=FULL')"),

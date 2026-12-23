@@ -1117,7 +1117,8 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # The full history of the reopen-resume case (2d9412da... -> e354cd08...) was
 # compared record by record with the previous tree: those are its only
 # differences. Previous registry pin 0e65357a...
-EXPECTED_CASE_REGISTRY_SHA256 = "0f9e11aab6c5c90d39ea221bd859673ddbd79e0793058f143341d572c2215efe"
+# The json_explode source digest appears once, in json-explode-parent-child.
+EXPECTED_CASE_REGISTRY_SHA256 = "1d7fea413af840c15c8948d298e5aac8e86d8a8ab2dfe0e384b70fbb33e9ce1c"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

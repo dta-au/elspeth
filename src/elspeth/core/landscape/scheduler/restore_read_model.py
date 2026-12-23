@@ -80,6 +80,7 @@ from elspeth.core.landscape.schema import (
     coalesce_effect_members_table,
     coalesce_effects_table,
     collector_group_failures_table,
+    empty_group_clause,
     group_losses_table,
     group_records_table,
     node_states_table,
@@ -665,34 +666,28 @@ class BarrierRestoreReadModel:
         write the leader-fenced failure marker. Match the opener's completed
         or open node state to this run's declared require_all opener nodes;
         the marker anti-join makes the leader sweep idempotent on takeover.
+
+        This runs in each intake pass. The groups are found first and by
+        themselves, in the index of empty groups, and only then joined to the
+        states of their openers. In one join SQLite visits every group or
+        every node state of the run instead.
         """
         if not opener_node_ids:
             return ()
+        groups, failures = group_records_table.c, collector_group_failures_table.c
+        owed = select(groups.group_id).where(
+            groups.run_id == run_id,
+            groups.kind == FrameKind.EXPAND.value,
+            empty_group_clause(),
+            groups.closes_group_id.is_(None),
+            ~select(failures.group_id).where(failures.run_id == groups.run_id, failures.group_id == groups.group_id).exists(),
+        )
+        found = group_records_table.alias("found")
         query = (
-            select(group_records_table.c.group_id, node_states_table.c.node_id)
+            select(found.c.group_id, node_states_table.c.node_id)
             .distinct()
-            .join(
-                node_states_table,
-                and_(
-                    node_states_table.c.run_id == group_records_table.c.run_id,
-                    node_states_table.c.token_id == group_records_table.c.opener_token_id,
-                ),
-            )
-            .outerjoin(
-                collector_group_failures_table,
-                and_(
-                    collector_group_failures_table.c.run_id == group_records_table.c.run_id,
-                    collector_group_failures_table.c.group_id == group_records_table.c.group_id,
-                ),
-            )
-            .where(
-                group_records_table.c.run_id == run_id,
-                group_records_table.c.kind == FrameKind.EXPAND.value,
-                group_records_table.c.member_count == 0,
-                group_records_table.c.closes_group_id.is_(None),
-                node_states_table.c.node_id.in_(opener_node_ids),
-                collector_group_failures_table.c.group_id.is_(None),
-            )
+            .join(node_states_table, node_states_table.c.token_id == found.c.opener_token_id)
+            .where(found.c.run_id == run_id, found.c.group_id.in_(owed), node_states_table.c.node_id.in_(opener_node_ids))
         )
         return tuple((str(row.group_id), str(row.node_id)) for row in self._ops.execute_fetchall(query))
 

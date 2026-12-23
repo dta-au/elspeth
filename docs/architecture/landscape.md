@@ -180,6 +180,9 @@ and losses; `collector_group_failures` records a failed collector verdict even
 when no member arrived. The [token lifecycle](token-lifecycle.md) explains how
 these records relate to terminal outcomes and recovery.
 
+`ix_group_losses_unadopted`, partial on `(run_id, recorded_at, loss_id)` where
+`adopted_epoch IS NULL`, holds the losses that a leader still has to replay.
+
 ### Multi-source ingestion (ADR-025)
 
 `run_sources` records per-source lifecycle state, per-source schema
@@ -290,8 +293,14 @@ Constraints:
 
 Indexes:
 
-- `ix_token_work_items_ready` on `(run_id, status, available_at)` —
-  drives `claim_ready`.
+- `ix_token_work_items_ready` and `ix_token_work_items_pending_sink`, partial
+  on `(run_id, ingest_sequence, step_index, created_at, work_item_id)` where
+  `status='ready'` and `status='pending_sink'` — `claim_ready` and
+  `claim_pending_sink` read their first item from them without a sort.
+- `ix_token_work_items_intake` partial on `(run_id, barrier_key,
+  ingest_sequence, work_item_id)` where `status='blocked'`,
+  `barrier_key IS NOT NULL` and `barrier_adopted_epoch IS NULL` — the
+  barrier holds an intake pass still has to adopt.
 - `ix_token_work_items_lease` on `(run_id, status, lease_expires_at)` —
   legacy lease-recovery index.
 - `ix_token_work_items_recovery` on `(run_id, status, lease_owner,

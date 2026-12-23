@@ -306,7 +306,11 @@ class CollectorExecutor:
         # post-closure arrival, not just after eviction — silently
         # re-breaking the I-3 skip everywhere. Any future change to this
         # condition must preserve the short-circuit shape exactly.
-        if key in self._completed_keys or self._check_landscape_for_completion(collector_name, group_id):
+        # A group in _pending is open: only _close_group removes it, and
+        # restore never installs a closed one. The lookup would visit every
+        # member of an open group for each arrival, so it is asked only for a
+        # group this process does not hold.
+        if key in self._completed_keys or (key not in self._pending and self._check_landscape_for_completion(collector_name, group_id)):
             # A live or restored settled set proves same-token redelivery.
             # A completion discovered by the lookup alone has no token IDs.
             settled_token_ids = self._completed_keys[key] if key in self._completed_keys else frozenset()
@@ -421,6 +425,10 @@ class CollectorExecutor:
 
     @staticmethod
     def _roster_settled(pending: _PendingGroup) -> bool:
+        # Too few members can never fill the roster. Counting first keeps an
+        # arrival's cost independent of the size of its group.
+        if len(pending.arrived) + len(pending.lost) < len(pending.roster):
+            return False
         return frozenset(pending.arrived) | frozenset(pending.lost) == pending.roster
 
     def _open_group(
@@ -559,7 +567,7 @@ class CollectorExecutor:
         # clobber a populated one in self._completed_keys if the
         # short-circuit were lost, corrupting state accept() later depends
         # on for the SAME key.
-        if key in self._completed_keys or self._check_landscape_for_completion(collector_name, group_id):
+        if key in self._completed_keys or (key not in self._pending and self._check_landscape_for_completion(collector_name, group_id)):
             return None
         pending = self._pending[key] if key in self._pending else None
         opened_here = pending is None

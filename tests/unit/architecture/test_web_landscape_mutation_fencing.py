@@ -16192,9 +16192,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # its transaction begins. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Engines report the state of a refused psycopg2 connect, and an SQLite error without a result
     # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
-    # One stream per output changes two required schema names. Locked EMPTY admission,
-    # occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "7cef506e8413a9144b93896c63759a579f5cb92ccbdd4c037271ff7d81d8d880",
+    # One stream per output changes two required schema names, and four index names join them.
+    # Locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "4638f7defaf02821e5c698a70af29a867e7571a42ff8aa7026175d41a9d956f4",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18312,7 +18312,10 @@ _REVIEWED_REGISTRY_MODULES = {
     # Guard installation and order, write intent and clock issuance are unchanged.
     # One stream per output: the required names lose ck_sink_effect_streams_role and take
     # uq_sink_effect_stream_output. Those two table entries are the whole difference.
-    "src/elspeth/core/landscape/database.py": "571c8b08a46b62ef3d05d1ce1c0bdf662697625a79d2dce2a5ee0b768695eb00",
+    # Four indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows, held rows and
+    # losses that no leader replayed.
+    # The diff is those entries; guard installation and order and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "63b114c7a8452543ebdd4aad471e7676ca1575ff0a43081f9f258fab625d6444",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
