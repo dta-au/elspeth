@@ -717,7 +717,9 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # Inline payload registration adds six inserts, all in inline._register_on: the same six
 # tables the two-phase claim and seal write. The write set is unchanged.
 # record_group_losses marks a loss adopted once its claim has told the closer.
-_EXPECTED_DML_COUNT = 263
+# A source pin and a RUN reservation move their end while their owner makes progress:
+# pins._renew_live_pin and authority.renew_staging_on, one update each.
+_EXPECTED_DML_COUNT = 265
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -867,7 +869,7 @@ _EXPECTED_DML_COUNT = 263
 # The publication insert writes one page of members in one statement: the fingerprint of
 # publication._write_on moves a47a619ce88571e1 -> f23d981adc719bdc. Measured by the gate's
 # scanner against an archive of the base: one moved, 257 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "e0ff037be2b6ab03205b6c398f431cbd05c8855d0b9f96519b24b164b0db8ccd"
+_EXPECTED_DML_INVENTORY_SHA256 = "f296a8d098c5d20284a4faedffa2f0bc20f1da4591f5262fbbc091f15fed399f"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1268,7 +1270,10 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f
 # write_publication_on -> _write_on, cleanup_orphan_temp -> _insert_event_on), none departed or moved.
 # Returning reserved payloads adds eight payload helper edges (closure: _save and
 # _unassign_seed, issuance: _return_member) and replaces three.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 258
+# The checks that also move an end call the two renewals: three edges to _renew_live_pin
+# (whole pin, page, share use) and six to renew_staging_on (manifest twice, borrowed members,
+# source pin twice, store). None departed.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 267
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1306,7 +1311,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 258
 # publication.write_publications_on passes a page to _write_on. Measured by the gate's
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "81ddac048627065925228aee570819d333d328f248534d441a9fafd3663568da"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "9ae17bf57cc15d162b1abe5fef60160b6329048dbc0359691ebad3de54a11c27"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -11742,7 +11747,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "a981acacb45f81ec87eda94d26ea715956c7608665b6c4ef7004a3df52410c20",
+            "fb2a4e6283ae79a4323fad831bb1fca5cbb666b18d02bdb423fbadd84521407c",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -23171,7 +23176,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.check_holds"): (
         "read_only_connection",
-        "ed14fd97a0a7a3cf66c6e117c01f784890b7005ecb9fc134450abab528651d4a",
+        "8cf6d7354b12be757a3c5651e5c95c5cf20a86a1c6db912d7297e6fdef9e8f7d",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
         "_transaction",
@@ -23179,7 +23184,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_reads"): (
         "_transaction",
-        "ea046cc9b4f3e2a58a4891a13efdb847059e62b2d4b29c3ad68b31b9e01aa306",
+        "1e5414ef050de2f2395dbea4b105a50f8c886e6e753f14ecd216eee65dbe5f83",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_pin"): (
         "_transaction",
