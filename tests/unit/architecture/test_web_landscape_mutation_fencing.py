@@ -18260,7 +18260,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # Both writable constructors call report_refused_sessions right after the ownership guard: it
     # listens on a psycopg2 connect only. sqlite_result_code reads an error that carries no code.
     # Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "ab81531c40596206858621b3ae9a81fdb33a02b93922952cbe6127f1f05a09e5",
+    # Three indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows and held rows.
+    # The diff is those entries; guard installation and order and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "b14d1419d5ae1756e112348cc6605357a99e3a8dfb258d21a93e50ccfdc68cc6",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
