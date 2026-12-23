@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 
 class EarlierReleaseStoredToolInvocationError(EarlierReleaseStoredDataError):
-    """A stored tool result predates required attribution or admission evidence."""
+    """A stored tool result predates required variant attribution."""
 
 
 class _StoredToolInvocationWire(TypedDict):
@@ -409,8 +409,6 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
             finished_at=required("finished_at", str),
             latency_ms=required("latency_ms", int),
         )
-    if "admission_reference" not in payload:
-        raise EarlierReleaseStoredToolInvocationError
     admission_reference = _verified_reference(nullable("admission_reference", str), status)
     staged_proposal_id = required("staged_proposal_id", str) if "staged_proposal_id" in payload else None
     require_staged_proposal(staged_proposal_id, status)

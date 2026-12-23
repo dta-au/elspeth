@@ -68,7 +68,7 @@ def test_the_stored_call_refers_to_its_operation_without_describing_the_argument
         assert derived not in record
 
 
-@pytest.mark.parametrize("change", ["old", "drop", "type", "malformed"])
+@pytest.mark.parametrize("change", ["missing", "null", "type", "malformed"])
 def test_listing_rejects_changed_admission_evidence(change: str) -> None:
     operation = _operation(str(uuid4()))
     content, original = redacted_tool_invocation_content_and_envelope(_admitted_dispatch(operation))
@@ -76,14 +76,12 @@ def test_listing_rejects_changed_admission_evidence(change: str) -> None:
     payload = envelope["invocation"]
     assert payload["admission_reference"] == operation.reference
     assert _listing(content, envelope) == ("applied", 2)
-    if change == "old":
+    if change == "missing":
         del payload["admission_reference"]
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
-            _listing(content, envelope)
-        return
-    # A successful call always has an operation, so its absence is not a legitimate null.
-    payload["admission_reference"] = {"drop": None, "type": 1, "malformed": operation.digest}[change]
-    with pytest.raises(AuditIntegrityError):
+    else:
+        # A successful call always has an operation, so its absence is not a legitimate null.
+        payload["admission_reference"] = {"null": None, "type": 1, "malformed": operation.digest}[change]
+    with pytest.raises(AuditIntegrityError, match="field admission_reference is malformed" if change in {"missing", "type"} else None):
         _listing(content, envelope)
 
 
