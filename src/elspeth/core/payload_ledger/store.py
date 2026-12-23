@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from time import monotonic
@@ -226,16 +226,19 @@ class LedgerStore:
                 removals.wait_for_removal(self, tuple(contents), period=budget)
             deadline = monotonic() + budget
 
-    def acquire_each(self, contents: dict[str, bytes], *, deadline: Callable[[], float]) -> dict[str, SealedAttempt]:
-        """Acquire each payload as a deferred attempt of its own, as ``acquire`` does for one, but read the ledger by the page."""
+    def acquire_each(self, pages: Iterable[Mapping[str, bytes]], *, deadline: Callable[[], float]) -> dict[str, SealedAttempt]:
+        """Acquire each payload as a deferred attempt of its own, with the ledger read and the directories synced for many at once.
+
+        The caller acquires a payload that the answer leaves out with ``acquire``.
+        """
         require_no_active_transaction(self.db.engine)
+        return inline.stage_each(self, map(self._own_digests, pages), deadline=deadline)
+
+    @staticmethod
+    def _own_digests(contents: Mapping[str, bytes]) -> Mapping[str, bytes]:
         if any(type(payload) is not bytes or hashlib.sha256(payload).hexdigest() != key for key, payload in contents.items()):
             raise PayloadAttemptError("Expected immutable payload bytes under their own digests")
-        seals = inline.stage_each(self, contents, deadline=deadline)
-        return {
-            key: seals[key] if key in seals else self.acquire(payload, deadline=deadline(), deferred=True)
-            for key, payload in contents.items()
-        }
+        return contents
 
     def _acquire(self, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> SealedAttempt:
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())

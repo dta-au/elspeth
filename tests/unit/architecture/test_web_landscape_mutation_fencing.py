@@ -11769,7 +11769,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
             # Reviewed: journal_holds acquires the payloads of one write together.
-            "5e7211d609d8cba44a33d3edc029170db01ed088dd6177d0dfc66a5445ac806b",
+            "7c0304a79b12ce8c8db3505d63bb479c8ef482bdee6c8890c2fe8dfe7d493067",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -11790,7 +11790,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "SinkPayloads",
             # Reviewed: the new payloads of one write are acquired together through journal_holds.
-            "5bd5a014c8c6ba7b685abf0b14f819acfb98699e5873269164622e4495c56fca",
+            "20b9a4f8112c4ffa95a42267857783a529eb207c0d03b25aeec23d1488884518",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",

@@ -27,7 +27,7 @@ import errno
 import json
 import os
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -202,6 +202,14 @@ class StagedMap:
             self.entries[entry.sealed.attempt_id] = entry
             for member in entry.members:
                 self.newest[member.sha256] = entry
+
+    def add_first(self, entry: Staged) -> bool:
+        """Add the entry unless another unregistered one names a digest of it. False means it was not added."""
+        with self.lock:
+            if any(member.sha256 in self.newest and not self.newest[member.sha256].registered for member in entry.members):
+                return False
+            self.add(entry)
+            return True
 
     def discard(self, entry: Staged) -> None:
         with self.lock:
@@ -756,8 +764,14 @@ def _verified(root_fd: int, key: str, *, durable: bool, deadline: float, refresh
                 raise
 
 
-def _install(root_fd: int, key: str, content: bytes, temp_id: str, shards: set[str]) -> _FileIdentity:
-    """Write, sync and rename one new file. The same four syncs as the two-phase install, less a repeated root sync."""
+def _install(
+    root_fd: int, key: str, content: bytes, temp_id: str, shards: set[str], unsynced: dict[str, tuple[int, int]] | None = None
+) -> _FileIdentity:
+    """Write, sync and rename one new file. The same four syncs as the two-phase install, less a repeated root sync.
+
+    With ``unsynced`` the caller syncs the shard and root directories of all
+    its files together, by ``_sync_shards``, before anything may refer to one.
+    """
     with suppress(FileExistsError):
         os.mkdir(key[:2], 0o700, dir_fd=root_fd)
     shard_fd = files._open_entry(root_fd, key[:2], directory=True)
@@ -791,6 +805,12 @@ def _install(root_fd: int, key: str, content: bytes, temp_id: str, shards: set[s
             with suppress(OSError):
                 os.unlink(temp_name, dir_fd=shard_fd)
             raise
+        if unsynced is not None:
+            shard = os.fstat(shard_fd)
+            if unsynced.setdefault(key[:2], (shard.st_dev, shard.st_ino)) != (shard.st_dev, shard.st_ino):
+                raise IntegrityError("Payload shard changed between two installs")
+            files._check_shard(root_fd, key, shard_fd)
+            return _identity(written)
         os.fsync(shard_fd)
         if key[:2] not in shards:
             # Another process may have created the shard and not yet synced its name.
@@ -798,6 +818,27 @@ def _install(root_fd: int, key: str, content: bytes, temp_id: str, shards: set[s
             shards.add(key[:2])
         files._check_shard(root_fd, key, shard_fd)
         return _identity(written)
+
+
+def _sync_shards(store: LedgerStore, unsynced: dict[str, tuple[int, int]], *, deadline: float) -> None:
+    """Make the names of installed files durable: each shard directory once, then the root for a new shard's own name."""
+    if not unsynced:
+        return
+    shards = store.staging.shards
+    with files._bound_root(store.binding, store._reopen(deadline)) as root_fd:
+        for shard, identity in sorted(unsynced.items()):
+            shard_fd = files._open_entry(root_fd, shard, directory=True)
+            with _owned_fd(shard_fd):
+                files._check_directory(shard_fd)
+                info = os.fstat(shard_fd)
+                if (info.st_dev, info.st_ino) != identity:
+                    raise IntegrityError("Payload shard changed after an install")
+                os.fsync(shard_fd)
+                files._check_shard(root_fd, shard, shard_fd)
+        if not unsynced.keys() <= shards:
+            # Another process may have created a shard and not yet synced its name.
+            os.fsync(root_fd)
+            shards.update(unsynced)
 
 
 def _current(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
@@ -921,15 +962,25 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
             # Retention is deciding one of these digests. The store waits for it and stages again.
             raise PayloadUnderRemovalError("Payload is under removal")
         break
-    return _place(store, contents, view, present, deadline=deadline)
+    placed = _place(store, contents, view, present, deadline=deadline)
+    if placed is not None:
+        staging.add(placed[0])
+    return placed
 
 
 def _place(
-    store: LedgerStore, contents: dict[str, bytes | None], view: _View, present: set[str], *, deadline: float
+    store: LedgerStore,
+    contents: dict[str, bytes | None],
+    view: _View,
+    present: set[str],
+    *,
+    deadline: float,
+    unsynced: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[Staged, bool] | None:
-    """Verify or install the files of one attempt whose digests ``view`` read, and remember it as staged.
+    """Verify or install the files of one attempt whose digests ``view`` read, for the caller to remember as staged.
 
-    ``present`` names the files that had a name before that read.
+    ``present`` names the files that had a name before that read. With
+    ``unsynced`` the caller syncs the names it collects there first.
     """
     staging, keys = store.staging, sorted(contents)
     for key in keys:
@@ -964,13 +1015,12 @@ def _place(
                 found = _verified(root_fd, key, durable=True, deadline=deadline, refresh=True)
                 unrecorded = unrecorded or found is not None or key in present
                 if found is None:
-                    found = _install(root_fd, key, content, temp_id, staging.shards)
+                    found = _install(root_fd, key, content, temp_id, staging.shards, unsynced)
                 staged.append(_Member(key, True, temp_id, True, found))
                 verified.append(VerifiedMember(key, 1, _first_receipt(key), attempt_id=attempt_id, quarantine_ids=()))
     except _Unrecognised:
         return None
     entry = Staged(SealedAttempt(store.authority, attempt_id, tuple(verified)), tuple(staged))
-    staging.add(entry)
     # Nothing removes a digest that this RUN holds a registered claim on. Without one, retention can take a digest that
     # has a row, and the cleanup a file that it saw before this RUN did. It leaves a file that is written from here on.
     return entry, unrecorded or not all(row.covered for key in keys if (row := view.row(key)) is not None)
@@ -985,8 +1035,14 @@ def _can_stage(store: LedgerStore) -> bool:
     return store.authority.active_run and store.prepared_permit is None and store.open_operation_id is None
 
 
-def stage_each(store: LedgerStore, contents: dict[str, bytes], *, deadline: Callable[[], float]) -> dict[str, SealedAttempt]:
-    """Stage each payload as an attempt of its own, with one read for a page of them.
+def stage_each(store: LedgerStore, pages: Iterable[Mapping[str, bytes]], *, deadline: Callable[[], float]) -> dict[str, SealedAttempt]:
+    """Stage each payload as an attempt of its own, with one read for a page and one sync for a directory.
+
+    Every file is written, synced and renamed first. Then each shard directory
+    that got a name is synced once, however many files it got. Only after that
+    is an attempt remembered, so nothing in this process can register a
+    payload whose name is not durable yet. A process that ends in between
+    leaves files that no row names, as it does between the steps of ``stage``.
 
     An attempt is what ``stage`` gives for that payload alone. A payload this
     leaves out is for ``stage`` to decide, which waits, registers an earlier
@@ -996,29 +1052,19 @@ def stage_each(store: LedgerStore, contents: dict[str, bytes], *, deadline: Call
     """
     if not _can_stage(store):
         return {}
+    unsynced: dict[str, tuple[int, int]] = {}
+    placed: list[tuple[Staged, bool]] = []
+    for contents in pages:
+        for page in batched(sorted(contents), _READ_PAGE, strict=False):
+            placed.extend(_place_page(store, {key: contents[key] for key in page}, unsynced, deadline=deadline))
+    _sync_shards(store, unsynced, deadline=deadline())
     staging = store.staging
     seals: dict[str, SealedAttempt] = {}
-    for page in batched(sorted(contents), _READ_PAGE, strict=False):
-        # Looked up before the rows are read, for the reason given in ``_stage``.
-        present = _present(store, page)
-        earlier = staging.naming(list(page))
-        view = _outside(store, list(page), [entry.sealed.attempt_id for entry in earlier])
-        if not view.first.current or view.first.quarantined or view.removing:
-            continue
-        waiting: set[str] = set()
-        for entry in earlier:
-            if entry.undecided and view.claims(entry):
-                entry.registered, entry.pending = True, None
-            if not entry.registered:
-                waiting.update(member.sha256 for member in entry.members)
-        removable: list[Staged] = []
-        for key in page:
-            placed = None if key in waiting else _place(store, {key: contents[key]}, view, present, deadline=deadline())
-            if placed is not None:
-                entry, exposed = placed
-                seals[key] = entry.sealed
-                if exposed:
-                    removable.append(entry)
+    for group in batched(placed, _READ_PAGE, strict=False):
+        # Another writer of this process may have staged the same bytes meanwhile. ``stage`` registers that attempt first.
+        added = [(entry, exposed) for entry, exposed in group if staging.add_first(entry)]
+        seals.update({entry.sealed.members[0].sha256: entry.sealed for entry, _ in added})
+        removable = [entry for entry, exposed in added if exposed]
         if removable and not _register_page(store, removable, deadline=deadline()):
             # One of them was refused. Each starts again on its own, with its bytes at hand.
             for entry in removable:
@@ -1026,6 +1072,29 @@ def stage_each(store: LedgerStore, contents: dict[str, bytes], *, deadline: Call
                 del seals[entry.sealed.members[0].sha256]
         _make_room(store, deadline=deadline())
     return seals
+
+
+def _place_page(
+    store: LedgerStore, contents: dict[str, bytes], unsynced: dict[str, tuple[int, int]], *, deadline: Callable[[], float]
+) -> list[tuple[Staged, bool]]:
+    """Read the ledger once for these payloads and put their files at their names. The names are not durable yet."""
+    keys = list(contents)
+    # Looked up before the rows are read, for the reason given in ``_stage``.
+    present = _present(store, keys)
+    earlier = store.staging.naming(keys)
+    view = _outside(store, keys, [entry.sealed.attempt_id for entry in earlier])
+    if not view.first.current or view.first.quarantined or view.removing:
+        return []
+    waiting: set[str] = set()
+    for entry in earlier:
+        if entry.undecided and view.claims(entry):
+            entry.registered, entry.pending = True, None
+        if not entry.registered:
+            waiting.update(member.sha256 for member in entry.members)
+    found = [
+        _place(store, {key: contents[key]}, view, present, deadline=deadline(), unsynced=unsynced) for key in keys if key not in waiting
+    ]
+    return [placed for placed in found if placed is not None]
 
 
 def _make_room(store: LedgerStore, *, deadline: float) -> None:

@@ -8,7 +8,7 @@ on its own connection and can match that same receipt after a lost reply.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -83,6 +83,9 @@ from elspeth.core.payload_ledger.publication import (
     require_prior_publication_page_on,
 )
 from elspeth.core.payload_ledger.store import LedgerStore
+
+# Payloads of one write whose contents are held in memory and staged together.
+_ACQUIRE_PAGE = 100
 
 # A peer can replace the same digest once per writer while a local file
 # is being verified. Charge each reopen against one absolute time budget.
@@ -631,13 +634,21 @@ class RunPayloadStore:
         self._receipts.remember(sealed)
         return JournalHold(self._ledger, sealed)
 
-    def journal_holds(self, contents: dict[str, bytes]) -> dict[str, JournalHold]:
-        """The hold of ``journal_hold`` for each of these supplied payloads, with one read of the ledger for a page of them."""
+    def journal_holds(self, digests: Iterable[str], content: Callable[[str], bytes]) -> dict[str, JournalHold]:
+        """The hold of ``journal_hold`` for each of these supplied payloads, acquired together.
+
+        ``content`` gives the bytes of a digest when they are needed, a page at a time.
+        """
         self._active_only()
-        seals = self._ledger.acquire_each(contents, deadline=self._policy.deadline)
-        for sealed in seals.values():
+        wanted = tuple(digests)
+        pages = ({key: content(key) for key in page} for page in batched(wanted, _ACQUIRE_PAGE, strict=False))
+        seals = self._ledger.acquire_each(pages, deadline=self._policy.deadline)
+        holds: dict[str, JournalHold] = {}
+        for key in wanted:
+            sealed = seals[key] if key in seals else self._ledger.acquire(content(key), deadline=self._policy.deadline(), deferred=True)
             self._receipts.remember(sealed)
-        return {key: JournalHold(self._ledger, sealed) for key, sealed in seals.items()}
+            holds[key] = JournalHold(self._ledger, sealed)
+        return holds
 
     def prepare(
         self,
