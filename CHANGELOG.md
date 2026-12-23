@@ -527,12 +527,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 ### Changed
 
 - A running pipeline registers each payload in the same transaction as the
-  row or record that refers to it, not in separate transactions before it.
-  On the pinned linear workload a row now costs 176 statements and 16 commits
-  on SQLite (497 and 34 before) and 133 and 16 on PostgreSQL (509 and 34).
-  On the fork workload it costs 608 and 60 on SQLite (1,173 and 85) and 446
-  and 60 on PostgreSQL (1,114 and 85). The audit record of such a payload is
-  shorter. Its attempt is recorded once, already sealed, in the commit that
+  row or record that refers to it. On the pinned linear workload a row costs
+  186 statements and 21 commits on SQLite and 138 and 21 on PostgreSQL; on
+  the fork workload it costs 624 and 68 on SQLite and 454 and 68 on
+  PostgreSQL. A row late in a long run costs what an early one does. A
+  payload that the ledger holds for other runs only, as in a second run over
+  the same data, takes one short transaction of its own when the run stores
+  it, so that a purge leaves it in place until its row is recorded. The
+  attempt of a payload is recorded once, already sealed, in the commit that
   records its row, and a new digest is recorded as active with one decision
   event. A write whose transaction does not commit leaves no ledger record.
   If the process stops after it has written a payload file and before that
@@ -605,13 +607,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.
-- A slow disk no longer fails a payload write that met another writer. The
-  one-second limit on checking a payload file again now starts at the first
-  repeat, not before the first check.
+- When a payload write meets another writer, the one-second limit on checking
+  the payload file again starts at the first repeat, so the time of the first
+  check does not count against it.
 - When a run stores content that `purge` or `reconcile-payloads` is removing,
-  the error now says so and what to do: let that command finish (or run it
-  again if it was stopped), then resume the run, or start it again if resume
-  is refused. The error's type is unchanged.
+  the run waits, and an error after that wait says so and what to do: let
+  that command finish (or run it again if it was stopped), then resume the
+  run, or start it again if resume is refused.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

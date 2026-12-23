@@ -59,6 +59,7 @@ from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidat
 from elspeth.core.config import CheckpointSettings, CoalesceSettings, ElspethSettings, GateSettings, SinkSettings, SourceSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.payload_ledger import inline
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
@@ -888,6 +889,83 @@ def test_dialect_independent_counter_pins_agree_across_dialects(shape: str) -> N
 def test_postgres_row_cost_pins(shape: str, tmp_path: Path) -> None:
     measured = _measure(shape, tmp_path, postgres=True)
     _assert_measurement(shape, "postgres", measured)
+
+
+def _assert_flat_past_the_staged_map(root: Path, monkeypatch: pytest.MonkeyPatch, *, postgres: bool) -> None:
+    """A run longer than the memory of staged payloads costs per row what a short one does.
+
+    In production that memory holds 4,096 payloads, about 1,365 rows here. The
+    pins above end before it is full. Each row before the sink stages two payloads.
+    """
+    from tests.helpers.postgres_target import postgres_test_target
+
+    capacity, window, settled_rows = 120, 60, 80
+    assert 2 * (5 + window) > capacity and 2 * settled_rows > capacity
+    full_size_map = inline.StagedMap
+    maps: list[inline.StagedMap] = []
+
+    def small_map() -> inline.StagedMap:
+        maps.append(full_size_map(capacity=capacity))
+        return maps[-1]
+
+    monkeypatch.setattr(inline, "StagedMap", small_map)
+    counts: Counter[str] = Counter()
+    # Counters and the size of the map at the start of each row.
+    marks: list[tuple[Counter[str], int]] = []
+    main_thread = threading.get_ident()
+
+    def before_cursor_execute(
+        _connection: Connection, _cursor: Any, _statement: str, _parameters: Any, _context: Any, _executemany: bool
+    ) -> None:
+        counts["statements"] += threading.get_ident() == main_thread
+
+    def on_commit(_connection: Connection) -> None:
+        counts["commits"] += threading.get_ident() == main_thread
+
+    process = PassTransform.process
+
+    def marking(self: PassTransform, row: Any, ctx: Any) -> Any:
+        marks.append((Counter(counts), sum(len(staged.entries) for staged in maps)))
+        return process(self, row, ctx)
+
+    monkeypatch.setattr(PassTransform, "process", marking)
+    # Progress is reported by elapsed time too. Hold that clock, or a loaded host adds an event to a row.
+    started = time.perf_counter()
+    monkeypatch.setattr(time, "perf_counter", lambda: started)
+    target = postgres_test_target(driver="psycopg") if postgres else nullcontext(f"sqlite:///{root / 'audit.db'}")
+    with target as url:
+        db = LandscapeDB.from_url(url)
+        try:
+            event.listen(db.engine, "before_cursor_execute", before_cursor_execute)
+            event.listen(db.engine, "commit", on_commit)
+            _pipeline("linear", settled_rows + window + 1, db, root / "payloads")
+        finally:
+            db.close()
+    # The map is full when it first stops growing.
+    first_full = next(index for index in range(1, len(marks)) if marks[index][1] <= marks[index - 1][1])
+    short, full = range(5, first_full - 1), range(settled_rows, settled_rows + window)
+    assert len(short) > 40 and full.start > first_full
+    for name in ("statements", "commits"):
+        before = [marks[index + 1][0][name] - marks[index][0][name] for index in short]
+        after = [marks[index + 1][0][name] - marks[index][0][name] for index in full]
+        # Nearly every row costs exactly what a row of a short run costs. A few read a page of old entries,
+        # and the run reports its progress at every hundredth row.
+        usual = max(set(before), key=before.count)
+        pages = 2 * window // inline._READ_PAGE + 1
+        assert before == [usual] * len(before), (name, before)
+        assert sum(cost != usual for cost in after) <= pages + 1, (name, usual, after)
+        # Spread over the rows, that is less than half a statement and a tenth of a commit for each.
+        assert sum(after) - usual * window < window * (0.5 if name == "statements" else 0.1), (name, usual, after)
+    assert max(held for _, held in marks) <= capacity
+
+
+def test_sqlite_row_cost_stays_flat_past_the_staged_map(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_flat_past_the_staged_map(tmp_path, monkeypatch, postgres=False)
+
+
+@pytest.mark.testcontainer
+def test_postgres_row_cost_stays_flat_past_the_staged_map(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_flat_past_the_staged_map(tmp_path, monkeypatch, postgres=True)
 
 
 def test_oracle_names_a_quadratic_function() -> None:

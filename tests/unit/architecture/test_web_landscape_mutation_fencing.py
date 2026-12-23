@@ -23182,10 +23182,10 @@ _PREPARATION_TRANSACTIONS = {
         "durable_transaction",
         "a65f2b2d28ee47186181143613508070a057bac8aeee42c75ab8ca2676fdf6f7",
     ),
-    # Registers one staged attempt in its own transaction, under the caller's deadline, as a bounded repeat.
+    # Registers one staged attempt, or a page of them, in its own transaction, under the caller's deadline, as a bounded repeat.
     (f"{_PAYLOAD_LEDGER_PREFIX}inline.py", "_settle"): (
         "durable_phase",
-        "8b8c2713fab038a0a990a7a6a2ecafe8480c82a7d26cec14fc869ef06bcf1b73",
+        "3545550f8e5d50f1925973966e3a37da75493b62550507ff1702a75c8dba4711",
     ),
 }
 

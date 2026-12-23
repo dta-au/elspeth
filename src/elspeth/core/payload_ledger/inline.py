@@ -41,6 +41,7 @@ from weakref import WeakKeyDictionary
 
 from sqlalchemy import BindParameter, Connection, DateTime, Executable, Row, bindparam, func, literal, select
 from sqlalchemy.engine import Engine, RootTransaction
+from sqlalchemy.exc import DBAPIError
 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
@@ -95,7 +96,7 @@ from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.schema import token_work_items_table as work_items
 from elspeth.core.payload_ledger import files
-from elspeth.core.payload_ledger.arbitration import _transaction
+from elspeth.core.payload_ledger.arbitration import PhaseWaits, _transaction
 from elspeth.core.payload_ledger.durability import _require_local, durable_phase, require_postgres_local
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
 from elspeth.core.payload_ledger.provisioning import _owned_fd
@@ -115,6 +116,10 @@ class PayloadRegistrationRace(PayloadLedgerError):
     """
 
 
+# The refusals of a write whose worker, seat, claimed item or RUN is no longer the current one.
+_AUTHORITY_ENDED = (PayloadAuthorityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError)
+
+
 class _Unrecognised(Exception):
     """The file is not in a shape this module installs or verifies. The two-phase protocol decides."""
 
@@ -130,8 +135,6 @@ class _Member:
     temp_id: str | None
     # Staging saw no digest row and expects to insert it.
     fresh: bool
-    # Staging saw an open registered claim of this RUN on the digest, so retention cannot remove its file.
-    covered: bool
     file: _FileIdentity
 
 
@@ -146,6 +149,11 @@ class Staged:
 
     def written_in(self, transaction: RootTransaction | None) -> bool:
         return self.pending is not None and self.pending is transaction and self.pending.is_active
+
+    @property
+    def in_flight(self) -> bool:
+        """Its rows were inserted in a transaction that has not ended."""
+        return not self.registered and self.pending is not None and self.pending.is_active
 
     @property
     def undecided(self) -> bool:
@@ -172,6 +180,8 @@ class StagedMap:
 
     Dropping a registered entry loses nothing: its seal is then checked like a
     two-phase seal. An entry that is not registered is settled before it is dropped.
+    An entry whose transaction is still open can be neither, so it stays in addition
+    to the capacity until that transaction has ended.
     """
 
     capacity: int = _CAPACITY
@@ -214,10 +224,40 @@ class StagedMap:
                 if not entry.registered and entry.sealed.authority.holder == holder and any(member.fresh for member in entry.members)
             ]
 
-    def overflow(self) -> list[Staged]:
+    def surplus(self) -> list[Staged]:
+        """The oldest entries over the bound. Those of an open transaction do not count: nothing can decide them yet."""
         with self.lock:
-            excess = len(self.entries) - self.capacity
-            return list(self.entries.values())[:excess] if excess > 0 else []
+            if len(self.entries) <= self.capacity:
+                return []
+            free = [entry for entry in self.entries.values() if not entry.in_flight]
+            return free[: max(0, len(free) - self.capacity)]
+
+    def oldest_ended(self) -> list[Staged]:
+        """One page of the oldest entries that are registered or whose transaction has ended."""
+        with self.lock:
+            page: list[Staged] = []
+            named = 0
+            for entry in self.entries.values():
+                if entry.registered or entry.undecided:
+                    page.append(entry)
+                    named += len(entry.members)
+                    if named >= _READ_PAGE:
+                        break
+            return page
+
+    def oldest_unregistered(self) -> list[Staged]:
+        """One page of the oldest entries that no transaction holds open and that no claim backs, all of one authority."""
+        with self.lock:
+            page: list[Staged] = []
+            named = 0
+            for entry in self.entries.values():
+                if entry.registered or entry.in_flight or (page and entry.sealed.authority != page[0].sealed.authority):
+                    continue
+                if page and named + len(entry.members) > _READ_PAGE:
+                    break
+                page.append(entry)
+                named += len(entry.members)
+            return page
 
 
 _MAPS: WeakKeyDictionary[Engine, dict[tuple[str, str, str], StagedMap]] = WeakKeyDictionary()
@@ -418,9 +458,28 @@ _view = select(
     _issuing.exists().label("issuing"),
     _quarantined.exists().label("quarantined"),
 ).select_from(_one.outerjoin(digests, (_d.namespace == _NS) & _d.sha256.in_(_KEYS)).outerjoin(claims, _open_claim))
-_OUTSIDE_LEADER = _view.add_columns((_leader_live.exists() & ~_prepared).label("current"))
-_OUTSIDE_MEMBER = _view.add_columns(_member_live.exists().label("current"))
-_OUTSIDE_ITEM = _view.add_columns(_item_live.exists().label("current"))
+# Whether any open registered claim of this RUN protects the digest, also one this process no longer remembers.
+_own = claims.alias("own")
+_covered = (
+    select(_own.c.attempt_id)
+    .where(
+        _own.c.namespace == _d.namespace,
+        _own.c.sha256 == _d.sha256,
+        _own.c.kind == _run_kind,
+        _own.c.holder_id == _RUN,
+        _own.c.generation == _GENERATION,
+        _own.c.incarnation == _d.incarnation,
+        _own.c.state == PayloadClaimState.SEALED.value,
+        _own.c.retirement_id.is_(None),
+        _own.c.protection_ended_by.is_(None),
+    )
+    .correlate(digests)
+    .exists()
+)
+_outside_columns = _view.add_columns(_covered.label("covered"))
+_OUTSIDE_LEADER = _outside_columns.add_columns((_leader_live.exists() & ~_prepared).label("current"))
+_OUTSIDE_MEMBER = _outside_columns.add_columns(_member_live.exists().label("current"))
+_OUTSIDE_ITEM = _outside_columns.add_columns(_item_live.exists().label("current"))
 # Inside the owner's transaction the same read also samples the clock behind the locks, counts a prior
 # publication of this operation and, on PostgreSQL, reads the commit route without another round trip.
 _INSIDE_POSTGRES = _view.add_columns(func.clock_timestamp().label("now"), _prior.label("prior"), *_POSTGRES_ROUTE)
@@ -776,11 +835,39 @@ def _pause(deadline: float, delay: float) -> float:
 
 
 def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> SealedAttempt | None:
-    """Verify or install every member and return an exact unregistered seal.
+    """Verify or install every member and return an exact seal, which the owner's transaction registers.
 
     None sends the acquisition to the two-phase protocol, which either
     completes it or raises the refusal that protocol has always raised.
+
+    A digest that only other holders protect can be removed by retention until
+    this RUN has a claim on it. Such an attempt is registered here, before
+    its owner relies on it. If retention was faster, the acquisition starts
+    again, because the caller's bytes are still at hand.
     """
+    delay = 0.05
+    while True:
+        found = _stage(store, contents, deadline=deadline, deferred=deferred)
+        if found is None:
+            return None
+        entry, removable = found
+        if not removable:
+            break
+        try:
+            if not settle(store, entry, deadline=deadline):
+                # Its authority has ended. The two-phase protocol names the refusal.
+                return None
+            break
+        except PayloadRegistrationRace:
+            delay = _pause(deadline, delay)
+            if monotonic() >= deadline:
+                raise
+    _make_room(store, deadline=deadline)
+    return entry.sealed
+
+
+def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> tuple[Staged, bool] | None:
+    """One pass of ``stage``: the new entry, and whether retention could remove one of its files."""
     authority = store.authority
     staging, binding = store.staging, store.binding
     keys = sorted(contents)
@@ -831,7 +918,6 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
             # Without bytes, only a digest this RUN already protects with a registered claim is taken here.
             return None
     attempt_id = uuid4().hex
-    covered = {key for _, key in view.pairs}
     staged: list[_Member] = []
     verified: list[VerifiedMember] = []
     try:
@@ -844,7 +930,7 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
                     found = _verified(root_fd, key, durable=False, deadline=deadline)
                     if found is None:
                         return None
-                    staged.append(_Member(key, content is not None, temp_id, False, key in covered, found))
+                    staged.append(_Member(key, content is not None, temp_id, False, found))
                     verified.append(VerifiedMember(key, row.incarnation, row.byte_receipt, attempt_id=attempt_id, quarantine_ids=()))
                     continue
                 if content is None or temp_id is None:
@@ -852,18 +938,59 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
                 found = _verified(root_fd, key, durable=True, deadline=deadline, refresh=True)
                 if found is None:
                     found = _install(root_fd, key, content, temp_id, staging.shards)
-                staged.append(_Member(key, True, temp_id, True, False, found))
+                staged.append(_Member(key, True, temp_id, True, found))
                 verified.append(VerifiedMember(key, 1, _first_receipt(key), attempt_id=attempt_id, quarantine_ids=()))
     except _Unrecognised:
         return None
-    sealed = SealedAttempt(authority, attempt_id, tuple(verified))
-    staging.add(Staged(sealed, tuple(staged)))
-    for old in staging.overflow():
-        if not old.registered:
+    entry = Staged(SealedAttempt(authority, attempt_id, tuple(verified)), tuple(staged))
+    staging.add(entry)
+    # Retention acts on digest rows, and never on a digest that this RUN holds a registered claim on.
+    return entry, not all(row.covered for row in view.rows.values())
+
+
+def _make_room(store: LedgerStore, *, deadline: float) -> None:
+    """Bring the map back to its bound.
+
+    The owner's commit is not remembered, so nearly every old entry is
+    undecided. One read decides a page of them, and every registered one is
+    dropped at once: a full map then has room for about a page of payloads,
+    and each payload costs a small part of that read. An entry whose
+    transaction is still open stays, and a later page decides it.
+
+    An entry that was never committed may still be used, so it is registered
+    before it is dropped. A sink stages all its rows before it records the
+    first one, so there can be many: they are registered a page at a time too.
+    """
+    staging = store.staging
+    while staging.surplus():
+        page = staging.oldest_ended()
+        _decide_page(store, page, deadline=deadline)
+        done = [entry for entry in page if entry.registered]
+        if not done:
+            break
+        for entry in done:
+            staging.discard(entry)
+    while staging.surplus():
+        page = staging.oldest_unregistered()
+        if not page or not _register_page(store, page, deadline=deadline):
+            break
+        for entry in page:
+            staging.discard(entry)
+    # What a page could not register is decided one by one, and only as far as the bound asks.
+    for entry in staging.surplus():
+        if not entry.registered:
             with suppress(PayloadRegistrationRace):
-                settle(store, old, deadline=deadline)
-        staging.discard(old)
-    return sealed
+                settle(store, entry, deadline=deadline)
+        staging.discard(entry)
+
+
+def _register_page(store: LedgerStore, page: list[Staged], *, deadline: float) -> bool:
+    """Register several attempts of one authority in one transaction, or none of them when one is refused."""
+    try:
+        _settle_together(store, page, deadline=deadline)
+    except (PayloadRegistrationRace, PayloadAttemptError, *_AUTHORITY_ENDED):
+        return False
+    return True
 
 
 def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
@@ -873,48 +1000,55 @@ def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
     Lost authority is the owner's own refusal to meet. Changed bytes are raised to this caller.
     A wait for the database that comes before the commit is sent repeats the registration within the deadline.
     """
-    owner = replace(store, authority=entry.sealed.authority, open_operation_id=None, prepared_permit=None)
-    # The journal is delivered after the phase has ended, so that a repeat runs the transaction alone again.
-    with defer_journal_delivery(store.db.engine):
-        try:
-            _settle(store, owner, entry, deadline)
-        except PayloadRegistrationRace:
-            store.staging.discard(entry)
-            raise
-        except (PayloadAuthorityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError):
-            store.staging.discard(entry)
-            return False
-    entry.registered = True
-    entry.pending = None
+    try:
+        _settle_together(store, [entry], deadline=deadline)
+    except PayloadRegistrationRace:
+        store.staging.discard(entry)
+        raise
+    except _AUTHORITY_ENDED:
+        store.staging.discard(entry)
+        return False
     return True
 
 
-def _settle(store: LedgerStore, owner: LedgerStore, entry: Staged, deadline: float) -> None:
+def _settle_together(store: LedgerStore, entries: list[Staged], *, deadline: float) -> None:
+    owner = replace(store, authority=entries[0].sealed.authority, open_operation_id=None, prepared_permit=None)
+    # The journal is delivered after the phase has ended, so that a repeat runs the transaction alone again.
+    with defer_journal_delivery(store.db.engine):
+        _settle(store, owner, entries, deadline)
+    for entry in entries:
+        entry.registered, entry.pending = True, None
+
+
+def _settle(store: LedgerStore, owner: LedgerStore, entries: list[Staged], deadline: float) -> None:
     def register(conn: Connection) -> None:
-        sealed = entry.sealed
         named = {
-            "keys": [member.sha256 for member in sealed.members],
-            "held": [sealed.attempt_id],
+            "keys": [member.sha256 for entry in entries for member in entry.members],
+            "held": [entry.sealed.attempt_id for entry in entries],
             "operation_id": "",
             "publication_id": "",
         }
         owner._authorize(conn)
-        view = _View.of(conn.execute(_inside_view(conn.dialect.name), _values(owner.binding, sealed.authority) | named).all())
+        view = _View.of(conn.execute(_inside_view(conn.dialect.name), _values(owner.binding, owner.authority) | named).all())
         # Each attempt reads the claims again under the lock, so a repeat never rests on what an earlier attempt saw.
-        _decide(entry, view)
-        if not entry.registered:
+        for entry in entries:
+            _decide(entry, view)
+        # Every entry is checked before the first one is written.
+        missing = [entry for entry in entries if not entry.registered]
+        for entry in missing:
             view.refuse_changed(owner, entry, deadline=deadline)
+        for entry in missing:
             _register_on(conn, owner.binding, entry, _clock(view), frozenset(view.rows), view.open_installs())
 
     def confirmed(conn: Connection, _: None) -> bool:
-        # The attempt id is this entry's alone, so its sealed claims exist only if this registration committed.
-        keys = [member.sha256 for member in entry.sealed.members]
+        # The attempt ids are these entries' alone, so their sealed claims exist only if this registration committed.
+        keys = [member.sha256 for entry in entries for member in entry.members]
         found = conn.scalar(
             select(func.count())
             .select_from(claims)
             .where(
                 claims.c.namespace == owner.binding.namespace,
-                claims.c.attempt_id == entry.sealed.attempt_id,
+                claims.c.attempt_id.in_([entry.sealed.attempt_id for entry in entries]),
                 claims.c.sha256.in_(keys),
                 claims.c.state == PayloadClaimState.SEALED.value,
             )
@@ -938,14 +1072,32 @@ def settle_naming(store: LedgerStore, keys: Iterable[str], *, deadline: float) -
             settle(store, entry, deadline=deadline)
 
 
-def _decide_page(store: LedgerStore, page: list[Staged]) -> None:
-    """Mark as registered each of one writer's undecided attempts whose claims one read shows complete."""
-    owner = replace(store, authority=page[0].sealed.authority, open_operation_id=None, prepared_permit=None)
-    keys = sorted({member.sha256 for entry in page for member in entry.members})
-    view = _outside(owner, keys, [entry.sealed.attempt_id for entry in page])
+def _decide_page(store: LedgerStore, page: Sequence[Staged], *, deadline: float) -> None:
+    """Mark as registered each undecided attempt that a claim backs, with one read for each RUN the page names.
+
+    The read takes no lock. A claim it shows was committed. An attempt without one stays undecided here:
+    its transaction was rolled back, or its RUN has given up the claim. A wait for the database
+    repeats the read within the deadline.
+    """
+    holders_of: dict[HolderKey, list[Staged]] = {}
     for entry in page:
-        if entry.undecided and view.holds(entry):
-            entry.registered, entry.pending = True, None
+        if entry.undecided:
+            holders_of.setdefault(entry.sealed.authority.holder, []).append(entry)
+    for entries in holders_of.values():
+        # The claims of a RUN are the same for each of its writers and claimed items.
+        owner = replace(store, authority=entries[0].sealed.authority, open_operation_id=None, prepared_permit=None)
+        keys = sorted({member.sha256 for entry in entries for member in entry.members})
+        waits = PhaseWaits(store.db, deadline, "settle")
+        while True:
+            try:
+                view = _outside(owner, keys, [entry.sealed.attempt_id for entry in entries])
+                break
+            except DBAPIError as exc:
+                waits.absorb(exc)
+        for entry in entries:
+            # An attempt is inserted whole, so one claim shows that all of it was committed.
+            if entry.undecided and view.claims(entry):
+                entry.registered, entry.pending = True, None
 
 
 def settle_held(store: LedgerStore, *, deadline: Callable[[], float]) -> tuple[int, int]:
@@ -964,11 +1116,9 @@ def settle_held(store: LedgerStore, *, deadline: Callable[[], float]) -> tuple[i
     page: list[Staged] = []
     named = 0
     for entry in (*entries, None):
-        full = entry is None or (
-            bool(page) and (entry.sealed.authority != page[0].sealed.authority or named + len(entry.members) > _READ_PAGE)
-        )
+        full = entry is None or named + len(entry.members) > _READ_PAGE
         if full and page:
-            _decide_page(store, page)
+            _decide_page(store, page, deadline=deadline())
             page, named = [], 0
         if entry is not None and entry.undecided:
             page.append(entry)
@@ -1019,17 +1169,11 @@ def protect(store: LedgerStore, sealed: SealedAttempt) -> bool:
     """Before a read, after its hold check. False means no ledger row backs the seal, so a miss has nothing to record against.
 
     Retention cannot remove a file with no digest row, nor one this RUN already
-    protects with a registered claim. A staged member that is neither is
-    registered first, so that its bytes too are read under a committed claim.
+    protects with a registered claim. Staging registers every other attempt
+    at once, so the bytes of an unregistered one can be read without a claim of its own.
     """
     entry = store.staging.find(sealed.attempt_id)
-    if entry is None or entry.registered:
-        return True
-    if all(member.fresh or member.covered for member in entry.members):
-        return False
-    if not settle(store, entry, deadline=_budget(store)):
-        raise PayloadAttemptError("No matching live payload seal")
-    return True
+    return entry is None or entry.registered
 
 
 # ---------------------------------------------------------------- the owner's transaction

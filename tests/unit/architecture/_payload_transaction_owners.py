@@ -176,9 +176,9 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "grants.ShareGrants.close": ("60e9e3aadfdf5ab13c8b4295", ("pins.expire_grant_on", "pins.close_grant_on")),
     "grants.ShareGrants.create": ("08ce8244a5a03d616f160033", ("authority.reserve_holder_on", "pins.activate_share_on")),
     "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
-    # A staged attempt that must gain its claim before the owner publishes it registers alone, under its own
+    # Staged attempts that must gain their claims before the owner publishes them register alone, under their own
     # authority, as one bounded repeat: the phase form of the store's three, proven by ``_phase_owner``.
-    "inline._settle": ("8b8c2713fab038a0a990a7a6", ("inline._register_on",)),
+    "inline._settle": ("3545550f8e5d50f192597396", ("inline._register_on",)),
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),

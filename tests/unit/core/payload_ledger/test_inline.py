@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Table, event, false, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql.util import find_tables
 
 from elspeth.contracts.coordination import CoordinationToken, mint_worker_id
@@ -61,7 +62,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_work_items_table,
 )
-from elspeth.core.payload_ledger import files, inline, protection
+from elspeth.core.payload_ledger import arbitration, files, inline, protection
 from elspeth.core.payload_ledger.durability import PayloadDurabilityError
 from elspeth.core.payload_ledger.member import for_claim
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
@@ -760,7 +761,8 @@ class InlineCases:
     ) -> None:
         store, token = _leader(ledger_db, tmp_path)
         if adopted:
-            staged(ledger_db, tmp_path, run_id="other").store.store(_DATA)
+            # The RUN holds the digest already, so the attempt under test adopts its row.
+            _publish(store, token, store.store(_DATA), "zero")
         ref = store.store(_DATA)
         seal = _seal(store, ref)
         publication = _prepare(store, ref)
@@ -1511,37 +1513,76 @@ class InlineCases:
         _publish(store, token, ref)
         assert store.retrieve(ref) == _DATA
 
-    @pytest.mark.parametrize("first", ["purge", "registration"])
-    def test_purge_and_registration_of_one_digest_serialise(self, ledger_db: LandscapeDB, tmp_path: Path, first: str) -> None:
-        # Another holder protects the digest while this RUN stages it, then retires.
+    @pytest.mark.parametrize("moment", ["after staging", "before the claim", "before every claim"])
+    def test_a_purge_never_ends_a_run_that_supplies_the_bytes_of_an_expired_holder(
+        self, ledger_db: LandscapeDB, tmp_path: Path, moment: str
+    ) -> None:
+        # Another holder protects the digest when this RUN acquires it, then retires, and the purge runs.
         earlier = staged(ledger_db, tmp_path)
         ref = earlier.store.store(_DATA)
         binding = earlier.store.binding
         path = binding.root / ref[:2] / ref
         context = staged(ledger_db, tmp_path, run_id="consumer")
         store = context.activate(token=(token := promoted(context)))
-        before = _attempts(ledger_db)
-        assert store.store(_DATA) == ref and _attempts(ledger_db) == before
-        publication = _prepare(store, ref)
-        if first == "registration":
-            with _leading(store, token) as conn:
-                publication.publish_on(conn)
+        removed: list[int] = []
+        settle = inline._settle
+
+        def purge() -> None:
             earlier.retire_staging()
-            result = _execute(ledger_db, binding)
-            assert result.physical_removals == 0 and path.read_bytes() == _DATA
-            assert store.retrieve(ref) == _DATA
+            removed.append(_execute(ledger_db, binding).physical_removals)
+
+        def purge_first(*args: Any) -> None:
+            if not removed:
+                purge()
+            settle(*args)
+
+        if moment == "after staging":
+            assert store.store(_DATA) == ref
+            # The claim is committed before the owner relies on the bytes, so the purge leaves them.
+            assert _holders(ledger_db, ref) == {_RUN, "consumer"}
+            purge()
+            assert removed == [0]
+        elif moment == "before the claim":
+            with patch.object(inline, "_settle", purge_first):
+                assert store.store(_DATA) == ref
+            # The bytes were at hand, so they are stored again as a new incarnation.
+            assert removed == [1]
+            assert _seal(store, ref).members[0].incarnation == 2
+        else:
+            # A row that keeps changing ends inside the budget, with nothing recorded for this RUN.
+            before = _attempts(ledger_db)
+            with patch.object(inline, "_settle", side_effect=inline.PayloadRegistrationRace("injected")):
+                started = monotonic()
+                with pytest.raises(inline.PayloadRegistrationRace):
+                    store._ledger.acquire(_DATA, deadline=monotonic() + 0.4, deferred=True)
+                assert 0.3 < monotonic() - started < 5
+            assert _attempts(ledger_db) == before
             return
-        earlier.retire_staging()
-        result = _execute(ledger_db, binding)
-        assert result.physical_removals == 1 and not path.exists()
-        with pytest.raises(inline.PayloadRegistrationRace), _leading(store, token) as conn:
-            publication.publish_on(conn)
-        assert _attempts(ledger_db) == before
-        # Acquired again, the deleted digest is a shape for the two-phase protocol, which installs a new incarnation.
-        assert store.store(_DATA) == ref
-        assert _seal(store, ref).members[0].incarnation == 2
+        assert path.read_bytes() == _DATA
+        assert _holders(ledger_db, ref) == {"consumer"}
         _publish(store, token, ref)
         assert store.retrieve(ref) == _DATA
+        assert _execute(ledger_db, binding).physical_removals == 0 and path.read_bytes() == _DATA
+
+    def test_authority_that_ends_before_the_claim_on_anothers_payload_gets_the_protocols_refusal(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        other = staged(ledger_db, tmp_path, run_id="other")
+        ref = other.store.store(_DATA)
+        store, _ = _leader(ledger_db, tmp_path)
+        settle = inline._settle
+
+        def lose_the_seat(*args: Any) -> None:
+            expire_leader_seat(ledger_db, _RUN)
+            RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
+                run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=300, entry_point="resume", payload_binding=store.binding
+            )
+            settle(*args)
+
+        with patch.object(inline, "_settle", lose_the_seat), pytest.raises(RunLeadershipLostError):
+            store.store(_DATA)
+        assert _holders(ledger_db, ref) == {"other"}
+        assert list(store._ledger.staging.entries) == []
 
     def test_takeover_between_staging_and_registration_registers_nothing(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)
@@ -1606,7 +1647,7 @@ class InlineCases:
         assert _attempts(ledger_db) == before | {first.attempt_id, adopted.attempt_id, _seal(writer, ref).attempt_id}
         assert writer.retrieve(ref) == leader.retrieve(ref) == scoped.retrieve(ref) == _DATA
 
-    def test_a_read_under_a_staged_seal_needs_a_claim_only_where_retention_could_remove_the_file(
+    def test_a_staged_payload_has_a_claim_of_its_own_only_where_retention_could_remove_the_file(
         self, ledger_db: LandscapeDB, tmp_path: Path
     ) -> None:
         store, token = _leader(ledger_db, tmp_path)
@@ -1639,7 +1680,8 @@ class InlineCases:
         other = staged(ledger_db, tmp_path, run_id="other")
         theirs = other.store.store(b"theirs")
         registered = _attempts(ledger_db)
-        assert store.store(b"theirs") == theirs and _attempts(ledger_db) == registered
+        assert store.store(b"theirs") == theirs
+        assert _attempts(ledger_db) == registered | {_seal(store, theirs).attempt_id}
         assert store.retrieve(theirs) == b"theirs"
         assert _attempts(ledger_db) == registered | {_seal(store, theirs).attempt_id}
         (claim,) = [row for row in _all(ledger_db, payload_claims_table) if row.sha256 == theirs and row.holder_id == _RUN]
@@ -1660,6 +1702,224 @@ class InlineCases:
             assert store.retrieve(ref) == f"payload {index}".encode()
         assert _attempts(ledger_db) == before | {seal.attempt_id for seal in seals}
         assert len(staging.entries) == 2
+
+    def test_a_full_map_decides_a_page_of_old_attempts_with_one_read(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        staging = store._ledger.staging
+        staging.capacity = 130
+        seals = []
+        with (
+            patch.object(inline, "_outside", wraps=inline._outside) as reads,
+            patch.object(inline, "settle", wraps=inline.settle) as settled,
+        ):
+            for index in range(400):
+                ref = store.store(f"payload {index}".encode())
+                seals.append(_seal(store, ref))
+                _publish(store, token, ref, f"row-{index}")
+                assert len(staging.entries) <= 130
+        # Staging and the hold check read once each for a payload. The map adds one read at payloads 131, 231 and 331.
+        assert settled.call_count == 0
+        assert reads.call_count == 2 * 400 + 3
+        assert [len(call.args[2]) for call in reads.call_args_list if len(call.args[2]) > 1] == [100, 100, 100]
+        assert {seal.attempt_id for seal in seals} <= _attempts(ledger_db)
+        assert len(staging.newest) == len(staging.entries)
+        # A dropped seal is still good, for a hold and in a transaction.
+        assert staging.find(seals[0].attempt_id) is None
+        store._ledger._check_hold(seals[0])
+        _publish(store, token, seals[0].members[0].sha256, "again")
+
+    def test_a_full_map_decides_the_attempts_of_every_claimed_item_with_one_read(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        leader, _, _ = _writers(ledger_db, tmp_path)
+        other, other_token = _leader(ledger_db, tmp_path, run_id="goes-on")
+        token = leader.authority.token
+        assert token is not None
+        scoped = for_claim(leader, member_token=token.membership, work_item=_claimed_item(ledger_db, token.membership))
+        mine = [writer.store(f"writer {index}".encode()) for index, writer in enumerate((leader, scoped))]
+        for index, (writer, ref) in enumerate(zip((leader, scoped), mine, strict=True)):
+            publication = _prepare(writer, ref, f"mine-{index}")
+            with _leading(leader, token) as conn:
+                publication.publish_on(conn)
+        theirs = other.store(b"the other run")
+        _publish(other, other_token, theirs)
+        staging = leader._ledger.staging
+        assert len(staging.entries) == 3 and all(entry.undecided for entry in staging.entries.values())
+        staging.capacity = 3
+        with (
+            patch.object(inline, "_outside", wraps=inline._outside) as reads,
+            patch.object(inline, "settle", wraps=inline.settle) as settled,
+        ):
+            last = leader.store(b"one more")
+        # One for the new payload, one for each RUN.
+        assert reads.call_count == 3 and settled.call_count == 0
+        assert list(staging.entries) == [_seal(leader, last).attempt_id]
+
+    def test_a_full_map_keeps_what_an_open_transaction_wrote_and_registers_what_was_rolled_back(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        staging = store._ledger.staging
+        done = store.store(b"committed")
+        _publish(store, token, done, "done")
+        held = [store.store(f"held {index}".encode()) for index in range(3)]
+        lost = [store.store(f"rolled back {index}".encode()) for index in range(2)]
+        waiting = [_prepare(store, ref, f"held-{index}") for index, ref in enumerate(held)]
+        undone = [_prepare(store, ref, f"lost-{index}") for index, ref in enumerate(lost)]
+        with pytest.raises(ZeroDivisionError), _leading(store, token) as conn:
+            for publication in undone:
+                publication.publish_on(conn)
+            raise ZeroDivisionError
+        entries = {ref: staging.find(_seal(store, ref).attempt_id) for ref in (done, *held, *lost)}
+        written, finish = Event(), Event()
+
+        def owner() -> None:
+            with _leading(store, token) as conn:
+                for publication in waiting:
+                    publication.publish_on(conn)
+                written.set()
+                assert finish.wait(60)
+
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(owner)
+            try:
+                assert written.wait(60)
+                staging.capacity = 3
+                with patch.object(inline, "settle", wraps=inline.settle) as settled:
+                    first = store.store(b"stored meanwhile")
+                # Only the committed attempt was dropped. The three of the open transaction are kept above the bound.
+                assert settled.call_count == 0
+                assert list(staging.entries) == [_seal(store, ref).attempt_id for ref in (*held, *lost, first)]
+                assert all(entries[ref] is not None and entries[ref].in_flight for ref in held)
+            finally:
+                finish.set()
+            running.result(60)
+        # Its transaction has ended now: one read drops what it committed, and a second finds no claim for the rest.
+        # What was rolled back, and what nobody has recorded yet, is registered in one transaction before it is dropped.
+        with (
+            patch.object(inline, "_decide_page", wraps=inline._decide_page) as decided,
+            patch.object(inline, "_settle", wraps=inline._settle) as transactions,
+        ):
+            second = store.store(b"stored afterwards")
+        assert decided.call_count == 2 and transactions.call_count == 1
+        assert list(staging.entries) == []
+        assert _digest_rows(ledger_db, [*held, *lost]) == {key: ("ACTIVE", 1, key, 1) for key in (*held, *lost)}
+        for ref in (*held, *lost, first, second):
+            assert seal_ids(ledger_db, ref) == [_seal(store, ref).attempt_id]
+        # Every seal is still good, whatever the map did with it.
+        for index, ref in enumerate((done, *held, *lost, first, second)):
+            _publish(store, token, ref, f"after-{index}")
+            assert store.retrieve(ref)
+
+    def test_a_full_map_registers_a_page_of_attempts_that_nobody_has_recorded_yet_in_one_transaction(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        # A sink stages every row of its batch before it records the first one.
+        store, token = _leader(ledger_db, tmp_path)
+        staging = store._ledger.staging
+        staging.capacity = 130
+        before = _attempts(ledger_db)
+        refs: list[str] = []
+        with (
+            patch.object(inline, "_settle", wraps=inline._settle) as transactions,
+            patch.object(inline, "settle", wraps=inline.settle) as settled,
+        ):
+            for index in range(330):
+                refs.append(store.store(f"payload {index}".encode()))
+                assert len(staging.entries) <= 130
+        assert [len(call.args[2]) for call in transactions.call_args_list] == [100, 100] and settled.call_count == 0
+        seals = [_seal(store, ref) for ref in refs]
+        assert _attempts(ledger_db) == before | {seal.attempt_id for seal in seals[:200]}
+        for index in (0, 99, 100, 199, 200, 329):
+            _publish(store, token, refs[index], f"row-{index}")
+            assert store.retrieve(refs[index]) == f"payload {index}".encode()
+
+    def test_an_attempt_that_can_no_longer_register_does_not_take_its_page_with_it(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        staging = store._ledger.staging
+        staging.capacity = 4
+        before = _attempts(ledger_db)
+        refs = [store.store(f"payload {index}".encode()) for index in range(4)]
+        _path(store, refs[1]).unlink()
+        for index in (4, 5):
+            refs.append(store.store(f"payload {index}".encode()))
+            assert len(staging.entries) == 4
+        # Each payload over the bound took the oldest attempt by itself: the first was registered, the second forgotten.
+        seals = [_seal(store, ref) for ref in refs]
+        assert list(staging.entries) == [seal.attempt_id for seal in seals[2:]]
+        assert _attempts(ledger_db) == before | {seals[0].attempt_id}
+        # Without it the next page is whole again.
+        refs.append(store.store(b"payload 6"))
+        assert list(staging.entries) == []
+        assert _attempts(ledger_db) == before | {_seal(store, ref).attempt_id for ref in (refs[0], *refs[2:])}
+        with pytest.raises(PayloadAttemptError):
+            _prepare(store, refs[1])
+        _publish(store, token, refs[2])
+
+    def test_a_page_read_that_waits_for_the_database_is_repeated_inside_its_budget(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        for index in range(3):
+            _publish(store, token, store.store(f"payload {index}".encode()), f"row-{index}")
+        staging = store._ledger.staging
+        staging.capacity = 3
+        read, failures = inline._read_outside, [2]
+        lost_connection = OperationalError("SELECT", {}, ConnectionError("injected"), connection_invalidated=True)
+
+        def failing(db: LandscapeDB, kind: str, values: Any) -> Any:
+            if len(values["held"]) > 1 and failures[0]:
+                failures[0] -= 1
+                raise lost_connection
+            return read(db, kind, values)
+
+        with (
+            patch.object(inline, "_read_outside", failing),
+            patch.object(arbitration, "transient_reason", lambda exc, engine: "disconnect" if exc is lost_connection else None),
+        ):
+            last = store.store(b"one more")
+            assert failures == [0] and list(staging.entries) == [_seal(store, last).attempt_id]
+            # A database that stays away ends the wait inside the budget. The attempts stay in the map, undecided.
+            staging.capacity = 10
+            for index in range(3):
+                _publish(store, token, store.store(f"later {index}".encode()), f"later-{index}")
+            staging.capacity = 3
+            failures[0] = 10**6
+            started = monotonic()
+            with pytest.raises(OperationalError):
+                store._ledger.acquire(b"no answer", deadline=monotonic() + 0.6, deferred=True)
+            assert monotonic() - started < 5
+            assert len(staging.entries) == 5
+        # The next payload finds the database again and brings the map back to its bound.
+        store.store(b"answer")
+        assert len(staging.entries) <= 3
+
+    def test_a_full_map_after_a_takeover_drops_what_was_recorded_and_forgets_the_rest(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        recorded = store.store(b"recorded")
+        _publish(store, token, recorded)
+        unused = store.store(b"never recorded")
+        expire_leader_seat(ledger_db, _RUN)
+        successor = RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
+            run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=300, entry_point="resume", payload_binding=store.binding
+        )
+        resumed = RunPayloadStore.resume(ledger_db, binding=store.binding, token=successor)
+        staging = store._ledger.staging
+        staging.capacity = 1
+        before = _attempts(ledger_db)
+        last = resumed.store(b"by the new leader")
+        assert list(staging.entries) == [_seal(resumed, last).attempt_id]
+        assert _attempts(ledger_db) == before
+        assert set(_digest_rows(ledger_db, [recorded, unused])) == {recorded}
+
+    def test_a_payload_this_run_holds_is_not_claimed_again_after_the_map_dropped_it(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        _publish(store, token, ref)
+        staging = store._ledger.staging
+        for entry in list(staging.entries.values()):
+            staging.discard(entry)
+        before = _attempts(ledger_db)
+        assert store.store(_DATA) == ref
+        assert _attempts(ledger_db) == before
+        _publish(store, token, ref, "two")
+        assert _attempts(ledger_db) == before | {_seal(store, ref).attempt_id}
 
     def test_an_outcome_is_read_from_the_claims_never_remembered_from_the_commit(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)

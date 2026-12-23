@@ -160,6 +160,15 @@ read-only database snapshot. Allow extra time for this check on large
 stores. It finishes before the first batch starts. Purge rechecks current
 ownership and protection as it works, including claims made during the scan.
 
+A confirmed purge does not end a run that is executing. A run that stores
+content which only expired runs hold records its own claim on it before it
+uses it, and the purge leaves claimed content in place. If the removal has
+already begun, the run waits for it, for up to 30 seconds, and then stores the
+content again. Only if that wait ends first does the run stop with an error,
+which says that the stored content is being removed. Nothing false is
+recorded. Let the purge finish, then resume the run if it had finished reading
+its source, otherwise start it again.
+
 Compare retirements with physical removals, already absent files and logical
 completions. Advisory waits (120 ms for writers, 300 ms for purge) can lead
 to database arbitration. Purge preference lasts up to 10 seconds with a 5-second
@@ -252,7 +261,9 @@ holds digests, names and counts, never file content. At most 100 detail lines
 are printed; the counts cover every entry.
 
 - `Leftover file` and `Leftover temporary file`: no ledger record names the
-  file and it is old enough to remove.
+  file and it is old enough to remove. A file whose record says that it was
+  deleted counts as a leftover too. A removal that is stopped before it was
+  requested leaves the file as it was, and the next command lists it again.
 - `Too recent, left`: no record names the file, but it changed within the
   minimum age. The default is 24 hours; set `--min-age-hours N` (1 or more).
   The age is taken from the later of the file's content and status change
@@ -346,8 +357,9 @@ given, the line before the question also gives the number and the newest
 time of the files that are newer than every recorded run.
 
 A file that is in the folder again after the database has recorded its
-removal (for example after the folder was restored from a backup) has a
-record, so neither this command nor purge removes it; it stays.
+removal (for example after the folder was restored from a backup) is used by
+no run on record. This command treats it like any other leftover file, under the
+same rules on its time. While an open quarantine names it, it stays.
 
 - Each removed file has the same audit records as a purged one: a reconcile
   group, a reservation, an issuance and a `DELETED` digest. Each removed
