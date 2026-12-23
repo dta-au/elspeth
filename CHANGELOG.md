@@ -685,6 +685,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A gate after a coalesce can send merged rows on to a step. Such a pipeline
+  passed validation, but its run failed at the first merged row; only routes to
+  an output worked.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can
