@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ _LOCATIONS = {
     "no-host": "https:page",
     "idna": "https://xn--a/page",
     "port": "https://hop.example:port/page",
+    "fragment": "https://hop.example/page#\x01",
 }
 
 
@@ -128,10 +130,9 @@ def test_unusable_redirect_of_a_service_fails_only_its_row(tmp_path: Path, monke
         _assert_only_its_row_fails(pipeline, {host: _IP}, router, calls=calls)
 
 
-@pytest.mark.parametrize("operation", ["a\tb", "a\tb#part", "a" * 70_000, None], ids=["tab", "fragment", "length", "two"])
-def test_unusable_address_of_an_operation_fails_only_its_row(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str | None
-) -> None:
+@contextmanager
+def _analyses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str | None) -> Iterator[tuple[_Pipeline, respx.MockRouter]]:
+    """Three documents. The service answers the second one with this operation, or with two addresses."""
     monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
     options = {
@@ -159,4 +160,23 @@ def test_unusable_address_of_an_operation_fails_only_its_row(
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
         router.post(url__regex=r".*").mock(side_effect=submitted)
         router.get(url__regex=r".*").mock(side_effect=lambda _request: httpx.Response(200, json=done))
+        yield pipeline, router
+
+
+@pytest.mark.parametrize("operation", ["a\tb", "a\tb#part", "a" * 70_000, None], ids=["tab", "tab-and-fragment", "length", "two"])
+def test_unusable_address_of_an_operation_fails_only_its_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str | None
+) -> None:
+    with _analyses(tmp_path, monkeypatch, operation) as (pipeline, router):
         _assert_only_its_row_fails(pipeline, {_SAFETY_HOST: _IP}, router, calls=[1])
+
+
+def test_the_fragment_of_an_operation_address_is_not_judged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No request contains it and the record leaves it out, so each run has the same address."""
+    names: Names = {_SAFETY_HOST: _IP}
+    with _analyses(tmp_path, monkeypatch, "a#\x01") as (pipeline, _router):
+        live = pipeline.live(names)
+        assert pipeline.failures(live) == []
+        assert [status for _row, _attempt, status, _calls in pipeline.attempts(live)] == ["completed"] * 3
+        _assert_same_run(pipeline, live, pipeline.replay())
+        _assert_same_run(pipeline, live, pipeline.verify(names))

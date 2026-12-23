@@ -805,7 +805,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
   it used to write the query anew.
 - A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
-  Understanding whose `Operation-Location` names more than one address.
+  Understanding whose `Operation-Location` names more than one address. A fragment in that address is ignored.
 - When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
   are not followed". For another error answer of these two, and for a network error of an Azure or Dataverse request, an
   address in the error text has the same form as in the record of the call.
