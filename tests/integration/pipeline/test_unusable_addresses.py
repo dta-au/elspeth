@@ -36,6 +36,7 @@ def server() -> Iterator[respx.MockRouter]:
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
         router.get(url__regex=rf"https://{_IP}(:443)?/(ok|last)").respond(200, text="<p>text</p>", headers=_HTML)
         router.get(f"https://{_IP}:443/away").respond(302, headers={"location": "https://hop.example/page"})
+        router.get("http://8.0.0.1:80/").respond(200, text="<p>text</p>", headers=_HTML)
         yield router
 
 
