@@ -156,10 +156,10 @@ def test_relaxed_last_statement_refuses_the_commit(ledger_db: LandscapeDB) -> No
         assert conn.exec_driver_sql("SHOW statement_timeout").scalar_one() == "12s"
 
 
-def test_synchronous_route_refuses_to_enter_work_without_standby_evidence(ledger_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(durability, "_postgres_route", lambda *args: _CommitRoute.POSTGRES_SYNCHRONOUS)
+def test_unqualified_route_refuses_to_enter_work(ledger_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(durability, "_postgres_route", lambda *args: _CommitRoute.UNQUALIFIED)
     with pytest.raises(PayloadDurabilityError), durable_transaction(ledger_db, confirm=exact_readback):
-        pytest.fail("unqualified standby reached body")
+        pytest.fail("unqualified route reached body")
 
 
 def test_even_visible_exact_local_readback_is_insufficient_after_route_change(
@@ -169,7 +169,7 @@ def test_even_visible_exact_local_readback_is_insufficient_after_route_change(
 
     def changed(*args: object) -> _CommitRoute:
         if committed:
-            return _CommitRoute.POSTGRES_SYNCHRONOUS
+            return _CommitRoute.UNQUALIFIED
         return classify(*args)
 
     committed = False

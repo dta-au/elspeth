@@ -470,7 +470,9 @@ consulted.
 `registration_mode: email_verified` on a non-local host (anything other than
 `127.0.0.1`, `localhost` or `::1`) additionally requires a publicly reachable
 `public_base_url`, so that verification links are never derived from a request
-`Host` header.
+`Host` header. A verification link verifies the address and can be opened on any
+device. The user then signs in with their password. The account waits for an
+administrator from that first sign-in on.
 
 ### Confidential client (required by every identity provider)
 
