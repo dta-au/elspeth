@@ -18,7 +18,7 @@ from elspeth.core.landscape.scheduler import GroupLossRepository
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.work_items import ready_work_item_values
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import group_losses_table, rows_table, token_work_items_table, tokens_table
+from elspeth.core.landscape.schema import group_losses_table, group_records_table, rows_table, token_work_items_table, tokens_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import RecorderSetup, landscape_database_now, register_test_node
 
@@ -62,7 +62,8 @@ def seed_waiting_items(
     Four items share a row, two of them a step, and those two their creation
     time as well, so every part of the order decides somewhere.
     """
-    register_test_node(setup.data_flow, setup.run_id, _NODE)
+    if start == 0:
+        register_test_node(setup.data_flow, setup.run_id, _NODE)
     now = landscape_database_now(setup.db.engine)
     payload = TokenSchedulerRepository.serialize_row_payload(
         PipelineRow({"id": 1}, SchemaContract(mode="OBSERVED", fields=(), locked=True))
@@ -136,8 +137,8 @@ def claimer(setup: RecorderSetup, status: TokenWorkStatus) -> Callable[[], Token
     return lambda: scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=300)
 
 
-def _plan(setup: RecorderSetup, call: Callable[[], object], order: str, explain: str, *, generic: bool) -> str:
-    """Run ``call`` and return the database's plan for its one statement with this order.
+def _plan(setup: RecorderSetup, call: Callable[[], object], part: str, explain: str, *, generic: bool) -> str:
+    """Run ``call`` and return the database's plan for its one statement that contains ``part``.
 
     ``generic`` prepares the statement as the PostgreSQL driver does after some
     repeats and plans it without its values.
@@ -145,7 +146,7 @@ def _plan(setup: RecorderSetup, call: Callable[[], object], order: str, explain:
     sent: list[tuple[str, Any]] = []
 
     def capture(_conn: object, _cursor: object, statement: str, parameters: object, _context: object, _many: bool) -> None:
-        if f"ORDER BY {order}" in statement:
+        if part in statement:
             sent.append((statement, parameters))
 
     event.listen(setup.db.engine, "before_cursor_execute", capture)
@@ -165,14 +166,14 @@ def _plan(setup: RecorderSetup, call: Callable[[], object], order: str, explain:
         conn.exec_driver_sql(f"PREPARE planned AS {statement}")
         plan = "\n".join(str(row[0]) for row in conn.exec_driver_sql(f"{explain} EXECUTE planned({values})"))
         conn.exec_driver_sql("DEALLOCATE planned")
-    assert "$1" in plan, f"not a generic plan:\n{plan}"
+    assert re.search(r"\$\d", plan), f"not a generic plan:\n{plan}"
     return plan
 
 
 def candidate_plan(setup: RecorderSetup, status: TokenWorkStatus, explain: str, *, generic: bool = False) -> str:
     """The plan of the statement with which a claim chooses its item."""
-    order = "token_work_items.ingest_sequence, token_work_items.step_index"
-    return _plan(setup, claimer(setup, status), order, explain, generic=generic)
+    part = "ORDER BY token_work_items.ingest_sequence, token_work_items.step_index"
+    return _plan(setup, claimer(setup, status), part, explain, generic=generic)
 
 
 def seed_group_losses(setup: RecorderSetup, *, adopted: int, waiting: int) -> list[str]:
@@ -221,10 +222,45 @@ def replay_losses(setup: RecorderSetup) -> list[str]:
 
 def replay_plan(setup: RecorderSetup, explain: str, *, generic: bool = False) -> str:
     """The plan of the statement with which the leader finds the losses to replay."""
-    return _plan(setup, partial(replay_losses, setup), "group_losses.recorded_at", explain, generic=generic)
+    return _plan(setup, partial(replay_losses, setup), "ORDER BY group_losses.recorded_at", explain, generic=generic)
 
 
 def intake_plan(setup: RecorderSetup, explain: str, *, generic: bool = False) -> str:
     """The plan of the statement with which an intake pass finds the rows to adopt."""
     scan = partial(setup.factory.scheduler.list_pending_blocked_barrier_items, run_id=setup.run_id)
-    return _plan(setup, scan, "token_work_items.barrier_key", explain, generic=generic)
+    return _plan(setup, scan, "ORDER BY token_work_items.barrier_key", explain, generic=generic)
+
+
+def seed_expand_groups(setup: RecorderSetup, *, with_members: int, empty: int) -> list[str]:
+    """Insert open groups, each with an opener of its own; return the ids of those without members.
+
+    Only their openers have a node state, at the node ``_NODE``.
+    """
+    register_test_node(setup.data_flow, setup.run_id, _NODE)
+    leader, now = setup.coordination_token, landscape_database_now(setup.db.engine)
+    row, _ = setup.data_flow.create_row_with_token(
+        setup.source_node_id, 0, {"id": 0}, source_row_index=0, ingest_sequence=0, coordination_token=leader
+    )
+    owner = {"run_id": setup.run_id, "created_at": now}
+    tokens, groups = [], []
+    for number in range(with_members + empty):
+        tokens.append(owner | {"token_id": f"opener-{number}", "row_id": row.row_id})
+        group = {"group_id": f"group-{number:06d}", "kind": FrameKind.EXPAND.value, "opener_token_id": f"opener-{number}"}
+        groups.append(owner | group | {"member_count": 1 if number < with_members else 0})
+    with setup.db.engine.begin() as conn:
+        conn.execute(insert(tokens_table), tokens)
+        conn.execute(insert(group_records_table), groups)
+    for number in range(with_members, with_members + empty):
+        setup.factory.execution.begin_node_state(f"opener-{number}", _NODE, 1, {"id": number}, member_token=leader.membership)
+    return [str(group["group_id"]) for group in groups[with_members:]]
+
+
+def empty_groups(setup: RecorderSetup) -> list[str]:
+    """The empty groups that still owe a verdict, as the leader's intake pass finds them."""
+    found = setup.factory.barrier_restore.pending_empty_expansion_groups(run_id=setup.run_id, opener_node_ids=[_NODE])
+    return sorted(group_id for group_id, _opener in found)
+
+
+def empty_groups_plan(setup: RecorderSetup, explain: str, *, generic: bool = False) -> str:
+    """The plan of the statement with which an intake pass finds the empty groups."""
+    return _plan(setup, partial(empty_groups, setup), "group_records.closes_group_id IS NULL", explain, generic=generic)
