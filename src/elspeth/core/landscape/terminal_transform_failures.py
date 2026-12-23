@@ -83,10 +83,15 @@ when all of these hold:
    token. So the latest row names the node that decided it and carries that
    attempt's category. A row from an earlier attempt at the same node, or at
    an upstream node the token later got past, is attempt evidence only.
-3. The token never COMPLETED a node state at that row's node. A completed
-   state there proves a later attempt got the token past the node. The latest
-   row alone cannot see that when the terminal FAILURE came from a path that
-   writes no transform error, such as a collector or batch member quarantine.
+3. The token's LAST attempt at that row's node did not complete: its node
+   state there with the greatest ``attempt`` is not a COMPLETED one. A
+   completed last attempt proves the token got past the node afterwards. The
+   latest row alone cannot see that when the terminal FAILURE came from a path
+   that writes no transform error, such as a collector or batch member
+   quarantine. An EARLIER completed attempt proves nothing. A row that passed
+   the node and was then handed back at a stop, or lost with its worker, is
+   driven through the node again under a higher attempt and can fail there.
+   ``(token_id, node_id, attempt)`` is unique, so there is one last attempt.
 
 Ordering by ``created_at`` compares wall clocks across a crash and its
 resume. Those are separate process lifetimes, normally seconds to hours
@@ -177,11 +182,25 @@ def deciding_transform_errors(run_ids: Sequence[str]) -> Select[tuple[str, str, 
         .where(errors.c.run_id.in_(run_ids))
         .subquery("ranked_attempts")
     )
-    completed_at_node = exists().where(
+    # The token's last attempt at the node completed. Both lookups name the
+    # token and the node, the leading columns of the table's unique
+    # ``(token_id, node_id, attempt)``, so each reads one token's attempts at
+    # one node and nothing that grows with the run.
+    attempts = node_states_table.alias("attempts_at_node")
+    last_attempt = (
+        select(func.max(attempts.c.attempt))
+        .where(
+            attempts.c.token_id == node_states_table.c.token_id,
+            attempts.c.node_id == node_states_table.c.node_id,
+        )
+        .scalar_subquery()
+    )
+    completed_at_last_attempt = exists().where(
         node_states_table.c.run_id == ranked.c.run_id,
         node_states_table.c.token_id == ranked.c.token_id,
         node_states_table.c.node_id == ranked.c.transform_id,
         node_states_table.c.status == NodeStateStatus.COMPLETED,
+        node_states_table.c.attempt == last_attempt,
     )
     return (
         select(
@@ -202,7 +221,7 @@ def deciding_transform_errors(run_ids: Sequence[str]) -> Select[tuple[str, str, 
         )
         .where(ranked.c.recency_rank == 1)
         .where(token_outcomes_table.c.path.in_(TRANSFORM_ERROR_TERMINAL_PATHS))
-        .where(~completed_at_node)
+        .where(~completed_at_last_attempt)
     )
 
 

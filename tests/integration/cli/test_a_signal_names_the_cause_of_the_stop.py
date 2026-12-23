@@ -23,8 +23,16 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.results import TransformResult
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import runs_table, token_outcomes_table, transform_errors_table
+from elspeth.core.landscape.schema import (
+    node_states_table,
+    rows_table,
+    runs_table,
+    token_outcomes_table,
+    tokens_table,
+    transform_errors_table,
+)
 from elspeth.plugins.transforms.passthrough import PassThrough
 
 _ROW_IN_WORK = 2
@@ -47,6 +55,7 @@ class Pipeline:
         self.url = f"sqlite:///{root / 'audit.db'}"
         self.output = root / "output.jsonl"
         self.signal: signal.Signals | None = None
+        self.first_step_fails_the_row_when_driven_again = False
         self.calls: Counter[int] = Counter()
         (root / "input.csv").write_text("id,amount\n1,10\n2,20\n3,30\n")
         (root / "payloads").mkdir(mode=0o700)
@@ -97,6 +106,8 @@ class Pipeline:
                 handler = signal.getsignal(sent)
                 assert callable(handler) and handler is not signal.default_int_handler
                 signal.raise_signal(sent)
+            if self.first_step_fails_the_row_when_driven_again and row["id"] == _ROW_IN_WORK and self.calls[row["id"]] == 3:
+                return TransformResult.error({"reason": "validation_failed"}, retryable=False)
             return process(plugin, row, *args)
 
         monkeypatch.setattr(PassThrough, "process", signal_and_process)
@@ -115,6 +126,19 @@ class Pipeline:
     def run_id(self) -> str:
         with LandscapeDB.from_url(self.url, create_tables=False) as db, db.engine.connect() as conn:
             return conn.execute(select(runs_table.c.run_id)).scalar_one()
+
+    def states_of_the_row_in_work(self) -> list[tuple[int, int, str]]:
+        """(step, attempt, status) of every state that the row in work has, in that order."""
+        states = node_states_table.c
+        with LandscapeDB.from_url(self.url, create_tables=False) as db, db.engine.connect() as conn:
+            rows = conn.execute(
+                select(states.step_index, states.attempt, states.status)
+                .join(tokens_table, tokens_table.c.token_id == states.token_id)
+                .join(rows_table, rows_table.c.row_id == tokens_table.c.row_id)
+                .where(rows_table.c.source_row_index == _ROW_IN_WORK - 1)
+                .order_by(states.step_index, states.attempt)
+            ).all()
+        return [(row.step_index, row.attempt, row.status) for row in rows]
 
 
 @pytest.fixture
@@ -146,6 +170,26 @@ def test_the_hosts_signal_hands_the_row_in_work_back_and_resume_finishes_it(pipe
     assert (sorted(finished.written), finished.row_errors, finished.outcomes) == ([1, 2, 3], 0, 3)
     # Only the row that was in work is called again: twice before the signal, then once by each step.
     assert pipeline.calls == {1: 3, 2: 5, 3: 3}
+
+
+def test_a_row_that_fails_when_resume_drives_it_again_is_listed_as_not_completed(pipeline: Pipeline) -> None:
+    """The row had passed the first step when the host's signal came. The first step fails it in the new drive."""
+    pipeline.signal = signal.SIGTERM
+    pipeline.first_step_fails_the_row_when_driven_again = True
+
+    stopped = pipeline.command("run", "--execute")
+
+    assert (stopped.exit_code, stopped.status, stopped.row_errors) == (3, RunStatus.INTERRUPTED, 0), stopped.stdout
+
+    finished = pipeline.command("resume", pipeline.run_id(), "--execute")
+
+    assert (finished.exit_code, finished.status) == (1, RunStatus.COMPLETED_WITH_FAILURES), finished.stdout
+    assert (sorted(finished.written), finished.row_errors, finished.outcomes) == ([1, 3], 1, 3)
+    assert pipeline.calls == {1: 3, 2: 3, 3: 3}
+    # The row passed the first step in the drive that was given up, and failed there in the next.
+    assert pipeline.states_of_the_row_in_work() == [(0, 0, "completed"), (1, 0, "completed"), (1, 1, "failed"), (2, 0, "completed")]
+    assert "Rows not completed (showing 1 of 1 transform failure)" in finished.stdout
+    assert f"Source row index {_ROW_IN_WORK - 1} (" in finished.stdout
 
 
 def test_the_users_signal_still_decides_the_row_in_work(pipeline: Pipeline) -> None:
