@@ -203,3 +203,41 @@ async def test_a_failed_second_look_keeps_the_run_listed_and_is_a_failure_of_the
         await coordinator.recover()
     assert caught.value is failure
     execution.set_damaged_runs.assert_called_once_with({run_id: "ValueError"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_leader", [False, True], ids=["nobody at work", "a live leader"])
+async def test_a_second_look_leaves_a_contradiction_to_a_live_leader(monkeypatch: pytest.MonkeyPatch, live_leader: bool) -> None:
+    """The second look decides as a visit would: with a live leader the records are still being written."""
+    run = Mock(spec=RunRecord, id=uuid4(), status="completed", saga_state=RunSagaState.RUNNING)
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, return_value=run)
+    observation = RecoveryObservation(RunStatus.FAILED, live_leader, None)
+    monkeypatch.setattr(recovery_module, "observe_run", Mock(spec=recovery_module.observe_run, return_value=observation))
+    coordinator = RunRecoveryCoordinator(
+        sessions, Mock(spec=ExecutionServiceImpl), Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False
+    )
+    assert await coordinator._still_damaged(str(run.id)) is not live_leader
+
+
+@pytest.mark.asyncio
+async def test_a_listed_run_at_work_in_this_process_is_not_visited_and_leaves_the_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(spec=RunRecord, id=uuid4())
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(run,))
+    sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, return_value=run)
+    execution = Mock(spec=ExecutionServiceImpl)
+    execution.get_live_run_ids.side_effect = [frozenset(), {str(run.id)}]
+    coordinator = RunRecoveryCoordinator(sessions, execution, Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False)
+    visit = AsyncMock(
+        spec=coordinator._recover_candidate,
+        side_effect=lambda _run: coordinator._set_aside(DamagedRunRecordError(str(run.id), error_type="ValueError")),
+    )
+    monkeypatch.setattr(coordinator, "_recover_candidate", visit)
+    observation = RecoveryObservation(RunStatus.RUNNING, True, None)
+    monkeypatch.setattr(recovery_module, "observe_run", Mock(spec=recovery_module.observe_run, return_value=observation))
+    await coordinator.recover()
+    execution.set_damaged_runs.assert_called_once_with({str(run.id): "ValueError"})
+    await coordinator.recover()
+    visit.assert_awaited_once()
+    execution.set_damaged_runs.assert_called_with({})
