@@ -1691,7 +1691,13 @@ class CallAuditRepository:
                 parent.token_id: self._token_lineage_hash(parent.token_id, source_run_id, parent.row_id, evidence_cache=evidence_cache)
                 for parent in {parent.token_id: parent for parent in source_parents}.values()
             }
-            last_claims = {parent.token_id: parent.claim_first_attempt for parent in source_parents}
+            last_claims: dict[str, int] = {}
+            for parent in source_parents:
+                if parent.token_id in last_claims and parent.claim_first_attempt < last_claims[parent.token_id]:
+                    raise AuditIntegrityError(
+                        f"Attempt {parent.attempt} of row {source_row_index} at node {node_id} belongs to an earlier claim than the one before it"
+                    )
+                last_claims[parent.token_id] = parent.claim_first_attempt
             attempts: dict[str, dict[int, str]] = {}
             for parent in source_parents:
                 if parent.claim_first_attempt == last_claims[parent.token_id]:
@@ -1845,9 +1851,10 @@ class CallAuditRepository:
         (by_position,) = matches
         position = current.attempt - current.claim_first_attempt
         if position not in by_position:
+            recorded = ", ".join(str(number + 1) for number in sorted(by_position))
             raise AuditIntegrityError(
-                f"The audited run ended row {current.source_row_index} at node {current.node_id} after {len(by_position)} "
-                f"attempt(s); this run started attempt {position + 1}"
+                f"This run started attempt {position + 1} of row {current.source_row_index} at node {current.node_id}; "
+                f"the audited run recorded only: {recorded}"
             )
         return by_position[position]
 

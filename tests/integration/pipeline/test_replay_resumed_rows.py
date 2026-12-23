@@ -395,6 +395,7 @@ def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tm
                 refused = repeat()
             assert refused.exit_code == 4, refused.output
             assert "call verification incomplete: 1 unconsumed source calls" in refused.output
+            assert "choose another run as the source" in refused.output
         assert len(known) == 2
 
 
@@ -433,8 +434,8 @@ def test_a_repeated_row_that_needs_one_more_attempt_names_the_attempts(tmp_path:
         pipeline.live(_NAMES)
         result = pipeline.verify(_NAMES)
     assert result.exit_code == 4, result.output
-    assert "The audited run ended row 1 at node transform_fetch_" in result.output
-    assert "after 1 attempt(s); this run started attempt 2" in result.output
+    assert "This run started attempt 2 of row 1 at node transform_fetch_" in result.output
+    assert "the audited run recorded only: 1" in result.output
 
 
 @pytest.mark.parametrize("second_start", ["finishes", "fails-in-its-check", "is-killed-in-its-check"])

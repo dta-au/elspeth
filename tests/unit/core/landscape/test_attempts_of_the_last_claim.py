@@ -167,7 +167,7 @@ def test_only_the_attempts_of_the_last_claim_are_repeated(visits: Sequence[Visit
     one_more = _visit(factory, "current", current, "first", (len(counting), 0, _OPEN), call=False)
     with pytest.raises(
         AuditIntegrityError,
-        match=rf"ended row 0 at node first after {len(counting)} attempt\(s\); this run started attempt {len(counting) + 1}",
+        match=rf"started attempt {len(counting) + 1} of row 0 at node first; .* recorded only: {', '.join(str(n + 1) for n in range(len(counting)))}$",
     ):
         factory.execution.source_state_id_for_current_state(source_run_id="source", current_state_id=one_more)
     assert (
@@ -176,6 +176,27 @@ def test_only_the_attempts_of_the_last_claim_are_repeated(visits: Sequence[Visit
         )
         == []
     )
+
+
+def test_a_missing_attempt_between_two_others_is_named() -> None:
+    factory = _runs()
+    source, current = _row(factory, "source"), _row(factory, "current")
+    for number in (0, 2):
+        _visit(factory, "source", source, "first", (number, 0, _FAILED))
+    repeated = _visit(factory, "current", current, "first", (1, 0, _OPEN), call=False)
+    with pytest.raises(AuditIntegrityError, match=r"started attempt 2 of row 0 at node first; the audited run recorded only: 1, 3$"):
+        factory.execution.source_state_id_for_current_state(source_run_id="source", current_state_id=repeated)
+
+
+def test_an_attempt_of_an_earlier_claim_after_a_later_one_is_refused() -> None:
+    """No writer leaves this order behind: a claim that has lost the row makes no further attempt."""
+    factory = _runs()
+    source, current = _row(factory, "source"), _row(factory, "current")
+    for visit in ((0, 0, _FAILED), (1, 1, _FAILED), (2, 0, _COMPLETED)):
+        _visit(factory, "source", source, "first", visit)
+    repeated = _visit(factory, "current", current, "first", (0, 0, _OPEN), call=False)
+    with pytest.raises(AuditIntegrityError, match="Attempt 2 of row 0 at node first belongs to an earlier claim than the one before it"):
+        _matches(factory, repeated)
 
 
 def test_each_node_and_each_row_has_its_own_last_claim() -> None:

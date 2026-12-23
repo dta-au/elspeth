@@ -1065,10 +1065,16 @@ class AuditedCallModeSession:
         missing = self._required - self._consumed
         pending_preflights = len(self._mi_preflights) + len(self._operation_mi_preflights)
         if missing or self._verify_admissions or pending_preflights:
+            advice = (
+                ". The audited run made calls that this run did not repeat. If an interruption cut off one of its rows and "
+                "the row then took another route, it cannot be repeated: choose another run as the source"
+                if missing
+                else ""
+            )
             raise AuditIntegrityError(
                 f"{self._mode.value} call verification incomplete: {len(missing)} unconsumed source calls, "
                 f"{len(self._failed_decisions)} failed decisions, {len(self._verify_admissions)} unsettled admissions, "
-                f"{pending_preflights} unsettled managed-identity preflights"
+                f"{pending_preflights} unsettled managed-identity preflights{advice}"
             )
         if self._row_mismatches:
             raise VerificationMismatchError(
