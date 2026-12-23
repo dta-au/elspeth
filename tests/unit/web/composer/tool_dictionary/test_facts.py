@@ -20,6 +20,7 @@ from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryReco
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from elspeth.web.composer.tools.declarations import ToolKind
 from elspeth.web.composer.tools.generation import get_expression_grammar
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
@@ -77,6 +78,27 @@ def test_facts_follow_live_owners_for_every_executable_surface(live: RegistrarSn
         assert required == {(leaf.projection, *leaf.path) for leaf in fact.result_leaves}
     with pytest.raises(ValueError, match="surface facts"):
         compile_floor(record, eligibility, facts[1:])
+
+
+def test_every_declared_write_has_facts_and_a_floor(live: RegistrarSnapshot) -> None:
+    writes = {tool.name: tool for tool in _REGISTERED_TOOLS if isinstance(tool.response_contract, MutationResponseContract)}
+    assert len(writes) == 23
+    assert writes.keys() == {name for name, kind in live.declared_kinds if kind.value.endswith("mutation")}
+    without_data = set()
+    for name, tool in writes.items():
+        contract = tool.response_contract
+        assert isinstance(contract, MutationResponseContract)
+        record = _record(live, name)
+        facts = surface_facts(live, record)
+        assert compile_floor(record, eligibility_for(live, name), facts)
+        assert all(fact.mutating for fact in facts)
+        assert all(span.strip() for fact in facts for span in fact.teaching)
+        direct = facts[0]
+        own = {leaf.path[1] for leaf in direct.result_leaves if len(leaf.path) > 1 and leaf.path[0] == "data"}
+        assert own == {field for model in (*contract.success, *contract.failure) for field in model.model_fields}
+        if not own:
+            without_data.add(name)
+    assert without_data == {"clear_source", "upsert_edge", "remove_node", "remove_edge", "remove_output", "wire_secret_ref"}
 
 
 def test_metadata_widenings_and_approval_products_are_distinct(live: RegistrarSnapshot) -> None:

@@ -31,11 +31,12 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
 from elspeth.web.composer.tool_dictionary.floor import ResultLeaf, SurfaceFacts
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, SchemaDocument
 from elspeth.web.composer.tools._common import ToolResultPayload
+from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.declarations import ToolDeclaration, ToolKind
 from elspeth.web.composer.tools.discovery import is_cacheable_discovery_tool
 from elspeth.web.composer.tools.generation import EXPRESSION_GRAMMAR_RESPONSE_CONTRACT, ExpressionGrammarResponse, get_expression_grammar
-from elspeth.web.composer.tools.graph_mutation_responses import SET_METADATA_RESPONSE
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from elspeth.web.composer.tools.prompt_target_responses import PROMPT_TARGETS_RESPONSE_CONTRACT, PromptTargetsResponse
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, StripNull
 from elspeth.web.sessions.schemas import CompositionProposalResponse
@@ -83,10 +84,12 @@ def _properties(schema: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, Any]]
 
 def _response_paths(tool: ToolDeclaration) -> tuple[_Path, ...]:
     contract = tool.response_contract
-    if tool.name == "set_metadata" and contract is SET_METADATA_RESPONSE:
-        models = (*SET_METADATA_RESPONSE.success, *SET_METADATA_RESPONSE.failure)
-        paths = tuple(path for model in models for path, _ in _properties(model.model_json_schema(mode="serialization")))
-    elif tool.name == "inspect_prompt_targets" and contract is PROMPT_TARGETS_RESPONSE_CONTRACT:
+    if isinstance(contract, MutationResponseContract):
+        # A write without data models states that by an empty contract, so an empty list is an answer here.
+        models = (*contract.success, *contract.failure)
+        found = (("data", *path) for model in models for path, _ in _properties(model.model_json_schema(mode="serialization")))
+        return tuple(dict.fromkeys(found))
+    if tool.name == "inspect_prompt_targets" and contract is PROMPT_TARGETS_RESPONSE_CONTRACT:
         paths = tuple(path for path, _ in _properties(PromptTargetsResponse.model_json_schema(mode="serialization")))
     elif tool.name == "get_expression_grammar" and contract is EXPRESSION_GRAMMAR_RESPONSE_CONTRACT:
         paths = tuple((field.name,) for field in fields(ExpressionGrammarResponse))
@@ -125,7 +128,7 @@ def _all_optional(schema: dict[str, Any], layer: str) -> Iterator[str]:
 
 
 def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple[SurfaceFacts, ...]:
-    """Resolve all executable rows of one qualified reference. Claims cannot supply any facts."""
+    """Resolve all executable rows of one qualified tool. Claims cannot supply any facts."""
     name = record.tool.value
     origins = snapshot.origins()
     if name not in _DECLARATIONS_BY_NAME or name not in origins:
@@ -151,7 +154,8 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
     passages = tuple(
         block.text
         for block in blocks
-        if (any(scope.tool == name for scope in block.scopes) if block.scopes else block.implicit_tool == name)
+        # The blank line after a scope marker is a block of its own. It teaches nothing.
+        if block.text.strip() and (any(scope.tool == name for scope in block.scopes) if block.scopes else block.implicit_tool == name)
     )
     facts: list[SurfaceFacts] = []
     for row in eligibility.rows:
@@ -193,7 +197,7 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
                 audited=surface.carrier is not Carrier.DIRECT,
                 cacheable=path is EntryPath.WEB and is_cacheable_discovery_tool(name),
                 credit_bearing=path is EntryPath.PLANNER and bool(_tool_information_keys(name, {})),
-                mutating=tool.kind is ToolKind.MUTATION,
+                mutating=name in _ALL_MUTATION_TOOL_NAMES,
                 widenings=tuple(addresses),
             )
         )
