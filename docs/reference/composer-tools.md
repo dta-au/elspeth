@@ -156,13 +156,13 @@ an omitted transform prohibition here.
 
 ### `get_expression_grammar`
 
-Get the gate expression syntax reference.
+Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks.
 
 **Parameters:** None
 
-**Returns:** `grammar` — the text reference for valid expression constructs in gate conditions.
+**Returns:** `grammar` — the text reference for valid expression constructs in all three.
 
-**When to use:** Before writing any gate `condition` expression. Expressions are security-validated — only a restricted subset of Python is allowed.
+**When to use:** Before writing any of these expressions. Expressions are security-validated — only a restricted subset of Python is allowed.
 
 ---
 

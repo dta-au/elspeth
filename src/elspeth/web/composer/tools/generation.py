@@ -416,7 +416,10 @@ _GET_EXPRESSION_GRAMMAR_DECLARATION = ToolDeclaration(
     name="get_expression_grammar",
     binding=bind_arguments(EmptyToolArgumentsModel, _handle_get_expression_grammar, label="get_expression_grammar arguments"),
     kind=ToolKind.DISCOVERY,
-    description="Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
+    description=(
+        "Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. "
+        "The result carries the full reference text under `grammar`."
+    ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     cacheable=True,
 )

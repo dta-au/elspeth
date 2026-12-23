@@ -410,7 +410,7 @@ class TestStep3DiscoveryTierMigration:
     def test_get_expression_grammar(self) -> None:
         assert self._get("get_expression_grammar") == {
             "name": "get_expression_grammar",
-            "description": "Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
+            "description": "Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. The result carries the full reference text under `grammar`.",
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
 
