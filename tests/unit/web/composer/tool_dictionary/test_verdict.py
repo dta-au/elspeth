@@ -18,7 +18,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     SurfaceKey,
     ToolEligibility,
 )
-from elspeth.web.composer.tool_dictionary.floor import ResultLeaf, SurfaceFacts, assess_floor, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import Presence, ResultLeaf, SurfaceFacts, assess_floor, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     SHARED_EXCEPTION,
@@ -51,7 +51,8 @@ _ELIGIBILITY = ToolEligibility((EligibilityRow(_SURFACE, SurfaceCapability.CALLA
 _FACTS = SurfaceFacts(
     _SURFACE,
     SchemaDocument(_OWNER, '{"type":"object","additionalProperties":false}'),
-    (ResultLeaf("direct", ("success",)),),
+    (ResultLeaf("direct", ("success",), Presence.OPTIONAL),),
+    (),
     ("description",),
     audited=False,
     cacheable=False,
@@ -130,7 +131,7 @@ def test_g13_conformance_requires_exact_bound_evidence(observations: tuple[Obser
 
 
 def test_g13_recomputed_floor_rejects_stale_projection_or_identity() -> None:
-    changed = replace(_FACTS, result_leaves=(ResultLeaf("history", ("success",)),))
+    changed = replace(_FACTS, result_leaves=(ResultLeaf("history", ("success",), Presence.OPTIONAL),))
     for stale in (changed, replace(_FACTS, credit_bearing=True)):
         with pytest.raises(ValueError, match="unrecognized proof cell"):
             assess_floor(_RECORD, _ELIGIBILITY, (stale,), _BINDINGS, _PROOFS)

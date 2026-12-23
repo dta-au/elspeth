@@ -189,6 +189,7 @@ class Scenario(StrEnum):
     REFUSAL = "refusal"
     PRESENT = "present"
     ABSENT = "absent"
+    CARRIED = "carried"
     SUCCESS = "success"
     EQUAL_CONTENT = "equal-content"
     LIFECYCLE = "lifecycle"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 
 from jsonschema import Draft202012Validator
@@ -53,10 +54,43 @@ MANDATORY_FLOOR = MappingProxyType(
 )
 
 
+NEVER_ABSENT = "never absent"
+NEVER_PRESENT = "never present"
+
+
+class Presence(StrEnum):
+    """Whether a position can be there, judged only where the object that holds it is there."""
+
+    ALWAYS = "always"
+    OPTIONAL = "optional"
+    NEVER = "never"
+
+
 @dataclass(frozen=True, slots=True)
 class ResultLeaf:
+    """One position of a result.
+
+    Each leaf keeps two cells. PRESENT needs a real value; null and an empty container are not one. ABSENT needs a run
+    without it. Where the owner says that one of the two cannot happen, the cell stays and asks every executed run to
+    show that it did not.
+    """
+
     projection: str
     path: tuple[str, ...]
+    presence: Presence
+
+
+@dataclass(frozen=True, slots=True)
+class CarriedEnvelope:
+    """The nested positions of the shared envelope on one projection.
+
+    A tool shows that the projection carries its envelope unchanged. That the envelope can hold every one of these
+    positions is shown once for the path, by one case that fills all of them. What a tool itself decides inside the
+    envelope is not covered here: its own cases assert those values.
+    """
+
+    projection: str
+    paths: tuple[tuple[str, ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +100,7 @@ class SurfaceFacts:
     surface: SurfaceKey
     arguments: SchemaDocument
     result_leaves: tuple[ResultLeaf, ...]
+    carried: tuple[CarriedEnvelope, ...]
     teaching: tuple[str, ...]
     audited: bool
     cacheable: bool
@@ -146,10 +181,16 @@ def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple
             for path in _constraint_paths(schema, layer):
                 yield RequirementKind.ARGUMENTS, Scenario.CONSTRAINT, path
     for leaf in facts.result_leaves:
-        if not leaf.projection or not leaf.path or not all(leaf.path):
+        if not leaf.projection or not leaf.path or not all(leaf.path) or {NEVER_ABSENT, NEVER_PRESENT} & set(leaf.path):
             raise ValueError("invalid projection leaf")
-        for scenario in (Scenario.PRESENT, Scenario.ABSENT):
-            yield RequirementKind.RESULT, scenario, (leaf.projection, *leaf.path)
+        subject = (leaf.projection, *leaf.path)
+        yield RequirementKind.RESULT, Scenario.PRESENT, (*subject, NEVER_PRESENT) if leaf.presence is Presence.NEVER else subject
+        yield RequirementKind.RESULT, Scenario.ABSENT, (*subject, NEVER_ABSENT) if leaf.presence is Presence.ALWAYS else subject
+    named = {(leaf.projection, leaf.path) for leaf in facts.result_leaves}
+    for envelope in facts.carried:
+        if not envelope.projection or not envelope.paths or any((envelope.projection, path) in named for path in envelope.paths):
+            raise ValueError("invalid carried envelope")
+        yield RequirementKind.RESULT, Scenario.CARRIED, (envelope.projection,)
     for span in facts.teaching:
         yield RequirementKind.TEACHING, Scenario.TEACHING, (span,)
     for address in facts.widenings:

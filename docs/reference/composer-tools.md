@@ -748,8 +748,9 @@ len(row['name']) > 0
 <!-- BEGIN GENERATED: every Composer tool (check_composer_tool_dictionary.py --write-page) -->
 
 The Composer has 55 tools. 0 of them have a verified contract: every rule of the tool is shown by an
-executed test on every path that can call it. For the others this proof is not complete. That alone does not mean that
-a fault is known.
+executed test on every path that can call it. That covers its arguments, refusals, effects, teaching and own results.
+The shape of the result envelope that the tools share is proven once for each path, not for each tool. For the tools
+that are not verified this proof is not complete. That alone does not mean that a fault is known.
 
 | Tool | What it does | Effect | Paths | Contract |
 |---|---|---|---|---|
