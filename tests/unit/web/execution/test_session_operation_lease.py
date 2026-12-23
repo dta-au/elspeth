@@ -3786,6 +3786,8 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._decide_again_after_a_late_cancel": 1,
         "self._record_recovery_refusal": 1,
         "self._record_run_token_usage": 1,
+        "self._charge_usage_page": 1,
+        "self._send_usage_page": 1,
         "self._admit_run_llm_call": 1,
         "self._settle_run_llm_call": 1,
     }
@@ -4116,6 +4118,23 @@ def _settlement_binding_receivers(owner: ast.ClassDef, methods: dict[str, _Funct
     return receivers
 
 
+def _reads_only_the_stop_signal(execution: ast.Attribute, parents: dict[ast.AST, ast.AST]) -> bool:
+    """``stopping=<self._execution's own stop signal>``, handed to the session store's usage write and to nothing else."""
+    registry = parents.get(execution)
+    recovery = parents.get(registry) if registry is not None else None
+    signal = parents.get(recovery) if recovery is not None else None
+    keyword = parents.get(signal) if signal is not None else None
+    call = parents.get(keyword) if keyword is not None else None
+    return (
+        isinstance(signal, ast.Attribute)
+        and ast.unparse(signal) == "self._execution.execution_lease_release_registry.recovery.instance_draining"
+        and isinstance(keyword, ast.keyword)
+        and keyword.arg == "stopping"
+        and isinstance(call, ast.Call)
+        and ast.unparse(call.func) == "self._sessions.record_token_usage"
+    )
+
+
 def _settlement_coordinator_execution_uses(roots: frozenset[str], owner: ast.ClassDef, coordinator: ast.ClassDef) -> tuple[str, ...]:
     """Unreviewed ways the recovery coordinator, entered at ``roots``, can reach the execution service.
 
@@ -4123,7 +4142,7 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str], owner: ast.Cla
     so a new helper is covered as soon as a reachable method refers to it.
     ``__init__`` is always a root, since constructing the coordinator runs it.
     A use is any ``self._execution`` access (outside ``__init__``'s one
-    store and the two payload checks), any ``self`` that is not an attribute receiver (passed onward,
+    store, the two payload checks and the stop signal of a usage write), any ``self`` that is not an attribute receiver (passed onward,
     aliased, or handed to ``getattr``/``type``), any dunder attribute of
     ``self``, and any use of ``__init__``'s execution parameter besides that store.
     """
@@ -4176,7 +4195,7 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str], owner: ast.Cla
                         and isinstance(statement.value, ast.Name)
                         and statement.value.id == execution_parameter
                     )
-                    if not is_init_store and parent not in binding_receivers:
+                    if not is_init_store and parent not in binding_receivers and not _reads_only_the_stop_signal(parent, parents):
                         uses.append(f"{name}:{node.lineno}: {ast.unparse(parents.get(parent, parent))}")
             elif name == "__init__" and node.id == execution_parameter and isinstance(node.ctx, ast.Load):
                 statement = parent
@@ -4273,6 +4292,31 @@ def test_engine_refusal_settlement_coordinator_never_reaches_execution() -> None
     for control in ("recover", "_reconcile_or_transfer"):
         uses = _settlement_coordinator_execution_uses(frozenset({control}), owner, coordinator)
         assert any("self._execution" in use for use in uses), control
+
+
+@pytest.mark.parametrize("fault", ["other_attribute", "other_keyword", "other_receiver"])
+def test_settlement_hands_on_only_the_stop_signal_of_the_execution_service(fault: str) -> None:
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    owner = _class_node(ExecutionServiceImpl)
+    coordinator = _class_node(RunRecoveryCoordinator)
+    (call, keyword), *others = [
+        (node, keyword)
+        for node in ast.walk(coordinator)
+        if isinstance(node, ast.Call)
+        for keyword in node.keywords
+        if keyword.arg == "stopping" and "self._execution" in ast.unparse(keyword)
+    ]
+    assert others == []
+    if fault == "other_attribute":
+        assert isinstance(keyword.value, ast.Attribute)
+        keyword.value.attr = "request_shutdown"
+    elif fault == "other_keyword":
+        keyword.arg = "source"
+    else:
+        call.func = ast.parse("self._sessions.record_run_usage", mode="eval").body
+    (use,) = _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"}), owner, coordinator)
+    assert use.startswith("_reconcile_token_usage:")
 
 
 @pytest.mark.parametrize("method", ["_settle_recovery", "_reconcile_resumable_terminal"])
@@ -4522,6 +4566,21 @@ def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_con
         for call in live_calls
         for keyword in call.keywords
     ), "failure/cancellation compensation must be a live output-finalization effect under the exact lease"
+
+
+@pytest.mark.parametrize("fault", [None, "other_lease", "rebound_lease", "handed_elsewhere"])
+def test_a_page_of_usage_is_charged_under_the_transferred_lease_only(fault: str | None) -> None:
+    owner = _class_node(ExecutionServiceImpl)
+    member = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_charge_usage_page")
+    (call,) = [node for node in ast.walk(member) if isinstance(node, ast.Call) and _call_name(node) == "_send_usage_page"]
+    if fault == "other_lease":
+        call.args[1] = ast.Name(id="other_lease", ctx=ast.Load())
+    elif fault == "rebound_lease":
+        member.body.insert(1, ast.parse("session_operation_lease = self._other_lease()").body[0])
+    elif fault == "handed_elsewhere":
+        member.body.insert(1, ast.parse("self._keep(session_operation_lease)").body[0])
+    offenders = _execution_effect_findings(owner).context_offenders
+    assert offenders == (() if fault is None else ("record_token_usage",))
 
 
 # ── Callback-delegation edge controls (elspeth-01e919e13e) ──────────────────

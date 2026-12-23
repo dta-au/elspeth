@@ -64,6 +64,9 @@ class _PipelineThreadBridge:
     def _call_async(self, coro: Coroutine[Any, Any, Any]) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result()
 
+    _charge_usage_page = ExecutionServiceImpl._charge_usage_page
+    _send_usage_page = ExecutionServiceImpl._send_usage_page
+
 
 @dataclass
 class _Run:

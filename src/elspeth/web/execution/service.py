@@ -6509,23 +6509,29 @@ class ExecutionServiceImpl:
             )
         )
         stopping = self.execution_lease_release_registry.recovery.instance_draining
-
-        def charge(page: tuple[TokenUsageEntry, ...]) -> None:
-            session_operation_lease.guard_external_effect()
-            session_operation_lease.until_answered(
-                lambda: self._call_async(
-                    self._session_service.record_token_usage(
-                        session_operation_context=session_operation_lease.context,
-                        source="run",
-                        run_id=run_uuid,
-                        entries=page,
-                        stopping=stopping,
-                    )
-                )
-            )
-
         for page in batched(unsettled, RUN_TOKEN_USAGE_PAGE, strict=False):
-            charge(page)
+            self._charge_usage_page(run_uuid, session_operation_lease, page, stopping)
+
+    def _charge_usage_page(
+        self, run_uuid: UUID, session_operation_lease: SessionOperationLease, page: tuple[TokenUsageEntry, ...], stopping: threading.Event
+    ) -> None:
+        """Charge one page of the run's calls, and ask a store that gives no answer again while the lease lasts."""
+        session_operation_lease.guard_external_effect()
+        session_operation_lease.until_answered(lambda: self._send_usage_page(run_uuid, session_operation_lease, page, stopping))
+
+    def _send_usage_page(
+        self, run_uuid: UUID, session_operation_lease: SessionOperationLease, page: tuple[TokenUsageEntry, ...], stopping: threading.Event
+    ) -> None:
+        """Send one page to the session store, once."""
+        self._call_async(
+            self._session_service.record_token_usage(
+                session_operation_context=session_operation_lease.context,
+                source="run",
+                run_id=run_uuid,
+                entries=page,
+                stopping=stopping,
+            )
+        )
 
     def _persist_failed_run_status(
         self,
