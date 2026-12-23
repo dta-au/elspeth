@@ -2531,10 +2531,12 @@ class ExecutionServiceImpl:
             or not obligation.lifecycle_task.done()
             or release is None
             or not release.observed
-            or (release.original_error is not None and not obligation.release_lost)
-            or release.future is None
-            or not release.future.done()
-            or not obligation.release_settled
+            # A lease the close gave up is settled too: its release was not made,
+            # and may never have found a worker, but no owner works on it any more.
+            or (release.original_error is not None and not (obligation.release_lost or obligation.given_up))
+            or (release.future is None and not obligation.given_up)
+            or (release.future is not None and not release.future.done())
+            or not (obligation.release_settled or obligation.given_up)
             or lease is None
             or not lease.closed
             or obligation.pipeline_submission_unknown is not None
@@ -6603,9 +6605,10 @@ class ExecutionServiceImpl:
         else:
             obligation.record_completion_outcome(None)
             left_run_id = self._take_left_to_recovery(obligation)
-            if left_run_id is not None and self._early_recovery_passes is not None:
+            if left_run_id is not None and self._early_recovery_passes is not None and not obligation.given_up:
                 # On the event loop, with the session lease released: the pass
-                # can take the run at once.
+                # can take the run at once. A lease that was given up is still
+                # held in the store; the periodic pass takes that run when it ends.
                 self._early_recovery_passes.request(left_run_id)
 
     def _take_left_to_recovery(self, obligation: ExecutionAcquisitionObligation) -> str | None:

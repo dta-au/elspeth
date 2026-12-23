@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from enum import Enum
 from types import MethodType
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -26,7 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from elspeth.web.coordination.lifecycle import SessionOperationLease
-    from elspeth.web.coordination.repository import _SessionOperationAuthorityRepository
+    from elspeth.web.coordination.repository import OperationIdentity, _SessionOperationAuthorityRepository
     from elspeth.web.process_recovery import ProcessRecovery
     from elspeth.web.sessions.protocol import SessionOperationAuthority
 
@@ -59,6 +62,26 @@ class _ExecutionSQLArm(Enum):
     RELEASE = "release"
 
 
+class ExecutionSettlement(Enum):
+    """How one admitted EXECUTE acquisition ended for the registry. Set once; an entry that has one can leave the registry.
+
+    ``GIVEN_UP`` and ``START_GIVEN_UP`` are not a release: the lease statement got
+    no usable answer while the store itself could be read, so only this lease is
+    let go and its row, if one exists, runs out by itself. ``FAILED`` is recorded
+    as a failure, like every other failure of this registry.
+    """
+
+    NO_RESOURCE = "no_resource"
+    START_GIVEN_UP = "start_given_up"
+    RELEASED = "released"
+    LOST = "lost"
+    GIVEN_UP = "given_up"
+    FAILED = "failed"
+
+
+_START_SETTLEMENTS = frozenset({ExecutionSettlement.NO_RESOURCE, ExecutionSettlement.START_GIVEN_UP})
+
+
 class ExecutionLeaseSQLSubmission:
     """One registry-issued invocation; its dispatch accepts no replacement SQL."""
 
@@ -72,6 +95,12 @@ class ExecutionLeaseSQLSubmission:
         self.original_error: BaseException | None = None
         self.source_value: SessionOperationContext | None = None
         self.domain_refusal: BaseException | None = None
+        # The exact error the store gave the canonical statement, when that is
+        # neither a refusal settled by the statement nor an integrity error. Only
+        # this object can be given up, after one look at the store.
+        self.statement_error: BaseException | None = None
+        self.decision_pending = False
+        self.tries_without_answer = 0
         self.observed = False
         self.no_submission = False
         self.callback_return_observed = False
@@ -88,7 +117,7 @@ class ExecutionLeaseSQLSubmission:
         if (
             type(acquire) is not MethodType
             or acquire.__self__ is not obligation.authority
-            or acquire.__func__ is not _SessionOperationAuthorityRepository.acquire
+            or acquire.__func__ is not _SessionOperationAuthorityRepository.acquire_identified
             or type(release) is not MethodType
             or release.__self__ is not obligation.authority
             or release.__func__ is not _SessionOperationAuthorityRepository.release
@@ -102,7 +131,8 @@ class ExecutionLeaseSQLSubmission:
             raise AuditIntegrityError("EXECUTE release replaced its exact acquired context")
 
     def invoke(self) -> SessionOperationContext | None:
-        from elspeth.web.coordination.contracts import SessionOperationFenceLost
+        from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+        from elspeth.web.coordination.lifecycle import _LEASE_END_CLOCK_SLACK_SECONDS
         from elspeth.web.coordination.repository import (
             CanonicalExecutionReleaseLoss,
             SessionOperationConflictError,
@@ -114,27 +144,40 @@ class ExecutionLeaseSQLSubmission:
         if (
             type(acquire) is not MethodType
             or acquire.__self__ is not obligation.authority
-            or acquire.__func__ is not _SessionOperationAuthorityRepository.acquire
+            or acquire.__func__ is not _SessionOperationAuthorityRepository.acquire_identified
             or type(release) is not MethodType
             or release.__self__ is not obligation.authority
             or release.__func__ is not _SessionOperationAuthorityRepository.release
         ):
             raise AuditIntegrityError("EXECUTE SQL lost its captured canonical authority dispatch")
         if self.arm is _ExecutionSQLArm.ACQUIRE:
-            try:
-                value: SessionOperationContext = acquire(
-                    session_id=obligation.session_id,
-                    operation_kind=SessionOperationKind.EXECUTE,
-                    owner_instance_id=obligation.owner_instance_id,
-                    lease_seconds=obligation.lease_seconds,
-                )
-            except (SessionOperationConflictError, SessionOperationFenceLost) as original:
-                # Only this captured canonical authority invocation can record
-                # its source-proven transaction/domain refusal.
-                self.domain_refusal = original
-                raise
-            self.source_value = value
-            return value
+            ends_at: float | None = None
+            while True:
+                # Read before the statement: the database stamps the expiry later.
+                reading = time.monotonic()
+                if ends_at is None:
+                    ends_at = reading + obligation.lease_seconds - _LEASE_END_CLOCK_SLACK_SECONDS
+                try:
+                    value: SessionOperationContext = acquire(
+                        session_id=obligation.session_id,
+                        operation_kind=SessionOperationKind.EXECUTE,
+                        owner_instance_id=obligation.owner_instance_id,
+                        lease_seconds=obligation.lease_seconds,
+                        identity=obligation.identity,
+                    )
+                except (SessionOperationConflictError, SessionOperationFenceLost) as original:
+                    # Only this captured canonical authority invocation can record
+                    # its source-proven transaction/domain refusal.
+                    self.domain_refusal = original
+                    raise
+                except Exception as original:
+                    if self._is_sent_again(original, ends_at):
+                        continue
+                    self._keep_statement_error(original)
+                    raise
+                self.source_value = value
+                obligation.lease_extended_at = reading
+                return value
         context = obligation.context
         if (
             type(context) is not SessionOperationContext
@@ -144,20 +187,83 @@ class ExecutionLeaseSQLSubmission:
             or context.fence.session_id != str(obligation.session_id)
         ):
             raise AuditIntegrityError("EXECUTE release lacks exact joined acquired context")
-        try:
-            release(context)
-        except CanonicalExecutionReleaseLoss as original:
-            # A successor's epoch refuses this exact old context. Keep the
-            # original on this issued invocation; observation still needs the
-            # actual SQL Future, invocation exit and release callback receipt.
-            if type(original) is CanonicalExecutionReleaseLoss and original.context is context:
-                self.domain_refusal = original
-            raise
-        return None
+        release_ends_at = obligation.release_ends_at()
+        while True:
+            try:
+                release(context)
+            except CanonicalExecutionReleaseLoss as original:
+                # A successor's epoch refuses this exact old context. Keep the
+                # original on this issued invocation; observation still needs the
+                # actual SQL Future, invocation exit and release callback receipt.
+                if type(original) is CanonicalExecutionReleaseLoss and original.context is context:
+                    self.domain_refusal = original
+                raise
+            except SessionOperationFenceLost as original:
+                if (
+                    self.tries_without_answer > 0
+                    and type(original) is SessionOperationFenceLost
+                    and original.reason is FenceLossReason.RELEASED
+                ):
+                    # Epoch, operation, token and kind are this lease's own, and an
+                    # earlier try got no answer: that try released the row.
+                    return None
+                self._keep_statement_error(original)
+                raise
+            except Exception as original:
+                if self._is_sent_again(original, release_ends_at):
+                    continue
+                self._keep_statement_error(original)
+                raise
+            return None
+
+    def _keep_statement_error(self, original: Exception) -> None:
+        """Keep what the store said to this statement. Any other error of the call is this process's own fault."""
+        from elspeth.web.coordination.contracts import SessionOperationFenceLost
+
+        if isinstance(original, (SQLAlchemyError, SessionOperationFenceLost)):
+            self.statement_error = original
+
+    def _is_sent_again(self, original: Exception, ends_at: float) -> bool:
+        """Whether this one statement is sent once more, after a short pause. Worker thread only.
+
+        Only a statement that got no answer is sent again, and only while the
+        lease it is about still lasts. It stays the one submission: its worker
+        waits here. A stopping server wakes the wait at once and then nothing
+        more is sent; an acquisition also stops when other work waits for a
+        worker, since it holds one.
+        """
+        from elspeth.web.async_workers import MAX_WORKERS, outstanding_admissions
+        from elspeth.web.coordination.lifecycle import _UNANSWERED_STATEMENT_PAUSE_SECONDS, leaves_the_lease_unproved
+
+        if not leaves_the_lease_unproved(original):
+            return False
+        stopping = self.obligation.registry.recovery.instance_draining
+        left = ends_at - time.monotonic()
+        if left <= 0.0:
+            return False
+        if self.arm is _ExecutionSQLArm.ACQUIRE and outstanding_admissions() > MAX_WORKERS:
+            return False
+        if stopping.wait(min(_UNANSWERED_STATEMENT_PAUSE_SECONDS, left)):
+            return False
+        if ends_at - time.monotonic() <= 0.0:
+            return False
+        self.tries_without_answer += 1
+        return True
 
     @property
     def permits_process_drain(self) -> bool:
         return self.arm is _ExecutionSQLArm.RELEASE and self.obligation.registry.owns_submission(self)
+
+    def admission_ends_at(self, now: float, ordinary_wait: float) -> float:
+        """Until when this submission waits for a free worker.
+
+        A release waits while its lease lasts, and at least the ordinary wait:
+        nothing was sent yet, so nothing is unknown. An acquisition waits the
+        ordinary time, and its refusal goes to the caller.
+        """
+        if self.arm is _ExecutionSQLArm.RELEASE:
+            return max(now + ordinary_wait, self.obligation.release_ends_at())
+        return now + ordinary_wait
 
     @contextmanager
     def submission_decision(self) -> Iterator[None]:
@@ -286,9 +392,15 @@ class ExecutionLeaseSQLSubmission:
                     if self.arm is _ExecutionSQLArm.ACQUIRE and original is self.domain_refusal:
                         registry._retire_no_resource(self.obligation)
                     elif self.arm is _ExecutionSQLArm.RELEASE and self.obligation.release_lost:
+                        registry._settle(self.obligation, ExecutionSettlement.LOST)
                         registry._retire_settled_if_complete(self.obligation)
+                    elif original is self.statement_error:
+                        # Not recorded here: the coroutine that awaited this
+                        # statement looks at the store once and settles it.
+                        self.decision_pending = True
                     else:
                         registry._retain_failure(original)
+                        registry._settle_failed(self)
                         failed_cleanup = original
                 else:
                     if self.arm is _ExecutionSQLArm.ACQUIRE:
@@ -305,7 +417,10 @@ class ExecutionLeaseSQLSubmission:
                     self.observed = True
                     if self.arm is _ExecutionSQLArm.RELEASE:
                         self.obligation.release_succeeded = True
+                        registry._settle(self.obligation, ExecutionSettlement.RELEASED)
                         registry._retire_settled_if_complete(self.obligation)
+                    else:
+                        registry._given_up_sessions.discard(self.obligation.session_id)
             if failed_cleanup is not None:
                 registry.record_failure(failed_cleanup)
         except BaseException as original:
@@ -325,6 +440,8 @@ class ExecutionAcquisitionObligation:
         executor: ThreadPoolExecutor,
         generation: RequiredExecutorGenerationCustodian,
     ) -> None:
+        from elspeth.web.coordination.repository import new_operation_identity
+
         if seal is not _ISSUANCE_SEAL:
             raise AuditIntegrityError("EXECUTE obligation is lifecycle-issued")
         self.registry = registry
@@ -336,8 +453,14 @@ class ExecutionAcquisitionObligation:
         self.lease_seconds = lease_seconds
         self.executor = executor
         self.generation = generation
-        self._acquire = authority.acquire
+        self._acquire = authority.acquire_identified
         self._release = authority.release
+        # Made once, before the first try, and given to every try.
+        self.identity: OperationIdentity = new_operation_identity(owner_instance_id=owner_instance_id)
+        # The reading taken before the acquisition try that returned the lease.
+        self.lease_extended_at: float | None = None
+        self._release_ends_at: float | None = None
+        self.settlement: ExecutionSettlement | None = None
         self.acquire_submission = ExecutionLeaseSQLSubmission(_ISSUANCE_SEAL, self, _ExecutionSQLArm.ACQUIRE)
         self.release_submission: ExecutionLeaseSQLSubmission | None = None
         self.context: SessionOperationContext | None = None
@@ -409,6 +532,33 @@ class ExecutionAcquisitionObligation:
     def release_settled(self) -> bool:
         """Known terminal authority disposition; success and loss stay distinct."""
         return self.release_succeeded or self.release_lost
+
+    @property
+    def given_up(self) -> bool:
+        """The close let go of this lease without a release, and without a failure of the server."""
+        return self.settlement is ExecutionSettlement.GIVEN_UP
+
+    def declare_release_bound(self, seconds_left: float | None) -> None:
+        """The closing lease says how long it still lasts; its release is tried no longer than that."""
+        if seconds_left is not None:
+            with self.registry._lock:
+                self.registry._require_obligation(self)
+                self._release_ends_at = time.monotonic() + max(0.0, seconds_left)
+
+    def release_ends_at(self) -> float:
+        """The monotonic reading after which this lease's release is not tried again.
+
+        The closing lease's own end when it declared one; otherwise the end of
+        the lease as the acquisition set it. Any thread may ask.
+        """
+        from elspeth.web.coordination.lifecycle import _LEASE_END_CLOCK_SLACK_SECONDS
+
+        declared, acquired_at = self._release_ends_at, self.lease_extended_at
+        if declared is not None:
+            return declared
+        if acquired_at is None:
+            raise AuditIntegrityError("EXECUTE release lacks the reading of its acquisition")
+        return acquired_at + self.lease_seconds - _LEASE_END_CLOCK_SLACK_SECONDS
 
     def validate_acquisition_request(self, authority: object, *, session_id: UUID, owner_instance_id: str, lease_seconds: int) -> None:
         with self.registry._lock:
@@ -598,8 +748,7 @@ class ExecutionAcquisitionObligation:
                         "EXECUTE completion Task erased original producer failure"
                     ) from self.completion_original_error
             self.completion_observed = True
-            if self.release_settled:
-                self.registry._retire_settled_if_complete(self)
+            self.registry._retire_settled_if_complete(self)
         if failure is not None:
             self.registry.record_failure(failure)
 
@@ -631,6 +780,11 @@ class ExecutionLeaseReleaseRegistry:
         self._pending: dict[int, ExecutionAcquisitionObligation] = {}
         self._failures: list[BaseException] = []
         self._recovery_requested = False
+        # Sessions whose lease this server gave up while the store still shows it
+        # held, where only this server's end frees it. In memory only.
+        self._given_up_sessions: set[UUID] = set()
+        self._given_up_unreported = 0
+        self._given_up_reported_at: float | None = None
 
     @property
     def executor_finalizer(self) -> ApplicationFinalizerCapability | None:
@@ -738,11 +892,11 @@ class ExecutionLeaseReleaseRegistry:
             or lease_seconds < 1
         ):
             raise AuditIntegrityError("EXECUTE acquisition lacks exact application authority")
-        acquire, release = authority.acquire, authority.release
+        acquire, release = authority.acquire_identified, authority.release
         if (
             type(acquire) is not MethodType
             or acquire.__self__ is not authority
-            or acquire.__func__ is not _SessionOperationAuthorityRepository.acquire
+            or acquire.__func__ is not _SessionOperationAuthorityRepository.acquire_identified
             or type(release) is not MethodType
             or release.__self__ is not authority
             or release.__func__ is not _SessionOperationAuthorityRepository.release
@@ -796,20 +950,105 @@ class ExecutionLeaseReleaseRegistry:
             self._require_submission(submission)
             return not submission.obligation.retired
 
-    def _retire_no_resource(self, obligation: ExecutionAcquisitionObligation) -> None:
+    def _settle(self, obligation: ExecutionAcquisitionObligation, settlement: ExecutionSettlement) -> None:
+        """Caller holds the registry lock. A settlement is set once and never changed."""
         self._require_obligation(obligation)
+        if obligation.settlement is not None and obligation.settlement is not settlement:
+            raise AuditIntegrityError("EXECUTE settlement was already set otherwise")
+        obligation.settlement = settlement
+
+    def _retire_no_resource(self, obligation: ExecutionAcquisitionObligation) -> None:
+        self._retire_start(obligation, ExecutionSettlement.NO_RESOURCE)
+
+    def _retire_start(self, obligation: ExecutionAcquisitionObligation, settlement: ExecutionSettlement) -> None:
+        """Retire an acquisition that returned no lease to anybody."""
+        self._settle(obligation, settlement)
         registration = obligation._registration
         if registration is None:
             raise AuditIntegrityError("EXECUTE retirement lost actual registration")
         obligation._retirement = _ExecutionRetirement(registration, obligation.acquire_submission)
-        obligation.no_resource = obligation.retired = True
+        obligation.no_resource = settlement is ExecutionSettlement.NO_RESOURCE
+        obligation.retired = True
         del self._pending[id(obligation)]
+
+    def _settle_failed(self, submission: ExecutionLeaseSQLSubmission) -> None:
+        """Caller holds the registry lock and has retained the failure. The entry is settled and leaves with it."""
+        obligation = submission.obligation
+        if submission.arm is _ExecutionSQLArm.ACQUIRE:
+            self._retire_start(obligation, ExecutionSettlement.FAILED)
+        else:
+            self._settle(obligation, ExecutionSettlement.FAILED)
+            self._retire_settled_if_complete(obligation)
+
+    def settle_start(self, obligation: ExecutionAcquisitionObligation, *, given_up: bool) -> None:
+        """Settle an acquisition whose statement ended with an error of its own, after the look at the store."""
+        with self._lock:
+            self._require_obligation(obligation)
+            submission = obligation.acquire_submission
+            if (
+                not submission.decision_pending
+                or submission.statement_error is None
+                or submission.original_error is not submission.statement_error
+                or obligation.settlement is not None
+            ):
+                raise AuditIntegrityError("EXECUTE acquisition has no statement outcome to settle")
+            submission.decision_pending = False
+            failure = submission.statement_error
+            if given_up:
+                self._retire_start(obligation, ExecutionSettlement.START_GIVEN_UP)
+            else:
+                self._retain_failure(failure)
+                self._retire_start(obligation, ExecutionSettlement.FAILED)
+        if not given_up:
+            self.record_failure(failure)
+
+    def settle_close(self, obligation: ExecutionAcquisitionObligation, *, given_up: bool) -> None:
+        """Settle a close whose release was not made, after the look at the store.
+
+        The release ended with an error of its own statement, or found no worker
+        until the lease's end. A failure is recorded by the caller, which holds
+        every error of that close.
+        """
+        with self._lock:
+            self._require_obligation(obligation)
+            release = obligation.release_submission
+            if (
+                release is None
+                or not release.observed
+                or release.original_error is None
+                or not (release.decision_pending or release.no_submission)
+                or obligation.settlement is not None
+            ):
+                raise AuditIntegrityError("EXECUTE close has no release outcome to settle")
+            release.decision_pending = False
+            self._settle(obligation, ExecutionSettlement.GIVEN_UP if given_up else ExecutionSettlement.FAILED)
+            self._retire_settled_if_complete(obligation)
+
+    def note_given_up_session(self, session_id: UUID) -> None:
+        with self._lock:
+            self._given_up_sessions.add(session_id)
+
+    def take_given_up_report(self, now: float, *, every_seconds: float) -> int:
+        """Count one given-up lease; return how many are to be reported now, or 0 when the last report is too recent."""
+        with self._lock:
+            self._given_up_unreported += 1
+            if self._given_up_reported_at is not None and now - self._given_up_reported_at < every_seconds:
+                return 0
+            self._given_up_reported_at = now
+            unreported, self._given_up_unreported = self._given_up_unreported, 0
+            return unreported
+
+    def session_was_given_up(self, session_id: UUID) -> bool:
+        """Whether this server gave up a lease of this session that only its own end frees."""
+        with self._lock:
+            return session_id in self._given_up_sessions
 
     def _retire_settled_if_complete(self, obligation: ExecutionAcquisitionObligation) -> None:
         self._require_obligation(obligation)
         if (
             not obligation.retired
-            and obligation.release_settled
+            and obligation.settlement is not None
+            and obligation.settlement not in _START_SETTLEMENTS
             and (not obligation.completion_required or obligation.completion_observed)
             and (not obligation.lifecycle_required or obligation.lifecycle_observed)
         ):
@@ -910,19 +1149,61 @@ class ExecutionLeaseReleaseRegistry:
         with self._lock:
             return bool(self._pending)
 
+    def _nobody_works_on(self, obligation: ExecutionAcquisitionObligation) -> bool:
+        """Caller holds the registry lock. Whether every registered owner of this entry has ended and nothing waits to be settled."""
+        submissions = [obligation.acquire_submission]
+        if obligation.release_submission is not None:
+            submissions.append(obligation.release_submission)
+        for submission in submissions:
+            reservation = submission.reservation
+            if (
+                submission.decision_pending
+                or (submission.future is not None and not submission.future.done())
+                or (reservation is not None and not reservation.released)
+            ):
+                return False
+        tasks = (obligation.renewal_task, obligation.lifecycle_task, obligation.completion_task)
+        if any(task is not None and not task.done() for task in tasks):
+            return False
+        return obligation.pipeline is None or obligation.pipeline.done()
+
     async def join_all(self) -> None:
-        """Keep observing independent actual owners even if one remains unknown."""
+        """Keep observing independent actual owners while one of them can still end.
+
+        The wait has an end without a time: when a failure is already recorded,
+        a further census changes nothing, and nobody works on any entry that is
+        left, no owner will ever settle those entries. They are reported as one
+        integrity failure beside the recorded ones. An entry with a running
+        owner is waited for, however long that takes.
+        """
         cancellations: list[asyncio.CancelledError] = []
         from elspeth.web.async_workers import _raise_lifecycle_originals, _retain_cancellation
 
+        earlier: tuple[frozenset[int], int] | None = None
         while True:
             self.observe_ready()
             with self._lock:
                 pending = bool(self._pending)
                 failures = list(self._failures)
+                census = (frozenset(self._pending), len(failures))
+                abandoned = (
+                    len(self._pending)
+                    if pending and failures and census == earlier and all(self._nobody_works_on(held) for held in self._pending.values())
+                    else 0
+                )
             if not pending:
                 _raise_lifecycle_originals(cancellations, failures)
                 return
+            if abandoned:
+                unsettled = AuditIntegrityError(
+                    f"EXECUTE lifecycle ended with {abandoned} unsettled registry entries that no owner works on"
+                )
+                with self._lock:
+                    self._retain_failure(unsettled)
+                    failures = list(self._failures)
+                _raise_lifecycle_originals(cancellations, failures)
+                raise unsettled
+            earlier = census
             try:
                 await asyncio.sleep(0.01)
             except asyncio.CancelledError as original:

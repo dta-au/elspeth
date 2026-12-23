@@ -199,6 +199,9 @@ async def test_canonical_sql_observation_preserves_dispatch_and_exact_committed_
         acquire, release = observed.authority.acquire, observed.authority.release
         assert type(acquire) is MethodType and acquire.__func__ is _SessionOperationAuthorityRepository.acquire
         assert type(release) is MethodType and release.__func__ is _SessionOperationAuthorityRepository.release
+        # A run's lease acquires through the named method that takes its identity.
+        identified = observed.authority.acquire_identified
+        assert type(identified) is MethodType and identified.__func__ is _SessionOperationAuthorityRepository.acquire_identified
         lease = await execution_fixture.acquire(
             registry, observed.authority, session_id=observed.session_id, owner_instance_id="canonical-observer-positive", lease_seconds=30
         )

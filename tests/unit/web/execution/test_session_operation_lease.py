@@ -86,6 +86,7 @@ from elspeth.web.execution.protocol import ExecutionService
 from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.execution.schemas import ProgressData, RunEvent, ValidationReadiness, ValidationResult
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution_lease_cleanup import ExecutionSettlement
 from elspeth.web.required_executor import RequiredExecutorGenerationCustodian, RequiredGenerationUnavailable
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.protocol import (
@@ -970,7 +971,7 @@ def _run_failed_http_release_child(
                     "actual_armed_setup_and_sql_originals": True,
                     "actual_release_future_callback_exited": True,
                     "mixed_lifecycle_group_not_flattened": True,
-                    "faulty_receipt_refused_pending_retained": True,
+                    "faulty_receipt_recorded_and_entry_left": True,
                     "successor_authority_unchanged": True,
                     "watchdog_completion_unsent": True,
                 }
@@ -1044,10 +1045,10 @@ def _run_failed_shutdown_release_child(root: Path, error_type: type[Exception], 
                 time.sleep(0.01)
             assert _assert_child_checkpoint_or_failure(checkpoint, failure, log) == {
                 "exact_failed_completion_original": True,
-                "failed_release_retained_pending": True,
+                "failed_release_recorded_and_entry_left": True,
                 "peer_release_observed": True,
                 "private_executor_joined": True,
-                "shutdown_pending_and_complete_refused": True,
+                "shutdown_ended_with_the_failures_and_complete_refused": True,
                 "watchdog_completion_unsent": True,
             }
             assert proof_started is not None, "child checkpoint lacks its proof-start receipt"
@@ -1298,11 +1299,11 @@ async def test_execute_wires_real_renewal_loss_to_exact_worker_shutdown_and_reta
     obligation = lease.execution_obligation
     assert obligation is not None
     assert obligation.release_succeeded and not obligation.release_lost
-    assert any(original is loss for original in service.execution_lease_release_registry._failures)
-    with pytest.raises(SessionOperationFenceLost) as cleanup_failure:
-        await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
-    assert cleanup_failure.value is loss
-    execution_fixture.witness_cleanup_original(loss)
+    # A lease the store says is gone is that run's loss only: nothing is recorded.
+    registry = service.execution_lease_release_registry
+    assert registry._failures == [] and not registry._recovery_requested
+    assert str(lease.disposition) == "lost"
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
 
 
 def _transient_renewal_error() -> OperationalError:
@@ -1371,7 +1372,7 @@ async def test_execute_renewal_survives_one_transient_database_error(execution_f
     await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
 
 
-async def _assert_renewal_error_escalates(
+async def _assert_renewal_error_loses_that_lease_only(
     execution_fixture: ExecutionTestCustody,
     *,
     error: BaseException,
@@ -1380,8 +1381,13 @@ async def _assert_renewal_error_escalates(
     renew_interval_seconds: float,
     lease_seconds_per_attempt: float = 0.0,
     expires: bool = False,
+    own_fault: bool = False,
 ) -> int:
     """Inject ``error`` and return how many renewal attempts ran before the lease was lost.
+
+    The loss is that run's only: nothing is recorded and no process recovery
+    is requested. ``own_fault`` says the error is not an answer of the store
+    but a fault of this process, which is recorded as every such fault is.
 
     ``lease_seconds_per_attempt`` advances the lifecycle's clock by that much
     inside every renewal attempt that raises the injected error (the fixture
@@ -1430,12 +1436,17 @@ async def _assert_renewal_error_escalates(
     authority.renew_error = None
     await _finish_execute_run(lease, authority, executor)
     registry = service.execution_lease_release_registry
-    assert registry._recovery_requested, "a lost EXECUTE lease must request process recovery"
-    assert any(original is lost for original in registry._failures)
-    with pytest.raises(type(lost)) as cleanup_failure:
-        await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
-    assert cleanup_failure.value is lost
-    execution_fixture.witness_cleanup_original(lost)
+    assert str(lease.disposition) == "lost"
+    if own_fault:
+        assert registry._recovery_requested, "a fault of this process in the renewal must request process recovery"
+        assert any(original is lost for original in registry._failures)
+        with pytest.raises(type(lost)) as cleanup_failure:
+            await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+        assert cleanup_failure.value is lost
+        execution_fixture.witness_cleanup_original(lost)
+        return attempts
+    assert registry._failures == [] and not registry._recovery_requested, "a lost EXECUTE lease is that run's loss only"
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
     return attempts
 
 
@@ -1443,7 +1454,7 @@ async def _assert_renewal_error_escalates(
 async def test_execute_renewal_keeps_trying_until_the_lease_itself_has_ended(execution_fixture: ExecutionTestCustody) -> None:
     # Each failed attempt takes 8 s of a 30 s lease. The third fails at 24 s,
     # inside the lease, so a fourth is made; it fails at 32 s, and the lease has ended.
-    attempts = await _assert_renewal_error_escalates(
+    attempts = await _assert_renewal_error_loses_that_lease_only(
         execution_fixture,
         error=_transient_renewal_error(),
         one_shot=False,
@@ -1461,7 +1472,7 @@ async def test_execute_renewal_reserves_one_second_of_clock_slack(execution_fixt
     # 29.1 s: inside the lease, but not inside it less the 1 s slack for the
     # database clock's resolution, so the lease counts as ended (without the
     # slack a fourth attempt would run).
-    attempts = await _assert_renewal_error_escalates(
+    attempts = await _assert_renewal_error_loses_that_lease_only(
         execution_fixture,
         error=_transient_renewal_error(),
         one_shot=False,
@@ -1479,7 +1490,7 @@ async def test_execute_renewal_tries_again_after_one_slow_unanswered_attempt(
 ) -> None:
     # One failed attempt takes 15 s of a 30 s lease. The lease still lasts, so
     # a second attempt is made; it fails at 30 s, past the lease's end.
-    attempts = await _assert_renewal_error_escalates(
+    attempts = await _assert_renewal_error_loses_that_lease_only(
         execution_fixture,
         error=_transient_renewal_error(),
         one_shot=False,
@@ -1495,7 +1506,7 @@ async def test_execute_renewal_tries_again_after_one_slow_unanswered_attempt(
 async def test_execute_renewal_is_bounded_by_the_lease_and_not_by_a_number_of_attempts(execution_fixture: ExecutionTestCustody) -> None:
     # A store that refuses quickly is asked again for as long as the lease
     # lasts: at 3 s an attempt, the tenth fails at 30 s.
-    attempts = await _assert_renewal_error_escalates(
+    attempts = await _assert_renewal_error_loses_that_lease_only(
         execution_fixture,
         error=_transient_renewal_error(),
         one_shot=False,
@@ -1535,7 +1546,7 @@ async def test_execute_renewal_survives_every_kind_of_unanswered_statement(
 
 @pytest.mark.asyncio
 async def test_execute_renewal_loses_the_lease_on_a_database_error_that_is_an_answer(execution_fixture: ExecutionTestCustody) -> None:
-    attempts = await _assert_renewal_error_escalates(
+    attempts = await _assert_renewal_error_loses_that_lease_only(
         execution_fixture,
         error=ProgrammingError("UPDATE session_operation_fences", {}, Exception("no such table")),
         one_shot=True,
@@ -1547,8 +1558,13 @@ async def test_execute_renewal_loses_the_lease_on_a_database_error_that_is_an_an
 
 @pytest.mark.asyncio
 async def test_execute_renewal_loses_the_lease_on_one_non_transient_error(execution_fixture: ExecutionTestCustody) -> None:
-    attempts = await _assert_renewal_error_escalates(
-        execution_fixture, error=RuntimeError("renewal defect"), one_shot=True, lease_seconds=30, renew_interval_seconds=0.01
+    attempts = await _assert_renewal_error_loses_that_lease_only(
+        execution_fixture,
+        error=RuntimeError("renewal defect"),
+        one_shot=True,
+        lease_seconds=30,
+        renew_interval_seconds=0.01,
+        own_fault=True,
     )
     assert attempts == 1
 
@@ -1765,7 +1781,7 @@ async def _failed_shutdown_release_child(root: Path, error_type: type[Exception]
         await _await_owned_thread_signal(
             executor.shutdown_started, name="private executor shutdown entry", timeout=executor_shutdown_seconds
         )
-        assert not shutdown.done(), "failed release cannot produce registry completion"
+        assert not shutdown.done(), "the shutdown must wait for the peer's release"
     finally:
         peer_authority.release_allowed.set()
     registry = service.execution_lease_release_registry
@@ -1820,19 +1836,27 @@ async def _failed_shutdown_release_child(root: Path, error_type: type[Exception]
     assert failed_release.original_error is cleanup_error and failed_release.observed
     failed_trace = failed_release.reservation.witness.snapshot()
     assert failed_trace.callable_finished and failed_trace.exited and not failed_trace.impossible
-    assert not failed_obligation.release_succeeded and not failed_obligation.retired
+    # The failure is recorded, and the entry is settled and leaves the registry with it.
+    assert not failed_obligation.release_succeeded
+    assert failed_obligation.settlement is ExecutionSettlement.FAILED and failed_obligation.retired
     assert peer_release.future.done() and peer_release.observed
     peer_trace = peer_release.reservation.witness.snapshot()
     assert peer_trace.callable_finished and peer_trace.exited and not peer_trace.impossible
     if peer_fails:
         assert peer_release.future.exception() is peer_error and peer_release.original_error is peer_error
-        assert not peer_obligation.release_succeeded and not peer_obligation.retired
+        assert not peer_obligation.release_succeeded
+        assert peer_obligation.settlement is ExecutionSettlement.FAILED and peer_obligation.retired
     else:
         assert peer_release.future.exception() is None
         assert peer_obligation.release_succeeded and peer_obligation.retired
     expected_errors = {cleanup_error, peer_error} if peer_fails else {cleanup_error}
     assert {leaf for original in registry._failures for leaf in _original_leaves(original)} == expected_errors
-    assert registry.has_pending_physical_owners() and not shutdown.done()
+    # No entry is left, so the shutdown ends, and it ends with the recorded failures.
+    assert not registry.has_pending_physical_owners()
+    ended, _ = await asyncio.wait({shutdown}, timeout=10)
+    assert ended, "the shutdown did not end although no entry was left"
+    shutdown_failure = shutdown.exception()
+    assert shutdown_failure is not None and set(_original_leaves(shutdown_failure)) == expected_errors
     with pytest.raises(BaseExceptionGroup) as refused:
         registry.assert_completed()
     assert expected_errors <= set(_original_leaves(refused.value))
@@ -1841,10 +1865,10 @@ async def _failed_shutdown_release_child(root: Path, error_type: type[Exception]
         root / "checkpoint.json",
         {
             "exact_failed_completion_original": True,
-            "failed_release_retained_pending": True,
+            "failed_release_recorded_and_entry_left": True,
             "peer_release_observed": True,
             "private_executor_joined": True,
-            "shutdown_pending_and_complete_refused": True,
+            "shutdown_ended_with_the_failures_and_complete_refused": True,
             "watchdog_completion_unsent": True,
         },
     )
@@ -5344,7 +5368,7 @@ def _assert_async_completion_close_owner(owner: ast.ClassDef, helper: ast.AsyncF
     # requires review rather than a syntactically convincing helper reference.
     shapes = {
         "_close_execution_authority": "62563bc01a2af20846053d30bb70583462c71eb3ac76ad49a7cf910bd33859f2",
-        "_finish_execution_authority": "e6c4f445bf20383517af6fc47907923c20ae99d8d13021326426675e23a7a727",
+        "_finish_execution_authority": "a6745250e88562cfddf54fe2815e10c36f35bd20f084f4eab018a95cb949cbe3",
         "close_execute_lease_before_transfer": "2b58bf6b6eecb7aa94745bc0506939eb778cf4de1cfe95a9ae3fbb28cd13afda",
     }
     assert {node.name: hashlib.sha256(_stable_ast_bytes(node)).hexdigest() for node in (close_function, finish, helper)} == shapes
@@ -6667,18 +6691,30 @@ async def _setup_after_arm_canonical_loss_child(root: Path) -> None:
     assert isinstance(bridge_group, BaseExceptionGroup)
     assert bridge_group.exceptions == (setup_error, canonical) and retained_renewal is renewal
     assert _original_leaves(caught.value) == [setup_error, canonical, renewal]
-    assert not obligation.release_lost and not obligation.release_succeeded and not obligation.retired
-    assert service.execution_lease_release_registry.has_pending_physical_owners()
+    # The failure is recorded, and the entry is settled and leaves the registry with it.
+    registry = service.execution_lease_release_registry
+    assert not obligation.release_lost and not obligation.release_succeeded
+    assert obligation.settlement is ExecutionSettlement.FAILED and obligation.retired
+    assert not registry.has_pending_physical_owners()
+    assert {id(leaf) for original in registry._failures for leaf in _original_leaves(original)} == {
+        id(setup_error),
+        id(canonical),
+        id(renewal),
+    }
     await _assert_failed_setup_refuses_ordinary_work(obligation.generation)
     for original in (setup_error, canonical, renewal):
         custody.witness_cleanup_original(original)
     await asyncio.to_thread(observed.authority.compare_and_swap, successor)
     await asyncio.to_thread(observed.authority.release, successor)
     shutdown = asyncio.create_task(custody.close())
-    await asyncio.sleep(0)
-    assert not shutdown.done()
+    ended, _ = await asyncio.wait({shutdown}, timeout=10)
+    assert ended, "the fixture's close did not end although no entry was left"
+    # The generation whose setup failed refuses the fixture's own cleanup work.
+    refused_cleanup = shutdown.exception()
+    assert refused_cleanup is not None
+    assert {type(leaf) for leaf in _original_leaves(refused_cleanup)} == {RequiredGenerationUnavailable}
     with pytest.raises(BaseExceptionGroup) as refused:
-        service.execution_lease_release_registry.assert_completed()
+        registry.assert_completed()
     assert any(original is setup_error for original in _original_leaves(refused.value))
     assert not custody.recovery.watchdog.completed
     _atomic_child_checkpoint(
@@ -6687,17 +6723,17 @@ async def _setup_after_arm_canonical_loss_child(root: Path) -> None:
             "actual_armed_setup_and_sql_originals": True,
             "actual_release_future_callback_exited": True,
             "mixed_lifecycle_group_not_flattened": True,
-            "faulty_receipt_refused_pending_retained": True,
+            "faulty_receipt_recorded_and_entry_left": True,
             "successor_authority_unchanged": True,
             "watchdog_completion_unsent": True,
         },
     )
-    # Intentionally unresolved failed setup stays owned until the existing
-    # exact child reaper observes termination and physically waits it.
+    # The child stays until the existing exact child reaper observes its
+    # termination and physically waits it.
     await asyncio.Event().wait()
 
 
-def test_actual_setup_after_arm_retains_canonical_loss_group_and_pending_owner(tmp_path: Path) -> None:
+def test_actual_setup_after_arm_retains_canonical_loss_group_and_settles_its_entry(tmp_path: Path) -> None:
     _run_failed_http_release_child(tmp_path, OSError, None, False, setup_after_arm=True)
 
 

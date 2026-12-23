@@ -27,6 +27,11 @@ from elspeth.web.sessions import service as session_service_module
 from elspeth.web.sessions.models import quota_provider_attempts_table, session_operation_fences_table
 from tests.integration.web import test_execute_terminal_write_held as held
 from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _run_with_a_held_write
+from tests.integration.web.test_run_outcome_follows_the_audit_record import (
+    _coordinator,
+    _let_the_seat_lapse,
+    _started_run_whose_input_is_read,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -133,31 +138,48 @@ async def test_an_outage_longer_than_the_lease_ends_it_at_the_leases_own_end_and
 
     Neither store then holds an end for the run. The audit record stays running,
     and the worker starts no failure handling, only when the engine is told to
-    leave a run whose stores did not answer.
+    leave a run whose stores did not answer. The lost lease is that run's alone:
+    the server goes on, and its next recovery pass finishes the run.
     """
     left_behind: dict[str, dict[str, object]] = {}
-    # The application reports the lost lease when it closes.
-    with pytest.raises(ExceptionGroup, match="Application lifecycle obligations failed"):
-        async with _run_with_a_held_write(tmp_path, monkeypatch, hold="progress event") as run:
-            registry = run.app.state.execution_service.execution_lease_release_registry
-            (obligation,) = tuple(registry._pending.values())
-            lease = obligation.lease
-            with _session_store_held(run):
-                held_at = time.monotonic()
-                run.release.set()
-                await asyncio.wait_for(lease.wait_until_lost(), 60)
-                lost_at = time.monotonic()
-                await run.until(run.thread_has_left_the_run)
-            await run.until(run.app.state.instance_draining.is_set)
-            left_behind = {
-                "sessions": {"status": run.stored_status(), "terminal events": run.stored_terminal_events()},
-                "audit": {
-                    "status": run.audit_status(),
-                    "terminal writes": run.terminal_writes(),
-                    "failure handling started": False in run.output_finalisations,
-                },
-            }
-            run.drop_the_unreleased_lease_obligation()
+    closed: dict[str, object] = {}
+    ended: tuple[object, ...] = ()
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        registry = run.app.state.execution_service.execution_lease_release_registry
+        (obligation,) = tuple(registry._pending.values())
+        lease = obligation.lease
+        # The run is left to the recovery pass. The pass is made by hand below,
+        # so that what the lost lease left behind can be read first.
+        asked: list[str] = []
+        monkeypatch.setattr(run.app.state.execution_service._early_recovery_passes, "request", asked.append)
+        with _session_store_held(run):
+            held_at = time.monotonic()
+            run.release.set()
+            await asyncio.wait_for(lease.wait_until_lost(), 60)
+            lost_at = time.monotonic()
+            await run.until(run.thread_has_left_the_run)
+        # A lost lease is that run's alone: its close records nothing, and the server goes on.
+        await run.until(lambda: not registry._pending)
+        closed = {
+            "recorded": list(registry._failures),
+            "server stops": run.app.state.instance_draining.is_set(),
+            "lease": str(lease.disposition),
+        }
+        left_behind = {
+            "sessions": {"status": run.stored_status(), "terminal events": run.stored_terminal_events()},
+            "audit": {
+                "status": run.audit_status(),
+                "terminal writes": run.terminal_writes(),
+                "failure handling started": False in run.output_finalisations,
+            },
+        }
+        # The same server's next recovery pass takes the run up, and it ends with every row once.
+        _let_the_seat_lapse(run)
+        await _coordinator(run).recover()
+        await run.until(lambda: run.stored_terminal_events() != [])
+        ended = (run.audit_status(), run.stored_status(), run.stored_terminal_events(), sorted(_output_ids(run)))
+    assert closed == {"recorded": [], "server stops": False, "lease": "lost"}
+    assert ended == ("completed", "completed", ["completed"], ["1", "2", "3"])
     assert lease._lease_extended_at is not None
     after_the_last_renewal = lost_at - lease._lease_extended_at
     print(f"MEASURED lease lost {after_the_last_renewal:.1f} s after its last renewal, {lost_at - held_at:.1f} s into the outage")
@@ -170,6 +192,48 @@ async def test_an_outage_longer_than_the_lease_ends_it_at_the_leases_own_end_and
         "audit": {"status": "running", "terminal writes": [], "failure handling started": False},
     }
     assert left_behind[record] == expected[record]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_run_whose_lease_could_not_be_released_is_let_go_by_itself_and_the_server_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store takes no write until after the lease's close, and answers a read all the time.
+
+    The release gets no answer, the one look at the store gets one: that lease
+    alone is let go. Nothing is recorded, the service keeps no entry for the
+    run, and no early recovery pass is asked for a lease the store still holds.
+    """
+    closed: dict[str, object] = {}
+    async with _run_with_a_held_write(tmp_path, monkeypatch, hold="progress event") as run:
+        service = run.app.state.execution_service
+        registry = service.execution_lease_release_registry
+        (obligation,) = tuple(registry._pending.values())
+        lease = obligation.lease
+        asked: list[str] = []
+        monkeypatch.setattr(service._early_recovery_passes, "request", asked.append)
+        with _session_store_held(run):
+            run.release.set()
+            await asyncio.wait_for(lease.wait_until_lost(), 60)
+            await run.until(run.thread_has_left_the_run)
+            await run.until(lambda: not registry._pending)
+            closed = {
+                "recorded": list(registry._failures),
+                "server stops": run.app.state.instance_draining.is_set(),
+                "let go": obligation.given_up,
+                "the service's entries": len(service._pipeline_watchers),
+                "early passes asked for": list(asked),
+                "row released": _fence(run).released_at is not None,
+            }
+    assert closed == {
+        "recorded": [],
+        "server stops": False,
+        "let go": True,
+        "the service's entries": 0,
+        "early passes asked for": [],
+        "row released": False,
+    }
 
 
 @pytest.mark.integration

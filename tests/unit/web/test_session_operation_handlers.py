@@ -10,6 +10,9 @@ from structlog.testing import capture_logs
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.session_operation_handlers import register_session_operation_exception_handlers
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
+from tests.helpers import execution_custody
+
+execution_fixture = execution_custody.execution_fixture
 
 
 def _fence_loss_app(reason: FenceLossReason) -> FastAPI:
@@ -138,3 +141,46 @@ async def test_a_tier_one_failure_in_the_log_backend_still_escapes(monkeypatch: 
     with pytest.raises(AuditIntegrityError):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             await client.post(f"/sessions/{uuid4()}/blobs")
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_in_a_session_whose_lease_this_server_gave_up_gets_the_plain_message(execution_fixture) -> None:
+    import asyncio
+
+    from elspeth.web.coordination.repository import SessionOperationConflictError
+
+    app = FastAPI()
+    register_session_operation_exception_handlers(app)
+
+    @app.post("/sessions/{session_id}/runs")
+    async def start(session_id: str) -> None:
+        raise SessionOperationConflictError
+
+    @app.post("/runs/{run_id}/cancel")
+    async def cancel(run_id: str) -> None:
+        raise SessionOperationConflictError
+
+    usual = {"detail": "Session operation is already active"}
+    given_up, other = uuid4(), uuid4()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # The lifespan gives every application its registry.
+        registry = execution_fixture.registry(asyncio.get_running_loop())
+        app.state.execution_lease_release_registry = registry
+        response = await client.post(f"/sessions/{given_up}/runs")
+        assert (response.status_code, response.json()) == (409, usual)
+        try:
+            registry.note_given_up_session(given_up)
+        except AttributeError:
+            pytest.fail("this server keeps no note of a session whose lease it gave up")
+        response = await client.post(f"/sessions/{given_up}/runs")
+        assert response.status_code == 409
+        assert response.json() == {
+            "detail": "The last run in this session could not be closed. Work here is possible again after ELSPETH has been restarted."
+        }
+        response = await client.post(f"/sessions/{other}/runs")
+        assert (response.status_code, response.json()) == (409, usual)
+        response = await client.post("/sessions/not-a-session-id/runs")
+        assert (response.status_code, response.json()) == (409, usual)
+        # A route that names no session in its path keeps the usual answer.
+        response = await client.post(f"/runs/{given_up}/cancel")
+        assert (response.status_code, response.json()) == (409, usual)

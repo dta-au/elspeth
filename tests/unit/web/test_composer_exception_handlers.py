@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import uuid
@@ -25,6 +26,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.interpretation_state import EarlierReleaseStoredDataError, UnregisteredStoredDecisionReviewError
 from elspeth.web.middleware.request_id import MAX_REQUEST_ID_LENGTH
 from elspeth.web.preferences.service import CorruptPreferencesError
@@ -741,6 +743,12 @@ async def test_the_nonleaking_session_operation_handlers_render_fixed_parity_bod
     appear: either would be a key the ordinary response lacks.
     """
     app = create_app(_settings(tmp_path))
+    # The lifespan gives the application its registry, which the conflict handler reads.
+    app.state.execution_lease_release_registry = ExecutionLeaseReleaseRegistry(
+        owner=app.state.application_finalizer_owner,
+        recovery=app.state.process_recovery,
+        loop=asyncio.get_running_loop(),
+    )
     http_boundary = app.exception_handlers[StarletteHTTPException]
     parity: list[tuple[type[Exception], Exception, int, str]] = [
         (SessionOperationFenceLost, SessionOperationFenceLost(FenceLossReason.TOKEN_MISMATCH), 404, "Session not found"),
@@ -749,7 +757,9 @@ async def test_the_nonleaking_session_operation_handlers_render_fixed_parity_bod
     assert tuple(case[0] for case in parity) == _NONLEAKING_HANDLERS
 
     for exc_type, exc, status_code, detail in parity:
-        response = await app.exception_handlers[exc_type](_audit_request("req-nonleaking-1"), exc)
+        request = _audit_request("req-nonleaking-1")
+        request.scope["app"] = app
+        response = await app.exception_handlers[exc_type](request, exc)
         ordinary = await http_boundary(_audit_request("req-nonleaking-2"), HTTPException(status_code=status_code, detail=detail))
 
         assert isinstance(response, JSONResponse), exc_type.__name__

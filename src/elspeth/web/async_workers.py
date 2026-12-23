@@ -74,6 +74,26 @@ _CAPTURED_DRAIN_SECONDS = 10.0
 
 
 @final
+class RunPlaceWait:
+    """A run's wait for a free shared worker: it lasts while the run's lease holds, not the ordinary second.
+
+    Nothing has been sent while a call waits for a worker, so nothing is unknown
+    and nothing is repeated. ``lease_holds`` is asked on the event loop at every
+    poll and must not block. ``waited_seconds`` is the time the run's calls spent
+    waiting for a worker so far: whoever bounds such a call by a time of its own
+    takes it off.
+    """
+
+    __slots__ = ("lease_holds", "waited_seconds")
+
+    def __init__(self, *, lease_holds: Callable[[], bool]) -> None:
+        if not callable(lease_holds):
+            raise TypeError("lease_holds must be callable")
+        self.lease_holds = lease_holds
+        self.waited_seconds = 0.0
+
+
+@final
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RunWorkerCall:
     """What one call of a pipeline run's worker is given when it asks for a shared worker.
@@ -81,9 +101,17 @@ class RunWorkerCall:
     ``passes_the_drain``: the call is served while the server is stopping. Nothing else is
     served then except the named required work. It is for the facts of a run that is being
     stopped in order; the default is the refusal every other caller gets.
+
+    ``place_wait``: the call waits for a free worker while the run's lease holds. The
+    default is the ordinary wait of every other caller.
     """
 
     passes_the_drain: bool = False
+    place_wait: RunPlaceWait | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.passes_the_drain) is not bool or (self.place_wait is not None and type(self.place_wait) is not RunPlaceWait):
+            raise TypeError("a run's worker call takes an exact bool and an exact RunPlaceWait or none")
 
 
 _RUN_WORKER_CALL: ContextVar[RunWorkerCall | None] = ContextVar("elspeth_run_worker_call", default=None)
@@ -288,7 +316,7 @@ async def _submit_shared[T](
     )
     try:
         if watch_reader is None:
-            await _acquire_admission()
+            await _acquire_admission(run_call)
         else:
             refusal = await _acquire_watch_admission(watch_reader)
             if refusal is not None:
@@ -766,15 +794,53 @@ def _release_admission_when_finished(_finished: ConcurrentFuture[Any]) -> None:
     _release_admission()
 
 
-async def _acquire_admission() -> None:
+async def _acquire_admission(run_call: RunWorkerCall | None) -> None:
     """Wait a bounded time for an admission slot, then reject.
+
+    ``run_call`` is the mark of a run's call, read by the caller's own task, or
+    ``None``. Only a mark with a wait of its own changes the bound.
 
     Polls rather than binding an ``asyncio`` primitive to one loop: the
     admission count is process-wide (the pool is process-wide, and slots are
     released from worker threads), and this helper must stay usable from any
     running loop.
     """
-    await _wait_for_admission(_try_admit, ADMISSION_CAPACITY, "async worker")
+    if run_call is None or run_call.place_wait is None:
+        await _wait_for_admission(_try_admit, ADMISSION_CAPACITY, "async worker")
+        return
+    await _wait_for_admission_while_the_lease_holds(run_call.place_wait, passes_the_drain=run_call.passes_the_drain)
+
+
+async def _wait_for_admission_while_the_lease_holds(wait: RunPlaceWait, *, passes_the_drain: bool) -> None:
+    """A run's call waits for a worker until it gets one, its lease no longer holds, or the server stops.
+
+    It always waits the ordinary time first. A stopping server refuses the call
+    as it refuses every submission; a call that passes the drain waits the
+    ordinary time from then.
+    """
+    if _try_admit():
+        return
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    ordinary_deadline = began + ADMISSION_WAIT_SECONDS
+    stopping_deadline: float | None = None
+    try:
+        while True:
+            await asyncio.sleep(_ADMISSION_POLL_SECONDS)
+            if _try_admit():
+                return
+            now = loop.time()
+            if _GENERATION_UNAVAILABLE.is_set() or (_INSTANCE_DRAINING.is_set() and not passes_the_drain):
+                raise RequiredGenerationUnavailable("Shared executor lifecycle unavailable")
+            if _INSTANCE_DRAINING.is_set() and stopping_deadline is None:
+                stopping_deadline = now + ADMISSION_WAIT_SECONDS
+            if now >= ordinary_deadline and (not wait.lease_holds() or (stopping_deadline is not None and now >= stopping_deadline)):
+                raise AsyncWorkerAdmissionTimeoutError(
+                    f"async worker pool saturated: {ADMISSION_CAPACITY} submissions outstanding "
+                    f"for {now - began:.1f}s, to the end of the run's lease"
+                )
+    finally:
+        wait.waited_seconds += loop.time() - began
 
 
 async def _wait_for_admission(try_admit: Callable[[], bool], capacity: int, pool_name: str) -> None:
@@ -1014,10 +1080,16 @@ async def run_execution_lease_sql_finish_once(
     try:
         with generation.submission_lock:
             _assert_execution_generation(submission)
-        admission_deadline = time.monotonic() + ADMISSION_WAIT_SECONDS
+        # A release waits for a worker while its lease lasts; an acquisition, and
+        # anything on a stopping server, no longer than every other caller.
+        admission_deadline = submission.admission_ends_at(time.monotonic(), ADMISSION_WAIT_SECONDS)
+        stopping_deadline: float | None = None
         while True:
             with generation.submission_lock:
                 _assert_execution_generation(submission)
+            if stopping_deadline is None and _INSTANCE_DRAINING.is_set():
+                stopping_deadline = time.monotonic() + ADMISSION_WAIT_SECONDS
+                admission_deadline = min(admission_deadline, stopping_deadline)
             if time.monotonic() >= admission_deadline:
                 raise AsyncWorkerAdmissionTimeoutError("EXECUTE SQL admission expired without submission")
             if _try_admit():

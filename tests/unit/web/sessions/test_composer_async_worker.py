@@ -892,6 +892,45 @@ async def test_poll_loop_bound_counts_only_consecutive_transient_errors(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_poll_loop_does_not_count_a_scan_that_found_no_free_worker(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A full worker pool says nothing about the store: nothing was submitted.
+    # Twice the bound of such scans in a row, and between them four transient
+    # errors that do count: the loop keeps running and the job still runs.
+    from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
+
+    failures: list[BaseException | None] = [AsyncWorkerAdmissionTimeoutError("no free worker") for _ in range(5)]
+    failures += [_transient_claim_error() for _ in range(4)]
+    failures += [AsyncWorkerAdmissionTimeoutError("no free worker") for _ in range(5)]
+    record, worker, watchdog, authority, engine, scans = await _poll_loop_with_claim_failures(tmp_path, monkeypatch, failures)
+    try:
+
+        def completed() -> bool:
+            current = authority.get(session_id=record.session_id, operation_id=record.operation_id)
+            return current is not None and current.status == "completed"
+
+        assert await _until(lambda: len(scans) > len(failures) or worker._loop_task.done())
+        assert not worker._loop_task.done(), f"the poll loop counted scans that found no free worker; recovery reasons {watchdog.reasons}"
+        assert await _until(completed), "the admitted job must still run"
+        assert watchdog.reasons == [] and watchdog.signals == []
+    finally:
+        await _stop_poll_loop(worker, engine)
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_still_counts_transient_errors_around_a_scan_that_found_no_free_worker(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A scan that found no free worker neither counts nor starts the count again.
+    from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
+
+    failures: list[BaseException] = [_transient_claim_error() for _ in range(3)]
+    failures += [AsyncWorkerAdmissionTimeoutError("no free worker")]
+    failures += [_transient_claim_error() for _ in range(2)]
+    scans = await _assert_poll_loop_escalates(tmp_path, monkeypatch, failures)
+    assert scans == 6
+
+
+@pytest.mark.asyncio
 async def test_poll_loop_waits_a_full_interval_after_a_failed_scan_despite_new_work(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     # New submissions set the worker's wake; after a failed scan the loop must
     # still wait its whole scan interval, or a burst of submissions would spend
@@ -899,6 +938,30 @@ async def test_poll_loop_waits_a_full_interval_after_a_failed_scan_despite_new_w
     interval = 0.25
     _record, worker, _watchdog, _authority, engine, scans = await _poll_loop_with_claim_failures(
         tmp_path, monkeypatch, [_transient_claim_error(), _transient_claim_error()], scan_interval_seconds=interval
+    )
+    try:
+        while len(scans) < 3 and not worker._loop_task.done():
+            worker.notify_work()
+            await asyncio.sleep(0.005)
+        assert not worker._loop_task.done()
+        gaps = [later - earlier for earlier, later in pairwise(scans[:3])]
+        assert all(gap >= 0.9 * interval for gap in gaps), gaps
+    finally:
+        await _stop_poll_loop(worker, engine)
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_waits_a_full_interval_after_a_scan_that_found_no_free_worker_despite_new_work(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pool that is full stays full for a while: new submissions must not make
+    # the loop scan it again and again within one interval.
+    from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
+
+    interval = 0.25
+    no_worker: list[BaseException | None] = [AsyncWorkerAdmissionTimeoutError("no free worker") for _ in range(2)]
+    _record, worker, _watchdog, _authority, engine, scans = await _poll_loop_with_claim_failures(
+        tmp_path, monkeypatch, no_worker, scan_interval_seconds=interval
     )
     try:
         while len(scans) < 3 and not worker._loop_task.done():

@@ -3949,6 +3949,19 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         authority="SessionOperationAuthority",
         connection_escape=False,
     ),
+    # An identified acquisition that is sent again extends the row its own
+    # first try wrote: same session, same operation id and lease token, still
+    # unreleased. It writes under the same session lock as the update above.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository._advance_exclusive_fence_on_connection",
+        table="session_operation_fences",
+        operation="update",
+        fingerprint="f5e25867d217c4c3",
+        ordinal=1,
+        authority="SessionOperationAuthority",
+        connection_escape=False,
+    ),
     WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
         symbol="_SessionOperationAuthorityRepository._compare_and_swap_on_connection",
@@ -5528,6 +5541,19 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="f98bc6d74193a045",
+        ordinal=1,
+        authority="SessionOperationAuthority",
+        connection_escape=False,
+    ),
+    # One select of a session's lease row (operation id, lease token,
+    # released_at) on a connection of its own, closed before the method
+    # returns; it takes no lock and writes nothing.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository.unreleased_holder",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="6902da74aec36a9d",
         ordinal=1,
         authority="SessionOperationAuthority",
         connection_escape=False,
