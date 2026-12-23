@@ -15,6 +15,7 @@ from elspeth.web.compartments import compartment_ingress_record
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError, ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
@@ -593,7 +594,7 @@ async def accept_composition_proposal(
                     run_sync_in_worker(
                         execute_tool,
                         proposal.tool_name,
-                        arguments,
+                        ReceivedToolArguments(arguments),
                         current_state,
                         policy_catalog,
                         plugin_snapshot=plugin_snapshot,

@@ -102,6 +102,7 @@ from elspeth.web.composer.protocol import (
 )
 from elspeth.web.composer.provider_config import LLM_API_MAX_ATTEMPTS, LLM_API_RETRY_BASE_DELAY_SECONDS
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
@@ -666,7 +667,7 @@ class PlanningApplication:
         )
         summary = build_tool_proposal_summary(
             tool_name="set_pipeline",
-            arguments=arguments,
+            arguments=ReceivedToolArguments(arguments),
             redacted_arguments=redacted_arguments,
         )
         sessions = self._sessions_service

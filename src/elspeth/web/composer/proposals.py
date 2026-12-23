@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any
 
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.web.composer.call_arguments import RedactedToolArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel
 from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects
@@ -35,14 +34,14 @@ def _plural(count: int, singular: str) -> str:
 def build_tool_proposal_summary(
     *,
     tool_name: str,
-    arguments: Mapping[str, Any],
+    arguments: ReceivedToolArguments,
     redacted_arguments: RedactedToolArguments,
 ) -> ToolProposalSummary:
     rationale = "Requested by the current composer turn."
     affects = tuple(domain.value for domain in resolve_tool_effects(tool_name, arguments).domains)
 
     if tool_name == "set_pipeline":
-        validated = _validate_mutation_arguments(SetPipelineArgumentsModel, arguments, "set_pipeline arguments")
+        validated = _validate_mutation_arguments(SetPipelineArgumentsModel, arguments.to_wire(), "set_pipeline arguments")
         source_count = len(validated.sources) if validated.sources is not None else 1
         node_count = len(validated.nodes)
         output_count = len(validated.outputs)

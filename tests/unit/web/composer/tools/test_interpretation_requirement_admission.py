@@ -19,6 +19,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.infrastructure.manager import PluginManager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.service import CatalogServiceImpl
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.source_demand import build_source_data_contract_draft, source_data_contract_artifact_hash
 from elspeth.web.composer.state import (
     CompositionState,
@@ -43,6 +44,7 @@ from elspeth.web.interpretation_state import (
     project_planner_context_interpretation_requirement,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.call_arguments import stand_in_reviewed
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import execute_tool as _execute_tool
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
@@ -622,11 +624,10 @@ def _execute(
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     return _execute_tool(
         tool_name,
-        arguments,
+        stand_in_reviewed(arguments) if interpretation_requirements_are_internal else arguments,
         state,
         PolicyCatalogView.for_trained_operator(catalog, snapshot),
         plugin_snapshot=snapshot,
-        _interpretation_requirements_are_internal=interpretation_requirements_are_internal,
     )
 
 
@@ -1417,7 +1418,7 @@ def test_composition_gate_registry_covers_every_public_state_mutation() -> None:
     covered = frozenset(
         decl.name
         for decl in _REGISTERED_TOOLS
-        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, arguments_by_name[decl.name]).domains
+        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, ReceivedToolArguments(arguments_by_name[decl.name])).domains
     )
 
     assert covered == (

@@ -71,6 +71,7 @@ from elspeth.web.composer.protocol import (
 )
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import (
     CompositionState,
@@ -1138,9 +1139,9 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
         ("set_pipeline", pipeline_arguments),
     ):
         owned = deep_freeze(arguments)
-        assert tool_registry.resolve_tool_effects(name, owned).domains
+        assert tool_registry.resolve_tool_effects(name, ReceivedToolArguments(owned)).domains
         summary = build_tool_proposal_summary(
-            tool_name=name, arguments=owned, redacted_arguments=stand_in_redacted({"blob_id": "safe-file"})
+            tool_name=name, arguments=ReceivedToolArguments(owned), redacted_arguments=stand_in_redacted({"blob_id": "safe-file"})
         )
         assert "SECRET_SENTINEL_RAW" not in repr((summary, summary.redacted_arguments.value))
     run.assert_not_called()

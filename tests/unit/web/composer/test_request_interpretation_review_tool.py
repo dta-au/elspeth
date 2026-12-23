@@ -48,6 +48,7 @@ from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -65,7 +66,6 @@ from elspeth.web.composer.tools import (
     _SESSION_AWARE_TOOL_HANDLERS,
     _check_interpretation_rate_limits,
     _detect_unresolved_interpretation_placeholders_typed,
-    _handle_request_interpretation_review,
     _utc_day_start,
     get_tool_definitions,
     is_session_aware_tool,
@@ -94,6 +94,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
+from tests.helpers.tool_calls import handle_request_interpretation_review as _handle_request_interpretation_review
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --------------------------------------------------------------------------- #
@@ -2242,12 +2243,14 @@ def test_07_proposal_summary_text(kind: str) -> None:
     and ``affects=('interpretation',)``."""
     summary = build_tool_proposal_summary(
         tool_name="request_interpretation_review",
-        arguments={
-            "affected_node_id": "rate_node",
-            "kind": kind,
-            "user_term": "cool",
-            "llm_draft": "Visually appealing.",
-        },
+        arguments=ReceivedToolArguments(
+            {
+                "affected_node_id": "rate_node",
+                "kind": kind,
+                "user_term": "cool",
+                "llm_draft": "Visually appealing.",
+            }
+        ),
         redacted_arguments=stand_in_redacted(
             {
                 "affected_node_id": "rate_node",

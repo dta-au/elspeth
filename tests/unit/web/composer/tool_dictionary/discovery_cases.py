@@ -11,6 +11,7 @@ import pytest
 from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Reach, SurfaceCapability, SurfaceKey, eligibility_for
@@ -18,7 +19,7 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
+from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
 from tests.helpers.tool_calls import execute_discovery_tool_with_context
 from tests.unit.web.composer.test_output_rejection_contracts import _context

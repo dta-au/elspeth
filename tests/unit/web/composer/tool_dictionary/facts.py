@@ -16,6 +16,7 @@ from elspeth.web.composer.discovery_response import AdmittedDiscoveryPayload
 from elspeth.web.composer.pipeline_planner import _tool_information_keys, planner_tool_definitions
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tool_batch import _ProposalPayload
 from elspeth.web.composer.tool_dictionary import owners
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
@@ -192,7 +193,7 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
                 teaching=tuple(dict.fromkeys(teaching)),
                 audited=surface.carrier is not Carrier.DIRECT,
                 cacheable=path is EntryPath.WEB and is_cacheable_discovery_tool(name),
-                credit_bearing=path is EntryPath.PLANNER and bool(_tool_information_keys(name, {})),
+                credit_bearing=path is EntryPath.PLANNER and bool(_tool_information_keys(name, ReceivedToolArguments({}))),
                 mutating=tool.kind is ToolKind.MUTATION,
                 widenings=tuple(addresses),
             )

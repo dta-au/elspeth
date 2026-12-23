@@ -9,6 +9,7 @@ import pytest
 
 from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools import get_tool_definitions
 from elspeth.web.composer.tools._registry import _MUTATION_TOOL_NAMES
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -235,7 +236,7 @@ def test_blob_target_is_refused_at_direct_argument_admission() -> None:
     assert [violation.loc for violation in caught.value.schema_violations] == [("target",)]
     assert state.to_dict() == before
     with pytest.raises(ToolArgumentError) as unresolved:
-        resolve_tool_effects("change_substring", args)
+        resolve_tool_effects("change_substring", ReceivedToolArguments(args))
     assert unresolved.value.code == "model_validation"
 
 
@@ -287,10 +288,10 @@ def test_effects_and_proposal_summary_expose_only_target_and_count() -> None:
 
     args = _edit("Classify", "PRIVATE-OLD", "PRIVATE-NEW")
     redacted = RedactedToolArguments.of_call("change_substring", args, telemetry=NoopRedactionTelemetry())
-    summary = build_tool_proposal_summary(tool_name="change_substring", arguments=args, redacted_arguments=redacted)
+    summary = build_tool_proposal_summary(tool_name="change_substring", arguments=ReceivedToolArguments(args), redacted_arguments=redacted)
     assert "code_themes" in summary.summary and "1 exact edit" in summary.summary
     assert "PRIVATE" not in repr((summary, summary.redacted_arguments.value))
-    assert set(resolve_tool_effects("change_substring", args).domains) == {
+    assert set(resolve_tool_effects("change_substring", ReceivedToolArguments(args)).domains) == {
         EffectDomain.GRAPH,
         EffectDomain.VALIDATION,
         EffectDomain.YAML,
@@ -307,14 +308,14 @@ def test_prospective_effects_require_admitted_substring_arguments() -> None:
     valid = args | {"target": target}
     invalid = args | {"target": target | {"part_index": 0.0}}
 
-    assert resolve_tool_effects("change_substring", valid).domains == (
+    assert resolve_tool_effects("change_substring", ReceivedToolArguments(valid)).domains == (
         EffectDomain.GRAPH,
         EffectDomain.VALIDATION,
         EffectDomain.YAML,
         EffectDomain.INTERPRETATION,
     )
     with pytest.raises(ToolArgumentError) as caught:
-        resolve_tool_effects("change_substring", invalid)
+        resolve_tool_effects("change_substring", ReceivedToolArguments(invalid))
     assert caught.value.code == "model_validation"
 
 

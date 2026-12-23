@@ -97,7 +97,7 @@ async def _compose(
             updated_state=updated,
             validation=ValidationSummary(is_valid=True, errors=(), warnings=(), suggestions=(), semantic_contracts=()),
             affected_nodes=(),
-            data=None if tool_data is None else tool_data[arguments["patch"]["name"]],
+            data=None if tool_data is None else tool_data[arguments.value["patch"]["name"]],
         )
 
     with (

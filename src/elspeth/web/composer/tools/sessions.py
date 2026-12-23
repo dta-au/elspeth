@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, cast
+from typing import Annotated, Any, Final, Literal, TypedDict, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_validator
@@ -51,6 +51,7 @@ from elspeth.web.composer.protocol import (
     SOURCE_DATA_CONTRACT_TARGET_EXPECTATION,
     ToolArgumentError,
 )
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
     SetPipelineArgumentsModel,
     _InlineBlobModel,
@@ -136,7 +137,7 @@ from elspeth.web.composer.tools._common import (
     supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
-from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments, bind_arguments_with_received
+from elspeth.web.composer.tools.binding import bind_arguments, bind_arguments_with_received
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
     PROMPT_UNCHANGED_NOTE_KEY,
@@ -3730,8 +3731,27 @@ async def _check_interpretation_rate_limits(
     )
 
 
+class InterpretationReviewCall(TypedDict):
+    """The keyword arguments that the dispatcher passes to :func:`_handle_request_interpretation_review`."""
+
+    arguments: ReceivedToolArguments
+    state: CompositionState
+    session_id: UUID
+    composition_state_id: UUID
+    tool_call_id: str
+    now: datetime
+    per_term_cap: int
+    per_session_day_cap: int
+    model_identifier: str
+    model_version: str
+    provider: str
+    composer_skill_hash: str
+    create_pending_interpretation_event: Callable[..., Awaitable[InterpretationEventRecord]]
+    list_interpretation_events: Callable[..., Awaitable[list[InterpretationEventRecord]]]
+
+
 async def _handle_request_interpretation_review(
-    arguments: object,
+    arguments: ReceivedToolArguments,
     state: CompositionState,
     *,
     session_id: UUID,
@@ -3762,7 +3782,7 @@ async def _handle_request_interpretation_review(
     """
     parsed = _validate_mutation_arguments(
         _RequestInterpretationReviewArgumentsModel,
-        arguments,
+        arguments.to_wire(),
         "request_interpretation_review arguments",
     )
     if admission is not None:

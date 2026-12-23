@@ -8,6 +8,7 @@ from elspeth.contracts.composer_planner_audit import ComposerPlannerInformationC
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer import pipeline_planner as planner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 
 
 def _manifest_admits(key: str) -> bool:
@@ -147,9 +148,14 @@ _BLOB_ID = "00000000-0000-4000-8000-000000000001"
 def test_discovery_tool_information_keys_stay_manifest_admissible(
     tool: str, arguments: Mapping[str, str | bool], expected_keys: tuple[str, ...]
 ) -> None:
-    call = planner._ParsedToolCall("information-fixture", tool, canonical_json(arguments), arguments)
+    call = planner._ParsedToolCall("information-fixture", tool, canonical_json(arguments), ReceivedToolArguments(arguments))
     keys = planner.planner_discovery_information_keys(call)
 
     assert keys == expected_keys
     manifest = planner.PlannerInformationManifest(supplied=frozenset()).with_result(keys, available=True)
     assert manifest.supplied == frozenset(expected_keys)
+
+
+def test_a_blob_selector_that_is_no_text_names_no_known_blob() -> None:
+    """The schema check of a received call stands before this function, so the case calls it directly."""
+    assert planner._tool_information_keys("get_blob_metadata", ReceivedToolArguments({"blob_id": 5})) == ()

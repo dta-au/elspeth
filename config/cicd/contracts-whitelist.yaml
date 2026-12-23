@@ -78,6 +78,9 @@ allowed_external_types:
   # is shared the same way but is a functional-form TypedDict the checker
   # does not index, so it needs no entry.)
   - "web/composer/state:ValidationEntryDict"
+  # The unadmitted arguments of a tool call. The composer MCP server dispatches
+  # through the same execute_tool as the web composer.
+  - "web/composer/received_arguments:ReceivedToolArguments"
   # Runtime preflight coordination types - shared between web execution and composer MCP
   - "web/execution/runtime_preflight:RuntimePreflightKey"
   - "web/execution/runtime_preflight:RuntimePreflightFailure"
@@ -786,7 +789,6 @@ allowed_dict_patterns:
   # ═══════════════════════════════════════════════════════════════════════════
   - "src/elspeth/web/composer/tools/_common.py:_secret_ref_placement_error:options"
   - "src/elspeth/web/composer/tools/_dispatch.py:get_tool_definitions:return (list)"
-  - "src/elspeth/web/composer/tools/_dispatch.py:execute_tool:arguments"
   # JSON Schema meta-validation helper for the two non-declared inline
   # tool definitions emitted by get_tool_definitions(). The ``defn``
   # parameter is a literal dict at the call site (declared in this
@@ -844,15 +846,11 @@ allowed_dict_patterns:
   # the JSON-safe dict returned to the LLM tool channel.
   - "src/elspeth/web/composer/source_inspection.py:_facts_from_objects:objects (list)"
   - "src/elspeth/web/composer/source_inspection.py:facts_to_dict:return"
-  # The provider supplies tool arguments as JSON. Individual handlers validate
-  # them against their input models. The dispatch kwargs also carry the state,
-  # service references and snapshot fields specific to each handler.
-  - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._dispatch_session_aware_tool:arguments"
-  - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._build_session_aware_kwargs:arguments"
-  - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._build_session_aware_kwargs:return"
   # The JSON object of a typed form of tool-call arguments, as it is written
   # out. The tool's own schema decides its keys.
   - "src/elspeth/web/composer/call_arguments.py:_HeldArguments.to_wire:return"
+  - "src/elspeth/web/composer/received_arguments.py:ReceivedToolArguments.to_wire:return"
+  - "src/elspeth/web/composer/received_arguments.py:ReviewedPipelineArguments.to_wire:return"
   # ``_apply_openrouter_app_identity`` mutates the LiteLLM ``acompletion``
   # kwargs in place to brand OpenRouter-routed composer calls as ELSPETH. The
   # kwargs are LiteLLM's open-ended completion surface (``acompletion(**kwargs:
@@ -907,15 +905,6 @@ allowed_dict_patterns:
 
   # WEB COMPOSER — Audit the detached request in the form sent to LiteLLM.
   - "src/elspeth/web/composer/llm_response_parsing.py:build_llm_call_record:messages (list)"
-  # Late-binding capture of the per-tool-call arguments inside the
-  # dispatch_with_audit closure. The loop-local `arguments` is a Tier-3
-  # parsed dict (LLM-supplied tool call arguments — no schema available
-  # at this site, validation already happened above) and the closure
-  # default-argument pattern shadows it as `_arguments` to silence B023.
-  # Moved service.py -> tool_batch.py: the _do_dispatch closure was extracted
-  # verbatim into the module-level run_tool_batch (composer/service.py
-  # decomposition); same Tier-3 parsed-dict semantics, no enclosing class now.
-  - "src/elspeth/web/composer/tool_batch.py:_do_dispatch:_arguments"
   - "src/elspeth/web/composer/provider_gateway.py:composer_loop_tool_definitions:return (list)"
   # LiteLLM request kwargs for the compose loop and the pipeline planner,
   # built once so the boot probe sends exactly what production sends.

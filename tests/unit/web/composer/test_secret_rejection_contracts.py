@@ -20,10 +20,11 @@ from elspeth.web.composer.pipeline_planner import (
     _serialize_provider_discovery_result,
 )
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tools import secrets
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
-from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
+from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
 from elspeth.web.dependencies import create_catalog_service
@@ -198,7 +199,9 @@ def _assert_discovery_failure(tool: str, arguments: dict[str, Any], result: Tool
     admitted = admit_discovery_result(tool, result)
     assert admitted.response is None
     ordinary = json.loads(serialize_admitted_discovery_result(admitted))
-    call = _ParsedToolCall(call_id="metadata-call", name=tool, raw_arguments=json.dumps(arguments), arguments=arguments)
+    call = _ParsedToolCall(
+        call_id="metadata-call", name=tool, raw_arguments=json.dumps(arguments), arguments=ReceivedToolArguments(arguments)
+    )
     assert json.loads(_serialize_provider_discovery_result(call=call, result=admitted)) == ordinary
     assert ordinary["success"] is False
     assert "data" not in ordinary
@@ -570,7 +573,9 @@ def test_availability_discovery_remains_successful_metadata(available: bool, lis
     if listed:
         expected.update(scope="user", source_kind="stored", reason=None if available else "value_decryption_failed")
     assert admitted.response.to_wire() == expected
-    call = _ParsedToolCall(call_id="availability", name="validate_secret_ref", raw_arguments=json.dumps(args), arguments=args)
+    call = _ParsedToolCall(
+        call_id="availability", name="validate_secret_ref", raw_arguments=json.dumps(args), arguments=ReceivedToolArguments(args)
+    )
     assert json.loads(_serialize_provider_discovery_result(call=call, result=admitted))["data"] == expected
     assert inventory.calls == [("list", "operator-one"), ("has", "operator-one", "ROUTE_REF")]
 

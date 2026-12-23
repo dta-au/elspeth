@@ -26,6 +26,7 @@ from elspeth.web.composer.inventory_response_contracts import (
 )
 from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
     ChangeSubstringArgumentsModel,
     InspectPromptTargetsArgumentsModel,
@@ -92,7 +93,7 @@ from elspeth.web.composer.tools._common import (
     supplied_failure_route,
 )
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
-from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
     PROMPT_UNCHANGED_NOTE_KEY,

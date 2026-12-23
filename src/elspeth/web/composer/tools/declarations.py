@@ -58,6 +58,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.response_contracts import ResponseContract
 from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 
@@ -182,11 +183,9 @@ class ToolDeclaration:
     augments_on_failure: bool = False
     response_contract: ResponseContract | MutationResponseContract | None = None
 
-    def resolve_effects(self, arguments: Mapping[str, Any]) -> ToolEffects:
+    def resolve_effects(self, arguments: ReceivedToolArguments) -> ToolEffects:
         """Resolve effects purely from declaration metadata and argument shape."""
-        from elspeth.web.composer.tools.binding import ReceivedToolArguments
-
-        return self.binding.effects_of_received(self.name, ReceivedToolArguments(dict(arguments)), default_effects=self.default_effects())
+        return self.binding.effects_of_received(self.name, arguments, default_effects=self.default_effects())
 
     def default_effects(self) -> ToolEffects:
         """Return the effects implied by the kind when none are declared explicitly."""

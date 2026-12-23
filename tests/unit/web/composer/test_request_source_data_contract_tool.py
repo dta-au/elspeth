@@ -25,9 +25,9 @@ from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetad
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.sessions import (
     _assert_affected_component,
-    _handle_request_interpretation_review,
     _RequestInterpretationReviewArgumentsModel,
 )
+from tests.helpers.tool_calls import handle_request_interpretation_review as _handle_request_interpretation_review
 
 
 def _uploaded_state(*, required: list[str], source_options: dict[str, Any] | None = None) -> CompositionState:

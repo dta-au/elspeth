@@ -970,3 +970,66 @@ reasons:
     reason: >-
       The step that takes the object of a stored audit record after its hashes were
       checked. What it returns is typed.
+  - file: src/elspeth/web/composer/received_arguments.py
+    context: ReceivedToolArguments
+    position: annassign:value
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved from tools/binding.py. Arguments that a dispatcher has not admitted yet,
+      held frozen. The tool's own schema decides the keys, and the class serves every
+      tool.
+  - file: src/elspeth/web/composer/received_arguments.py
+    context: ReceivedToolArguments.to_wire
+    position: return
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      A plain copy for the schema check and the argument model, which decide whether the
+      object is admitted.
+  - file: src/elspeth/web/composer/received_arguments.py
+    context: ReviewedPipelineArguments
+    position: annassign:value
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Holds the frozen set_pipeline draft as the dispatcher takes it. Its argument model
+      admits it there, like every other call.
+  - file: src/elspeth/web/composer/received_arguments.py
+    context: ReviewedPipelineArguments.__init__
+    position: param:seal
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Compared by identity with the module's own seal, so any other value is refused.
+  - file: src/elspeth/web/composer/received_arguments.py
+    context: ReviewedPipelineArguments.__init__
+    position: param:value
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Only the two named constructors get past the seal. The value is the field
+      described above, before it is frozen.
+  - file: src/elspeth/web/composer/received_arguments.py
+    context: ReviewedPipelineArguments.of_accepted_candidate
+    position: param:arguments
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The draft with its canonical review rows, together with the accepted candidate
+      that is the evidence for them. What it returns is typed.
+  - file: src/elspeth/web/composer/received_arguments.py
+    context: ReviewedPipelineArguments.to_wire
+    position: return
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      A plain copy for the schema check and the argument model, which decide whether the
+      object is admitted.

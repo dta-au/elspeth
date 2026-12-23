@@ -35,7 +35,10 @@ async def test_rejected_marker_then_corrected_same_discovery_executes_once(
             recorder=recorder,
             model_overrides={"tool_contract_dialect": ToolContractDialect.OPENAI_STRICT},
         )
-    assert [(call.args[0], call.args[1]) for call in execute.call_args_list] == [("get_expression_grammar", {}), ("list_sources", {})]
+    assert [(call.args[0], call.args[1].to_wire()) for call in execute.call_args_list] == [
+        ("get_expression_grammar", {}),
+        ("list_sources", {}),
+    ]
     first_tool_messages = [message for message in completion.requests[1]["messages"] if message["role"] == "tool"]
     error = json.loads(first_tool_messages[0]["content"])
     assert error["success"] is False

@@ -68,7 +68,7 @@ from elspeth.contracts.composer_planner_audit import (
 from elspeth.contracts.composer_progress import ComposerProgressSink, ProviderSizeReason
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
-from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json as _primitive_canonical_json
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -213,6 +213,7 @@ from elspeth.web.composer.provider_quota import (
 )
 from elspeth.web.composer.provider_retry import retry_delay_seconds
 from elspeth.web.composer.reasoning import ReasoningEffort, apply_reasoning_kwargs
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call, recovery_context_message, recovery_tool_definitions
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel, safe_arg_error_class
 from elspeth.web.composer.required_controls import RequiredControlRefusal
@@ -436,7 +437,7 @@ class PlannerDiscoveryPolicy:
         # get_plugin_schema read (the list_transforms index does not carry it),
         # so the gap is the exact key that read produces.
         detail_gaps = frozenset(_CATALOG_DETAIL_INFORMATION_BY_TOOL[tool] for tool in required_catalog_detail_tools) | frozenset(
-            _tool_information_keys("get_plugin_schema", {"plugin_type": "transform", "name": name})[0]
+            _tool_information_keys("get_plugin_schema", ReceivedToolArguments({"plugin_type": "transform", "name": name}))[0]
             for name in required_transform_schema_reads
         )
         manifest = PlannerInformationManifest(
@@ -471,7 +472,10 @@ class PlannerDiscoveryPolicy:
         )
 
 
-def _tool_information_keys(name: str, arguments: Mapping[str, Any], *, state: CompositionState | None = None) -> tuple[str, ...]:
+def _tool_information_keys(
+    name: str, call_arguments: ReceivedToolArguments | AdmittedArguments, *, state: CompositionState | None = None
+) -> tuple[str, ...]:
+    arguments = call_arguments.value if isinstance(call_arguments, ReceivedToolArguments) else call_arguments.values
     if name == "get_pipeline_state":
         if "field_path" in arguments and arguments["field_path"] is not None:
             return ("pipeline.field:" + canonical_json(dict(arguments)),)
@@ -524,7 +528,10 @@ def _tool_information_keys(name: str, arguments: Mapping[str, Any], *, state: Co
     if name == "list_composer_blobs":
         return ("blob.index.composer",)
     if name in _BLOB_SELECTOR_TOOLS:
-        blob_id = canonical_resource_uuid(arguments["blob_id"])
+        selector = arguments["blob_id"]
+        if type(selector) is not str:
+            return ()
+        blob_id = canonical_resource_uuid(selector)
         if blob_id is None:
             return ()
         if name == "get_blob_metadata":
@@ -559,7 +566,7 @@ def planner_discovery_information_keys(call: _ParsedToolCall, *, state: Composit
     """Classify an attempted request for telemetry, without binding or granting credit."""
     if call.wire_error is not None:
         return ()
-    if call.name in _BLOB_SELECTOR_TOOLS and _schema_errors(call.name, deep_thaw(call.arguments)):
+    if call.name in _BLOB_SELECTOR_TOOLS and _schema_errors(call.name, call.arguments.to_wire()):
         return ()
     try:
         return _tool_information_keys(call.name, call.arguments, state=state)
@@ -576,7 +583,7 @@ def _rejected_argument_retry_hash(call: _ParsedToolCall) -> str:
     would count a changed request as an identical failure. The bounded
     JSON parser already admitted this object, including large integers.
     """
-    text = json.dumps(deep_thaw(call.arguments), sort_keys=True, separators=(",", ":"))
+    text = json.dumps(call.arguments.to_wire(), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(b"rejected-arguments\0" + text.encode("ascii")).hexdigest()
 
 
@@ -655,7 +662,7 @@ def _resolved_discovery_information_keys(name: str, arguments: AdmittedArguments
     """
     if not discovery.result.success:
         return ()
-    keys = _tool_information_keys(name, arguments.values, state=discovery.result.updated_state)
+    keys = _tool_information_keys(name, arguments, state=discovery.result.updated_state)
     if name == "get_pipeline_state":
         if not isinstance(discovery.response, AdmittedPipelineStateResponse):
             raise AuditIntegrityError("planner received an invalid pipeline inspection response")
@@ -1712,7 +1719,7 @@ class _ParsedToolCall:
     call_id: str
     name: str
     raw_arguments: str
-    arguments: Mapping[str, Any]
+    arguments: ReceivedToolArguments
     # Wire facts (S1): ``strict_sent`` mirrors the ``strict`` key sent for
     # this tool on this call (``None`` when no key was sent, D16);
     # ``wire_conformant`` is whether the raw arguments validated against the
@@ -1728,7 +1735,6 @@ class _ParsedToolCall:
         for fact_name, fact in (("strict_sent", self.strict_sent), ("wire_conformant", self.wire_conformant)):
             if fact is not None and type(fact) is not bool:
                 raise TypeError(f"{fact_name} must be an exact bool or None")
-        freeze_fields(self, "arguments")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2081,7 +2087,7 @@ def _parse_response_tool_calls(
                 call_id,
                 name,
                 cast(str, raw_arguments),
-                arguments,
+                ReceivedToolArguments(arguments),
                 strict_sent=strict_sent,
                 wire_conformant=wire_conformant,
                 wire_error=wire_error,
@@ -2199,7 +2205,7 @@ def _parse_planner_recovery_control(calls: tuple[_ParsedToolCall, ...]) -> tuple
             "recovery control must be the only tool call", _recovery_control_not_alone_notice(recovery_call.name)
         )
     try:
-        recovery_intent = parse_recovery_tool_call(recovery_call.name, deep_thaw(recovery_call.arguments), recovery_call.call_id)
+        recovery_intent = parse_recovery_tool_call(recovery_call.name, recovery_call.arguments.to_wire(), recovery_call.call_id)
     except ValueError as exc:
         refusal = _unusable_response_error("recovery control arguments are malformed", _malformed_response_notice())
         refusal.__cause__ = exc
@@ -4088,7 +4094,7 @@ async def _plan_pipeline_inner(
             terminal_canonicalization_error = None
             for parsed_call in parsed_calls:
                 if parsed_call.name == _TERMINAL_TOOL_NAME:
-                    private_arguments = deep_thaw(parsed_call.arguments)
+                    private_arguments = parsed_call.arguments.to_wire()
                     try:
                         arguments_canonical = canonical_json(private_arguments)
                     except rfc8785.CanonicalizationError as exc:
@@ -4125,9 +4131,7 @@ async def _plan_pipeline_inner(
             for parsed_call in parsed_calls:
                 if parsed_call.name != _TERMINAL_TOOL_NAME:
                     continue
-                arguments = deep_thaw(parsed_call.arguments)
-                if type(arguments) is not dict:
-                    continue
+                arguments = parsed_call.arguments.to_wire()
                 candidate = arguments["pipeline"] if "pipeline" in arguments else None
                 if type(candidate) is dict:
                     candidate_shape_hash = _candidate_shape_hash(candidate)
@@ -5077,13 +5081,13 @@ async def _plan_pipeline_inner(
             pipeline: dict[str, Any] | None = None
             if reply.terminal_canonicalization_error is not None:
                 terminal_feedback = ArgumentErrorResponse(_canonicalization_refusal(call.name, reply.terminal_canonicalization_error))
-            elif "pipeline" not in call.arguments or set(call.arguments) != {"pipeline"}:
+            elif set(call.arguments.value) != {"pipeline"}:
                 terminal_feedback = _canonical_schema_feedback()
             else:
                 try:
-                    payload = _PlannerTerminalPayload.model_validate(deep_thaw(call.arguments))
+                    payload = _PlannerTerminalPayload.model_validate(call.arguments.to_wire())
                 except ValueError:
-                    terminal_feedback = _canonical_schema_feedback(_terminal_payload_shape_violations(call.arguments["pipeline"]))
+                    terminal_feedback = _canonical_schema_feedback(_terminal_payload_shape_violations(call.arguments.value["pipeline"]))
                 else:
                     schema_errors = (
                         [] if payload.pipeline is None else list(canonical_set_pipeline_validator().iter_errors(payload.pipeline))
@@ -5461,7 +5465,9 @@ async def _plan_pipeline_inner(
             ),
             offer: ToolOffer = reply.offer,
         ) -> tuple[_ParsedToolCall, AdmittedDiscoveryResult | ArgumentErrorResponse, str, AdmittedArguments | None]:
-            since_start = call.name == "get_pipeline_state" and "since_start" in call.arguments and call.arguments["since_start"] is True
+            since_start = (
+                call.name == "get_pipeline_state" and "since_start" in call.arguments.value and call.arguments.value["since_start"] is True
+            )
             discovery_context = (
                 replace(request_context, baseline=turn_evidence.effects.initial_state if turn_evidence is not None else None)
                 if since_start
@@ -5482,9 +5488,9 @@ async def _plan_pipeline_inner(
                 (
                     RefusedCallArguments()
                     if not offer.admits(call.name)
-                    else RefusedWireArguments(len(call.arguments))
+                    else RefusedWireArguments(len(call.arguments.value))
                     if call.wire_error is not None
-                    else CustodySafeArguments.of_call(call.name, call.arguments)
+                    else CustodySafeArguments.of_call(call.name, call.arguments.value)
                 ),
                 version_before=current_state.version,
                 actor=originating_message.user_id or "pipeline-planner",
@@ -5509,13 +5515,12 @@ async def _plan_pipeline_inner(
             async def execute_discovery(call_to_execute: _ParsedToolCall = call) -> _AuditedDiscoveryResult:
                 if call_to_execute.wire_error is not None:
                     raise call_to_execute.wire_error
-                execution_arguments = cast(dict[str, Any], deep_thaw(call_to_execute.arguments))
                 result = cast(
                     ToolResult,
                     await run_planner_sync(
                         partial(execute_discovery_tool_with_context, admission=capture),
                         call_to_execute.name,
-                        execution_arguments,
+                        call_to_execute.arguments,
                         current_state,
                         discovery_context,
                     ),
@@ -5684,7 +5689,7 @@ async def _plan_pipeline_inner(
                 # Only bound arguments open a gap. A partial or failed read
                 # leaves that gap open, and an argument refusal opens none.
                 if admitted_arguments is not None:
-                    requested = _tool_information_keys(call.name, admitted_arguments.values, state=current_state)
+                    requested = _tool_information_keys(call.name, admitted_arguments, state=current_state)
                     pending_information.update(requested)
                     if information_available:
                         resolved = _resolved_discovery_information_keys(call.name, admitted_arguments, discovery_result)

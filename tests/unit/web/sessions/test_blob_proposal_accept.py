@@ -24,7 +24,7 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import BlobRecord
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.progress import ComposerProgressRegistry
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service

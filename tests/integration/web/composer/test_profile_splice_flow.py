@@ -19,6 +19,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.proposals import build_tool_proposal_summary
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.yaml_generator import generate_public_yaml
@@ -310,7 +311,9 @@ def test_profile_splice_flow_is_valid_review_aware_and_private_binding_safe(
         arguments,
         telemetry=NoopRedactionTelemetry(),
     )
-    proposal = build_tool_proposal_summary(tool_name="splice_transform", arguments=arguments, redacted_arguments=redacted)
+    proposal = build_tool_proposal_summary(
+        tool_name="splice_transform", arguments=ReceivedToolArguments(arguments), redacted_arguments=redacted
+    )
     audit = finish_success(
         begin_dispatch("call-splice", "splice_transform", arguments, version_before=state.version, actor="composer"),
         result_payload=result.to_dict(),

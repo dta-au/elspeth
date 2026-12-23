@@ -67,6 +67,7 @@ from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CO
 from elspeth.web.composer.intercepted_tools import require_owned_tools
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import redact_source_storage_path, safe_arg_error_class
 from elspeth.web.composer.state import CompositionState, EdgeContractDict, PipelineMetadata, ValidationEntryDict
 from elspeth.web.composer.tool_admission import AdmissionCapture
@@ -355,7 +356,7 @@ def _dispatch_tool(
         policy_catalog = PolicyCatalogView.for_trained_operator(catalog, plugin_snapshot)
         result = execute_tool(
             tool_name,
-            arguments,
+            ReceivedToolArguments(arguments),
             state,
             policy_catalog,
             plugin_snapshot=plugin_snapshot,

@@ -24,8 +24,8 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl, _blob_operation_path_token, content_hash
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import SourceSpec
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.repository import PostgresSessionOperationRepository

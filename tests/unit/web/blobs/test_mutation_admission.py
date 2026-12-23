@@ -22,9 +22,9 @@ from elspeth.web.blobs import service as service_module
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools import blobs
 from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.repository import _RepositoryBlobMutations
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot

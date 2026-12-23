@@ -101,7 +101,7 @@ async def test_finalization_preserves_actual_candidate_reviews_and_other_authore
     # The server's review rows change what is applied, never what the call is recorded as.
     authored = project_admitted_arguments(SetPipelineArgumentsModel.model_validate(before)).to_dict()
     assert capture.operation is not None and capture.operation.arguments_hash == stable_hash(authored)
-    assert result.changed is True
+    assert result.reviewed is not None
     assert result.context._interpretation_requirements_are_internal is True
     assert result.context.tool_arguments_hash == composer_authority_hash(inline_custody_audit_projection(result.arguments))
     assert arguments == before
@@ -135,7 +135,7 @@ async def test_no_review_no_control_finalization_keeps_original_arguments_and_co
         admission=open_call("set_pipeline", _empty_state(), context),
     )
     assert result.candidate.acceptable is True
-    assert result.changed is False
+    assert result.reviewed is None
     assert result.arguments is arguments
     assert result.context is context
 
@@ -157,7 +157,7 @@ async def test_public_canonical_rows_are_rejected_before_internal_handoff(tmp_pa
         admission=open_call("set_pipeline", state, context),
     )
     assert refused.candidate.acceptable is False
-    assert refused.changed is False
+    assert refused.reviewed is None
     assert refused.context is context
     assert refused.arguments is canonical
     assert {entry.error_code for entry in refused.candidate.result.validation.errors} == {"interpretation_requirements_invalid"}
@@ -180,7 +180,7 @@ async def test_public_resolver_field_refusal_never_gets_internal_authority(tmp_p
     )
     assert result.candidate.acceptable is False
     assert {entry.error_code for entry in result.candidate.result.validation.errors} == {"interpretation_requirements_invalid"}
-    assert result.changed is False
+    assert result.reviewed is None
     assert result.context is context
     assert result.arguments is arguments
     assert arguments == before
@@ -235,7 +235,7 @@ async def test_covered_candidate_keeps_authored_controls_and_canonical_reviews(t
         admission=open_call("set_pipeline", _empty_state(), context),
     )
     assert result.candidate.acceptable is True, result.candidate.result.to_dict()
-    assert result.changed is True
+    assert result.reviewed is not None
     assert arguments == before
     nodes = {node["id"]: node for node in result.arguments["nodes"]}
     assert set(nodes) == {"assess_ticket", "screen_prompt", "screen_response"}

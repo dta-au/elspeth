@@ -86,6 +86,7 @@ def test_the_seal_and_the_special_constructors_stay_where_they_belong() -> None:
     assert calls == {
         ("tool_batch.py", "CustodySafeArguments.of_custody"): 1,
         ("pipeline_commit.py", "CustodySafeArguments.of_stored_proposal"): 1,
+        ("pipeline_commit.py", "ReviewedPipelineArguments.of_stored_proposal"): 1,
         ("audit_storage.py", "RecordedArguments.of_checked_record"): 3,
     }
 

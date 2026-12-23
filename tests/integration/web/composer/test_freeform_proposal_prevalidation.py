@@ -54,6 +54,7 @@ from elspeth.web.composer.pipeline_custody import inline_custody_audit_projectio
 from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
@@ -528,9 +529,9 @@ def test_effect_receipt_census_matches_live_blob_mutation_declarations(tmp_path:
     plain = _valid_pipeline_args(tmp_path)
     source = _inline_pipeline_args(tmp_path)
     prompt = _inline_prompt_pipeline_args(tmp_path, "Summarize {{ row.value }}.")
-    assert EffectDomain.BLOB_STORE not in resolve_tool_effects("set_pipeline", plain).domains
+    assert EffectDomain.BLOB_STORE not in resolve_tool_effects("set_pipeline", ReceivedToolArguments(plain)).domains
     for case in (source, prompt):
-        assert EffectDomain.BLOB_STORE in resolve_tool_effects("set_pipeline", case).domains
+        assert EffectDomain.BLOB_STORE in resolve_tool_effects("set_pipeline", ReceivedToolArguments(case)).domains
     assert "emit_pipeline_proposal" not in {tool.name for tool in _REGISTERED_TOOLS}
 
 

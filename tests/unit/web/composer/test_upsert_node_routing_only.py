@@ -36,6 +36,7 @@ from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.service import ComposerServiceImpl
@@ -847,12 +848,16 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
 
 def test_the_approval_card_names_the_rewire_not_a_replacement() -> None:
     arguments = {"id": "classify", "node_type": "transform", "input": "scraped", "on_error": "errors", "routing_only": True}
-    summary = build_tool_proposal_summary(tool_name="upsert_node", arguments=arguments, redacted_arguments=stand_in_redacted(arguments))
+    summary = build_tool_proposal_summary(
+        tool_name="upsert_node", arguments=ReceivedToolArguments(arguments), redacted_arguments=stand_in_redacted(arguments)
+    )
     assert summary.summary == 'Rewire node "classify": input "scraped", on_error "errors".'
     whole = {**arguments, "routing_only": False, "plugin": "llm", "options": {}}
     assert (
         "Rewire"
-        not in build_tool_proposal_summary(tool_name="upsert_node", arguments=whole, redacted_arguments=stand_in_redacted(whole)).summary
+        not in build_tool_proposal_summary(
+            tool_name="upsert_node", arguments=ReceivedToolArguments(whole), redacted_arguments=stand_in_redacted(whole)
+        ).summary
     )
 
 

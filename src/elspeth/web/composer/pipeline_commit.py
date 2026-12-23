@@ -44,10 +44,10 @@ from elspeth.web.composer.pipeline_proposal import (
     PresentBase,
     composition_content_hash,
     is_owned_composition_state_authority,
-    owned_composition_state_execution_arguments_from_restored,
     restore_owned_composition_state_authority,
 )
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReviewedPipelineArguments
 from elspeth.web.composer.redaction import semantic_redacted_pipeline_arguments_hash
 from elspeth.web.composer.required_controls import required_control_refusal
 from elspeth.web.composer.reviewed_source_authority import (
@@ -528,17 +528,15 @@ async def prepare_pipeline_proposal_commit(
     refuse_unregistered_stored_decision_pipeline(pipeline_arguments)
     owned_state_authority = is_owned_composition_state_authority(pipeline_arguments)
     proposed_state: CompositionState | None = None
-    execution_arguments: Mapping[str, Any]
     if owned_state_authority:
         proposed_state = restore_owned_composition_state_authority(
             pipeline_arguments,
             version=current_state.version + 1,
         )
-        execution_arguments = owned_composition_state_execution_arguments_from_restored(proposed_state)
         proposed_content_hash = composition_content_hash(proposed_state)
     else:
-        execution_arguments = pipeline_arguments
         proposed_content_hash = None
+    reviewed_arguments = ReviewedPipelineArguments.of_stored_proposal(authority, restored=proposed_state)
 
     deadline = asyncio.get_running_loop().time() + float(config.timeout_seconds)
 
@@ -598,7 +596,7 @@ async def prepare_pipeline_proposal_commit(
     try:
         candidate = await bounded(
             build_set_pipeline_candidate,
-            execution_arguments,
+            reviewed_arguments.to_wire(),
             current_state,
             context,
             admission=prepared,
@@ -670,7 +668,7 @@ async def prepare_pipeline_proposal_commit(
             await bounded(
                 execute_tool,
                 "set_pipeline",
-                execution_arguments,
+                reviewed_arguments,
                 current_state,
                 policy_catalog,
                 admission=execution,
@@ -698,7 +696,6 @@ async def prepare_pipeline_proposal_commit(
                 tool_arguments_hash=authority.row.tool_arguments_hash,
                 reviewed_source_authority=context.reviewed_source_authority,
                 raise_schema_argument_errors=True,
-                _interpretation_requirements_are_internal=True,
             ),
         )
 

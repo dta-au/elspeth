@@ -2,32 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Never
+from typing import Never
 
 from pydantic import BaseModel, ValidationError
 
-from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _validate_mutation_arguments
 from elspeth.web.composer.tools.admitted_arguments import AdmittedArguments, project_admitted_arguments
 from elspeth.web.composer.tools.declarations import ToolEffects
-
-
-@dataclass(frozen=True, slots=True)
-class ReceivedToolArguments:
-    """The received, unadmitted tool arguments, held frozen for evidence and admission only.
-
-    ``deep_thaw(value)`` is a fresh mutable copy; for a decoded JSON object it equals what was received.
-    """
-
-    value: Mapping[str, Any] = field(repr=False)
-
-    def __post_init__(self) -> None:
-        freeze_fields(self, "value")
-
 
 type _Run = Callable[[CompositionState, ToolContext], ToolResult]
 type _Precondition = Callable[[CompositionState, ToolContext], ToolResult | None]
@@ -135,9 +121,9 @@ def _bind_arguments[M: BaseModel](
 ) -> ToolArgumentBinding:
     def parse(received: ReceivedToolArguments) -> M:
         if translate is None:
-            return _validate_mutation_arguments(model, deep_thaw(received.value), label)
+            return _validate_mutation_arguments(model, received.to_wire(), label)
         try:
-            return model.model_validate(deep_thaw(received.value))
+            return model.model_validate(received.to_wire())
         except ValidationError as exc:
             raise translate(received, exc) from exc
 

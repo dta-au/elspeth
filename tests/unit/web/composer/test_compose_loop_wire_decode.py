@@ -147,7 +147,7 @@ class _Turn:
             return responses.pop(0) if responses else _text_response()
 
         def _spy(tool_name: str, arguments: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-            self.handler_arguments[tool_name] = json.loads(json.dumps(arguments))
+            self.handler_arguments[tool_name] = json.loads(json.dumps(arguments.to_wire()))
             return _real_execute_tool(tool_name, arguments, *args, **kwargs)
 
         with patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=_spy):

@@ -11,9 +11,10 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer._response_json import parse_frozen_response_json
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.admitted_arguments import project_admitted_arguments
-from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments
+from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.tools.wire_projection import decode_wire_arguments
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tool_path_parity import FIXTURES

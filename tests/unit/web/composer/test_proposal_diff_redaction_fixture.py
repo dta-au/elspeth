@@ -33,6 +33,7 @@ from pydantic import ValidationError
 from scripts.cicd import composer_frontend_wire as frontend
 
 from elspeth.web.composer.proposals import build_tool_proposal_summary
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from tests.helpers.call_arguments import stand_in_redacted
@@ -53,7 +54,9 @@ def test_inline_proposal_generic_review_preserves_the_authored_presence() -> Non
     assert actual["source"]["description"] is None
     assert json.loads(actual["source"]["options"])["entry_count"] == 0
     assert json.loads(json.dumps(actual)) == case["redacted"]
-    summary = build_tool_proposal_summary(tool_name=case["tool"], arguments=arguments, redacted_arguments=stand_in_redacted(actual))
+    summary = build_tool_proposal_summary(
+        tool_name=case["tool"], arguments=ReceivedToolArguments(arguments), redacted_arguments=stand_in_redacted(actual)
+    )
     assert summary.summary == case["proposal_summary"]
     assert summary.summary == "Replace the pipeline with 1 input, 0 processing nodes, and 0 outputs."
 
@@ -105,7 +108,7 @@ def test_recorded_redaction_matches_the_live_redactor(case_name: str) -> None:
     )
     assert (
         build_tool_proposal_summary(
-            tool_name=case["tool"], arguments=case["arguments"], redacted_arguments=stand_in_redacted(actual)
+            tool_name=case["tool"], arguments=ReceivedToolArguments(case["arguments"]), redacted_arguments=stand_in_redacted(actual)
         ).summary
         == case["proposal_summary"]
     )
