@@ -1231,14 +1231,15 @@ def test_another_request_is_another_address(other):
     assert not _is_same_address(other, _GIVEN)
 
 
-@pytest.mark.parametrize("damaged", ["request_url", "logical_url"])
+@pytest.mark.parametrize("damaged", ["request_url", "logical_url", "location"])
 def test_replay_refuses_a_recorded_address_with_a_hidden_part(mock_execution, mock_telemetry_emit, monkeypatch, damaged):
     """Live keeps no response for such an address, so only a damaged record has one."""
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key-for-fingerprinting")
     monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
-    address = "https://api.example.com/raw?token=value-1"
+    address = "https://api.example.com/raw" if damaged == "location" else "https://api.example.com/raw?token=value-1"
+    headers = [["location", "https://user:value-1@api.example.com/"]] if damaged == "location" else []
     recorded = fingerprint_url(address)
-    transport = {"body_b64": base64.b64encode(b"ok").decode("ascii"), "headers": [], "request_url": recorded, "logical_url": recorded}
+    transport = {"body_b64": base64.b64encode(b"ok").decode("ascii"), "headers": headers, "request_url": recorded, "logical_url": recorded}
     payload = {"status_code": 200, "headers": {}, "body_size": 2, "body": "ok", "transport": transport}
 
     class _ReplaySession:
@@ -1265,8 +1266,8 @@ def test_replay_refuses_a_recorded_address_with_a_hidden_part(mock_execution, mo
         scheme="https",
         bare_hostname="api.example.com",
     )
-    if damaged == "request_url":
-        with pytest.raises(AuditIntegrityError, match="unsafe transport URL"):
+    if damaged != "logical_url":
+        with pytest.raises(AuditIntegrityError, match="unsafe transport URL" if damaged == "request_url" else "unsafe transport headers"):
             client.get(address, response_classifier=accept_http_response)
     else:
         with pytest.raises(AuditIntegrityError, match="unsafe logical URL"):

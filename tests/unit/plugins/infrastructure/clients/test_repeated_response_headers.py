@@ -12,7 +12,7 @@ import pytest
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.core.security.web import SSRFBlockedError
 from elspeth.plugins.infrastructure.clients.fingerprinting import audited_response_headers
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, _http_error_evidence
 from tests.fixtures.factories import make_context
 from tests.unit.plugins.transforms.test_blob_fetch import _call, _safe_request_for
 from tests.unit.plugins.transforms.test_web_scrape import _mock_getaddrinfo
@@ -230,3 +230,35 @@ def test_an_operation_address_is_kept_unless_a_part_is_hidden(name: str, value: 
     found = audited_response_headers([(name, value)])
     assert found.exact is exact
     assert found.fields == ((name, value),) if exact else _CANARY not in repr(found.fields)
+
+
+def test_links_are_judged_as_one_list_too() -> None:
+    values = tuple(f"</{name * 3000}>; rel=next" for name in "ab")
+    assert all(audited_response_headers([("link", value)]).exact for value in values)
+    assert _fetch("get", "link", values).responses()[-1].transport is None
+
+
+def test_response_keeps_the_parse_of_the_whole_link_list() -> None:
+    response = httpx.Response(200, headers=[("link", "</a>; rel=next"), ("link", "</b>; rel=prev")])
+    assert audited_response_headers(response.headers.multi_items(), response=response).exact
+    assert response.extensions["elspeth_link_assessment"].raw == response.headers["link"]
+
+
+def test_received_and_observed_headers_are_both_judged() -> None:
+    with _client("get", []) as (client, _seen):
+        for received, observed, kept in ((_PLAIN, _PLAIN, True), (_PLAIN, _USER, False), (_USER, _PLAIN, False)):
+            response = httpx.Response(200, headers={"location": observed}, request=httpx.Request("GET", "https://example.com/"))
+            response.extensions["elspeth_received_headers"] = httpx.Headers({"location": received})
+            assert (client._build_replay_transport(response) is not None) is kept
+
+
+def test_two_targets_are_no_error_if_none_is_followed() -> None:
+    with _client("twice", [(b"location", b"/a"), (b"location", b"/b")]) as (client, seen):
+        response = client.get("https://example.com/start", response_classifier=lambda _: None)
+    assert (response.status_code, len(seen.requested)) == (302, 1)
+    assert seen.responses()[-1].headers["location"] == "/a, /b"
+
+
+def test_evidence_of_a_hop_has_the_recorded_address() -> None:
+    evidence = _http_error_evidence(httpx.ConnectError(f"cannot reach {_USER}"))
+    assert evidence.message == "cannot reach https://c.example/"
