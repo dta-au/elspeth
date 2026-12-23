@@ -17,6 +17,7 @@ from hashlib import sha256
 from itertools import batched
 from uuid import uuid4
 
+import structlog
 from sqlalchemy import Connection, or_, select
 
 from elspeth.contracts.hashing import stable_hash
@@ -27,8 +28,10 @@ from elspeth.contracts.payload_identity import (
     PayloadAssociation,
     PayloadAttemptError,
     PayloadAuthority,
+    PayloadAuthorityError,
     PayloadBinding,
     PayloadHolderKind,
+    PayloadLedgerError,
     PayloadPinError,
     PinMember,
     ShareGrant,
@@ -60,12 +63,23 @@ from elspeth.core.payload_ledger.provisioning import PARENT_NAMESPACE, SHARE_NAM
 from elspeth.core.payload_ledger.publication import PayloadObligation, PublicationReceipt, matches_publication_on
 from elspeth.core.payload_ledger.runtime import _ledger, _policy, _verify_root
 
+_log = structlog.get_logger()
+
 _PAGE = 100
 _PIN_DURATION = timedelta(minutes=5)
 
 
 class ImportPending(PayloadPinError):
     """The original pin remains unreleased and no acceptance has committed."""
+
+
+# What the evidence of one pin, grant or stage raises when it is damaged.
+# Contention, deadline, binding and commit faults are not among these.
+_DAMAGED_DECISION = (PayloadPinError, PayloadAuthorityError, PayloadAttemptError)
+
+
+def _report_refused_expiry(decision: str, identifier: str, error: PayloadLedgerError) -> None:
+    _log.error("share_expiry_refused", decision=decision, identifier=identifier, error_type=type(error).__name__, reason=str(error))
 
 
 def _publication_id(holder: HolderKey) -> str:
@@ -479,7 +493,11 @@ class ShareGrants:
             retire_staging_on(conn, self.binding, stage, retirement_id=disposition)
 
     def cleanup(self, *, limit: int) -> int:
-        """Settle at most one bounded page of expired SHARE decisions. Never remove payload bytes."""
+        """Settle at most one bounded page of expired SHARE decisions. Never remove payload bytes.
+
+        A decision whose own evidence is damaged is reported and stays
+        unsettled. A fault of the store or the transaction ends the pass.
+        """
         if type(limit) is not int or not 1 <= limit <= _PAGE:
             raise PayloadPinError("Invalid share cleanup batch size")
         p, g, h = pin_rows.c, grants.c, holders.c
@@ -518,15 +536,31 @@ class ShareGrants:
                 .order_by(h.expires_at, h.holder_id, h.generation)
                 .limit(limit - len(pin_ids) - len(grant_ids))
             ).all()
+        settled = 0
         for pin_id in pin_ids:
-            with self._transaction() as conn:
-                pin = _load_pin_on(conn, self.binding, pin_id)
-            self._release(pin, expired=True)
+            try:
+                with self._transaction() as conn:
+                    pin = _load_pin_on(conn, self.binding, pin_id)
+                self._release(pin, expired=True)
+            except _DAMAGED_DECISION as exc:
+                _report_refused_expiry("pin", pin_id, exc)
+                continue
+            settled += 1
         for grant_id, generation in grant_ids:
-            with self._transaction() as conn:
-                grant = _grant_on(conn, grant_id, generation=generation)
-            self.close(grant, expired=True)
+            try:
+                with self._transaction() as conn:
+                    grant = _grant_on(conn, grant_id, generation=generation)
+                self.close(grant, expired=True)
+            except _DAMAGED_DECISION as exc:
+                _report_refused_expiry("grant", grant_id, exc)
+                continue
+            settled += 1
         for holder_id, generation, owner_id, reservation in stages:
-            key = HolderKey(PayloadHolderKind.SHARE, holder_id, generation)
-            self._retire(PayloadAuthority(key, owner_id, None, reservation_id=reservation), expired=True)
-        return len(pin_ids) + len(grant_ids) + len(stages)
+            try:
+                key = HolderKey(PayloadHolderKind.SHARE, holder_id, generation)
+                self._retire(PayloadAuthority(key, owner_id, None, reservation_id=reservation), expired=True)
+            except _DAMAGED_DECISION as exc:
+                _report_refused_expiry("stage", holder_id, exc)
+                continue
+            settled += 1
+        return settled

@@ -15,6 +15,7 @@ import json
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -36,9 +37,16 @@ from elspeth.web.composer.yaml_importer import MAX_RUNTIME_YAML_IMPORT_CHARS
 from elspeth.web.config import WebSettings
 from elspeth.web.plugin_policy.availability import RequestPluginSnapshotFactory
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
-from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineIntegrityError
+from elspeth.web.sessions import archive_quarantine
+from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineIdentity, ArchiveQuarantineIntegrityError
 from elspeth.web.sessions.composer_app_services import composer_app_services
-from elspeth.web.sessions.models import blobs_table, sessions_table, shared_import_files_table, shared_imports_table
+from elspeth.web.sessions.models import (
+    blobs_table,
+    sessions_table,
+    shared_import_attempts_table,
+    shared_import_files_table,
+    shared_imports_table,
+)
 from elspeth.web.sessions.protocol import CompositionStateData, SessionNotFoundError
 from elspeth.web.sessions.shared_imports import ImportRecord
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -1041,6 +1049,89 @@ def test_import_archive_cancellation_escapes_unchanged(client: SyncASGITestClien
     assert error.__cause__ is None
     assert len(archived) == 1
     assert counter.calls == []
+
+
+def _abandoned_draft(client: SyncASGITestClient, actor: _Actor, token: str, created: list[UUID], monkeypatch: pytest.MonkeyPatch) -> UUID:
+    """A draft whose import failed and whose deletion never ran."""
+    created.clear()
+
+    async def failing_seed(**_kwargs: object) -> None:
+        raise RuntimeError("seed failed after session creation")
+
+    async def never_deleted(session_id: UUID) -> None:
+        assert session_id == created[0]
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(client.app.state, "library_state_seeder", failing_seed)
+        stopped.setattr(client.app.state.session_service, "archive_session", never_deleted)
+        with pytest.raises(RuntimeError, match="seed failed after session creation"):
+            _import(client, actor, token)
+    (draft,) = created
+    return draft
+
+
+def _interrupt_deletion(client: SyncASGITestClient, draft: UUID, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Leave what a server killed while it records the deletion of ``draft`` leaves on disk."""
+
+    class Killed(BaseException):
+        pass
+
+    def killed(*_args: object) -> None:
+        raise Killed
+
+    data_dir = client.app.state.settings.data_dir
+    identity = ArchiveQuarantineIdentity(session_id=draft, operation_id=uuid4(), operation_epoch=1)
+    with monkeypatch.context() as stopped:
+        stopped.setattr(archive_quarantine, "_publish_manifest", killed)
+        with pytest.raises(Killed):
+            archive_quarantine.prepare_archive_quarantine(data_dir, identity, source_present=True)
+    leftover = archive_quarantine.archive_quarantine_paths(data_dir, identity).manifest_temp
+    assert leftover.is_file()
+    return leftover
+
+
+@pytest.mark.parametrize("keyed_retry", [False, True])
+def test_one_undeletable_draft_does_not_stop_another_users_import(
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], monkeypatch: pytest.MonkeyPatch, keyed_retry: bool
+) -> None:
+    """A draft whose deletion cannot finish costs only itself; the sweep goes on to the next draft."""
+    shared = _tom_shares(client, actor)
+    key = str(uuid4()) if keyed_retry else None
+    if keyed_retry:
+        with monkeypatch.context() as changed:
+            changed.setattr(client.app.state.blob_service, "_max_storage_per_session", 1)
+            assert _import(client, actor, shared.token, as_user=_TOM, key=key).status_code == 413
+    damaged = _abandoned_draft(client, actor, shared.token, created_sessions, monkeypatch)
+    sound = _abandoned_draft(client, actor, shared.token, created_sessions, monkeypatch)
+    assert _stored_session_ids(client, _CHRIS) == {str(damaged), str(sound)}
+    # Both are now older than the sweep's idle interval; the damaged one comes first.
+    with client.app.state.session_engine.begin() as conn:
+        for day, draft in enumerate((damaged, sound), start=1):
+            aged = conn.execute(
+                shared_import_attempts_table.update()
+                .where(shared_import_attempts_table.c.session_id == str(draft))
+                .values(created_at=datetime(2026, 1, day, tzinfo=UTC))
+            )
+            assert aged.rowcount == 1
+    leftover = _interrupt_deletion(client, damaged, monkeypatch)
+
+    with capture_logs() as logs:
+        response = _import(client, actor, shared.token, as_user=_TOM, key=key)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["session_id"] in _session_ids(client, actor, _TOM)
+    # The damaged draft is kept, stays hidden from its user and is reported. The sound one is gone.
+    assert _stored_session_ids(client, _CHRIS) == {str(damaged)}
+    assert leftover.is_file()
+    assert _session_ids(client, actor, _CHRIS) == set()
+    reported = [entry for entry in logs if entry["event"] == "shared_import_draft_cleanup_failed"]
+    assert [(entry["session_id"], entry["error_type"], entry["log_level"]) for entry in reported] == [
+        (str(damaged), "ArchiveQuarantineIntegrityError", "error")
+    ]
+    assert str(client.app.state.settings.data_dir) not in str(reported)
+    # Its own deletion still refuses.
+    with pytest.raises(ArchiveQuarantineIntegrityError, match="invalid entry set"):
+        asyncio.run(client.app.state.session_service.archive_session(damaged))
 
 
 def test_import_blank_pipeline_name_uses_fallback_title(client: SyncASGITestClient, actor: _Actor) -> None:

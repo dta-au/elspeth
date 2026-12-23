@@ -2394,6 +2394,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("SessionImportRepository.resolve", "construct value", "grants: ShareGrants"),
         ("SessionImportRepository.resolve", "construct value", "isinstance(grants, ShareGrants)"),
         ("SessionImportRepository.reconcile", "construct value", "grants: ShareGrants"),
+        ("SessionImportRepository.reconcile", "construct value", "isinstance(grants, ShareGrants)"),
     ),
     "web/sessions/locking.py": (
         ("filesystem_session_lock", "filesystem", "resolved_root.mkdir(mode=448, parents=True, exist_ok=True)"),

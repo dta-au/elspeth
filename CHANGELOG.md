@@ -551,6 +551,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   such rows to reach the sound ones, logs each one once per process and reads
   it again every minute in case it was repaired. Each scan still reads past
   them, so remove or repair damaged rows if there are thousands.
+- A shared pipeline can be imported while another user's unfinished import is
+  damaged. The damaged import stays hidden, is kept as it is and is logged.
 - One stored Composer operation whose text is not valid UTF-8 no longer stops
   the worker and admission for every other session on SQLite. A lost or
   locked database is still reported as before.

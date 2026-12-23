@@ -29,6 +29,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast
 from uuid import UUID, uuid4
 
+import structlog
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
 
@@ -82,6 +83,8 @@ if TYPE_CHECKING:
     from elspeth.web.sessions.routes.workflow.library import LibraryStateSeeder
 
 __all__ = ["ImportArchiveFailed", "ImportNotAllowedError", "import_shared_snapshot"]
+
+_log = structlog.get_logger()
 
 _FALLBACK_TITLE = "Copy of shared pipeline"
 _CLEANUP_PAGE = 10
@@ -378,13 +381,26 @@ def _published(record: ImportRecord) -> SharedImportResponse:
 
 
 async def _archive_orphans(repository: SessionImportRepository, session_service: SessionServiceProtocol) -> None:
-    """Withdraw inactive drafts before admitting more private storage."""
+    """Withdraw inactive drafts before admitting more private storage.
+
+    The drafts belong to any user, not to the one whose import runs this pass.
+    A draft that cannot be deleted is reported and stays withdrawn and hidden;
+    it never ends this import.
+    """
     for orphan in await run_pinned_worker(repository.orphans, limit=_CLEANUP_PAGE, idle_seconds=_ORPHAN_AFTER_SECONDS):
         try:
             await session_service.archive_session(orphan)
         except (SessionNotFoundError, SessionOperationConflictError):
             # A concurrent cleanup has already removed or claimed this draft.
             continue
+        except Exception as exc:
+            # The error's own text can name a local path, so only its type is recorded.
+            _log.error(
+                "shared_import_draft_cleanup_failed",
+                session_id=str(orphan),
+                error_type=type(exc).__name__,
+                errno=exc.errno if isinstance(exc, OSError) else None,
+            )
 
 
 async def _prepare(

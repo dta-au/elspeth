@@ -15,6 +15,7 @@ from itertools import batched
 from typing import TYPE_CHECKING, get_args
 from uuid import UUID
 
+import structlog
 from sqlalchemy import ColumnElement, Connection, Engine, RowMapping, func, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -22,7 +23,14 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
-from elspeth.contracts.payload_identity import HolderKey, ImportAcceptance, PayloadHolderKind, PayloadPinError, ShareGrant
+from elspeth.contracts.payload_identity import (
+    HolderKey,
+    ImportAcceptance,
+    PayloadHolderKind,
+    PayloadLedgerError,
+    PayloadPinError,
+    ShareGrant,
+)
 from elspeth.core.payload_ledger.grants import ImportPending, ShareGrants
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.models import (
@@ -44,6 +52,8 @@ if TYPE_CHECKING:
 _METADATA = tuple(column for column in imports.c if column.name != "snapshot")
 _FILE_PAGE = 100
 _OPEN_LIMIT = 10
+
+_log = structlog.get_logger()
 
 
 class ImportConflict(Exception):
@@ -210,6 +220,23 @@ class ImportRecord:
 
 
 def _record(row: RowMapping) -> ImportRecord:
+    """Read one stored record. A row that does not form one is damage, whatever column holds it."""
+    try:
+        return _parse_record(row)
+    except (PayloadLedgerError, ValueError) as exc:
+        raise AuditIntegrityError("Stored shared import record cannot be read") from exc
+
+
+def _report_damaged(import_id: str, error: AuditIntegrityError) -> None:
+    """Record a damaged import that a cleanup pass leaves untouched.
+
+    The pass runs inside another user's request, so the damage must not end
+    it. The record's own reads and writes still fail closed.
+    """
+    _log.error("shared_import_record_damaged", import_id=import_id, reason=str(error))
+
+
+def _parse_record(row: RowMapping) -> ImportRecord:
     manifest = CopyManifest(
         ImportRequest(row["user_id"], row["auth_provider_type"], UUID(row["request_id"]), row["token_hash"], row["keyed"]),
         row["import_id"],
@@ -638,7 +665,11 @@ class SessionImportRepository:
             )
             settled = 0
             for row in candidates:
-                current = _record(row)
+                try:
+                    current = _record(row)
+                except AuditIntegrityError as exc:
+                    _report_damaged(row["import_id"], exc)
+                    continue
                 if conn.scalar(select(a.session_id).where(a.import_id == current.manifest.import_id).limit(1)) is not None:
                     continue
                 self._discard_on(conn, current)
@@ -649,6 +680,8 @@ class SessionImportRepository:
         """Resolve a bounded page of abandoned transfers and lost acceptance replies."""
         if type(limit) is not int or not 1 <= limit <= _FILE_PAGE:
             raise ValueError("Expected a bounded shared import page")
+        if not isinstance(grants, ShareGrants):
+            raise AuditIntegrityError("Expected the registered share grant authority")
         i = imports.c
         with self.engine.connect() as conn:
             page = (
@@ -658,10 +691,12 @@ class SessionImportRepository:
             )
         settled = 0
         for row in page:
-            manifest = _record(row).manifest
             try:
-                self.resolve(manifest, grants)
+                self.resolve(_record(row).manifest, grants)
             except ImportPending:
+                continue
+            except AuditIntegrityError as exc:
+                _report_damaged(row["import_id"], exc)
                 continue
             settled += 1
         return settled
@@ -692,7 +727,11 @@ class SessionImportRepository:
             raise ImportConflict("The import attempt was already withdrawn")
 
     def orphans(self, *, limit: int, idle_seconds: int) -> tuple[UUID, ...]:
-        """Fence a bounded page of interrupted attempts before ordinary session archival."""
+        """Fence a bounded page of interrupted attempts before ordinary session archival.
+
+        An attempt that is not an unpublished draft of its own import is
+        reported and left as it is: it is never withdrawn or returned for deletion.
+        """
         if type(limit) is not int or not 1 <= limit <= _FILE_PAGE or type(idle_seconds) is not int or idle_seconds < 1:
             raise ValueError("Expected a bounded cleanup page and positive idle interval")
         a, f = attempts.c, session_operation_fences_table.c
@@ -700,18 +739,24 @@ class SessionImportRepository:
             now = database_now(conn)
             busy = select(f.session_id).where(f.session_id == a.session_id, f.released_at.is_(None), f.lease_expires_at > now).exists()
             stale = (
-                select(a.session_id)
+                select(a.session_id, a.import_id)
                 .where(a.created_at <= now - timedelta(seconds=idle_seconds), ~busy)
                 .order_by(a.created_at, a.session_id)
                 .limit(limit)
                 .with_for_update(skip_locked=True)
             )
-            # Updating the same attempt row as publication establishes a
-            # single winner. An already withdrawn draft can be retried.
-            withdrawn = conn.execute(
-                attempts.update().where(a.session_id.in_(stale)).values(abandoned_at=now).returning(a.session_id, a.import_id)
-            ).all()
-            for sid, identifier in withdrawn:
+            drafts: list[str] = []
+            for sid, identifier in conn.execute(stale).all():
                 row = conn.execute(select(*_METADATA).where(imports.c.import_id == identifier)).mappings().one()
-                _require_draft_on(conn, _record(row), sid)
-            return tuple(UUID(sid) for sid, _ in withdrawn)
+                try:
+                    _require_draft_on(conn, _record(row), sid)
+                except AuditIntegrityError as exc:
+                    _log.error("shared_import_draft_unfit", session_id=sid, import_id=identifier, reason=str(exc))
+                    continue
+                drafts.append(sid)
+            # Locking and then updating the same attempt row as publication
+            # establishes a single winner. An already withdrawn draft can be retried.
+            withdrawn = conn.execute(attempts.update().where(a.session_id.in_(drafts)).values(abandoned_at=now))
+            if withdrawn.rowcount != len(drafts):
+                raise AuditIntegrityError("Shared import withdrawal was not retained")
+            return tuple(UUID(sid) for sid in drafts)
