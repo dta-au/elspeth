@@ -838,6 +838,8 @@ async def _failed_http_release_child(
         else cleanup_error_type("private lease failure detail")
     )
     lease.close_error = cleanup_error
+    # The store's own answer that the lease is gone (here: a later operation has the row) is a lost lease and no failure.
+    lease_is_gone = cleanup_error_type is SessionOperationFenceLost
     monkeypatch = pytest.MonkeyPatch()
     acquired = _install_acquire(monkeypatch, lease)
     execution_service = _RouteExecutionService(uuid4())
@@ -864,24 +866,33 @@ async def _failed_http_release_child(
                 execution_service.allowed.set()
             completed, _ = await asyncio.wait({request_task}, timeout=2)
             assert request_task in completed, "actual request remained pending after both gates opened"
-            with pytest.raises(BaseExceptionGroup) as retained:
-                request_task.result()
-    leaves = _original_leaves(retained.value)
+            if lease_is_gone and not repeat_cancellation:
+                assert request_task.cancelled(), "the request did not end with its own cancellation alone"
+                retained = None
+            else:
+                with pytest.raises(BaseExceptionGroup) as retained:
+                    request_task.result()
     assert len(execution_service.cancellation_originals) == 1
     primary = execution_service.cancellation_originals[0]
-    assert leaves[0] is primary
-    assert cleanup_error in leaves and sum(leaf is cleanup_error for leaf in leaves) == 1
     assert len(observer.delivered) == int(repeat_cancellation)
-    _assert_exact_cancellation_originals(retained.value, [primary, *observer.delivered])
-    assert len({id(leaf) for leaf in leaves}) == len(leaves)
-    assert len(leaves) == 2 + int(repeat_cancellation)
+    if retained is not None:
+        leaves = _original_leaves(retained.value)
+        assert leaves[0] is primary
+        _assert_exact_cancellation_originals(retained.value, [primary, *observer.delivered])
+        assert len({id(leaf) for leaf in leaves}) == len(leaves)
+        if lease_is_gone:
+            # A close that finds its lease gone raises nothing of its own beside the cancellations.
+            assert cleanup_error not in leaves and len(leaves) == 2
+        else:
+            assert cleanup_error in leaves and sum(leaf is cleanup_error for leaf in leaves) == 1
+            assert len(leaves) == 2 + int(repeat_cancellation)
     log_error.assert_not_called()
     assert len(acquired) == 1 and lease.actual is not None
     obligation = lease.actual.execution_obligation
     assert obligation is not None and acquired[0]["execution_obligation"] is obligation
     assert obligation.lease is lease.actual and obligation.registry is session_service.registry
     assert lease.close_calls == 1 and lease.close_finished.is_set() and not lease.close_cancelled
-    assert obligation.lifecycle_original_error is cleanup_error
+    assert obligation.lifecycle_original_error is (None if lease_is_gone else cleanup_error)
     release = obligation.release_submission
     assert release is not None and release.future is not None and release.reservation is not None
     session_service.registry.observe_ready()
@@ -891,29 +902,42 @@ async def _failed_http_release_child(
     assert release.reservation.released and release.callback_return_observed
     assert receipt.callable_finished and receipt.exited and not receipt.impossible
     assert session_service.observation.release_calls == [lease.actual.context]
-    assert not obligation.release_succeeded and not obligation.release_lost and not obligation.retired
+    # The entry is settled and leaves the registry: with a recorded failure, or as a lease that is gone and no more.
+    assert not obligation.release_succeeded and not obligation.release_lost
+    assert obligation.settlement is (ExecutionSettlement.GIVEN_UP if lease_is_gone else ExecutionSettlement.FAILED)
+    assert obligation.retired
     assert release.domain_refusal is None, "a pre-SQL exception cannot issue canonical terminal loss"
-    assert session_service.registry.has_pending_physical_owners()
+    assert not session_service.registry.has_pending_physical_owners()
+    assert [leaf for original in session_service.registry._failures for leaf in _original_leaves(original)] == (
+        [] if lease_is_gone else [cleanup_error]
+    )
     assert session_service.registry.executor_finalizer is None
     assert not session_service.registry._executor_allocation_declared
     assert session_service.registry._execution_executor is None
     assert not session_service.registry.executor_join_succeeded
-    custody.witness_cleanup_original(cleanup_error)
+    if not lease_is_gone:
+        custody.witness_cleanup_original(cleanup_error)
+    # No entry is left, so the fixture's close ends.
     shutdown = asyncio.create_task(custody.close())
-    await asyncio.sleep(0)
-    assert not shutdown.done()
-    with pytest.raises(BaseExceptionGroup) as refused:
+    ended, _ = await asyncio.wait({shutdown}, timeout=10)
+    assert ended, "the fixture's close did not end although no entry was left"
+    assert shutdown.exception() is None
+    if lease_is_gone:
         session_service.registry.assert_completed()
-    assert any(leaf is cleanup_error for leaf in _original_leaves(refused.value))
+    else:
+        with pytest.raises(BaseExceptionGroup) as refused:
+            session_service.registry.assert_completed()
+        assert any(leaf is cleanup_error for leaf in _original_leaves(refused.value))
     assert not custody.recovery.watchdog.completed
     _atomic_child_checkpoint(
         root / "checkpoint.json",
         {
             "exact_primary_and_release_originals": True,
             "actual_failed_release_future_exited": True,
-            "actual_registry_retained_pending": True,
+            "release_settled_and_entry_left": True,
             "no_private_executor_allocated": True,
-            "shutdown_pending_and_complete_refused": True,
+            "shutdown_ended": True,
+            "complete_refused": not lease_is_gone,
             "watchdog_completion_unsent": True,
         },
     )
@@ -961,9 +985,11 @@ def _run_failed_http_release_child(
             expected = {
                 "exact_primary_and_release_originals": True,
                 "actual_failed_release_future_exited": True,
-                "actual_registry_retained_pending": True,
+                "release_settled_and_entry_left": True,
                 "no_private_executor_allocated": True,
-                "shutdown_pending_and_complete_refused": True,
+                "shutdown_ended": True,
+                # A lease that is gone is no failure: only a failed release is recorded and refuses the completion.
+                "complete_refused": cleanup_error_type is not SessionOperationFenceLost,
                 "watchdog_completion_unsent": True,
             }
             if setup_after_arm:

@@ -21,7 +21,7 @@ from elspeth.web.coordination import membership_lifecycle
 from elspeth.web.coordination.membership_authority import RepositoryWebInstanceMembershipAuthority
 from elspeth.web.coordination.membership_lifecycle import RegisteredWebInstanceMembership, heartbeat_interval_seconds
 from elspeth.web.process_recovery import ProcessRecovery
-from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker
+from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker, _PollExit
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -274,10 +274,10 @@ async def test_composer_loop_survives_refusal_below_cap() -> None:
     refusals = 0
     actual = async_workers._acquire_admission
 
-    async def observe_refusal() -> None:
+    async def observe_refusal(run_call: async_workers.RunWorkerCall | None) -> None:
         nonlocal refusals
         try:
-            await actual()
+            await actual(run_call)
         except async_workers.AsyncWorkerAdmissionTimeoutError:
             refusals += 1
             raise
@@ -301,41 +301,51 @@ async def test_composer_loop_survives_refusal_below_cap() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timing_sensitive
-async def test_composer_loop_escalates_at_refusal_cap() -> None:
+@pytest.mark.parametrize("ended_by", ["its stop", "the server's drain"])
+async def test_composer_loop_is_not_ended_by_refused_places_and_ends_when_it_is_stopped(
+    ended_by: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scan that finds no free worker says nothing about the store: ten of them in a row leave the loop at work.
+
+    The loop then serves its scans again, and it ends when it is stopped or the
+    server drains. What else ends it is a fault the store answers with, five
+    scans in a row; a refused place neither counts towards those five nor
+    starts their count again.
+    """
     hold = _PoolHold()
     owner = _composer_loop()
-    calls = 0
-    fifth_entered = asyncio.Event()
-    fifth_allowed = asyncio.Event()
+    scans = 0
 
     async def reap_once() -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 5:
-            fifth_entered.set()
-            await fifth_allowed.wait()
+        nonlocal scans
+        scans += 1
         await async_workers.run_sync_in_worker(lambda: None)
 
     owner.reap_once = reap_once
-    task: asyncio.Task[None] | None = None
+    # The pool is full before the loop makes its first scan. A scan that is let in while the places fill would wait in
+    # the pool's queue behind the holders, and no scan would follow it.
+    await hold.hold()
+    loop_task = asyncio.create_task(ComposerAsyncWorker._loop(owner))
     try:
-        await hold.hold()
-        loop_task = task = asyncio.create_task(ComposerAsyncWorker._loop(owner))
-        assert await _eventually(lambda: fifth_entered.is_set() or loop_task.done(), seconds=9)
-        assert calls == 5 and not loop_task.done(), "four refusals must leave the composer loop active"
-        fifth_allowed.set()
-        with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError):
-            await asyncio.wait_for(loop_task, timeout=3)
-        assert calls == 5
-    finally:
-        fifth_allowed.set()
         try:
-            await hold.free()
+            # A place is refused after the ordinary wait, shortened here so that ten refusals take about a second and
+            # no wall-clock bound decides the case. The eleventh scan begins after ten refusals.
+            monkeypatch.setattr(async_workers, "ADMISSION_WAIT_SECONDS", 0.05)
+            assert await _eventually(lambda: scans > 10 or loop_task.done(), seconds=25)
+            assert not loop_task.done(), "refused places in a row ended the Composer loop"
         finally:
-            if task is not None and not task.done():
-                owner._stopping = True
-                owner._wake.set()
-                await _stop(task)
+            await hold.free()
+        served_from = scans
+        assert await _eventually(lambda: scans > served_from + 3 or loop_task.done(), seconds=5)
+        assert not loop_task.done(), "the Composer loop ended although workers were free again"
+        if ended_by == "its stop":
+            owner._stopping = True
+        else:
+            owner._instance_draining.set()
+        owner._wake.set()
+        assert await asyncio.wait_for(loop_task, timeout=5) is _PollExit.DRAINED
+    finally:
+        await _stop(loop_task)
 
 
 @pytest.mark.asyncio

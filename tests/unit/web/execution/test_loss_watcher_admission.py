@@ -216,10 +216,10 @@ async def test_refused_poll_stays_live_and_carries_peer_cancel(tmp_path: Path, e
         refusals = 0
         actual = async_workers._acquire_admission
 
-        async def count_refusals() -> None:
+        async def count_refusals(run_call: async_workers.RunWorkerCall | None) -> None:
             nonlocal refusals
             try:
-                await actual()
+                await actual(run_call)
             except async_workers.AsyncWorkerAdmissionTimeoutError:
                 refusals += 1
                 raise
@@ -249,9 +249,9 @@ async def test_lease_loss_is_seen_after_refusal(tmp_path: Path, execution_fixtur
         actual = async_workers._acquire_admission
         refused = asyncio.Event()
 
-        async def observe_refusal() -> None:
+        async def observe_refusal(run_call: async_workers.RunWorkerCall | None) -> None:
             try:
-                await actual()
+                await actual(run_call)
             except async_workers.AsyncWorkerAdmissionTimeoutError:
                 refused.set()
                 raise
