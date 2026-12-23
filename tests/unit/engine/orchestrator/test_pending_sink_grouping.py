@@ -50,8 +50,15 @@ class _PipelineConfigFake:
     sink_effect_bindings: dict[str, object] = field(default_factory=dict)
 
 
+class _NoOpenWrites:
+    """The audit of a run that was not cut: no output write is open."""
+
+    def get_open_pipeline_effects(self, run_id: str) -> tuple[()]:
+        return ()
+
+
 def _recorder_factory_fake() -> _RecorderFactoryFake:
-    return _RecorderFactoryFake(execution=object(), data_flow=object())
+    return _RecorderFactoryFake(execution=SimpleNamespace(sink_effects=_NoOpenWrites()), data_flow=object())
 
 
 # =============================================================================
