@@ -1,6 +1,6 @@
 # Checkpoint/Resume Example
 
-Demonstrates crash recovery and graceful shutdown. The pipeline checkpoints its progress periodically, allowing interrupted runs to resume without reprocessing completed rows.
+Demonstrates crash recovery and graceful shutdown. Finished rows are recorded with the output write itself, so an interrupted run resumes without repeating them. Checkpoints keep the trigger times of open batches.
 
 ## What This Shows
 
@@ -75,7 +75,7 @@ resume path once implemented.
 ```yaml
 checkpoint:
   enabled: true
-  frequency: every_n          # Checkpoint every N rows
+  frequency: every_n          # At most one checkpoint per output write
   checkpoint_interval: 5      # N = 5 rows
 ```
 
@@ -83,9 +83,14 @@ checkpoint:
 
 | Frequency | Trade-off |
 |-----------|-----------|
-| `every_row` | Safest for persisted-row replay. Higher I/O overhead. |
-| `every_n` | Balanced — fewer checkpoint writes, but a mid-source interrupt may be refused if unread source rows could exist. |
-| `aggregation_only` | Fastest — only checkpoint at aggregation boundaries. |
+| `every_row` | One checkpoint for each output write. |
+| `every_n` | One checkpoint for each output write in which a multiple of N finished rows is reached. |
+| `aggregation_only` | The same as `every_row`: the two values act alike today. |
+
+Finished rows are recorded with the output write, not in the checkpoint, so
+the frequency does not decide how many rows a resume repeats. Whatever the
+frequency, a mid-source interrupt may be refused if unread source rows could
+exist.
 
 ## Graceful Shutdown
 

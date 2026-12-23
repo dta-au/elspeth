@@ -1065,7 +1065,7 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 | `aws_s3` | Write one bounded cumulative CSV, JSON, or JSONL object to AWS S3 |
 | `database` | Write to PostgreSQL or, on the CLI, SQLite using a [supported database URL](#database-urls) |
 | `azure_blob` | Write to Azure Blob Storage |
-| `dataverse` | Write to Microsoft Dataverse via OData v4 REST API |
+| `dataverse` | Write to Microsoft Dataverse via OData v4 REST API; `elspeth resume` [looks up each open row](../runbooks/sink-effect-recovery.md#dataverse) before it sends it |
 
 The `chroma_sink` sink was removed in 0.8.18; settings that name it are refused
 as an unknown plugin.
@@ -3837,9 +3837,15 @@ results.
 
 | Frequency | Behavior | Trade-off |
 |-----------|----------|-----------|
-| `every_row` | Checkpoint after each row | Safest, higher I/O |
-| `every_n` | Checkpoint every N rows | Balance safety/performance |
-| `aggregation_only` | Checkpoint at aggregation flushes only | Fastest, lose up to batch on crash |
+| `every_row` | One checkpoint for each output write | Trigger times of open batches are saved at every write |
+| `every_n` | One checkpoint for each output write in which a multiple of N finished rows is reached | Fewer checkpoints when the writes are smaller than N rows |
+| `aggregation_only` | The same as `every_row` | None: the two values act alike today |
+
+A checkpoint is made when an output write is durable, at the first row that is
+due, and at most once for each write, however many rows it holds. It keeps the
+trigger times of open batches. Which rows are finished is recorded with the
+write itself, so no frequency loses a finished row after a crash. A run also
+makes one checkpoint at its start and one when it is stopped in order.
 
 ---
 

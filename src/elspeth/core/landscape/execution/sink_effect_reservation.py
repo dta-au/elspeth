@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
 
-from sqlalchemy import Row, select
+from sqlalchemy import Column, Row, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
@@ -369,23 +369,20 @@ class SinkEffectReservation:
 
         pid = self._backend_pid(conn)
         token_ids = tuple(sorted(member.token_id for member in request.members))
+        self._lock_in_order(conn, tokens_table.c.token_id, token_ids, what="member token")
         for locked_count, token_id in enumerate(token_ids, start=1):
-            row = conn.execute(select(tokens_table).where(tokens_table.c.token_id == token_id).with_for_update()).fetchone()
-            if row is None:
-                raise ValueError(f"sink effect member token {token_id!r} disappeared")
-            self._after_token_lock(pid, locked_count, row.token_id)
+            self._after_token_lock(pid, locked_count, token_id)
 
         token_rows = self._token_rows_with_ingest_sequence(conn, token_ids)
         self._validate_token_rows(request, token_rows)
 
         state_ids = tuple(sorted(set(witness.state_ids_by_token.values())))
-        locked_states: list[Row[Any]] = []
+        states = node_states_table.c
+        locked_states = self._lock_in_order(
+            conn, states.state_id, state_ids, states.token_id, states.run_id, states.node_id, states.input_hash, what="current state"
+        )
         for locked_count, state_id in enumerate(state_ids, start=1):
-            row = conn.execute(select(node_states_table).where(node_states_table.c.state_id == state_id).with_for_update()).fetchone()
-            if row is None:
-                raise ValueError(f"sink effect current state {state_id!r} disappeared")
-            locked_states.append(row)
-            self._after_state_lock(pid, locked_count, row.state_id)
+            self._after_state_lock(pid, locked_count, state_id)
 
         current = self._current_state_ids(conn, request, token_ids)
         if current != witness.state_ids_by_token:
@@ -398,6 +395,24 @@ class SinkEffectReservation:
             if row.run_id != request.run_id or row.node_id != request.sink_node_id or row.input_hash != member.payload_hash:
                 raise ValueError("sink effect current-state witness is divergent")
         self._after_witness_locks(pid, token_ids, state_ids)
+
+    @staticmethod
+    def _lock_in_order(conn: Connection, key: Column[str], ids: Sequence[str], *facts: Column[str], what: str) -> list[Row[Any]]:
+        """Lock the rows of these ascending ids in that order, a page at a time, and read the facts of each locked row.
+
+        PostgreSQL locks the rows of one statement in the order it returns
+        them, so the order is that of a statement for each row. The outcome
+        and finalization owners lock their token pages with the same ORDER BY.
+        """
+        locked: list[Row[Any]] = []
+        for offset in range(0, len(ids), _TOKEN_ID_CHUNK_SIZE):
+            page = tuple(ids[offset : offset + _TOKEN_ID_CHUNK_SIZE])
+            rows = conn.execute(select(key, *facts).where(key.in_(page)).order_by(key).with_for_update()).all()
+            missing = sorted(set(page) - {row[0] for row in rows})
+            if missing:
+                raise ValueError(f"sink effect {what} {missing[0]!r} disappeared")
+            locked.extend(rows)
+        return locked
 
     @staticmethod
     def _token_rows_with_ingest_sequence(conn: Connection, token_ids: Sequence[str]) -> list[Row[Any]]:

@@ -139,12 +139,11 @@ def test_effect_write_precondition_guards_fire_before_publication(
 ) -> None:
     """Cheap effect-path precondition guards refuse before any sink I/O."""
     sink = _ForbiddenLegacySink()
-    token = SimpleNamespace(row_data=_Row())
 
     with pytest.raises(OrchestrationInvariantError, match=match):
         _executor().write(
             sink,  # type: ignore[arg-type]
-            [token],  # type: ignore[list-item]
+            [_make_token(data={"value": 1})],
             PluginContext(run_id="run-1", config={}),
             1,
             sink_name="legacy",
@@ -206,6 +205,7 @@ def test_write_primary_effect_ownership_and_buffered_outcome_guards(
             sink_node_id="node-legacy",
             join_group_id_by_token={},
             error_hash_by_token={},
+            refusals=None,
             ctx=PluginContext(run_id="run-1", config={}),
         )
 

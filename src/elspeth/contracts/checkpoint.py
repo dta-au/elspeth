@@ -66,6 +66,7 @@ class ResumeRefusalCause(StrEnum):
     CHECKPOINT_TOPOLOGY_CHANGED = "checkpoint_topology_changed"
     CANONICAL_VERSION_CHANGED = "canonical_version_changed"
     RATE_LIMIT_POLICY_CHANGED = "rate_limit_policy_changed"
+    RUN_SETTINGS_CHANGED = "run_settings_changed"
     ENGINE_VERSION_CHANGED = "engine_version_changed"
     RUNTIME_VAL_MANIFEST_CHANGED = "runtime_val_manifest_changed"
     PLUGIN_IMPLEMENTATION_CHANGED = "plugin_implementation_changed"

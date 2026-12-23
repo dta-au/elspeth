@@ -164,12 +164,12 @@ def observed_recovery_passes() -> Iterator[RecoveryPasses]:
     real_recover = RunRecoveryCoordinator.recover
     real_periodic = app_module._periodic_orphan_cleanup
 
-    async def recover(coordinator: RunRecoveryCoordinator) -> None:
+    async def recover(coordinator: RunRecoveryCoordinator, *, early: bool = False) -> frozenset[str]:
         if passes.coordinator is not None:
             await passes.wait_until_allowed()
         passes.coordinator = coordinator
         try:
-            await real_recover(coordinator)
+            return await real_recover(coordinator, early=early)
         finally:
             passes.finished += 1
 

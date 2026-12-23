@@ -974,6 +974,31 @@ async def close_execute_lease_before_transfer(
     _raise_lifecycle_originals(cancellations, failures)
 
 
+async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Callable[[], T], *, name: str) -> T:
+    """Run blocking work for one run as a lease-owned task, and raise its failure here, not in the task.
+
+    The lease joins the task before it gives up its fence, and it records a
+    task that raised as a failure of this server's own, which ends the server.
+    A failure of the work belongs to its run, so only the caller gets it.
+
+    The work has a thread of its own, outside the bounded shared worker pool:
+    it waits for Sessions and blob work on that pool.
+    """
+    failures: list[Exception] = []
+
+    def keep_failure() -> T | None:
+        try:
+            return work()
+        except Exception as failure:
+            failures.append(failure)
+            return None
+
+    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))
+    if failures:
+        raise failures.pop()
+    return cast(T, value)
+
+
 def _sanitize_error_for_client(exc: BaseException) -> str:
     """Return a client-safe error message for a pipeline failure.
 
@@ -1615,6 +1640,9 @@ class ExecutionServiceImpl:
         # Runs whose stored record recovery last found damaged, with the
         # failure that showed it; replaced as a whole.
         self._damaged_runs: Mapping[str, str] = {}
+        # Runs whose worker failed without an ending, with the failure that was
+        # logged. Each recovery pass may start such a run again.
+        self._left_open: dict[str, tuple[str, ...]] = {}
         self._lease_completion_futures: set[Future[None]] = set()
         # Runs whose worker reached the engine and then left them to recovery,
         # by the obligation that still holds their session lease. The worker
@@ -2304,8 +2332,10 @@ class ExecutionServiceImpl:
         ``early_passes`` takes requests for a recovery pass ahead of the
         periodic one. ``takeover_got_no_answer`` is told, on the event loop,
         of a run whose worker found the audit store's write lock held when it
-        took the engine seat. ``audit_engine`` is an engine of the audit store that
-        the process holds open: it names the driver for judging a failed read.
+        took the engine seat, or before that could not use the payload store
+        or met a damaged record of the run.
+        ``audit_engine`` is an engine of the audit store that the process
+        holds open: it names the driver for judging a failed read.
         """
         self._early_recovery_passes = early_passes
         self._takeover_got_no_answer = takeover_got_no_answer
@@ -2331,6 +2361,15 @@ class ExecutionServiceImpl:
     def set_damaged_runs(self, damaged_runs: Mapping[str, str]) -> None:
         """Take over from recovery which runs have a damaged stored record now, each with the error type that showed it."""
         self._damaged_runs = damaged_runs
+
+    def get_left_open_runs(self) -> frozenset[str]:
+        """The runs that a worker of this server left open, with their failure in the log."""
+        return frozenset(self._left_open)
+
+    def forget_left_open_runs(self, run_ids: frozenset[str]) -> None:
+        """Forget the logged failure of runs that recovery no longer has to look at."""
+        for run_id in run_ids:
+            self._left_open.pop(run_id, None)
 
     def get_damaged_run_ids(self) -> frozenset[str]:
         """Return the runs whose stored record this process last found damaged."""
@@ -3576,7 +3615,8 @@ class ExecutionServiceImpl:
             # keeps the caller's recovery-required handling.
             return WorkerRecoveryRefusalResult.DECLINED
         settlement = select_recovery_settlement(
-            sources_complete=observation.sources_complete,
+            # A prepared run has not begun to read, so its read was not interrupted.
+            sources_complete=None if observation.admission_prepared else observation.sources_complete,
             cause=cause,
             user_intent=False,
         )
@@ -3819,11 +3859,8 @@ class ExecutionServiceImpl:
 
         def reconcile_landscape() -> ResumeRefusalCause | None:
             # A refused takeover or reconciliation seat is a race the next
-            # recovery pass re-observes, so its cause is returned, never raised:
-            # this runs as a lease-owned task, and the lease records a raised
-            # exception as a failed child at close even when the awaiter
-            # handles it. A returned exception instance is not a supported
-            # result.
+            # recovery pass re-observes, so its cause is returned: an ordinary
+            # outcome that the caller logs, not a failure of this work.
             with open_landscape_db(self._settings) as db:
                 repositories = RecorderFactory(db)
                 existing = repositories.run_lifecycle.get_run(str(run_id))
@@ -3901,10 +3938,7 @@ class ExecutionServiceImpl:
                     repositories.run_coordination.release_seat(token=reconciliation_token)
                 return None
 
-        # The lock owner must not occupy the shared pool used by the awaited
-        # Sessions/blob operations. Keep the task alive until authority releases.
-        task = lease.create_task(asyncio.to_thread(reconcile_landscape), name="admission-refusal-reconciliation")
-        deferred_cause = await asyncio.shield(task)
+        deferred_cause = await run_lease_owned_in_thread(lease, reconcile_landscape, name="admission-refusal-reconciliation")
         if deferred_cause is not None:
             # Sessions are untouched, so the refused run stays a recovery
             # candidate. A refusal at the reconciliation seat can follow a
@@ -4039,6 +4073,9 @@ class ExecutionServiceImpl:
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
             secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
+            configured_profiles=frozenset()
+            if self._operator_profile_registry is None
+            else self._operator_profile_registry.configured_profiles,
             blob_verifier=verify_blob,
         )
 
@@ -5393,8 +5430,6 @@ class ExecutionServiceImpl:
             with output_admission:
                 if resume_existing:
                     assert checkpoint_manager is not None
-                    if checkpoint_manager.get_latest_checkpoint(run_id) is None:
-                        raise _RunRecoveryRequired(RecoveryRequiredReason.MISSING_BASELINE)
                     lifecycle = check_source_lifecycle_resumable(landscape_db, run_id)
                     if not lifecycle.check.can_resume:
                         raise _RunRecoveryRequired(RecoveryRequiredReason.INCOMPLETE_SOURCE)
@@ -5770,7 +5805,9 @@ class ExecutionServiceImpl:
                     operator_action="none; the reviving process or the next recovery pass settles this run",
                 )
                 return None
-            if resume_existing:
+            # A prepared run starts again rather than resumes; its refusal is decided alike.
+            recovers = resume_existing or prepared_start
+            if recovers:
                 # An engine refusal and a precheck refusal take the same
                 # decision. It runs inside this handler, so the sibling
                 # handlers above do not see what it raises. An envelope
@@ -5796,7 +5833,7 @@ class ExecutionServiceImpl:
                 repositories = RecorderFactory(landscape_db)
                 if repositories.run_coordination.live_leader(run_id=run_id) is not None:
                     return None
-            if resume_existing:
+            if recovers:
                 # A user cancel committed after the decision is never
                 # overwritten: the write yields and the decision is taken once more.
                 with _preserve_original_on_drain(exc, run_id=run_id, step="recovery_resume_record"):
@@ -5943,26 +5980,38 @@ class ExecutionServiceImpl:
             failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
             # Before the audit read and every guarded step below, so that none
             # of them can cost the run its own error. A signal that finds no
-            # audit record to ask is the event loop shutting down.
-            if exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal):
+            # audit record to ask is the event loop shutting down. A run that
+            # was left open may fail again in each pass, and is logged once for that.
+            class_chain = tuple(_exception_class_chain(exc))
+            logged = self._left_open.get(run_id) == class_chain
+            if exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not logged:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             if may_have_an_audit_record and not self._audit_record_allows_failed(run_id, landscape_db):
                 # The audit record does not say this run failed, or could not
                 # be asked. Record nothing and finalize nothing: the recovery
                 # pass carries the audit record's own outcome across, or
                 # continues a run that has none yet.
-                slog.warning(
-                    "run_worker_failure_left_to_recovery",
-                    run_id=run_id,
-                    exc_class=type(exc).__name__,
-                    handed_to_engine=handed_to_engine,
-                    operator_action="none; the next recovery pass settles or continues this run",
-                )
+                if not logged:
+                    slog.warning(
+                        "run_worker_failure_left_to_recovery",
+                        run_id=run_id,
+                        exc_class=type(exc).__name__,
+                        handed_to_engine=handed_to_engine,
+                        operator_action="none; the next recovery pass settles or continues this run",
+                    )
+                self._left_open[run_id] = class_chain
                 if handed_to_engine:
                     # A failure before the engine waits for the periodic pass:
                     # asking at once would repeat the same setup at once.
                     self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
-                if isinstance(exc, WriteLockHeldError) and self._takeover_got_no_answer is not None:
+                # A run whose payload store cannot be used, or whose own record
+                # is damaged, waits for the repair: it does not use up its
+                # continuations. Only hand-overs that never moved the engine
+                # seat are counted, so this needs no look at how far this one came.
+                if (
+                    isinstance(exc, (AuditIntegrityError, PayloadLedgerError, WriteLockHeldError))
+                    and self._takeover_got_no_answer is not None
+                ):
                     # Before the lease is released, so before a pass can take the run again.
                     self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id)
                 if exc_is_signal or exc is diagnosed_failure:
@@ -6298,16 +6347,20 @@ class ExecutionServiceImpl:
 
         Only when the audit record says FAILED, or holds no record of the run,
         so that both records end the same. Any other status belongs to the
-        recovery pass, and so does an audit store that gives no answer. Runs
-        on the pipeline's worker thread, on a connection of its own: the run's
-        engine may be what failed.
+        recovery pass, and so do an audit store that gives no answer and
+        damage to the run's own row there: recovery sets that run aside until
+        its record is repaired. Runs on the pipeline's worker thread, on a
+        connection of its own: the run's engine may be what failed.
 
-        A read that failed for any other reason (a damaged store or record, a
-        refused credential) is not "no answer": the run is recorded as failed,
-        with its own diagnostic, as every other failure is.
+        A read that failed for any other reason (a damaged store, a refused
+        credential) is not "no answer": the run is recorded as failed, with
+        its own diagnostic, as every other failure is.
         """
         try:
             status = read_audit_run_status(self._settings, run_id)
+        except DamagedRunRecordError as damage:
+            slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=damage.error_type, unanswered=False)
+            return False
         except Exception as unread:
             engine = self._audit_engine
             if engine is None and landscape_db is not None:

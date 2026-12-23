@@ -222,13 +222,14 @@ async def _scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: _Case
         assert before["checkpoints"] == 0 and sum(purged) > 0, before
     # The worker writes nothing: the run stays a recovery candidate.
     assert after_worker["sessions"] == before["sessions"], after_worker
-    # A resume worker took the lease, and the one deferral is the worker's own
-    # precheck refusal, not one of recover_run's sites (which log the same event).
+    # A resume worker took the lease, and the one deferral is the worker's own:
+    # the engine's check that the run has ended, or the worker's check of the
+    # sources, not one of recover_run's sites (which log the same event).
     assert transferred is True
     expected_cause = {
-        "completed": "missing_baseline",
-        "empty": "missing_baseline",
-        "completed_with_failures": "missing_baseline",
+        "completed": "run_terminal",
+        "empty": "run_terminal",
+        "completed_with_failures": "run_terminal",
         "failed": "incomplete_source",
     }[case]
     assert deferrals == [expected_cause], deferrals

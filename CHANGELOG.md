@@ -27,6 +27,11 @@ or an image.
 
 ### Upgrade notes
 
+- **Finish or cancel running runs before you change the allowed plugins, their
+  credentials or the rate limits.** A run that is interrupted across such a
+  change ends, also when it does not use the changed plugin or credential. Run
+  it again. A credential that is only missing ends no run: the run waits and
+  continues once the credential is back, or until its user cancels it.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except
@@ -357,6 +362,12 @@ or an image.
   [OTLP exporter headers](docs/guides/telemetry.md#otlp-exporter), use gRPC
   text metadata names. Remove `-bin` entries and resolve duplicates that
   differ only in case.
+- **Expect addresses as given.** The record of a request and the recorded
+  `Location` and `Content-Location` headers keep an address as given, without
+  its fragment. The query is no longer written anew: `?q=a%20b` does not become
+  `?q=a+b`, and an unescaped `:`, `,` or `;`, a name without `=`, an empty `?`
+  and `&&` stay. An upper-case scheme stays too. `fetch_url_final` has the query
+  as given.
 - **Check URLs in input rows.** `web_scrape` and `blob_fetch` now reject
   malformed `url_field` values before DNS and route the row through
   `on_error` with cause `malformed_url`. Use `/` between path segments,
@@ -569,10 +580,28 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Changed
 
+- An output write makes at most one checkpoint, however many rows it holds.
+  Before, `checkpoint.frequency: every_row` made one after every row and
+  `every_n` one at every multiple of N, each with a commit of its own that
+  waits for the disk. The checkpoint is made at the first row of the write
+  that is due. A resume after a crash finishes the same rows as before,
+  because finished rows are recorded with the write and not in the
+  checkpoint. The settings and the stored form of a checkpoint do not
+  change. A run now stores fewer checkpoints, and their numbers, which go on
+  counting rows, have gaps.
+- An output write reads the origin of its rows, acquires their payloads and
+  locks their records in pages, not one row at a time. The order of the
+  locks and the checks of each row do not change.
+  It syncs every payload file, and each payload directory once for the whole
+  write, before the ledger records any of the payloads.
+- Recording a source row verifies and renews the leader's seat once at the
+  start of its transaction and once at its end, not before each step.
+- A transform that changes the fields of its rows records each output
+  contract once for each worker, not with every row.
 - A running pipeline registers each payload in the same transaction as the
   row or record that refers to it. On the pinned linear workload a row costs
-  173 statements and 21 commits on SQLite and 127 and 21 on PostgreSQL; on
-  the fork workload it costs 609 and 68 on SQLite and 441 and 68 on
+  124 statements and 12 commits on SQLite and 95 and 12 on PostgreSQL; on
+  the fork workload it costs 524 and 50 on SQLite and 391 and 50 on
   PostgreSQL. A row late in a long run costs what an early one does. A
   payload that the ledger holds for other runs only, as in a second run over
   the same data, takes one short transaction of its own when the run stores
@@ -670,11 +699,47 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A run interrupted by the loss of its server continues when the next server
+  has the same installation on another host. The kernel release and the name of
+  the host no longer count as a change of the runtime. Another Python version,
+  machine type or C library still does.
+- An interrupted run no longer stays "running" and blocks its session when the
+  next server allows other plugins, has other credentials or rate limits, finds
+  a changed secret, or cannot use the saved progress. The run ends with a
+  message that says what changed, and what it has written is kept. Run it again.
+  The same now holds for a run that was interrupted before its first step, also
+  when the telemetry settings that are recorded with a run have changed.
+  When such a run fails while it starts again, its audit record ends too, and a
+  run that was ended only in its audit record is shown with a message.
+- An interrupted run continues by itself when a credential or the fingerprint
+  key was missing on the next server and is back. Until then the run waits, the
+  server log says so once, and its user can cancel it.
+- A gate after a coalesce can send merged rows on to a step. Such a pipeline
+  passed validation, but its run failed at the first merged row; only routes to
+  an output worked.
+- When the Composer corrected a refused aggregation trigger, it could drop the early flush that you had asked for. The
+  correction text now says to keep what you asked for and names the two values that a trigger condition can use.
+- The Composer can open and repair an imported pipeline whose aggregation trigger does not fit or whose gate has an empty
+  `on_error`. Before, its reply was lost as soon as it read the pipeline.
+- The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
+  before, the pipeline was saved but could not be opened. Put a long ID in quotes.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can
   be resumed or recovered. Charging a call no longer gets slower as the run
   gets longer.
+- An error while the server recovers one run no longer ends the server or stops
+  its start. The run stays as it is and each recovery pass tries it again, the
+  other runs are recovered, and the log names the run and the error once
+  (`run_recovery_candidate_failed`). A run whose payload folder is away waits
+  for the folder, and a cancel that its user asked for takes effect then.
+- An interrupted run whose recorded release or latest checkpoint fails its
+  checks is now reported once as a damaged run (`run_recovery_record_damaged`).
+  Only its own session waits, and the run continues by itself when the record is
+  repaired. Before, every recovery pass tried it again and failed.
+- An interrupted run that could not be resumed because its payload folder was
+  away is resumed also when the folder is back before the failure is recorded.
+  Before, such a run could end as failed.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
@@ -696,6 +761,22 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   that file was changed, removed or put back after the run was cut. It no longer
   refuses, and it no longer reports rows as written when an earlier file with
   the same content was removed.
+- An output that could not be reached no longer blocks a run for good. A
+  database, Dataverse, local file or audit bundle output that gives no answer
+  when ELSPETH checks what it already holds ends the command with exit code 1
+  and a message that names the output plugin. Restore access and resume the run.
+  This also holds for a first Dataverse lookup that is answered with a redirect,
+  400 or a page that is not JSON; the message names the status.
+  Before, one failed Dataverse lookup in a running pipeline, or an outage during
+  a resume, was recorded as a contradiction and the run could not be finished.
+- `elspeth resume` now finishes a run that writes to Dataverse. Before, it
+  refused every such run. Rows that Dataverse already holds are not sent again.
+  An update of an existing record that Dataverse refused, for example with 401
+  or 429, is sent again, and so is one that never left because there was no
+  access token, no address or no connection. An update that had no answer or a
+  server error stays `UNKNOWN` if the record differs from the row; the message and the
+  [runbook](docs/runbooks/sink-effect-recovery.md#finish-the-work-after-unknown)
+  say how to finish the work.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.
@@ -952,6 +1033,26 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- Replay goes on past an address in any valid spelling, for example `?q=a%20b`, `?t=10:30`, `?last`, an upper-case host or
+  letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
+  it used to write the query anew.
+- A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
+  Understanding whose `Operation-Location` names more than one address. A fragment in that address is not used.
+- When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
+  are not followed". For another error answer of these two, and for a network error of an Azure or Dataverse request, an
+  address in the error text has the same form as in the record of the call.
+- The record of a Dataverse call has a fixed marker in place of a response header value that is not ASCII, like the
+  record of each other HTTP call. The addresses in `Operation-Location` and `Azure-AsyncOperation` headers have the same
+  form in the record as those in `Location`, except that a control character in them stays as received.
+- The record has a fixed marker in place of an address if a control character makes it unclear where a part of the
+  address begins or ends. This holds for the address of a request, for each address that a redirect leads to and for
+  address headers. An address header that names more than one address gets the same marker.
+- A replay ends with exit code 4 when a recorded answer cannot be reproduced exactly, although the recorded run
+  succeeded. Examples are an address header that names two addresses, or one with a space that is not encoded or a
+  fragment that is not ASCII. A redirect that was refused for such a header is repeated.
+- A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
+  cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
+  again.
 - A database output needs INSERT and not SELECT on its target table, also when it inserts a single row.
 - Rows that an output receives from `on_validation_failure` or from a transform's `on_error` are written together,
   whatever their error messages are. Each row keeps its own error reference in the audit trail, and within one route the

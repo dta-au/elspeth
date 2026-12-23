@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -29,6 +30,7 @@ from elspeth.web.execution.service import ExecutionServiceImpl, close_execute_le
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.helpers.recovery_doubles import execution_service_double
 from tests.helpers.worker_probe import WorkerProbe, run_with_probe
 
 
@@ -53,9 +55,13 @@ def _sessions(run: Mock) -> Mock:
 
 
 def _coordinator(sessions: Mock, execution: Mock | None = None) -> RunRecoveryCoordinator:
+    if execution is None:
+        execution = execution_service_double()
+        # The token charge looks at the server's stop signal, which the registry holds.
+        execution.execution_lease_release_registry = SimpleNamespace(recovery=SimpleNamespace(instance_draining=threading.Event()))
     return RunRecoveryCoordinator(
         sessions,
-        execution if execution is not None else Mock(spec=ExecutionServiceImpl),
+        execution,
         Mock(spec=BlobServiceImpl),
         landscape_url="sqlite://",
         create_tables=False,

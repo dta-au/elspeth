@@ -47,6 +47,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.execution.test_session_operation_lease import _execution_service
@@ -73,6 +74,8 @@ async def _running_run_without_baseline(engine: Engine, sessions: SessionService
             source={"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv"}, "on_validation_failure": "discard"},
         )
     )
+    with engine.begin() as connection:
+        store_issued_permit(connection, str(run_id))
     execute = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.EXECUTE)
     await sessions.update_run_status(run_id, "running", session_operation_context=execute)
     sessions.session_operation_authority.release(execute)
@@ -190,7 +193,7 @@ async def test_unanswered_audit_store_leaves_that_run_for_the_next_pass_and_the_
         assert _run_events(engine, unanswered.id) == []
         deferred = [entry for entry in logs if entry["event"] == "run_recovery_deferred"]
         assert [(entry["run_id"], entry["cause"]) for entry in deferred] == [(str(unanswered.id), "audit_store_unanswered")]
-        assert not [entry for entry in logs if entry["event"] in {"run_recovery_candidate_failed", "run_recovery_pass_reraising"}]
+        assert not [entry for entry in logs if entry["event"] == "run_recovery_candidate_failed"]
 
         # The next pass, with the store answering again, takes the same run: its lease was given back.
         hold_first["on"] = False
@@ -289,16 +292,17 @@ async def test_the_pass_at_start_up_is_followed_by_one_more_and_only_one() -> No
 async def _run_periodic_passes(
     monkeypatch: pytest.MonkeyPatch, coordinator: RunRecoveryCoordinator, sessions: SessionServiceImpl, execution, *, passes: int
 ):
-    """Run the real periodic task until ``passes`` recovery passes have returned, or until it ends by itself."""
-    returned = 0
+    """Run the real periodic task until ``passes`` recovery passes have returned, or until it ends by itself.
+
+    The first result is what each of those passes returned.
+    """
+    returned: list[frozenset[str]] = []
     enough = asyncio.Event()
     recover = coordinator.recover
 
     async def counted_recover() -> None:
-        nonlocal returned
-        await recover()
-        returned += 1
-        if returned >= passes:
+        returned.append(await recover())
+        if len(returned) >= passes:
             enough.set()
             await asyncio.Event().wait()
 
@@ -344,13 +348,13 @@ async def test_periodic_task_keeps_its_failure_budget_while_the_audit_store_give
     passes = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 3
     try:
         with capture_logs() as logs:
-            returned, ended, ended_with = await _run_periodic_passes(monkeypatch, coordinator, sessions, execution, passes=passes)
+            put_off, ended, ended_with = await _run_periodic_passes(monkeypatch, coordinator, sessions, execution, passes=passes)
 
         assert (ended, type(ended_with).__name__) == (False, "NoneType")
-        assert returned == passes
         deferred = [entry for entry in logs if entry["event"] == "run_recovery_deferred"]
-        assert len(deferred) >= passes
-        assert {(entry["run_id"], entry["cause"]) for entry in deferred} == {(str(run.id), "audit_store_unanswered")}
+        # Every pass looked at the run and put it off; the one wait is logged once.
+        assert put_off == [frozenset({str(run.id)})] * passes
+        assert [(entry["run_id"], entry["cause"]) for entry in deferred] == [(str(run.id), "audit_store_unanswered")]
         assert not [entry for entry in logs if entry["event"] in {"periodic_orphan_cleanup_failed", "periodic_orphan_cleanup_escalating"}]
         left = await sessions.get_run(run.id)
         assert (left.status, left.saga_state, left.recovery_required_reason) == ("running", run.saga_state, None)
@@ -359,10 +363,10 @@ async def test_periodic_task_keeps_its_failure_budget_while_the_audit_store_give
 
 
 @pytest.mark.asyncio
-async def test_store_that_answers_with_damage_still_ends_the_pass_and_the_periodic_task(
+async def test_store_that_answers_with_damage_fails_the_visit_and_ends_neither_the_pass_nor_the_periodic_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
 ) -> None:
-    """Negative control: a file that is not a database is an answer. The pass and the task end as before."""
+    """Negative control: a file that is not a database is an answer, so no wait is reported, but one alert for the run."""
     engine, sessions = _sessions(tmp_path)
     run = await _running_run_without_baseline(engine, sessions)
     _, _, audit_engine = _sqlite_audit_store(tmp_path)
@@ -378,15 +382,15 @@ async def test_store_that_answers_with_damage_still_ends_the_pass_and_the_period
         audit_engine=audit_engine,
     )
     try:
-        with capture_logs() as logs, pytest.raises(DatabaseError) as caught:
-            await coordinator.recover()
-        assert not isinstance(caught.value, OperationalError)
-        assert not [entry for entry in logs if entry["event"] == "run_recovery_deferred"]
-        assert [entry["run_id"] for entry in logs if entry["event"] == "run_recovery_pass_reraising"] == [str(run.id)]
-
-        returned, ended, ended_with = await _run_periodic_passes(monkeypatch, coordinator, sessions, execution, passes=2)
-        assert (returned, ended) == (0, True)
-        assert isinstance(ended_with, DatabaseError) and not isinstance(ended_with, OperationalError)
+        passes = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 3
+        with capture_logs() as logs:
+            returned, ended, _ = await _run_periodic_passes(monkeypatch, coordinator, sessions, execution, passes=passes)
+        assert (returned, ended) == ([frozenset()] * passes, False)
+        assert [(entry["event"], entry["run_id"], entry["error_type"]) for entry in logs if entry["event"].startswith("run_recovery")] == [
+            ("run_recovery_candidate_failed", str(run.id), "DatabaseError")
+        ]
+        left = await sessions.get_run(run.id)
+        assert (left.status, left.saga_state, left.recovery_required_reason) == ("running", run.saga_state, None)
     finally:
         engine.dispose()
 

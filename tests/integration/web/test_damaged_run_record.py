@@ -1,8 +1,8 @@
 """A damaged run record blocks its own session, not the server.
 
 Real app starts and recovery passes on SQLite stores; the PostgreSQL twin is
-``tests/testcontainer/web/test_damaged_run_record_postgres.py``. What belongs
-to the store as a whole still stops the start.
+``tests/testcontainer/web/test_damaged_run_record_postgres.py``. A store of
+another epoch still stops the start; a failure met at one run does not.
 """
 
 from __future__ import annotations
@@ -15,9 +15,9 @@ from typing import Any, Literal
 from uuid import UUID
 
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import delete, update
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import SQLAlchemyError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -268,10 +268,26 @@ async def test_a_run_without_its_coordination_seat_blocks_only_itself(settings: 
     await a_run_without_its_coordination_seat_blocks_only_itself(settings)
 
 
+async def _starts_with_a_failed_run(app: FastAPI, run: SeededRun, error_type: str | None = None) -> None:
+    """The server starts and serves; the run is left as it was, is not called damaged, and its failure is logged."""
+    with capture_logs() as logs:
+        async with app.router.lifespan_context(app):
+            left = await app.state.session_service.get_run(UUID(run.run_id))
+            assert not app.state.instance_draining.is_set()
+    assert left.finished_at is None
+    assert damage_reports(logs) == []
+    (failed,) = [entry for entry in logs if entry["event"] == "run_recovery_candidate_failed"]
+    assert failed["run_id"] == run.run_id
+    assert error_type is None or failed["error_type"] == error_type
+
+
 @pytest.mark.asyncio
-async def test_a_landscape_file_that_cannot_be_read_still_stops_the_start(settings: WebSettings) -> None:
-    """The recorder reports an unreadable store with a subclass of the integrity failure; it is still the store."""
-    await _seed_before_the_start(settings, "completed")
+async def test_a_landscape_file_that_cannot_be_read_is_not_damage_to_a_run(settings: WebSettings) -> None:
+    """The recorder reports an unreadable store with a subclass of the integrity failure; it is still the store.
+
+    The page is read by the run's own reader, so the class alone does not tell the store from the run.
+    """
+    (run,) = await _seed_before_the_start(settings, "completed")
     path = make_url(settings.get_landscape_url()).database
     assert path is not None
     app = make_app(settings)
@@ -282,22 +298,17 @@ async def test_a_landscape_file_that_cannot_be_read_still_stops_the_start(settin
     with Path(path).open("r+b") as file:
         file.seek((root - 1) * page_size)
         file.write(b"\xff" * page_size)
-    with capture_logs() as logs, pytest.raises((AuditIntegrityError, SQLAlchemyError)) as stopped:
-        async with app.router.lifespan_context(app):
-            pytest.fail("the server started on an unreadable store")
-    assert damage_reports(logs) == []
-    # The page is read by the run's own reader, so the class alone does not tell the store from the run.
-    assert isinstance(stopped.value.__cause__, SQLAlchemyError)
+    await _starts_with_a_failed_run(app, run)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_type", [AuditIntegrityError, ValueError])
 @pytest.mark.parametrize("step", ["opening the store", "building its readers", "reading its clock"])
-async def test_a_failure_beside_the_runs_own_rows_still_stops_the_start(
+async def test_a_failure_beside_the_runs_own_rows_is_not_damage_to_the_run(
     settings: WebSettings, monkeypatch: pytest.MonkeyPatch, step: str, failure_type: type[Exception]
 ) -> None:
     """The classes that damage to a run raises, met before or beside the run's own rows."""
-    await _seed_before_the_start(settings, "interrupted_mid_read")
+    (run,) = await _seed_before_the_start(settings, "interrupted_mid_read")
     app = make_app(settings)
     failure = failure_type(f"failure while {step}")
     real_observe = recovery_module.observe_run
@@ -314,23 +325,31 @@ async def test_a_failure_beside_the_runs_own_rows_still_stops_the_start(
             return real_observe(*args, **kwargs)
 
     monkeypatch.setattr(recovery_module, "observe_run", observe_failing_store)
-    with capture_logs() as logs, pytest.raises(failure_type) as stopped:
-        async with app.router.lifespan_context(app):
-            pytest.fail("the server started")
-    assert stopped.value is failure
-    assert damage_reports(logs) == []
+    await _starts_with_a_failed_run(app, run, failure_type.__name__)
 
 
 @pytest.mark.asyncio
-async def test_a_programming_error_in_a_run_reader_still_stops_the_start(settings: WebSettings, monkeypatch: pytest.MonkeyPatch) -> None:
-    await _seed_before_the_start(settings, "completed")
-    app = make_app(settings)
-    failure = FrameworkBugError("a reader broke its own contract")
-    monkeypatch.setattr(recovery_module, "load_run_accounting_from_db", raising(failure))
-    with pytest.raises(FrameworkBugError) as stopped:
-        async with app.router.lifespan_context(app):
-            pytest.fail("the server started")
-    assert stopped.value is failure
+async def test_a_programming_error_in_a_run_reader_is_logged_with_its_place_and_tried_again(settings: WebSettings) -> None:
+    (run,) = await _seed_before_the_start(settings, "completed")
+    with observed_recovery_passes() as passes, capture_logs() as logs, ExitStack() as broken:
+        failure = FrameworkBugError("a reader broke its own contract")
+        broken.enter_context(pytest.MonkeyPatch.context()).setattr(recovery_module, "load_run_accounting_from_db", raising(failure))
+        app = make_app(settings)
+        async with serving(app, passes):
+            passes.allow()
+            await passes.wait_for_more(app, 3)
+            await passes.park(app)
+            assert (await app.state.session_service.get_run(UUID(run.run_id))).finished_at is None
+            (failed,) = [entry for entry in logs if entry["event"] == "run_recovery_candidate_failed"]
+            assert (failed["log_level"], failed["run_id"], failed["error_type"]) == ("error", run.run_id, "FrameworkBugError")
+            assert any(
+                frame.startswith("elspeth/web/execution/recovery.py:") and frame.endswith(":observe_run")
+                for frame in failed["traceback_frames"]
+            )
+            broken.close()
+            passes.allow()
+            assert await wait_until_closed(app, run.run_id) == "completed"
+    assert damage_reports(logs) == []
 
 
 @pytest.mark.asyncio

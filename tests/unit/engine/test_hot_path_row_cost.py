@@ -83,6 +83,8 @@ _COUNTERS = ("statements", "commits", *(name for _, name in _HASH_DEFINITIONS))
 # The orchestrator binds the filesystem root to a managed store. Direct and
 # journal publications both acquire their bytes through this ledger entry.
 _ACQUIRE_MANY = f"core/payload_ledger/store.py:{LedgerStore.acquire_many.__code__.co_firstlineno}:acquire_many"
+# An output write acquires the payloads of all its rows through this one, once.
+_ACQUIRE_EACH = f"core/payload_ledger/store.py:{LedgerStore.acquire_each.__code__.co_firstlineno}:acquire_each"
 
 
 # Each shape/dialect needs exact (fixed, per-row) integers for every counter.
@@ -101,19 +103,19 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (874, 173),
-                "commits": (88, 21),
+                "statements": (909, 124),
+                "commits": (95, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (136, 92),
                 "contracts.hashing.stable_hash": (51, 51),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 99 21
+BEGIN <expression> 106 12
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
-INSERT checkpoints 1 1
+INSERT checkpoints 2 0
 INSERT edges 5 0
 INSERT node_states 1 3
 INSERT nodes 4 0
@@ -148,31 +150,31 @@ INSERT token_work_items 0 1
 INSERT tokens 0 1
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 88 26
+PRAGMA query_only 100 10
 PRAGMA synchronous 15 4
 RELEASE <expression> 5 5
 SAVEPOINT <expression> 5 5
-SELECT <expression> 139 11
+SELECT <expression> 142 6
 SELECT artifacts 1 0
 SELECT calls 3 0
-SELECT checkpoints 1 1
+SELECT checkpoints 2 0
 SELECT collector_group_failures 1 0
 SELECT group_losses 2 0
-SELECT node_states 8 7
-SELECT nodes 5 3
+SELECT node_states 9 6
+SELECT nodes 7 1
 SELECT operations 15 0
 SELECT payload_associations 9 0
 SELECT payload_attempts 3 0
 SELECT payload_declarations 9 0
 SELECT payload_edges 9 0
 SELECT payload_holders 15 6
-SELECT payload_members 6 9
+SELECT payload_members 5 5
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 0
-SELECT payload_publications 10 0
+SELECT payload_publications 11 2
 SELECT payload_store_identity 9 0
 SELECT routing_events 0 4
-SELECT rows 0 2
+SELECT rows 1 1
 SELECT run_attributions 1 0
 SELECT run_coordination 2 0
 SELECT run_prompt_inputs 1 0
@@ -186,17 +188,17 @@ SELECT sink_effect_attempts 25 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 57 0
-SELECT token_lineage_frames 1 1
+SELECT token_lineage_frames 2 0
 SELECT token_outcomes 5 0
-SELECT token_parents 0 1
+SELECT token_parents 1 0
 SELECT token_work_items 5 8
-SELECT tokens 3 3
+SELECT tokens 5 1
 UPDATE node_states 1 2
 UPDATE nodes 1 0
 UPDATE operations 2 0
 UPDATE payload_holders 1 0
 UPDATE payload_namespaces 1 0
-UPDATE run_coordination 118 10
+UPDATE run_coordination 121 3
 UPDATE run_sources 3 0
 UPDATE run_workers 3 6
 UPDATE runs 1 0
@@ -209,19 +211,19 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (911, 609),
-                "commits": (91, 68),
+                "statements": (970, 524),
+                "commits": (104, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (144, 194),
                 "contracts.hashing.stable_hash": (55, 112),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 108 76
+BEGIN <expression> 121 58
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
-INSERT checkpoints 1 1
+INSERT checkpoints 2 0
 INSERT coalesce_effect_members 0 1
 INSERT coalesce_effects 0 1
 INSERT edges 6 0
@@ -261,34 +263,34 @@ INSERT token_work_items 0 3
 INSERT tokens 0 3
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 88 94
+PRAGMA query_only 112 60
 PRAGMA synchronous 15 13
 RELEASE <expression> 5 18
 SAVEPOINT <expression> 5 18
-SELECT <expression> 148 40
+SELECT <expression> 151 35
 SELECT artifacts 1 0
 SELECT calls 3 0
-SELECT checkpoints 1 1
+SELECT checkpoints 2 0
 SELECT coalesce_effect_members 0 1
 SELECT coalesce_effects 0 3
 SELECT collector_group_failures 1 0
 SELECT group_losses 2 0
 SELECT group_records 0 2
-SELECT node_states 8 14
-SELECT nodes 5 8
+SELECT node_states 9 13
+SELECT nodes 7 6
 SELECT operations 15 0
 SELECT payload_associations 9 6
 SELECT payload_attempts 3 0
 SELECT payload_declarations 9 6
 SELECT payload_edges 9 6
 SELECT payload_holders 15 22
-SELECT payload_members 6 25
+SELECT payload_members 5 9
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 12
-SELECT payload_publications 10 12
+SELECT payload_publications 11 24
 SELECT payload_store_identity 9 0
 SELECT routing_events 0 4
-SELECT rows 0 8
+SELECT rows 1 7
 SELECT run_attributions 1 0
 SELECT run_coordination 2 0
 SELECT run_prompt_inputs 1 0
@@ -302,18 +304,18 @@ SELECT sink_effect_attempts 25 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 57 0
-SELECT token_lineage_frames 4 17
+SELECT token_lineage_frames 7 14
 SELECT token_outcomes 5 2
-SELECT token_parents 1 4
+SELECT token_parents 4 0
 SELECT token_work_items 8 33
-SELECT tokens 3 15
+SELECT tokens 7 11
 UPDATE coalesce_effects 0 1
 UPDATE node_states 1 3
 UPDATE nodes 1 0
 UPDATE operations 2 0
 UPDATE payload_holders 1 0
 UPDATE payload_namespaces 1 0
-UPDATE run_coordination 127 25
+UPDATE run_coordination 130 18
 UPDATE run_sources 3 0
 UPDATE run_workers 3 14
 UPDATE runs 1 0
@@ -328,8 +330,8 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (756, 127),
-                "commits": (88, 21),
+                "statements": (778, 95),
+                "commits": (95, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (136, 92),
@@ -339,7 +341,7 @@ UPDATE token_work_items 1 11
                 "DELETE checkpoints": (1, 0),
                 "INSERT artifacts": (1, 0),
                 "INSERT calls": (3, 0),
-                "INSERT checkpoints": (1, 1),
+                "INSERT checkpoints": (2, 0),
                 "INSERT edges": (5, 0),
                 "INSERT node_states": (1, 3),
                 "INSERT nodes": (4, 0),
@@ -374,28 +376,28 @@ UPDATE token_work_items 1 11
                 "INSERT tokens": (0, 1),
                 "RELEASE <expression>": (2, 1),
                 "SAVEPOINT <expression>": (2, 1),
-                "SELECT <expression>": (171, 12),
+                "SELECT <expression>": (174, 7),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
-                "SELECT checkpoints": (1, 1),
+                "SELECT checkpoints": (2, 0),
                 "SELECT collector_group_failures": (1, 0),
                 "SELECT group_losses": (2, 0),
-                "SELECT node_states": (9, 7),
-                "SELECT nodes": (5, 3),
+                "SELECT node_states": (10, 6),
+                "SELECT nodes": (7, 1),
                 "SELECT operations": (15, 0),
                 "SELECT payload_associations": (9, 0),
                 "SELECT payload_attempts": (3, 0),
                 "SELECT payload_declarations": (9, 0),
                 "SELECT payload_edges": (9, 0),
                 "SELECT payload_holders": (15, 6),
-                "SELECT payload_members": (6, 9),
+                "SELECT payload_members": (5, 5),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 0),
-                "SELECT payload_publications": (10, 0),
+                "SELECT payload_publications": (11, 2),
                 "SELECT payload_store_identity": (9, 0),
                 "SELECT pg_catalog.current_setting": (4, 0),
                 "SELECT routing_events": (0, 4),
-                "SELECT rows": (0, 2),
+                "SELECT rows": (1, 1),
                 "SELECT run_attributions": (1, 0),
                 "SELECT run_coordination": (2, 0),
                 "SELECT run_prompt_inputs": (1, 0),
@@ -409,18 +411,18 @@ UPDATE token_work_items 1 11
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (57, 0),
-                "SELECT token_lineage_frames": (1, 1),
+                "SELECT token_lineage_frames": (2, 0),
                 "SELECT token_outcomes": (5, 0),
-                "SELECT token_parents": (0, 1),
+                "SELECT token_parents": (1, 0),
                 "SELECT token_work_items": (5, 8),
-                "SELECT tokens": (4, 3),
-                "SET <expression>": (61, 13),
+                "SELECT tokens": (6, 1),
+                "SET <expression>": (67, 5),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
                 "UPDATE payload_holders": (1, 0),
                 "UPDATE payload_namespaces": (1, 0),
-                "UPDATE run_coordination": (118, 10),
+                "UPDATE run_coordination": (121, 3),
                 "UPDATE run_sources": (3, 0),
                 "UPDATE run_workers": (3, 6),
                 "UPDATE runs": (1, 0),
@@ -433,8 +435,8 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (784, 441),
-                "commits": (91, 68),
+                "statements": (818, 391),
+                "commits": (104, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (144, 194),
@@ -444,7 +446,7 @@ UPDATE token_work_items 1 11
                 "DELETE checkpoints": (1, 0),
                 "INSERT artifacts": (1, 0),
                 "INSERT calls": (3, 0),
-                "INSERT checkpoints": (1, 1),
+                "INSERT checkpoints": (2, 0),
                 "INSERT coalesce_effect_members": (0, 1),
                 "INSERT coalesce_effects": (0, 1),
                 "INSERT edges": (6, 0),
@@ -484,31 +486,31 @@ UPDATE token_work_items 1 11
                 "INSERT tokens": (0, 3),
                 "RELEASE <expression>": (2, 1),
                 "SAVEPOINT <expression>": (2, 1),
-                "SELECT <expression>": (180, 41),
+                "SELECT <expression>": (183, 36),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
-                "SELECT checkpoints": (1, 1),
+                "SELECT checkpoints": (2, 0),
                 "SELECT coalesce_effect_members": (0, 1),
                 "SELECT coalesce_effects": (0, 3),
                 "SELECT collector_group_failures": (1, 0),
                 "SELECT group_losses": (2, 0),
                 "SELECT group_records": (0, 2),
-                "SELECT node_states": (9, 15),
-                "SELECT nodes": (5, 8),
+                "SELECT node_states": (10, 14),
+                "SELECT nodes": (7, 6),
                 "SELECT operations": (15, 0),
                 "SELECT payload_associations": (9, 6),
                 "SELECT payload_attempts": (3, 0),
                 "SELECT payload_declarations": (9, 6),
                 "SELECT payload_edges": (9, 6),
                 "SELECT payload_holders": (15, 22),
-                "SELECT payload_members": (6, 25),
+                "SELECT payload_members": (5, 9),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 12),
-                "SELECT payload_publications": (10, 12),
+                "SELECT payload_publications": (11, 24),
                 "SELECT payload_store_identity": (9, 0),
                 "SELECT pg_catalog.current_setting": (4, 0),
                 "SELECT routing_events": (0, 4),
-                "SELECT rows": (0, 8),
+                "SELECT rows": (1, 7),
                 "SELECT run_attributions": (1, 0),
                 "SELECT run_coordination": (2, 0),
                 "SELECT run_prompt_inputs": (1, 0),
@@ -522,19 +524,19 @@ UPDATE token_work_items 1 11
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (57, 0),
-                "SELECT token_lineage_frames": (4, 17),
+                "SELECT token_lineage_frames": (7, 14),
                 "SELECT token_outcomes": (5, 2),
-                "SELECT token_parents": (1, 4),
+                "SELECT token_parents": (4, 0),
                 "SELECT token_work_items": (8, 33),
-                "SELECT tokens": (4, 18),
-                "SET <expression>": (61, 47),
+                "SELECT tokens": (8, 14),
+                "SET <expression>": (73, 30),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
                 "UPDATE payload_holders": (1, 0),
                 "UPDATE payload_namespaces": (1, 0),
-                "UPDATE run_coordination": (127, 25),
+                "UPDATE run_coordination": (130, 18),
                 "UPDATE run_sources": (3, 0),
                 "UPDATE run_workers": (3, 14),
                 "UPDATE runs": (1, 0),
@@ -851,7 +853,9 @@ def _assert_measurement(shape: str, dialect: str, measured: Mapping[int, tuple[C
     assert sum(value[1] for value in buckets.values()) == counters["statements"][1], table
     _assert_oracle(profiles, table)
     payload_stores = {size: profiles[size].get(_ACQUIRE_MANY, 0) for size in _SIZES}
-    assert _fit(payload_stores) == ((1, 3) if shape == "linear" else (1, 4)), f"payload_store={payload_stores!r}\n{table}"
+    assert _fit(payload_stores) == ((1, 2) if shape == "linear" else (1, 3)), f"payload_store={payload_stores!r}\n{table}"
+    output_writes = {size: profiles[size].get(_ACQUIRE_EACH, 0) for size in _SIZES}
+    assert _fit(output_writes) == (1, 0), f"output_writes={output_writes!r}\n{table}"
     assert counters == pin["counters"] and buckets == pin["sql_buckets"], (
         f"{dialect}/{shape} row-cost pin mismatch; remeasure and pin these exact pairs:\n"
         f"counters={counters!r}\nsql_buckets={buckets!r}\n{table}"
@@ -1173,8 +1177,8 @@ def test_profile_window_counts_no_event_that_elapsed_time_drives(tmp_path: Path,
 
 
 @pytest.mark.parametrize("shape", ("linear", "fork"))
-def test_topology_hash_computed_once_for_fifty_checkpoints(shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 50-row every-row run hashes its topology once and stores that digest 51 times.
+def test_topology_hash_computed_once_for_a_run_of_fifty_rows(shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 50-row run hashes its topology once and stores that digest at its start and at its output write.
 
     E-9a (maintainer ruling 2026-11-20: the checkpoint topology hash is fixed
     at run start). The expected digest is recomputed independently after the
@@ -1206,7 +1210,7 @@ def test_topology_hash_computed_once_for_fifty_checkpoints(shape: str, tmp_path:
 
     assert graphs
     expected = compute_full_topology_hash(graphs[0])
-    assert len(stored) == 51
+    assert len(stored) == 2
     assert calls == [expected]
     assert set(stored) == {expected}
 

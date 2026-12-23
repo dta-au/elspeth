@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from itertools import batched
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
@@ -23,7 +24,12 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AbandonRefusedError, AuditIntegrityError, WriteLockHeldError
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.sink_effects import SinkEffectDescriptorMode, SinkEffectInputKind, SinkEffectState
-from elspeth.core.checkpoint.recovery import NonResumableRunError, check_source_lifecycle_resumable
+from elspeth.core.checkpoint.manager import CheckpointManager
+from elspeth.core.checkpoint.recovery import (
+    NonResumableRunError,
+    check_run_engine_version_resumable,
+    check_source_lifecycle_resumable,
+)
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
@@ -54,16 +60,23 @@ from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
-from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
+from elspeth.web.execution.service import (
+    _run_token_usage_entries,
+    _structural_traceback_frames,
+    close_execute_lease_before_transfer,
+    run_lease_owned_in_thread,
+)
 from elspeth.web.execution.settlement import (
     CONTINUATIONS_USED_UP,
+    ENDED_IN_AUDIT,
     MID_READ,
     RecoveryDeferralCause,
     RecoverySettlement,
     RunRecoveryDeferred,
     select_recovery_settlement,
+    waits_for_a_secret,
 )
-from elspeth.web.landscape_access import audit_store_did_not_answer
+from elspeth.web.landscape_access import audit_store_did_not_answer, record_of_run
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     DamagedRunRecordError,
@@ -84,26 +97,6 @@ _DAMAGED_RUN_RECORDS_COUNTER = metrics.get_meter(__name__).create_counter(
     "execution.damaged_run_records_total",
     description="Runs whose own stored record recovery found damaged, once per run and process. Attribute: error_type.",
 )
-
-
-@contextmanager
-def _record_of(run_id: str) -> Iterator[None]:
-    """Name an integrity failure met here as damage to this one run's record.
-
-    Only for reads of the run's own rows, on a store that is already open and
-    was found sound: opening the store, building its readers and reading its
-    clock stay outside, because their failures belong to every run. A run's
-    values are parsed as well as checked, so damage also arrives as a
-    ``ValueError``. The recorder reports a store that did not answer as a
-    ``LandscapeRecordError`` raised from the database's own error; that is the
-    store, not the run, and it passes through.
-    """
-    try:
-        yield
-    except (AuditIntegrityError, ValueError) as failure:
-        if isinstance(failure, LandscapeRecordError) and isinstance(failure.__cause__, SQLAlchemyError):
-            raise
-        raise DamagedRunRecordError(run_id, error_type=type(failure).__name__) from failure
 
 
 @dataclass(frozen=True)
@@ -144,7 +137,8 @@ _ADVANCED_WORK_STATES = (TokenWorkStatus.BLOCKED.value, TokenWorkStatus.PENDING_
 # A continuation whose worker fails before it reaches the engine takes no
 # leadership, so the epoch does not move and the ceiling above never sees it.
 # This bounds those: hand-overs in a row at one leader epoch, but not one that
-# found the audit store's write lock held at the takeover. Three, because
+# found the audit store's write lock held at the takeover, the payload store not
+# usable or the run's record damaged. Three, because
 # one retry outlives a short fault, a second covers a fault that spans a
 # periodic pass (300 s by default), and a setup that has failed three times
 # with nothing changed in the audit record will fail again. Counted in this
@@ -246,7 +240,7 @@ def _interruption_entry_point(db: LandscapeDB, run_id: str) -> str | None:
 
 def _read_interruption(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None) -> tuple[str | None, bool]:
     """``_interruption_entry_point`` on its own Landscape connection, and whether the run is interrupted now."""
-    with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db, _record_of(run_id):
+    with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db, record_of_run(run_id):
         entry_point = _interruption_entry_point(db, run_id)
         # Read after the leadership: a run that another process has taken over
         # since it was observed is running again, and that leadership is not
@@ -332,7 +326,7 @@ def _advanced_in_the_last_leaderships(conn: Connection, run_id: str, leaderships
 def _observe_continuation(db: LandscapeDB, run_id: str, status: RunStatus) -> RecoveryObservation:
     """What the audit record says about going on with the run; its seat, its calls and its counters are not read."""
     sources_complete = check_source_lifecycle_resumable(db, run_id).check.can_resume
-    with db.engine.connect() as conn:
+    with db.read_only_connection() as conn:
         admission_state = conn.execute(
             select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
         ).scalar_one_or_none()
@@ -392,7 +386,7 @@ def leaves_it_to_the_next_server(db: LandscapeDB, run_id: str) -> bool:
         token_work_items_table.c.status.in_((TokenWorkStatus.PENDING_SINK.value, TokenWorkStatus.LEASED.value)),
         token_work_items_table.c.pending_sink_name.is_not(None),
     )
-    with db.engine.connect() as conn:
+    with db.read_only_connection() as conn:
         if conn.execute(begun.limit(1)).first() is not None:
             return False
         return conn.execute(waiting.offset(ROWS_WRITTEN_AT_A_STOP).limit(1)).first() is not None
@@ -401,7 +395,7 @@ def leaves_it_to_the_next_server(db: LandscapeDB, run_id: str) -> bool:
 def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> RecoveryObservation:
     with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db:
         repositories = RecorderFactory(db)
-        with _record_of(run_id):
+        with record_of_run(run_id):
             run = repositories.run_lifecycle.get_run(run_id)
             if run is None:
                 return RecoveryObservation(None, False, None)
@@ -414,14 +408,33 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
             with db.engine.connect() as conn:
                 rows_written = run.status == RunStatus.INTERRUPTED and _rows_reached_an_output(conn, run_id)
             accounting = None if run.status == RunStatus.RUNNING else load_run_accounting_from_db(db, landscape_run_id=run_id)
+        # Reads the store's clock, so its failure is not the run's.
+        live_leader = needs_leadership and repositories.run_coordination.live_leader(run_id=run_id) is not None
+        if run.status == RunStatus.RUNNING and not live_leader:
+            _require_resume_record(db, run_id)
         return replace(
             continuation,
-            # Reads the store's clock, so its failure is not the run's.
-            live_leader=needs_leadership and repositories.run_coordination.live_leader(run_id=run_id) is not None,
+            live_leader=live_leader,
             accounting=accounting,
             token_usage_entries=entries,
             rows_written=rows_written,
         )
+
+
+def _require_resume_record(db: LandscapeDB, run_id: str) -> None:
+    """Read what a resume of the run, and the ending of a running one, read first.
+
+    Damage found here is reported once; met by either of them, it would fail every pass.
+    """
+    with record_of_run(run_id):
+        check_run_engine_version_resumable(db, run_id)
+        CheckpointManager(db).get_latest_checkpoint(run_id)
+
+
+def require_resume_record(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> None:
+    """``_require_resume_record`` on its own Landscape connection."""
+    with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db:
+        _require_resume_record(db, run_id)
 
 
 def _require_records_agree(run: RunRecord, observation: RecoveryObservation) -> None:
@@ -563,7 +576,7 @@ def _only_closing_steps_left(run: RunRecord) -> bool:
 
 
 def _visit_reads_interrupter(run: RunRecord, observation: RecoveryObservation) -> bool:
-    """Whether a visit depends on who interrupted this run: to continue or settle it, or to close its own settlement."""
+    """Whether a visit depends on who interrupted this run: to continue it or choose its ending, or to close its own settlement."""
     if observation.status != RunStatus.INTERRUPTED:
         return False
     if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
@@ -687,10 +700,10 @@ def project_settlement(
 def is_retryable_recovery_failure(failure: BaseException) -> bool:
     """The one retry classification for recovery passes.
 
-    The periodic sweeper retries exactly these failures, and a recovery pass
-    re-raises a failure outside them in preference: an OperationalError, a
-    refused shared-pool admission, or an ExceptionGroup made only of refused
-    admissions. Anything else cannot be fixed by retrying the next interval.
+    The periodic sweeper retries exactly these failures of a whole pass: an
+    OperationalError, a refused shared-pool admission, or an ExceptionGroup
+    made only of refused admissions. Anything else cannot be fixed by retrying
+    the next interval. A failure at one run never reaches it.
     """
     if isinstance(failure, (OperationalError, WORKER_ADMISSION_REFUSED)):
         return True
@@ -700,12 +713,23 @@ def is_retryable_recovery_failure(failure: BaseException) -> bool:
     return False
 
 
-def _failure_to_reraise(failures: list[Exception]) -> Exception | None:
-    """The first non-retryable failure of a pass, else its first failure."""
-    for failure in failures:
-        if not is_retryable_recovery_failure(failure):
-            return failure
-    return failures[0] if failures else None
+@dataclass(frozen=True)
+class RunOnHold:
+    """Why recovery left a run as it is; the next pass looks at it again."""
+
+    cause: RecoveryDeferralCause
+    # The type of the failure, for a visit that failed; None for every other cause.
+    error_type: str | None = None
+
+
+_DEFERRAL_ACTIONS: Mapping[RecoveryDeferralCause, str] = MappingProxyType(
+    {
+        RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
+        RecoveryDeferralCause.SECRET_UNAVAILABLE: (
+            "restore the credential, or the local package that its profile needs; each recovery pass looks at this run again"
+        ),
+    }
+)
 
 
 class RunRecoveryCoordinator:
@@ -733,8 +757,14 @@ class RunRecoveryCoordinator:
         # leaves no engine behind to say which driver's error it was. Without
         # this engine no failure is judged and every one stays an error.
         self._audit_engine = audit_engine
-        # Runs the pass in progress could not decide: a live engine seat, or deferred.
-        self._undecided: set[str] = set()
+        # The answer of the pass in progress: the runs that it could not decide and that an early look can help.
+        self._undecided_now: set[str] = set()
+        # The runs that the pass in progress left without a full look, so what is remembered about them stays.
+        self._keeps_logged_state: set[str] = set()
+        # Every run that recovery left as it is, and why: found by the pass
+        # in progress, and as logged so far.
+        self._found_on_hold: dict[str, RunOnHold] = {}
+        self._on_hold: dict[str, RunOnHold] = {}
         # For each run this process handed over for continuation: the leader
         # epoch observed at the last hand-over and how many hand-overs in a
         # row were made at that epoch. A hand-over that reaches the engine
@@ -751,17 +781,15 @@ class RunRecoveryCoordinator:
         self._found_damaged: set[str] = set()
 
     async def recover(self, *, early: bool = False) -> frozenset[str]:
-        """Visit every recoverable run, then re-raise one failure.
+        """Visit every recoverable run; a failure at one run is that run's alone.
 
-        One run's failure, an integrity failure included, must not stop the
-        recovery of the others, and it is never swallowed: each failed run is
-        logged with its own id and exception type, and once every candidate has
-        been visited the first non-retryable failure (else the first failure)
-        is raised to the caller unchanged, so corruption is not hidden behind a
-        transient error the periodic sweeper would retry. Each failure is
-        logged as it happens, so a later hang or kill cannot lose it; one
-        event after the loop names the run whose failure is re-raised.
-        Cancellation (a BaseException) still ends the pass at once.
+        Whatever a visit raises, an integrity failure included, holds up only
+        its own run. The run is left as it is for the next pass, the other runs
+        are recovered, and nothing is raised: one run never stops a server or
+        its start. The failure is logged as it happens, with the run and the
+        failure's type, once for as long as it lasts. Raised is only what
+        belongs to the whole pass, such as a session store that cannot list the
+        runs. Cancellation (a BaseException) still ends the pass at once.
 
         An ``early`` pass, made between two periodic ones, hands a running run
         over for continuation only when this process has not done so since the
@@ -771,12 +799,13 @@ class RunRecoveryCoordinator:
         does as any other: it settles a run whose audit record has ended,
         carries out a cancel, and ends a run whose continuations are used up.
 
-        A run that cannot be decided now (``RunRecoveryDeferred``) is not a
-        failure of the pass: nothing lasting was recorded for it, the pass
-        goes on, and the next pass looks at the run again.
+        A run that cannot be decided now (``RunRecoveryDeferred``) waits in
+        the same way for its store or its credential. It is on the one list of
+        runs on hold with its cause, as a run whose visit failed is, and is
+        logged when it enters that list and when it leaves it.
 
-        Damage to one run's own record (``DamagedRunRecordError``) is not a
-        failure of the pass: only that run waits until its record is repaired,
+        Damage to one run's own record (``DamagedRunRecordError``) has its own
+        report: only that run waits until its record is repaired,
         and every pass looks at it once more. The run is left as it was found,
         with one exception: the accounting of a run that Landscape still shows
         as running is read only after recovery has taken it over and ended it,
@@ -784,8 +813,10 @@ class RunRecoveryCoordinator:
         the run on the list: it leaves only when its record was read and found
         sound, or when nothing is left to recover.
 
-        Returns the runs this pass could not decide now: deferred, or with an
-        engine seat that is still live.
+        Returns the runs this pass could not decide now: deferred, with an
+        engine seat that is still live, or with a failure that a later try can
+        outlive. A damaged run and any other failed one are not among them:
+        looking sooner does not help them.
         """
         if not early:
             self._handed_over_since_periodic.clear()
@@ -794,35 +825,16 @@ class RunRecoveryCoordinator:
             self._sessions.session_operation_authority,
             owner_instance_id=self._sessions.session_operation_owner_instance_id,
         )
+        # Read before the list: a run that a worker leaves open from here on is not forgotten by this pass.
+        left_open = self._execution.get_left_open_runs()
         candidates = await self._sessions.list_recoverable_run_records()
-        self._undecided = set()
+        self._undecided_now = set()
+        self._found_on_hold = {}
         self._found_damaged = set()
-        await self._forget_handovers_of_ended_runs(
-            {candidate.run_id if isinstance(candidate, DamagedRunRecordError) else str(candidate.id) for candidate in candidates}
-        )
-        failures: list[tuple[str, Exception]] = []
-
-        def record_failure(run_id: str, failure: Exception) -> None:
-            failures.append((run_id, failure))
-            slog.error(
-                "run_recovery_candidate_failed",
-                run_id=run_id,
-                error_type=type(failure).__name__,
-                retryable=is_retryable_recovery_failure(failure),
-            )
-
-        deferred_runs: set[str] = set()
-
-        def defer(run_id: str, deferred: RunRecoveryDeferred) -> None:
-            deferred_runs.add(run_id)
-            self._undecided.add(run_id)
-            slog.warning(
-                "run_recovery_deferred",
-                run_id=run_id,
-                cause=deferred.cause.value,
-                operator_action="none; the next recovery pass looks at this run again",
-            )
-
+        candidate_ids = {
+            candidate.run_id if isinstance(candidate, DamagedRunRecordError) else str(candidate.id) for candidate in candidates
+        }
+        await self._remember_only_open_runs(left_open, candidate_ids)
         for candidate in candidates:
             if isinstance(candidate, DamagedRunRecordError):
                 self._set_aside(candidate)
@@ -831,54 +843,88 @@ class RunRecoveryCoordinator:
                 continue
             try:
                 await self._recover_candidate(candidate, early=early)
-            except RunRecoveryDeferred as deferred:
-                defer(str(candidate.id), deferred)
             except Exception as failure:
-                record_failure(str(candidate.id), failure)
-        # A deferred run is not looked at twice: its store would be waited for once more in this pass.
-        unread = self._damaged_runs.keys() - self._found_damaged - deferred_runs - {run_id for run_id, _ in failures}
+                self._leave_for_next_pass(str(candidate.id), failure)
+            except BaseExceptionGroup as ended:
+                # The pass was cancelled while the lease of a failed visit was closing.
+                cancelled, failures = ended.split(asyncio.CancelledError)
+                if cancelled is None or not isinstance(failures, ExceptionGroup):
+                    raise
+                self._leave_for_next_pass(str(candidate.id), failures.exceptions[0])
+                raise asyncio.CancelledError from ended
+        # A run on hold is not looked at twice: its store would be waited for once more in this pass.
+        unread = self._damaged_runs.keys() - self._found_damaged - self._found_on_hold.keys()
         sound: set[str] = set()
         for run_id in sorted(unread):
             try:
                 if not await self._still_damaged(run_id):
                     sound.add(run_id)
-            except RunRecoveryDeferred as deferred:
-                # Nothing was read, so the run stays on the list.
-                defer(run_id, deferred)
             except Exception as failure:
-                record_failure(run_id, failure)
+                # Nothing was read, so the run stays on the list of damaged ones.
+                self._leave_for_next_pass(run_id, failure)
         self._keep_damaged_runs({run_id: error_type for run_id, error_type in self._damaged_runs.items() if run_id not in sound})
-        reraised = _failure_to_reraise([recorded for _, recorded in failures])
-        if reraised is not None:
-            reraised_run_id = next(run_id for run_id, recorded in failures if recorded is reraised)
+        for run_id in self._on_hold.keys() - self._found_on_hold.keys() - self._keeps_logged_state:
+            self._log_hold_ended(run_id, self._on_hold.pop(run_id))
+        return frozenset(self._undecided_now)
+
+    def _leave_for_next_pass(self, run_id: str, failure: Exception) -> None:
+        """Put a run that this pass could not finish on the list of runs on hold; log it when its cause is new."""
+        hold = (
+            RunOnHold(failure.cause)
+            if isinstance(failure, RunRecoveryDeferred)
+            else RunOnHold(RecoveryDeferralCause.VISIT_FAILED, error_type=type(failure).__name__)
+        )
+        if isinstance(failure, RunRecoveryDeferred) or is_retryable_recovery_failure(failure):
+            self._undecided_now.add(run_id)
+        self._found_on_hold[run_id] = hold
+        logged = self._on_hold.get(run_id)
+        if logged == hold:
+            return
+        if logged is not None and logged.cause is not hold.cause:
+            self._log_hold_ended(run_id, logged)
+        self._on_hold[run_id] = hold
+        if hold.cause is RecoveryDeferralCause.VISIT_FAILED:
             slog.error(
-                "run_recovery_pass_reraising",
-                run_id=reraised_run_id,
-                error_type=type(reraised).__name__,
-                retryable=is_retryable_recovery_failure(reraised),
-                failed_runs=len(failures),
+                "run_recovery_candidate_failed",
+                run_id=run_id,
+                error_type=hold.error_type,
+                traceback_frames=_structural_traceback_frames(failure),
+                operator_action="none at first, each recovery pass looks at this run again; a failure that stays needs a repair",
             )
-            raise reraised
-        return frozenset(self._undecided)
+        else:
+            slog.warning("run_recovery_deferred", run_id=run_id, cause=hold.cause.value, operator_action=_DEFERRAL_ACTIONS[hold.cause])
 
-    async def _forget_handovers_of_ended_runs(self, candidate_ids: set[str]) -> None:
-        """Drop the hand-over count of every run that no pass continues again, so the counts do not pile up.
+    def _log_hold_ended(self, run_id: str, hold: RunOnHold) -> None:
+        if hold.cause is RecoveryDeferralCause.VISIT_FAILED:
+            slog.info("run_recovery_candidate_no_longer_fails", run_id=run_id, error_type=hold.error_type)
+        else:
+            slog.info("run_recovery_no_longer_deferred", run_id=run_id, cause=hold.cause.value)
 
-        A run missing from the candidates has not always ended: while its
-        worker holds the session lease it is not a candidate either, and its
-        count must survive that. So the run's own stored record decides,
-        whoever holds its session. A damaged one decides nothing: its count
-        stays, and the pass goes on.
+    async def _remember_only_open_runs(self, left_open: frozenset[str], candidate_ids: set[str]) -> None:
+        """Forget what is remembered about runs that no pass looks at again, so that it does not pile up.
+
+        A run missing from the candidates has not always ended: while another
+        operation or its own worker holds the session lease it is not a
+        candidate either. So the run's own stored record decides, whoever
+        holds its session. A record that is damaged or cannot be read now
+        decides nothing.
         """
-        for run_id in tuple(self._handed_over):
-            if run_id in candidate_ids:
-                continue
+        self._keeps_logged_state = set()
+        for run_id in (self._on_hold.keys() | left_open | self._handed_over.keys()) - candidate_ids:
             try:
                 run = await self._sessions.read_recoverable_run_record(UUID(run_id))
             except DamagedRunRecordError:
+                self._keeps_logged_state.add(run_id)
                 continue
-            if run is None:
-                del self._handed_over[run_id]
+            except Exception as failure:
+                self._leave_for_next_pass(run_id, failure)
+                continue
+            if run is not None and run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
+                self._keeps_logged_state.add(run_id)
+        open_runs = candidate_ids | self._keeps_logged_state | self._found_on_hold.keys()
+        self._execution.forget_left_open_runs(left_open - open_runs)
+        for run_id in self._handed_over.keys() - open_runs:
+            del self._handed_over[run_id]
 
     def _handovers_at(self, run_id: str, leader_epoch: int | None) -> int:
         """How many hand-overs in a row this process made for the run at ``leader_epoch``."""
@@ -892,10 +938,12 @@ class RunRecoveryCoordinator:
         self._handed_over_since_periodic.add(run_id)
 
     def takeover_got_no_answer(self, run_id: str) -> None:
-        """Take one hand-over out of the count: its worker found the audit store's write lock held when it took the engine seat.
+        """Take one hand-over out of the count: a store or the run's record kept the engine from the run.
 
-        That says nothing about the run, so a lock held for long never uses up
-        the run's continuations. Called on the event loop.
+        The audit store's write lock was held when the worker took the engine
+        seat, the payload store could not be used, or the run's own record is
+        damaged. Each of them can be put right, so none of them uses up the
+        run's continuations, however long it lasts. Called on the event loop.
         """
         if run_id in self._handed_over:
             at_epoch, count = self._handed_over[run_id]
@@ -920,6 +968,23 @@ class RunRecoveryCoordinator:
         try:
             return await run_sync_in_worker(
                 interrupted_by_its_owner,
+                self._landscape_url,
+                run_id,
+                create_tables=self._create_tables,
+                passphrase=self._landscape_passphrase,
+            )
+        except (DBAPIError, LandscapeRecordError) as failure:
+            self._defer_if_unanswered(failure)
+            raise
+
+    async def _require_resume_record(self, run_id: str) -> None:
+        """``require_resume_record`` for a run its owner stopped and that goes on; for a running one ``observe_run`` made these reads.
+
+        Not for every interrupted run: one that only closes needs none of them.
+        """
+        try:
+            await run_sync_in_worker(
+                require_resume_record,
                 self._landscape_url,
                 run_id,
                 create_tables=self._create_tables,
@@ -962,7 +1027,7 @@ class RunRecoveryCoordinator:
             if observation.live_leader:
                 # The records of a run at work are still being written. The leader of an ended run repairs nothing.
                 return run.status in SESSION_TERMINAL_RUN_STATUS_VALUES
-            with _record_of(run_id):
+            with record_of_run(run_id):
                 _require_records_agree(run, observation)
             handed_over = observation.status in {None, RunStatus.RUNNING}
             if _visit_reads_interrupter(run, observation):
@@ -970,6 +1035,9 @@ class RunRecoveryCoordinator:
                     await self._interrupter_of(run)
                 else:
                     handed_over = await self._goes_on(run, observation)
+                    handovers = self._handovers_at(run_id, observation.leader_epoch)
+                    if handed_over and ends_instead_of_continuing(observation, handovers=handovers) is None:
+                        await self._require_resume_record(run_id)
             if handed_over or run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
                 # An ended run is closed whatever its permit says.
                 await self._sessions.verify_recoverable_start_permit(run)
@@ -980,6 +1048,7 @@ class RunRecoveryCoordinator:
     def _set_aside(self, damage: DamagedRunRecordError) -> None:
         """Report a damaged run once in this process for each cause, for as long as its record stays damaged."""
         self._found_damaged.add(damage.run_id)
+        self._keeps_logged_state.add(damage.run_id)
         if self._damaged_runs.get(damage.run_id) == damage.error_type:
             return
         slog.error(
@@ -1016,7 +1085,7 @@ class RunRecoveryCoordinator:
         """
 
         def verify(tx: SessionOperationMutationTransaction) -> None:
-            with _record_of(str(run.id)):
+            with record_of_run(str(run.id)):
                 tx.runs.verify_start_permit_for_recovery(run_id=run.id)
 
         try:
@@ -1269,19 +1338,27 @@ class RunRecoveryCoordinator:
         """
         if observation.status is not None and observation.status != RunStatus.RUNNING and not goes_on:
             if observation.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
-                # Separate from the bounded shared worker pool: the lock
-                # owner waits for async Sessions/blob work on that pool.
-                task = lease.create_task(
-                    asyncio.to_thread(
+                # A session that has recorded an ending keeps it.
+                taken_over = (
+                    observation.status == RunStatus.INTERRUPTED
+                    and run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES
+                    and await self._interrupter_of(run) == "abandon"
+                )
+                ending = ENDED_IN_AUDIT.told_with(rows_written=observation.rows_written) if taken_over else None
+                if await run_lease_owned_in_thread(
+                    lease,
+                    partial(
                         self._reconcile_resumable_terminal,
                         run,
                         observation.status,
                         lease,
                         asyncio.get_running_loop(),
+                        ending,
+                        taken_over,
                     ),
                     name="run-terminal-reconciliation",
-                )
-                await asyncio.shield(task)
+                ):
+                    _log_settlement_superseded(run, ENDED_IN_AUDIT)
             else:
                 await self._reconcile_terminal(run, observation, lease)
             return False
@@ -1311,12 +1388,12 @@ class RunRecoveryCoordinator:
             # next pass observes a changed run, so recording recovery-required
             # here would claim a mismatch for a run whose state is now another
             # actor's. The pre-fix drift step deferred the same way.
-            settlement = select_recovery_settlement(
-                sources_complete=observation.sources_complete,
-                cause=refused.reason,
-                user_intent=False,
-            )
+            # A run interrupted while reading its input was settled before this
+            # route; one whose sources are not complete here has not begun any.
+            settlement = select_recovery_settlement(sources_complete=None, cause=refused.reason, user_intent=False)
             if settlement is None:
+                if waits_for_a_secret(refused.reason):
+                    raise RunRecoveryDeferred(RecoveryDeferralCause.SECRET_UNAVAILABLE) from refused
                 return False
             await self._settle_recovery(run, observation, lease, settlement)
             return True
@@ -1380,8 +1457,9 @@ class RunRecoveryCoordinator:
             # ``failed`` as base does.
             if observation.status == RunStatus.INTERRUPTED:
                 settlement = settlement.told_with(rows_written=observation.rows_written)
-                task = lease.create_task(
-                    asyncio.to_thread(
+                if await run_lease_owned_in_thread(
+                    lease,
+                    partial(
                         self._reconcile_resumable_terminal,
                         run,
                         observation.status,
@@ -1394,8 +1472,7 @@ class RunRecoveryCoordinator:
                         abandoned_here,
                     ),
                     name="run-recovery-settlement",
-                )
-                if await asyncio.shield(task):
+                ):
                     _log_settlement_superseded(run, settlement)
             elif observation.status is None:
                 await self._reconcile_terminal(run, observation, lease, settlement)
@@ -1470,11 +1547,8 @@ class RunRecoveryCoordinator:
                         loop,
                     ).result()
             except RecoverySettlementSupersededError:
-                # Both transactions rolled back. Reported as a value, never
-                # raised: this runs as a lease-owned task, and the lease
-                # records a raised exception as a failed child at close even
-                # when the awaiter handles it. A returned exception instance
-                # is not a supported result.
+                # Both transactions rolled back. A value, not an error: the
+                # user's cancel is an ordinary outcome that the caller logs.
                 return True
             finally:
                 repositories.run_coordination.release_seat(token=token)
@@ -1498,6 +1572,7 @@ class RunRecoveryCoordinator:
                 execution_obligation=obligation,
             )
         except SessionOperationConflictError:
+            self._keeps_logged_state.add(str(candidate.id))
             return
         except SessionOperationFenceLost as exc:
             # Candidate discovery is advisory: archive can win before acquire.
@@ -1512,9 +1587,10 @@ class RunRecoveryCoordinator:
             observation = await self._observe(str(run.id))
             await run_sync_in_worker(lease.guard_external_effect)
             if observation.live_leader:
-                self._undecided.add(str(run.id))
+                self._undecided_now.add(str(run.id))
+                self._keeps_logged_state.add(str(run.id))
                 return
-            with _record_of(str(run.id)):
+            with record_of_run(str(run.id)):
                 _require_records_agree(run, observation)
             if run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
                 # Base's branch. Its only writer also writes status ``failed``,
@@ -1557,17 +1633,11 @@ class RunRecoveryCoordinator:
                 # A successful engine result is immutable and wins over a late
                 # cancel: those observations take the terminal reconcile below.
                 if observation.status in {RunStatus.INTERRUPTED, RunStatus.FAILED}:
-                    task = lease.create_task(
-                        asyncio.to_thread(
-                            self._reconcile_resumable_terminal,
-                            run,
-                            observation.status,
-                            lease,
-                            asyncio.get_running_loop(),
-                        ),
+                    await run_lease_owned_in_thread(
+                        lease,
+                        partial(self._reconcile_resumable_terminal, run, observation.status, lease, asyncio.get_running_loop()),
                         name="run-user-cancel-reconciliation",
                     )
-                    await asyncio.shield(task)
                 else:
                     if not await self._rebind_for_recover_run(run, lease):
                         return
@@ -1576,8 +1646,9 @@ class RunRecoveryCoordinator:
                     if not transferred:
                         cancelled_observation = await self._observe(str(run.id))
                         if cancelled_observation.status in {RunStatus.INTERRUPTED, RunStatus.FAILED}:
-                            task = lease.create_task(
-                                asyncio.to_thread(
+                            await run_lease_owned_in_thread(
+                                lease,
+                                partial(
                                     self._reconcile_resumable_terminal,
                                     run,
                                     cancelled_observation.status,
@@ -1586,7 +1657,6 @@ class RunRecoveryCoordinator:
                                 ),
                                 name="run-user-cancel-reconciliation",
                             )
-                            await asyncio.shield(task)
                 return
             # A stored cancel has returned above. An abandon, or an
             # interruption not found, takes base's route below.
@@ -1621,16 +1691,15 @@ class RunRecoveryCoordinator:
                 )
                 await self._settle_recovery(run, observation, lease, ending)
                 return
+            if goes_on and observation.status == RunStatus.INTERRUPTED:
+                await self._require_resume_record(str(run.id))
             if early and goes_on and str(run.id) in self._handed_over_since_periodic:
+                self._keeps_logged_state.add(str(run.id))
                 slog.info("run_recovery_left_to_the_periodic_pass", run_id=str(run.id), leader_epoch=observation.leader_epoch)
                 return
-            transferred = await self._reconcile_or_transfer(
-                run,
-                observation,
-                lease,
-                goes_on=goes_on,
-                settle_drift=observation.status is None or (goes_on and observation.sources_complete is True),
-            )
+            # A run whose audit header is still PREPARED restarts unless its
+            # envelope is refused, and then ends the same way.
+            transferred = await self._reconcile_or_transfer(run, observation, lease, goes_on=goes_on, settle_drift=True)
             if transferred and goes_on:
                 self._count_handover(str(run.id), observation)
         except DamagedRunRecordError as damage:

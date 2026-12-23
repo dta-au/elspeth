@@ -41,7 +41,7 @@ from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPPost,
     SinkEffectHTTPPostFactory,
 )
-from elspeth.contracts.sink_effect_timing import MemberCallMeasurements, MemberCallTiming, member_call_timing
+from elspeth.contracts.sink_effect_timing import MemberCallMeasurements, MemberCallTiming, are_error_answers, member_call_timing
 from elspeth.contracts.sink_effects import (
     FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
@@ -85,6 +85,7 @@ from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     encode_sink_effect_returned_result,
 )
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_membership_hash
+from elspeth.core.landscape.execution.sink_effect_lifecycle import error_answers
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -151,7 +152,11 @@ class SinkEffectUnknownError(RuntimeError):
 
     def __init__(self, effect_id: str) -> None:
         self.effect_id = effect_id
-        super().__init__(f"sink effect {effect_id} reconciliation is UNKNOWN; refusing to commit")
+        super().__init__(
+            f"sink effect {effect_id} reconciliation is UNKNOWN: what the output holds does not show whether this write was applied. "
+            "Nothing more was written, and a resume of this run does not ask again. To finish the work, compare the output with the "
+            "run's rows and start a new run; it writes its rows again. See docs/runbooks/sink-effect-recovery.md."
+        )
 
 
 class SinkEffectPredecessorPending(RuntimeError):
@@ -1037,7 +1042,7 @@ class SinkEffectCoordinator:
                     ctx,
                     lease,
                     heartbeat,
-                    fresh=not any(attempt.action is SinkEffectAttemptAction.COMMIT for attempt in history_by_ordinal[member.ordinal]),
+                    fresh=self._no_write_was_applied(sink, history_by_ordinal[member.ordinal]),
                     coordination_token=coordination_token,
                 )
             else:
@@ -1127,8 +1132,13 @@ class SinkEffectCoordinator:
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
         coordination_token: CoordinationToken,
+        keeps_error_answers: bool = False,
     ) -> Iterator[tuple[RestrictedSinkEffectContext, LimiterWaitClock, MemberCallMeasurements]]:
-        """Scope the member's authority and keep local admission out of its call duration."""
+        """Scope the member's authority and keep local admission out of its call duration.
+
+        ``keeps_error_answers`` is for a write whose adapter can say what its error answers prove.
+        Such a write also keeps its client's report that nothing was sent.
+        """
         revoke: Callable[[], None] | None = None
         with (
             exclude_limiter_waits() as waits,
@@ -1145,13 +1155,32 @@ class SinkEffectCoordinator:
                 )
                 raise
             except BaseException:
+                cause = SinkEffectResponseLostCause.UNRECORDED
+                if keeps_error_answers and measurements.total.nothing_was_sent:
+                    cause = SinkEffectResponseLostCause.NOT_SENT
+                elif keeps_error_answers and are_error_answers(measurements.total.statuses):
+                    cause = SinkEffectResponseLostCause.ERROR_ANSWERS
                 self._effects.mark_response_lost(
-                    attempt.attempt_id, coordination_token=coordination_token, member_timing=measurements.total
+                    attempt.attempt_id,
+                    coordination_token=coordination_token,
+                    cause=cause,
+                    member_timing=measurements.total,
                 )
                 raise
             finally:
                 if revoke is not None:
                     revoke()
+
+    @staticmethod
+    def _no_write_was_applied(sink: object, history: Sequence[SinkEffectAttempt]) -> bool:
+        """Does the record prove for EVERY write attempt of a member that it applied nothing?
+
+        One attempt without an answer is enough for a no: it may have been applied.
+        """
+        if not isinstance(sink, FreshMemberReconcileCapability):
+            return False
+        answers = [error_answers(attempt) for attempt in history if attempt.action is SinkEffectAttemptAction.COMMIT]
+        return all(statuses is not None and (not statuses or sink.write_was_refused(statuses)) for statuses in answers)
 
     def _reconcile_member(
         self,
@@ -1182,6 +1211,7 @@ class SinkEffectCoordinator:
         started = time.monotonic()
         with self._member_dispatch(attempt, ctx, heartbeat, coordination_token=coordination_token) as (attempt_ctx, waits, measurements):
             if fresh and isinstance(sink, FreshMemberReconcileCapability):
+                # No attempt of this run can have been applied, so a record that differs is not this run's doing.
                 result = sink.reconcile_fresh_member_effect(plan, member, effect_input, attempt_ctx)
             else:
                 result = sink.reconcile_member_effect(plan, member, effect_input, attempt_ctx)
@@ -1228,7 +1258,13 @@ class SinkEffectCoordinator:
         self._fault(SinkEffectExecutionSeam.BEFORE_EFFECT)
         self._guard_external_effect()
         started = time.monotonic()
-        with self._member_dispatch(attempt, ctx, heartbeat, coordination_token=coordination_token) as (attempt_ctx, waits, measurements):
+        with self._member_dispatch(
+            attempt,
+            ctx,
+            heartbeat,
+            coordination_token=coordination_token,
+            keeps_error_answers=isinstance(sink, FreshMemberReconcileCapability),
+        ) as (attempt_ctx, waits, measurements):
             result = sink.commit_member_effect(plan, member, effect_input, attempt_ctx)
             refusal = result.member_limiter_refusal(member.ordinal) if type(result) is SinkEffectCommitResult else None
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)

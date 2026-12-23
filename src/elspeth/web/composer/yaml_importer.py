@@ -7,15 +7,19 @@ execute; editor-only UI edges are intentionally left empty.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from math import isfinite
 from typing import Any, Literal, cast
 
 import yaml
+from pydantic import JsonValue
+from rfc8785 import CanonicalizationError, IntegerDomainError
 
 from elspeth.contracts.blobs_inline import is_headless_blob_ref_fragment
 from elspeth.contracts.enums import OutputMode
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.composer.state import (
     CompositionState,
@@ -343,6 +347,59 @@ def _reject_headless_blob_marker(value: object, path: str) -> None:
             f"{path} is an uploaded-file marker whose file reference was removed (a custody-redacted export); "
             "re-attach the file in this session instead of importing the marker"
         )
+
+
+def _reject_values_without_canonical_form(state: CompositionState) -> None:
+    """Refuse a pipeline that canonical JSON cannot write, and name the value.
+
+    Every turn on a stored pipeline hashes it in canonical form, which has no
+    whole number beyond 2**53 - 1 and no text with a lone surrogate. The check
+    runs on the finished state, so it covers every stored value; the search
+    asks the same authority about each value alone.
+
+    It looks at the pipeline as the session store reads it back. YAML reads a
+    character that is written as two escapes, as JSON writes an emoji, as two
+    halves, and the store's JSON joins them again.
+    """
+    document = json.loads(json.dumps(state.to_dict()))
+    try:
+        canonical_json(document)
+    except (CanonicalizationError, UnicodeEncodeError) as exc:
+        # A mapping key with a lone surrogate fails while the keys are sorted, before the encoder looks at it.
+        parts = [
+            *((f"sources.{name}", source) for name, source in document["sources"].items()),
+            *((f"step {node['id']}", node) for node in document["nodes"]),
+            *((f"sinks.{output['name']}", output) for output in document["outputs"]),
+        ]
+        for path, part in parts:
+            _reject_first_value_without_canonical_form(part, path)
+        raise RuntimeYamlImportError("The pipeline contains a number or text that cannot be stored exactly") from exc
+
+
+def _reject_first_value_without_canonical_form(value: JsonValue, path: str) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_first_value_without_canonical_form(key, f"{path}: the name {key}")
+            _reject_first_value_without_canonical_form(item, f"{path}.{key}")
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _reject_first_value_without_canonical_form(item, f"{path}[{index}]")
+        return
+    try:
+        canonical_json(value)
+    except IntegerDomainError as exc:
+        raise RuntimeYamlImportError(
+            f"{_sendable(path)} is a whole number beyond \u00b19007199254740991, which cannot be stored exactly. "
+            "If the option takes text, put the number in quotes; otherwise use a smaller number"
+        ) from exc
+    except CanonicalizationError as exc:
+        raise RuntimeYamlImportError(f"{_sendable(path)} is not valid Unicode text (it contains half of a surrogate pair)") from exc
+
+
+def _sendable(path: str) -> str:
+    """A name in the path may itself hold the character that no answer can carry."""
+    return path.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _json_mapping(value: Any, path: str) -> Mapping[str, Any]:
@@ -1085,7 +1142,7 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         for node in nodes
     ]
 
-    return CompositionState(
+    state = CompositionState(
         sources=sources,
         nodes=tuple(nodes),
         edges=(),
@@ -1093,3 +1150,5 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         metadata=PipelineMetadata(),
         version=version,
     )
+    _reject_values_without_canonical_form(state)
+    return state

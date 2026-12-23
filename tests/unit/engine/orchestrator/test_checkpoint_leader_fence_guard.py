@@ -30,6 +30,7 @@ from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.identity import TokenInfo
 from elspeth.core.checkpoint import CheckpointManager
+from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.dag import ExecutionGraph
 from elspeth.engine.orchestrator import checkpointing
 from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
@@ -144,6 +145,71 @@ class TestCreatePathsForwardTheParameterToken:
         after_sink(token)
         source.get_barrier_scalars.assert_called_once_with()
         manager.create_checkpoint.assert_called_once()
+
+
+class TestOneCheckpointForEachOutputWrite:
+    """``SinkFlushCoordinator`` asks the factory for a callback once per output write."""
+
+    @staticmethod
+    def _numbers_after(frequency: int, writes: list[int]) -> list[list[int]]:
+        """The numbers of the checkpoints that each of these writes made."""
+        coordinator, manager = _make_coordinator(frequency=frequency)
+        assert manager is not None
+        factory = coordinator.make_checkpoint_after_sink_factory(_loop_ctx().processor, coordination_token=_token())
+        made: list[list[int]] = []
+        for rows in writes:
+            manager.create_checkpoint.reset_mock()
+            after_sink = factory("sink")
+            for _ in range(rows):
+                after_sink(Mock(spec_set=TokenInfo))
+            after_sink.flush()
+            made.append([call.kwargs["draft"].sequence_number for call in manager.create_checkpoint.call_args_list])
+        return made
+
+    @pytest.mark.parametrize("frequency", [0, 1])
+    def test_the_first_row_of_every_write_makes_the_only_one(self, frequency: int) -> None:
+        assert self._numbers_after(frequency, [5, 1, 3]) == [[1], [6], [7]]
+
+    def test_every_n_makes_one_when_a_multiple_is_crossed_inside_the_write(self) -> None:
+        # Rows 1-2, 3-4, 5-11, 12, 13-14: multiples of 3 are 3; 6 and 9; 12; none.
+        assert self._numbers_after(3, [2, 2, 7, 1, 2]) == [[], [3], [6], [12], []]
+
+    def test_the_shutdown_checkpoint_goes_on_from_the_counted_rows(self) -> None:
+        coordinator, manager = _make_coordinator()
+        assert manager is not None
+        after_sink = coordinator.make_checkpoint_after_sink_factory(_loop_ctx().processor, coordination_token=_token())("sink")
+        for _ in range(4):
+            after_sink(Mock(spec_set=TokenInfo))
+        _fire(coordinator, "interrupted", _token())
+        assert [call.kwargs["draft"].sequence_number for call in manager.create_checkpoint.call_args_list] == [1, 5]
+
+    def test_fifty_writes_store_the_topology_hash_that_was_computed_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        computed: list[str] = []
+        compute = CheckpointCompatibilityValidator.compute_full_topology_hash
+
+        def counting(self: CheckpointCompatibilityValidator, graph: ExecutionGraph) -> str:
+            computed.append(compute(self, graph))
+            return computed[-1]
+
+        monkeypatch.setattr(CheckpointCompatibilityValidator, "compute_full_topology_hash", counting)
+        coordinator, manager = _make_coordinator()
+        assert manager is not None
+        factory = coordinator.make_checkpoint_after_sink_factory(_loop_ctx().processor, coordination_token=_token())
+        for _ in range(50):
+            factory("sink")(Mock(spec_set=TokenInfo))
+        stored = [call.kwargs["draft"].upstream_topology_hash for call in manager.create_checkpoint.call_args_list]
+        assert len(computed) == 1
+        assert stored == computed * 50
+
+    def test_a_checkpoint_that_failed_is_not_taken_for_made(self) -> None:
+        coordinator, manager = _make_coordinator()
+        assert manager is not None
+        manager.create_checkpoint.side_effect = [RuntimeError("store"), None]
+        after_sink = coordinator.make_checkpoint_after_sink_factory(_loop_ctx().processor, coordination_token=_token())("sink")
+        with pytest.raises(RuntimeError, match="store"):
+            after_sink(Mock(spec_set=TokenInfo))
+        after_sink(Mock(spec_set=TokenInfo))
+        assert manager.create_checkpoint.call_count == 2
 
 
 class TestDeleteForwardsTheParameterToken:

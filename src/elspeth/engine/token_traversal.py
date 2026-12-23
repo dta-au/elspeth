@@ -745,6 +745,11 @@ class TokenTraversalEngine:
             # IMPORTANT: Use outcome.next_node_id (not the caller's node_id param)
             # because we're validating the JUMP TARGET, not the current position.
             #
+            # A row merged by its outermost coalesce keeps that coalesce's name
+            # (see _merged_continuation_cursor), so a gate downstream of the
+            # barrier still sees it here. That token has been through the
+            # barrier; only a gate upstream of the barrier can jump past it.
+            #
             # The tuple is deliberately TWO-way where process_single_token's
             # entry check is three-way (it also covers collector). The two
             # sites have different threat models, so the asymmetry is
@@ -786,9 +791,9 @@ class TokenTraversalEngine:
             #     graph (builder.py:1971 calls ExecutionGraph.build_step_map,
             #     which just numbers get_pipeline_node_sequence — an
             #     nx.topological_sort over the whole edge set), so this trigger
-            #     jump_target_step > barrier_step implies no path from the
-            #     target back to the collector — exactly what rule 4 rejects.
-            #     This arm's trigger set is a SUBSET of rule 4's.
+            #     gate_step < barrier_step < jump_target_step implies no path
+            #     from the target back to the collector — exactly what rule 4
+            #     rejects. This arm's trigger set is a SUBSET of rule 4's.
             #
             #     Two refusals fire EARLIER on particular shapes and are NOT
             #     what makes this safe: routing onto the collector's own
@@ -836,6 +841,7 @@ class TokenTraversalEngine:
             # node reached only by a DIVERT edge. None of this is a reason not
             # to widen the tuple — it is three lines and one parameter — only
             # the reason it is not load-bearing today.
+            gate_step = self._processor._node_step_map[node_id]
             jump_target_step = self._processor._node_step_map[outcome.next_node_id]
             for barrier_node_id, barrier_name, barrier_kind in (
                 (coalesce_node_id, coalesce_name, "coalesce"),
@@ -844,7 +850,7 @@ class TokenTraversalEngine:
                 if barrier_node_id is None or barrier_name is None:
                     continue
                 barrier_step = self._processor._node_step_map[barrier_node_id]
-                if jump_target_step > barrier_step:
+                if gate_step < barrier_step < jump_target_step:
                     raise OrchestrationInvariantError(
                         f"Gate jump moved token '{current_token.token_id}' to node '{outcome.next_node_id}' "
                         f"(step {jump_target_step}) which is past its {barrier_kind} node '{barrier_node_id}' "

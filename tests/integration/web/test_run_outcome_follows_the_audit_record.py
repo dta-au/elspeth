@@ -37,7 +37,7 @@ from elspeth.web.execution import recovery
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.schemas import RunEvent
-from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, WRITTEN_AGAIN
+from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, NOTHING_WRITTEN, WRITTEN_AGAIN
 from elspeth.web.sessions.models import runs_table
 from elspeth.web.sessions.protocol import RunEventRecord
 from tests.integration.web import test_execute_terminal_write_held as held
@@ -129,8 +129,8 @@ def _output_ids(run: _HeldRun) -> list[str]:
 
 
 def told(run: _HeldRun, message: str) -> str:
-    """What the page says of a run that ended here: with rows in its output, also that a new run writes them again."""
-    return f"{message} {WRITTEN_AGAIN}" if run.output_file.exists() and _output_ids(run) else message
+    """What the page says of a run that ended here: its message, and what a new run finds in the output."""
+    return f"{message} {WRITTEN_AGAIN if run.output_file.exists() and _output_ids(run) else NOTHING_WRITTEN}"
 
 
 def _early_requests(run: _HeldRun, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -265,22 +265,81 @@ async def test_a_worker_that_cannot_read_the_audit_record_records_nothing_and_lo
 
 @pytest.mark.integration
 @_bounded
-async def test_a_worker_that_finds_the_audit_record_damaged_records_its_run_as_failed(
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_worker_that_finds_its_runs_own_record_damaged_records_nothing_and_the_run_waits_for_the_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """Until then its session takes no new run and a cancel is kept; after it the run goes on, or ends as its user asked."""
+
+    def store_status(run: _HeldRun, status: str) -> None:
+        with sqlite3.connect(_audit_path(run), timeout=30) as store:
+            store.execute("PRAGMA ignore_check_constraints=ON")
+            store.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status, run.run_id))
+        store.close()
+
+    with structlog.testing.capture_logs() as logs:
+        async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+            read, damaged = service_module.read_audit_run_status, threading.Event()
+
+            def read_after_the_damage(*args: Any) -> Any:
+                if not damaged.is_set():
+                    store_status(run, "no such status")
+                    damaged.set()
+                return read(*args)
+
+            # Every pass is the test's own: two coordinators would each tell the service which runs are damaged.
+            monkeypatch.setattr(run.app.state.execution_service._early_recovery_passes, "request", lambda _run_id: None)
+            monkeypatch.setattr(service_module, "read_audit_run_status", read_after_the_damage)
+            with _audit_store_held(run):
+                held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
+                run.release.set()
+                await held_until
+            await run.until(run.thread_has_left_the_run)
+            await run.until(lambda: not _lease_is_held(run))
+            coordinator = _coordinator(run)
+            for _ in range(_PASSES):
+                await coordinator.recover()
+            session_id = (await run.app.state.session_service.get_run(UUID(run.run_id))).session_id
+            again = await run.client.post(f"/api/sessions/{session_id}/execute", headers=run.headers)
+            assert again.status_code == 409, again.text
+            if cancelled:
+                await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+                await coordinator.recover()
+            assert (run.stored_status(), run.terminal_writes(), run.stored_terminal_events(), run.output_finalisations) == (
+                "running",
+                [],
+                [],
+                [],
+            )
+            assert run.app.state.execution_service.get_damaged_run_ids() == {run.run_id}
+
+            store_status(run, "running")
+            _let_the_seat_lapse(run)
+            await coordinator.recover()
+            await run.until(lambda: run.stored_status() != "running")
+            assert (run.audit_status(), run.stored_status()) == (("interrupted", "cancelled") if cancelled else ("completed", "completed"))
+    unread = [(entry["exc_class"], entry["unanswered"]) for entry in logs if entry["event"] == "run_audit_record_not_read"]
+    assert unread == [("ValueError", False)]
+    told_of_the_run = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
+    assert told_of_the_run.count("run_pipeline_failed") == 1
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_worker_that_finds_the_audit_store_itself_damaged_records_its_run_as_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Damage is an answer: a run left on it would fail every recovery pass in turn. Its own error is still told."""
+    """A store that is no database any more is an answer: a run left on it would fail every recovery pass. Its own error is still told."""
+    no_database = tmp_path / "no-database.db"
+    no_database.write_bytes(b"this is not a database file" * 200)
     with structlog.testing.capture_logs() as logs:
         async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
             read = service_module.read_audit_run_status
 
-            def read_after_the_damage(*args: Any) -> Any:
-                with sqlite3.connect(_audit_path(run), timeout=30) as store:
-                    store.execute("PRAGMA ignore_check_constraints=ON")
-                    store.execute("UPDATE runs SET status = 'no such status' WHERE run_id = ?", (run.run_id,))
-                store.close()
-                return read(*args)
+            def read_a_damaged_store(settings: Any, run_id: str) -> Any:
+                return read(settings.model_copy(update={"landscape_url": f"sqlite:///{no_database}"}), run_id)
 
-            monkeypatch.setattr(service_module, "read_audit_run_status", read_after_the_damage)
+            monkeypatch.setattr(service_module, "read_audit_run_status", read_a_damaged_store)
             with _audit_store_held(run):
                 held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
                 run.release.set()

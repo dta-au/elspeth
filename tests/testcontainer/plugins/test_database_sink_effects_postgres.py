@@ -21,6 +21,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPipelineMembersInput,
     SinkEffectPrepareRequest,
     SinkEffectReconcileKind,
+    SinkEffectTargetUnavailableError,
 )
 from elspeth.plugins.sinks.database_sink import DatabaseSink, database_effect_ledger_table
 
@@ -315,4 +316,52 @@ def test_postgres_role_with_insert_only_on_the_target_can_write(postgres_url: st
     assert result.diverted_ordinals == ((2,) if refused else ())
     with engine.connect() as conn:
         assert conn.execute(select(target.c.id, target.c.note).order_by(target.c.id)).all() == [(1, None), (2, "two")]
+    engine.dispose()
+
+
+def test_postgres_that_gives_no_answer_about_a_write_is_asked_again(postgres_url: str) -> None:
+    engine = create_engine(postgres_url)
+    metadata = MetaData()
+    target = Table("asked_again_output", metadata, Column("id", Integer))
+    ledger = database_effect_ledger_table(metadata, "_elspeth_sink_effects")
+    metadata.drop_all(engine, checkfirst=True)
+    metadata.create_all(engine)
+    role = make_url(postgres_url).set(username="asked_again_writer", password="asked-again")  # secret-scan: allow-this-line
+    with engine.begin() as conn:
+        if conn.scalar(text("SELECT 1 FROM pg_roles WHERE rolname = 'asked_again_writer'")) is None:
+            conn.execute(text("CREATE ROLE asked_again_writer LOGIN PASSWORD 'asked-again'"))  # secret-scan: allow-this-line
+        conn.execute(text("GRANT USAGE ON SCHEMA public TO asked_again_writer"))
+        conn.execute(text(f"GRANT SELECT, INSERT ON {target.name}, {ledger.name} TO asked_again_writer"))
+    config = {
+        "url": role.render_as_string(hide_password=False),
+        "table": target.name,
+        "schema": {"mode": "fixed", "fields": ["id: int"]},
+        "if_exists": "append",
+        "effect_ledger": {"table": ledger.name, "schema_version": 1, "permissions": ["select", "insert"]},
+    }
+    sink = inject_write_failure(DatabaseSink(config))
+    members = (_member(0, {"id": 1}),)
+    effect_input = SinkEffectPipelineMembersInput(members=members, target_snapshot_members=members, target_delivered_member_count=1)
+    inspection = sink.inspect_effect(SinkEffectInspectionRequest(effect_id="b" * 64, target="{}", predecessor_descriptor=None), _CTX)
+    plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="b" * 64, effect_input=effect_input, inspection=inspection), _CTX)
+    sink.commit_effect(plan, _CTX)
+
+    with engine.begin() as conn:
+        conn.execute(text(f"REVOKE SELECT ON {ledger.name} FROM asked_again_writer"))
+    with pytest.raises(SinkEffectTargetUnavailableError, match="ProgrammingError"):
+        sink.reconcile_effect(plan, _CTX)
+    with engine.begin() as conn:
+        conn.execute(text(f"GRANT SELECT ON {ledger.name} TO asked_again_writer"))
+        conn.execute(text("ALTER ROLE asked_again_writer NOLOGIN"))
+    with pytest.raises(SinkEffectTargetUnavailableError, match="OperationalError"):
+        inject_write_failure(DatabaseSink(config)).reconcile_effect(plan, _CTX)
+    with engine.begin() as conn:
+        conn.execute(text("ALTER ROLE asked_again_writer LOGIN"))
+    assert sink.reconcile_effect(plan, _CTX).kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR
+
+    ledger.drop(engine)
+    assert sink.reconcile_effect(plan, _CTX).kind is SinkEffectReconcileKind.UNKNOWN
+    target.drop(engine)
+    with pytest.raises(SinkEffectTargetUnavailableError, match="NoSuchTableError"):
+        sink.reconcile_effect(plan, _CTX)
     engine.dispose()

@@ -1203,7 +1203,9 @@ _EXPECTED_CALL_COUNT = 273
 # SinkEffectCoordinator._execute_effect_under_lease -> reopen_plan: one arrival, 272 -> 273.
 # The drain method that returns a claim undecided has a new name,
 # _return_claim_undecided; its one mark_failed call is the same. 273 with both.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "e10f64f4f9c572e495f6e9ab78ef5cdb9b982263ae134e51df740c4c49b48afb"
+# update_node_output_contract moves within TransformExecutor from _prepare_success_completion to
+# _record_output_contract with the same member token. Still 273 with both.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "e3899b620ffa7be421185b046a210f03bc9378b499f3a81b5235081b74e93df1"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1277,7 +1279,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "e10f64f4f9c572e495f6e9ab78ef5cdb9b982263ae
 # write_publication_on -> _write_on, cleanup_orphan_temp -> _insert_event_on), none departed or moved.
 # Returning reserved payloads adds eight payload helper edges (closure: _save and
 # _unassign_seed, issuance: _return_member) and replaces three.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 258
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 259
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1316,10 +1318,14 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 258
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
 # acquire_run_leadership passes resumed_by_admitting_service to
-# _acquire_run_leadership_on (55783a5ca984586e -> 357e53ce5cafdd3d). Measured by the
-# gate's scanner on the merge against both of its parents, each of which matched the
-# value it pinned: one moved against the page registration line, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "6070d01cb10aa08f4aeaff3e13cafc57d6a11d7fb961df465bcd9471b6174712"
+# _acquire_run_leadership_on (55783a5ca984586e -> 357e53ce5cafdd3d): one moved, no
+# arrivals or departures.
+# The three steps that compose into a source row's transaction (insert_row_with_token_on,
+# record_completed_node_state_on, record_failed_source_quarantine_state_on) take their fence through
+# require_leader_fence_on, which calls verify_and_extend_leader_fence unless fenced_leader_transaction
+# holds it: 81ddac04… -> 29cfb50f…, 258 -> 259. Measured by scripts/fencing_inventory.py against an
+# archive of the base: four arrived, three departed.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "29cfb50f4789d244ea865051dca229b128309ea6617cbfa00b578fcfaad6ca5d"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -5452,7 +5458,9 @@ _TERMINAL_RECOVERY_CALLER = ("src/elspeth/web/execution/recovery.py", "RunRecove
 # takeover or reconciliation seat returns its cause from the lease-owned task,
 # never raised, and is logged as a deferral: d1623029… -> 753ee1a1….
 # Both seats now share the payload binding verified after the missing-run check.
-_ADMISSION_REFUSAL_RECIPE_SHA256 = "5d0a2b05b71d4d40de6f668648b33e7598eb62dfd25dc65fb88d8ca3220efaeb"
+# The lease-owned task moved into run_lease_owned_in_thread, whose own recipe
+# is required below: 5d0a2b05… -> 163540af….
+_ADMISSION_REFUSAL_RECIPE_SHA256 = "163540af0fbae0d031a23220e9c2719a0b018313dd495a5de45f62a7f38bf355"
 _EXACT_ESTABLISHMENT_CALLERS = {
     "acquire_reconciliation_leadership": frozenset(
         {
@@ -5590,6 +5598,30 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
     outer = outers[0]
     if hashlib.sha256(_finalization_recipe_dump(outer).encode()).hexdigest() != _ADMISSION_REFUSAL_RECIPE_SHA256:
         return False
+    # The work runs once, in a thread of its own; its task belongs to the lease,
+    # is shielded from the caller's cancellation, and its failure is raised here.
+    runners = [
+        node
+        for node in ast.walk(resolver.unit.tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "run_lease_owned_in_thread"
+    ]
+    if len(runners) != 1 or _finalization_recipe_dump(runners[0]) != _finalization_recipe_dump(
+        ast.parse(
+            "async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Callable[[], T], *, name: str) -> T:\n"
+            "    failures: list[Exception] = []\n"
+            "    def keep_failure() -> T | None:\n"
+            "        try:\n"
+            "            return work()\n"
+            "        except Exception as failure:\n"
+            "            failures.append(failure)\n"
+            "            return None\n"
+            "    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))\n"
+            "    if failures:\n"
+            "        raise failures.pop()\n"
+            "    return cast(T, value)"
+        ).body[0]
+    ):
+        return False
     suppliers = [
         node
         for node in ast.walk(resolver.unit.tree)
@@ -5648,7 +5680,17 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
         ("release_seat(token=reconciliation_token)", "release_seat(token=transition_token)"),
         ("transaction.runs.complete_admission_refusal(run_id=run_id)", "transaction.runs.complete_admission_refusal(run_id=UUID(int=0))"),
         ("if expected_status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:", "if False:"),
-        ("await asyncio.shield(task)", "await task"),
+        ("await run_lease_owned_in_thread(lease, reconcile_landscape,", "await other(lease, reconcile_landscape,"),
+        (
+            "await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))",
+            "await lease.create_task(asyncio.to_thread(keep_failure), name=name)",
+        ),
+        ("shield(lease.create_task(asyncio.to_thread(keep_failure)", "shield(asyncio.create_task(asyncio.to_thread(keep_failure)"),
+        ("        raise failures.pop()", "        failures.pop()"),
+        (
+            "async def close_execute_lease_before_transfer(",
+            "async def run_lease_owned_in_thread(lease, work, *, name):\n    return work()\n\n\nasync def close_execute_lease_before_transfer(",
+        ),
         ("from uuid import UUID", "from uuid import uuid4 as UUID"),
     ],
 )
@@ -11049,11 +11091,15 @@ _reserve_SINK_OWNER_DIGESTS = {
     # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
     "ExecutionRepository": "a7246a778f114db80d30e098c34ad0a43bfaabf75a56943184dcb0c1b7f1833b",
     "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
-    "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
+    # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
+    "SinkEffectReservation": "a76c00a26b80e5cf1ca3865fc994016b8b99c94ec65578e30017eaeae0877fcd",
     # Reviewed: _check_wait_interruptions asks the caller's authority before it reads the stop, and _prepare and
     # _plan_and_execute end the lease renewal through stop_at_the_end_of_its_work. No member, receiver or reserve call
-    # changed. Measured on the tree that also carries the reopened plan.
-    "SinkEffectCoordinator": "9a73e3b16a707141175bbef6fd60809c630db6063b21585e9c326dcac1388994",
+    # changed.
+    # Reviewed: a member write that was provably refused is looked up as if it had not been tried. The coordinator
+    # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
+    # already recorded can also name the cause "not sent".
+    "SinkEffectCoordinator": "5944baa21ff0ffa731dcb2f9fc99e5253c88b46b4d7a75a79c9bb57de37c5351",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11123,8 +11169,10 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.get_attempts()",
         "self._effects.get_members()",
         "self._effects.get_members()",
+        "self._no_write_was_applied(sink)",
         "self._reconcile_member(sink)",
     ),
+    "_no_write_was_applied": ("isinstance(sink)", "sink.write_was_refused()"),
     "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
     "_reconcile_member": (
         "isinstance(sink)",
@@ -11135,6 +11183,7 @@ _reserve_SINK_COORDINATOR_USES = {
         "sink.reconcile_member_effect()",
     ),
     "_commit_member": (
+        "isinstance(sink)",
         "self._effects.begin_attempt()",
         "self._effects.record_attempt_result()",
         "sink.commit_member_effect()",
@@ -11786,7 +11835,9 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "793b93149316d250c01fdcb89c41832f2103e5345601b7c38dda8150d30b4bcb",
+            # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
+            # writer is asked for its file before a publication; the owner's transaction asks the ledger.
+            "a7c7a7c2d750b032aa66c30f214dc3a772fc6952e813f0b72d305f02efaecaf6",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -11806,7 +11857,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "SinkPayloads",
-            "8dd0bf6eadb3b40c1890c23c5b733812c4b91cdc3b93d2ebe59e1bb220529168",
+            # Reviewed: the new payloads of one write are acquired together through journal_holds.
+            "20b9a4f8112c4ffa95a42267857783a529eb207c0d03b25aeec23d1488884518",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
@@ -20459,6 +20511,7 @@ _COORDINATION_FINALIZATION_RECIPES[
     ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository._observe_header_on")
 ] = """
 def _observe_header_on(self, conn: Connection, run_id: str, binding: RunStartPermitBinding | None, *, config_hash: str, rate_limit_policy_json: str, canonical_version: str, openrouter_catalog_sha256: str, openrouter_catalog_source: str, initiated_by_user_id: str | None, auth_provider_type: str | None, source_schema_json: str | None, runtime_val_manifest_json: str | None, web_plugin_policy_evidence: WebPluginPolicyEvidence | None, run_prompt_inputs: tuple[RunPromptInputEvidence, ...] | None) -> Run | None:
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
     row = conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).one_or_none()
     if row is None:
         return None
@@ -20466,10 +20519,14 @@ def _observe_header_on(self, conn: Connection, run_id: str, binding: RunStartPer
         raise AuditIntegrityError('A purged run cannot be admitted again')
     if binding is not None and RunStartAdmissionRepository.observe_on(conn, binding) is None:
         raise AuditIntegrityError('Existing legacy run has no permit-bound baseline')
-    if (row.config_hash, row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (config_hash, canonical_version, openrouter_catalog_sha256, openrouter_catalog_source):
-        raise AuditIntegrityError('Permit retry changed immutable run configuration or catalog')
-    if row.rate_limit_policy_json != rate_limit_policy_json:
-        raise AuditIntegrityError('Permit retry changed rate limit policy')
+    if (row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (canonical_version, openrouter_catalog_sha256, openrouter_catalog_source):
+        raise AuditIntegrityError('Permit retry changed canonical version or catalog')
+    if row.config_hash != config_hash:
+        raise NonResumableRunError(run_id, 'The settings recorded with the run differ from the present ones.', cause=ResumeRefusalCause.RUN_SETTINGS_CHANGED)
+    rate_limits = check_stored_rate_limit_policy(row.rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))
+    if not rate_limits.can_resume:
+        assert rate_limits.reason is not None and rate_limits.cause is not None
+        raise NonResumableRunError(run_id, rate_limits.reason, cause=rate_limits.cause)
     attribution = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == run_id)).one_or_none()
     actual_attribution = (None, None) if attribution is None else (attribution.initiated_by_user_id, attribution.auth_provider_type)
     if actual_attribution != (initiated_by_user_id, auth_provider_type):
@@ -22364,7 +22421,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='dataclasses', names=[alias(name='dataclass'), alias(name='replace')], level=0)",
         "ImportFrom(module='hashlib', names=[alias(name='sha256')], level=0)",
         "ImportFrom(module='typing', names=[alias(name='TYPE_CHECKING'), alias(name='Any'), alias(name='Final')], level=0)",
-        "ImportFrom(module='sqlalchemy', names=[alias(name='Row'), alias(name='select')], level=0)",
+        "ImportFrom(module='sqlalchemy', names=[alias(name='Column'), alias(name='Row'), alias(name='select')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.postgresql', names=[alias(name='insert', asname='postgresql_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.sqlite', names=[alias(name='insert', asname='sqlite_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.engine', names=[alias(name='Connection')], level=0)",
@@ -23239,7 +23296,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
         "read_only_connection",
-        "4137c41f846ffe712b62f9a701b8d7794aefed46c8aa918ff56053b173fffbcd",
+        "645fc4a95dfb78f65f46a47afa1c4805ab438b851612a64f0a5a051617e45cf5",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
         "_transaction",

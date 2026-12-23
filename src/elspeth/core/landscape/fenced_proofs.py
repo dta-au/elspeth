@@ -1,11 +1,14 @@
 """Authority proofs that live no longer than one fenced write transaction.
 
 One scope is opened for a transaction whose fence statement has succeeded: by
-the member fence verifier itself, and for a leader by the first user that finds
-the leader deadline this transaction issued. Code that has locked and checked
-the rows behind an authority may keep that proof in the scope, and a later step
-of the same transaction may reuse it. The scope belongs to that transaction object alone, so a proof never
-reaches another transaction, and a statement that could change a proven row
+the member fence verifier itself, by the leader's transaction context, and in
+any other transaction of a leader by the first user that finds the leader
+deadline this transaction issued. Code that has locked and checked the rows
+behind an authority may keep that proof in the scope, and a later step of the
+same transaction may reuse it. The leader's context keeps its own fence there
+for the steps that compose into it. The scope belongs to that transaction
+object alone, so a proof never reaches another transaction, and a statement
+that could change a proven row
 empties the scope, so a proof never outlives its facts. A transaction that no
 fence verifier has checked has no scope, and nothing is kept for it.
 

@@ -1961,10 +1961,13 @@ class RateLimitSettings(BaseModel):
 class CheckpointSettings(BaseModel):
     """Configuration for crash recovery checkpointing.
 
-    Checkpoint frequency trade-offs:
-    - every_row: Safest, can resume from any row. Higher I/O overhead.
-    - every_n: Balance safety and performance. Lose up to N-1 rows on crash.
-    - aggregation_only: Fastest, checkpoint only at aggregation flushes.
+    A checkpoint is made after an output write is durable, at most one per
+    write however many rows it holds. It keeps the trigger times of open
+    batches; finished rows are recorded with the write itself, so no frequency
+    loses them.
+    - every_row: at the first row of every write.
+    - every_n: at the first row of a write that completes a multiple of N rows.
+    - aggregation_only: the same as every_row today.
     """
 
     model_config = {"frozen": True, "extra": "forbid"}

@@ -308,10 +308,11 @@ def test_full_fingerprint_collects_second_page_response_context() -> None:
 
 def test_full_fingerprint_hashes_persisted_final_url_rendering() -> None:
     body = b"<p>hi</p>"
-    requested = "https://example.com/page?q=a%20b"
+    persisted = "https://example.com/page?q=a%20b"
+    requested = f"{persisted}#part"
     row = _scrape("full", requested, httpx.Response(200, headers={"content-type": "text/html"}, content=body))
-    assert row["fetch_url_final"] == "https://example.com/page?q=a+b"
-    assert row["fingerprint"] == _expected_full_fingerprint("hi", [("https://example.com/page?q=a+b", body)])
+    assert row["fetch_url_final"] == persisted
+    assert row["fingerprint"] == _expected_full_fingerprint("hi", [(persisted, body)])
     assert row["fingerprint"] != _expected_full_fingerprint("hi", [(requested, body)])
 
 

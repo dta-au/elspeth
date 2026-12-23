@@ -67,6 +67,8 @@ async def world(
     )
     settle = AsyncMock(spec=RunRecoveryCoordinator._settle_recovery)
     monkeypatch.setattr(coordinator, "_settle_recovery", settle)
+    # The run is only observed here; the audit store holds no resume record of it.
+    monkeypatch.setattr(coordinator, "_require_resume_record", AsyncMock(spec=coordinator._require_resume_record))
     world = _World(coordinator, sessions, run, hand_over, settle, request.param)
     monkeypatch.setattr(
         recovery,

@@ -994,6 +994,22 @@ class TestExecuteSearchHTTP:
         assert exc_info.value.retryable
         assert exc_info.value.__cause__ is transport_error
 
+    @pytest.mark.parametrize("readiness", [False, True])
+    @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError])
+    @respx.mock
+    def test_transport_error_text_has_the_recorded_address(self, error: type[httpx.TransportError], readiness: bool) -> None:
+        provider = self._make_provider(_FakeExecutionRecorder())
+        respx.route().mock(side_effect=error("line b'x: https://u:canary-value@c.example/a'"))
+        try:
+            with pytest.raises(RetrievalError) as caught:
+                if readiness:
+                    provider.runtime_preflight(operation_id="op-1", coordination_token=mock_audit_authority()["coordination_token"])
+                else:
+                    provider.search("test", 5, 0.0, state_id="s1", token_id=None, **mock_item_audit_authority())
+        finally:
+            provider.close()
+        assert "https://c.example/a" in str(caught.value) and "canary-value" not in str(caught.value)
+
     @pytest.mark.parametrize(
         "response_body",
         ["null", "42", "1.5", "true", "false", '""', '"value"', "[]", '["value"]'],
@@ -1332,6 +1348,15 @@ class TestRuntimePreflightProbe:
         assert exc_info.value.retryable is False
         assert exc_info.value.__cause__ is auth_error
         assert not route.called
+
+    @pytest.mark.parametrize("location", ["mailto:x", "https://xn--a/", "/\u00e9"])
+    def test_probe_refuses_an_unusable_redirect(self, location: str) -> None:
+        provider = _provider()
+        with patch("socket.getaddrinfo", return_value=self._PUBLIC), respx.mock:
+            respx.get(host="93.184.216.34").respond(status_code=302, headers=[(b"location", location.encode())])
+            with pytest.raises(RetrievalError, match="answer refused: Redirect Location") as exc_info:
+                self._probe(provider)
+        assert exc_info.value.retryable is False
 
     def test_probe_transport_failure_is_retryable(self) -> None:
         provider = _provider()
