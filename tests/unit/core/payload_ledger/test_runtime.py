@@ -403,10 +403,10 @@ class RuntimeCases:
         acquire = LedgerStore.acquire_many
         pages: list[int] = []
 
-        def slow(self: LedgerStore, *, supplied: tuple[bytes, ...], adopt: tuple[str, ...], deadline: float) -> SealedAttempt:
+        def slow(self: LedgerStore, *, adopt: tuple[str, ...], **request: Any) -> SealedAttempt:
             sleep(pause)
             pages.append(len(adopt))
-            return acquire(self, supplied=supplied, adopt=adopt, deadline=deadline)
+            return acquire(self, adopt=adopt, **request)
 
         with patch.object(LedgerStore, "acquire_many", slow):
             copy = target.inherit(pin)

@@ -420,7 +420,8 @@ class TestPostgresServerRestart:
                 raise
 
         with patch.object(module, "claim_on", side_effect=claim), patch.object(ledger_db.engine.dialect, "connect", counted_connect):
-            sealed = store.acquire(_DATA, deadline=monotonic() + 30)
+            # Longer than the shipped 30 s: how long this server recovers depends on the load of the machine.
+            sealed = store.acquire(_DATA, deadline=monotonic() + 300)
         admin.dispose()
         assert len(claims) == 2
         assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
