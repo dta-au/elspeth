@@ -53,7 +53,7 @@ def landscape_work_counts(conn: Connection, run_id: str) -> tuple[object, ...]:
         count(sink_effect_members_table, sink_effect_members_table.c.run_id == run_id),
         tuple(sorted((state, n) for state, n in attempts)),
         count(artifacts_table, artifacts_table.c.run_id == run_id),
-        # Each distinct sink payload can be claimed and sealed before the effect is reserved.
+        # A replay claims and seals each payload that it takes over before its first row.
         by_state(
             payload_attempts_table.c.state,
             payload_attempts_table.c.kind == PayloadHolderKind.RUN,
