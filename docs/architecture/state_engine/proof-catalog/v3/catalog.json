@@ -32655,7 +32655,7 @@
       "id": "F-07",
       "family": "forbidden",
       "title": "Ineligible lease cannot be recovered",
-      "contract": "Own live fresh or not-yet-expired work is excluded from strict recovery.",
+      "contract": "An own lease, and a lease of a worker of the run that is fresh or has not run out, is excluded from strict recovery. A worker that has left can no longer write.",
       "required_cases": [
         {
           "case_id": "leg-contract",

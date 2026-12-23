@@ -302,8 +302,8 @@ _WRITES: dict[str, Callable[[_Writer], object]] = {
 }
 
 
-def _writer(*, leader: bool = False) -> _Writer:
-    setup, member, claim, _ = _claim(leader=leader)
+def _writer(*, leader: bool = False, db: LandscapeDB | None = None, worker_id: str = "peer") -> _Writer:
+    setup, member, claim, _ = _claim(leader=leader, db=db, worker_id=worker_id)
     state = setup.execution.begin_node_state(claim.token_id, "normalize", 1, {"id": 1}, member_token=member)
     return _Writer(setup, member, claim, state.state_id)
 

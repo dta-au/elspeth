@@ -6,8 +6,14 @@ applicability profiles with an explicit policy for every
 reviewed `not_applicable` cell has a non-empty catalog reason.
 
 The catalog and assessment schemas in this directory are normative. Catalog
-v3 preserves v2 semantic contracts except PB-09, PB-01, and retired RM-09/RM-10. PB-09 cases additionally
+v3 preserves v2 semantic contracts except PB-09, PB-01, F-07, and retired RM-09/RM-10. PB-09 cases additionally
 carry a live plugin key and a closed provider/authentication variant identity.
+
+F-07 protects the leases of the workers of a run. v2 protected every lease that
+had not run out, also one whose worker had left. A worker that has left can no
+longer write, so its lease ends with its registration:
+`tests/testcontainer/core/test_sign_off_against_a_write_postgres.py` proves that
+a write and the sign-off of its worker exclude each other.
 
 QR retired RM-09 and RM-10 when resume switched to durable scheduler work and
 barrier-journal restoration. Their stable leg IDs remain in the catalog, with
