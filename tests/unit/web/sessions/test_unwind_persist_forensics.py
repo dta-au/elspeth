@@ -50,6 +50,7 @@ from elspeth.web.sessions.routes._helpers import (
     _persist_tool_invocations,
     _persist_turn_audit_cohort,
 )
+from tests.helpers.proposal_admission import admitted
 
 
 def _compose_context(session_id: UUID) -> SessionOperationContext:
@@ -117,22 +118,24 @@ class _FailingService:
 def _tool_invocation(tool_name: str) -> ComposerToolInvocation:
     arguments_canonical = canonical_json({"detail": "args"})
     result_canonical = canonical_json({"status": "SUCCESS"})
-    return ComposerToolInvocation(
-        tool_call_id=f"call_{tool_name}_1",
-        tool_name=tool_name,
-        arguments_canonical=arguments_canonical,
-        arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
-        result_canonical=result_canonical,
-        result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=3,
-        version_after=3,
-        started_at=datetime(2026, 8, 8, tzinfo=UTC),
-        finished_at=datetime(2026, 8, 8, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    return admitted(
+        ComposerToolInvocation(
+            tool_call_id=f"call_{tool_name}_1",
+            tool_name=tool_name,
+            arguments_canonical=arguments_canonical,
+            arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
+            result_canonical=result_canonical,
+            result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=3,
+            version_after=3,
+            started_at=datetime(2026, 8, 8, tzinfo=UTC),
+            finished_at=datetime(2026, 8, 8, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
 
 

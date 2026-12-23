@@ -33,14 +33,7 @@ from elspeth.web.composer._compose_loop_carriers import (
     _ToolOutcome,
 )
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
-from elspeth.web.composer.audit import (
-    BufferingRecorder,
-    begin_dispatch,
-    dispatch_with_audit,
-    finish_advisor_disposition,
-    finish_arg_error,
-    finish_success,
-)
+from elspeth.web.composer.audit import BufferingRecorder, dispatch_with_audit, finish_advisor_disposition, finish_arg_error, finish_success
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft, redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence
@@ -53,8 +46,8 @@ from elspeth.web.composer.no_tool_policy import (
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import ToolResult, _failure_result
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.turn_audit import persist_turn_audit
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -76,10 +69,13 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_lifecycle_probe import _probe_result as _embedded_probe_result
 from tests.helpers.composer_stdio_probe import _probe_result as _stdio_probe_result
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
-async def _web_dispatch(tool_name: str, *, node_id: str | None = None) -> tuple[ToolResult, ComposerToolInvocation]:
+async def _web_dispatch(
+    tool_name: str, *, node_id: str | None = None, session_id: str | None = None
+) -> tuple[ToolResult, ComposerToolInvocation]:
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
@@ -97,6 +93,7 @@ async def _web_dispatch(tool_name: str, *, node_id: str | None = None) -> tuple[
     elif tool_name == "get_plugin_schema":
         arguments = {"plugin_type": "source", "name": "csv"}
     recorder = BufferingRecorder()
+    admission = AdmissionCapture.for_call(tool_name, state, session_scope=f"session:{session_id}", plugin_snapshot=snapshot)
 
     async def dispatch() -> ToolResult:
         return execute_tool(
@@ -105,13 +102,15 @@ async def _web_dispatch(tool_name: str, *, node_id: str | None = None) -> tuple[
             state,
             policy_catalog,
             plugin_snapshot=snapshot,
+            session_id=session_id,
+            admission=admission,
             validate_arguments=True,
             raise_schema_argument_errors=True,
         )
 
     outcome = await dispatch_with_audit(
         recorder=recorder,
-        audit=begin_dispatch("call-1", tool_name, arguments, version_before=state.version, actor="composer"),
+        audit=begin_dispatch("call-1", tool_name, arguments, version_before=state.version, actor="composer", admission=admission),
         do_dispatch=dispatch,
         version_after_provider=lambda result: result.updated_state.version,
         arg_error_payload_factory=lambda _exc: {"error": "unused"},
@@ -517,9 +516,6 @@ async def test_failed_private_tool_draft_refuses_a_tampered_result_hash(tmp_path
 async def test_turn_writer_refuses_a_selected_result_without_its_variant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: ToolResultVariant | None
 ) -> None:
-    result, invocation = await _web_dispatch("list_sources")
-    call = _AdmittedToolCall(invocation.tool_call_id, _AdmittedToolFunction(invocation.tool_name, "{}"))
-    authoring = PrivateToolAuthoring(call.id, call.function.name, invocation.arguments_canonical, None, call.function.arguments)
     engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
     try:
         initialize_session_schema(engine)
@@ -527,6 +523,9 @@ async def test_turn_writer_refuses_a_selected_result_without_its_variant(
             ensure_test_identity(conn, identity_id="actor")
         service = FencedSessionServiceHarness(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
         session = await service.create_session("actor", "Missing producing variant", "local")
+        result, invocation = await _web_dispatch("list_sources", session_id=str(session.id))
+        call = _AdmittedToolCall(invocation.tool_call_id, _AdmittedToolFunction(invocation.tool_name, "{}"))
+        authoring = PrivateToolAuthoring(call.id, call.function.name, invocation.arguments_canonical, None, call.function.arguments)
         with fenced_operation_context(engine, session.id) as context:
             evidence = TurnEvidence(
                 session_id=str(session.id),
@@ -575,6 +574,11 @@ async def test_turn_writer_refuses_a_selected_result_without_its_variant(
             assert stored["selected_result"] == CONTEXT_BUDGET_TOOL_RESULT_STUB
             assert stored["result_variant"] == variant.value
             assert stored["display_result_variant"] == ToolResultVariant.COMPLETED.value
+            reloaded = await service.get_messages(session.id, limit=None)
+            (private,) = (record for record in reloaded if record.role == "audit")
+            assert private.tool_calls is not None and invocation.admission is not None
+            decoded = ComposerDiagnosticEvidence.from_envelope(private.tool_calls[0], expected_session_id=str(session.id))
+            assert decoded.admission is not None and decoded.admission.reference == invocation.admission.reference
     finally:
         engine.dispose()
 

@@ -38,7 +38,7 @@ from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
-from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, HTTPFailureCode
+from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, DNSFailureKind, HTTPFailureCode, SSRFRefusalKind
 from elspeth.contracts.malformed_response import (
     CAUSE_TOKEN,
     HTTP_BODY_POLICY_CODES,
@@ -820,7 +820,7 @@ class HTTPCallResponse:
 
 @dataclass(frozen=True, slots=True)
 class HTTPRedirectReplayHop:
-    """A redirect request with its response or its terminal no-send refusal."""
+    """A redirect request with its response, or the failure which ended the chain."""
 
     request: HTTPCallRequest
     response: HTTPCallResponse | None = None
@@ -830,9 +830,10 @@ class HTTPRedirectReplayHop:
         if not isinstance(self.request, HTTPCallRequest):
             raise TypeError("HTTPRedirectReplayHop requires an HTTP request")
         if self.response is None and isinstance(self.error, HTTPCallError):
-            self.error.to_limiter_refusal()
+            if self.error.status_code is not None or self.error.reason is not None:
+                raise ValueError("HTTPRedirectReplayHop failure cannot describe a response")
         elif self.error is not None or not isinstance(self.response, HTTPCallResponse):
-            raise TypeError("HTTPRedirectReplayHop requires exactly one HTTP response or limiter refusal")
+            raise TypeError("HTTPRedirectReplayHop requires exactly one HTTP response or failure")
 
     def to_dict(self) -> dict[str, Any]:
         if self.error is not None:
@@ -841,6 +842,7 @@ class HTTPRedirectReplayHop:
         return {"request": self.request.to_dict(), "response": self.response.to_dict()}
 
 
+_URL_REFUSAL_KINDS = frozenset((*get_args(SSRFRefusalKind), *get_args(DNSFailureKind)))
 _CLASSIFIED_HTTP_ERRORS = frozenset((MalformedResponseError.__name__, ResponseRefusedError.__name__, ServiceReportedFailureError.__name__))
 
 
@@ -850,6 +852,7 @@ class HTTPCallError:
 
     Network errors (timeout, connection refused) omit ``status_code``.
     HTTP errors (4xx/5xx) include ``status_code``.
+    A refused redirect target includes ``url_refusal``, the check which refused it.
     """
 
     type: str
@@ -861,6 +864,7 @@ class HTTPCallError:
     reason: ResponseReason | None = None
     cause: str | None = None
     service: str | None = None
+    url_refusal: SSRFRefusalKind | DNSFailureKind | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.type, "HTTPCallError.type")
@@ -888,6 +892,8 @@ class HTTPCallError:
             or CAUSE_TOKEN.fullmatch(self.cause) is None
         ):
             raise ValueError("invalid HTTP service cause")
+        if self.url_refusal is not None and self.url_refusal not in _URL_REFUSAL_KINDS:
+            raise ValueError("invalid HTTP URL refusal")
         if self.type == "InterruptedError" and self.request_sent is False:
             if (
                 self.message != LimiterWaitInterrupted.message
@@ -958,6 +964,8 @@ class HTTPCallError:
             d["reason"] = self.reason.value
         if self.cause is not None:
             d["cause"] = self.cause
+        if self.url_refusal is not None:
+            d["url_refusal"] = self.url_refusal
         if self.refusal_category is not None:
             d["service"] = self.service
             d["refusal_category"] = self.refusal_category

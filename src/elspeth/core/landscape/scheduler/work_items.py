@@ -25,12 +25,11 @@ from elspeth.contracts.pending_decision import PendingParkContext, pending_decis
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.types import CollectorName
 from elspeth.core.config import validate_runtime_node_name
+from elspeth.core.landscape._helpers import mismatch_diagnostic_value
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord
 from elspeth.core.landscape.schema import nodes_table, rows_table, token_work_items_table, tokens_table
-
-_SENSITIVE_MISMATCH_FIELDS = frozenset({"row_payload_json", "pending_error_message"})
 
 
 def work_item_id(run_id: str, token_id: str, node_id: str | None, attempt: int) -> str:
@@ -79,15 +78,6 @@ def work_item_identity(values: dict[str, object]) -> str:
         f"run_id={values['run_id']!r} token_id={values['token_id']!r} row_id={values['row_id']!r} "
         f"node_id={values['node_id']!r} attempt={values['attempt']!r}"
     )
-
-
-def mismatch_diagnostic_value(field_name: str, value: object) -> object:
-    if field_name not in _SENSITIVE_MISMATCH_FIELDS:
-        return value
-    if value is None:
-        return "<redacted none>"
-    encoded = str(value).encode("utf-8", errors="replace")
-    return f"<redacted bytes={len(encoded)} sha256={hashlib.sha256(encoded).hexdigest()}>"
 
 
 def item_from_mapping(row: RowMapping) -> TokenWorkItem:

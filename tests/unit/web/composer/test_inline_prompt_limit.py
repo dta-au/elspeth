@@ -29,7 +29,7 @@ from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate
-from elspeth.web.composer.tools import build_set_pipeline_candidate, execute_tool
+from elspeth.web.composer.tools import build_set_pipeline_candidate
 from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
@@ -38,6 +38,7 @@ from elspeth.web.sessions.prompt_file_review import resolve_prompt_review_snapsh
 from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool, open_call
 from tests.unit.web.composer import _helpers as composer_helpers
 from tests.unit.web.composer._helpers import _make_settings
 from tests.unit.web.composer.conftest import _fake_llm_response, _FakeComposeLLM
@@ -672,6 +673,7 @@ async def test_approval_candidate_finalization_refuses_long_prompt(tmp_path: Pat
         context,
         plugin_snapshot=context.plugin_snapshot,
         policy_catalog=context.catalog,
+        admission=open_call("set_pipeline", _empty_state(), context),
     )
     assert not finalized.candidate.acceptable
     assert any(error.error_code == "inline_prompt_too_long" for error in finalized.candidate.result.validation.errors)

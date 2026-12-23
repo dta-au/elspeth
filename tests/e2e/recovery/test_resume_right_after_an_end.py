@@ -30,7 +30,7 @@ from sqlalchemy import delete, select, update
 from elspeth.cli import app
 from elspeth.contracts import PipelineRow
 from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
-from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.rate_limit import RateLimitPolicy
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
@@ -43,8 +43,8 @@ from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam
 from elspeth.engine.orchestrator import leader_follower_drain
 from elspeth.engine.orchestrator import resume as resume_module
+from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
 from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
-from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sinks import _local_file_effects
 from elspeth.plugins.sinks._local_file_effects import LocalFileLockTimeout
@@ -83,7 +83,6 @@ def _shorten_the_waits(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(SinkEffectCoordinator, "__init__", short_effect_lease)
     patch.setattr(_local_file_effects, "_bounded_lock", lambda path, seconds: lock(path, min(seconds, 0.2)))
     patch.setattr(leader_follower_drain, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.5)
-    patch.setattr(RowProcessor, "peer_lease_wait_budget_seconds", lambda self: 1.0)
 
 
 @pytest.fixture
@@ -177,6 +176,11 @@ def test_a_living_peer_keeps_its_row_and_gives_it_back_when_it_leaves(tmp_path: 
     original = ValueTransform.process
     joined: list[Any] = []
 
+    def stop_the_run_that_waits(self: LeaderFollowerDrain, _started: float, next_warning: float) -> float:
+        assert self._shutdown_event is not None
+        self._shutdown_event.set()
+        return next_warning
+
     def after_the_peer_claimed(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
         if not joined:
             assert ctx.run_id is not None
@@ -192,13 +196,14 @@ def test_a_living_peer_keeps_its_row_and_gives_it_back_when_it_leaves(tmp_path: 
         return original(self, row, ctx)
 
     try:
+        monkeypatch.setattr(LeaderFollowerDrain, "_warn_while_waiting", stop_the_run_that_waits)
         with monkeypatch.context() as patch:
             patch.setattr(ValueTransform, "process", after_the_peer_claimed)
-            with pytest.raises(OrchestrationInvariantError, match="no worker finished a node or an item"):
+            with pytest.raises(GracefulShutdownError):
                 _run(env, Event())
         member, held = joined
         for _ in range(2):
-            with _resumed(tmp_path) as resumed, pytest.raises(OrchestrationInvariantError, match="no worker finished a node or an item"):
+            with _resumed(tmp_path) as resumed, pytest.raises(GracefulShutdownError):
                 _resume(resumed)
             assert _leased(env) == [held]
         with env["db"].connection() as conn:

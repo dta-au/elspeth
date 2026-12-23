@@ -177,9 +177,9 @@ def test_a_resume_finishes_the_row_that_a_living_follower_gives_up(tmp_path: Pat
             assert resume_waits.wait(60)
         return original(self, row, ctx)
 
-    def waits(self: LeaderFollowerDrain) -> bool:
+    def waits(self: LeaderFollowerDrain) -> None:
         resume_waits.set()
-        return wait(self)
+        wait(self)
 
     def depart_late(self: FollowerProcessor) -> None:
         time.sleep(2.0)

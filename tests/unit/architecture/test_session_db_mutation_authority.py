@@ -1881,7 +1881,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="1cee5fc835f0f484",
+        fingerprint="63e1ddd365255e3e",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -1891,7 +1891,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="1cee5fc835f0f484",
+        fingerprint="63e1ddd365255e3e",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -3381,7 +3381,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="insert_composer_effect_receipt",
         table="composer_tool_effect_receipts",
         operation="insert",
-        fingerprint="988bf3863482211f",
+        fingerprint="5de2930023b7a9a4",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
@@ -4504,7 +4504,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.accept_pending_ordinary_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="f381d823a069aec1",
+        fingerprint="e26027f7eed5234b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4524,7 +4524,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.create_composition_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="55c8854837524a3f",
+        fingerprint="30416797be493c70",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4564,7 +4564,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.reject_pending_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="4edca25f17ba8d46",
+        fingerprint="f545b4d36769ae3b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -6614,17 +6614,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "<non-session-write-connection>",
         "write_connection",
         "8911216a3fbd8681",
-        1,
-        None,
-    ),
-    # The lease deadlines of the claims peers hold: one read-only SELECT under the
-    # same shared-connection lock. It exposes no connection.
-    WriterIdentity(
-        "src/elspeth/core/landscape/scheduler/read_model.py",
-        "SchedulerReadModel.peer_claim_deadlines",
-        "<non-session-write-connection>",
-        "write_connection",
-        "0479199def4cd39e",
         1,
         None,
     ),
@@ -22159,7 +22148,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 68
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 67
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

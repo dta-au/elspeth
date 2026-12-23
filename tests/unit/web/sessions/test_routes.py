@@ -140,6 +140,7 @@ from tests.helpers.composer_operations import (
 )
 from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
+from tests.helpers.proposal_admission import admitted
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -571,37 +572,15 @@ def _make_composer_mock(
     return mock
 
 
-def _audit_tool_calls(tool_call_id: str = "call-audit") -> list[dict[str, Any]]:
-    arguments_canonical = "{}"
-    result_canonical = '{"success":true}'
-    return [
-        {
-            "_kind": "audit",
-            "invocation": {
-                "tool_call_id": tool_call_id,
-                "tool_name": "preview_pipeline",
-                "status": "success",
-                "version_before": 1,
-                "version_after": 1,
-                "arguments_canonical": arguments_canonical,
-                "arguments_hash": hashlib.sha256(arguments_canonical.encode()).hexdigest(),
-                "result_canonical": result_canonical,
-                "result_hash": hashlib.sha256(result_canonical.encode()).hexdigest(),
-                "error_class": None,
-                "error_message": None,
-                "started_at": "2026-05-04T00:00:00+00:00",
-                "finished_at": "2026-05-04T00:00:00+00:00",
-                "latency_ms": 0,
-                "actor": "compose_loop",
-                "cache_hit": False,
-                "error_category": None,
-                "strict_sent": None,
-                "wire_conformant": None,
-                "result_variant": "completed",
-                "display_result_variant": "completed",
-            },
-        }
-    ]
+def _audit_tool_calls(tool_call_id: str = "call-audit", *, version: int = 1) -> list[dict[str, Any]]:
+    from elspeth.web.composer.audit import finish_success
+    from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+    from tests.helpers.tool_calls import begin_dispatch
+
+    dispatch = begin_dispatch(tool_call_id, "preview_pipeline", {}, version_before=version, actor="compose_loop")
+    invocation = finish_success(dispatch, result_payload={"success": True}, version_after=version)
+    _, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    return [dict(envelope)]
 
 
 def _llm_call(**overrides: Any) -> ComposerLLMCall:
@@ -3072,7 +3051,11 @@ async def test_canonical_pipeline_executor_refusal_is_persisted_without_binding(
         tmp_path, monkeypatch, tool_call_id="canonical-executor-refusal"
     )
 
-    def refuse(_tool_name, _arguments, state, _catalog, **_kwargs):
+    run_tool = pipeline_commit.execute_tool
+
+    def refuse(tool_name, arguments, state, catalog, **kwargs):
+        # Run the real tool so the call is admitted as the proposed change, then refuse its result.
+        run_tool(tool_name, arguments, state, catalog, **kwargs)
         return _failure_result(state, "Executor rejected the source.", error_code="source_path_policy_invalid")
 
     # Keep candidate construction, audited dispatch, and route settlement real.
@@ -3106,12 +3089,13 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from elspeth.web.composer.audit import begin_dispatch, finish_success
+    from elspeth.web.composer.audit import finish_success
     from elspeth.web.composer.pipeline_commit import (
         PipelineCommitError,
         PipelineDispatchAuditBinding,
     )
     from elspeth.web.sessions.routes.composer import pipeline_settlement as proposal_routes
+    from tests.helpers.tool_calls import begin_dispatch
 
     app, service, pipeline, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
         tmp_path,
@@ -3122,7 +3106,7 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_
         row.tool_call_id,
         "set_pipeline",
         pipeline,
-        version_before=0,
+        version_before=1,
         actor="user:alice",
     )
     invocation = finish_success(
@@ -3133,8 +3117,9 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_
             "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
             "pipeline_content_hash": stable_hash({"executor": "validation-failed"}),
         },
-        version_after=0,
+        version_after=1,
     )
+    invocation = admitted(invocation, session_id)
     dispatch = PipelineDispatchAuditBinding.from_invocation(invocation)
     delivered = _capture_pipeline_cancellations(monkeypatch)
     original_failure = PipelineCommitError("executor validation failed", code="VALIDATION_FAILED", invocation=invocation, dispatch=dispatch)
@@ -3231,9 +3216,10 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from elspeth.web.composer.audit import begin_dispatch, finish_success
+    from elspeth.web.composer.audit import finish_success
     from elspeth.web.composer.pipeline_commit import PipelineCommitError
     from elspeth.web.sessions.routes.composer import pipeline_settlement as proposal_routes
+    from tests.helpers.tool_calls import begin_dispatch
 
     app, service, pipeline, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
         tmp_path,
@@ -3244,7 +3230,7 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
         row.tool_call_id,
         "set_pipeline",
         pipeline,
-        version_before=0,
+        version_before=1,
         actor="user:alice",
     )
     failed_result: dict[str, object] = {
@@ -3263,7 +3249,7 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     recorder_invocation = finish_success(
         audit,
         result_payload=failed_result,
-        version_after=0,
+        version_after=1,
     )
     delivered = _capture_pipeline_cancellations(monkeypatch)
     original_failure = PipelineCommitError("executor validation failed", code="VALIDATION_FAILED", invocation=recorder_invocation)
@@ -6394,12 +6380,11 @@ class TestMessageRoutes:
             tool_calls=[{"id": call_id, "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
             writer_principal="compose_loop",
         )
-        envelopes = _audit_tool_calls(call_id) if historical_envelope else None
+        envelopes = _audit_tool_calls(call_id, version=1) if historical_envelope else None
         if envelopes is not None:
             invocation = envelopes[0]["invocation"]
             invocation["result_canonical"] = content
             invocation["result_hash"] = hashlib.sha256(content.encode()).hexdigest()
-            invocation["version_before"] = invocation["version_after"] = 0
         await service.add_message(
             session.id,
             "tool",
@@ -7246,22 +7231,24 @@ class TestMessageRoutes:
         # failure below never actually fired (wrong-reason pass).
         arguments_canonical = "{}"
         result_canonical = '{"ok":true}'
-        invocation = ComposerToolInvocation(
-            tool_call_id="call_test_001",
-            tool_name="preview_pipeline",
-            arguments_canonical=arguments_canonical,
-            arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
-            result_canonical=result_canonical,
-            result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
-            status=ComposerToolStatus.SUCCESS,
-            error_class=None,
-            error_message=None,
-            version_before=0,
-            version_after=0,
-            started_at=datetime(2026, 5, 9, tzinfo=UTC),
-            finished_at=datetime(2026, 5, 9, tzinfo=UTC),
-            latency_ms=1,
-            actor="composer-web:user-test",
+        invocation = admitted(
+            ComposerToolInvocation(
+                tool_call_id="call_test_001",
+                tool_name="preview_pipeline",
+                arguments_canonical=arguments_canonical,
+                arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
+                result_canonical=result_canonical,
+                result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
+                status=ComposerToolStatus.SUCCESS,
+                error_class=None,
+                error_message=None,
+                version_before=0,
+                version_after=0,
+                started_at=datetime(2026, 5, 9, tzinfo=UTC),
+                finished_at=datetime(2026, 5, 9, tzinfo=UTC),
+                latency_ms=1,
+                actor="composer-web:user-test",
+            )
         )
         composer = SimpleNamespace()
         app.state.interpretation_surfacing.surface_pending_interpretation_reviews = AsyncMock(

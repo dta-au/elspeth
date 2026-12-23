@@ -26,6 +26,7 @@ from pyrate_limiter import (  # type: ignore[attr-defined]  # pyrate-limiter has
 from pyrate_limiter.buckets.sqlite_bucket import SQLiteBucket
 
 from elspeth.contracts.errors import LimiterWaitExceeded
+from elspeth.contracts.limiter_wait import limiter_wait_renewal
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -410,14 +411,17 @@ class RateLimiter:
             # SQLite millisecond limits. Only the original deadline expires.
             return min(0.01, remaining)
 
+        renew_claim = limiter_wait_renewal()
         with self._fifo_ticket() as ticket:
             while True:
+                if renew_claim is not None:
+                    renew_claim()
                 if self._closed:
                     raise RuntimeError(f"RateLimiter '{self.name}' has been closed")
                 if not ticket.is_set():
                     # Handoff wakes the successor immediately. When a run can
                     # stop, recheck its event at least once per polling slice.
-                    ticket.wait(None if deadline is None and shutdown_event is None else wait_slice())
+                    ticket.wait(None if deadline is None and shutdown_event is None and renew_claim is None else wait_slice())
                     continue
                 if self._attempt(weight, wait_slice):
                     # A consumed grant wins against the deadline. Cancellation

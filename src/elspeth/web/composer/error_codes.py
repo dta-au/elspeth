@@ -377,6 +377,7 @@ ARGUMENT_CATEGORY_BY_CODE: Final = MappingProxyType(
         "duplicate_resolved_interpretation": ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION,
         "rate_cap_per_session_day": ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY,
         "rate_cap_per_term": ToolArgumentErrorCategory.RATE_CAP_PER_TERM,
+        "tool_not_offered": ToolArgumentErrorCategory.TOOL_NOT_OFFERED,
     }
 )
 TOOL_ARGUMENT_ERROR_CODES: Final = frozenset({"schema_validation", *ARGUMENT_CATEGORY_BY_CODE})
@@ -548,6 +549,7 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         ToolArgumentErrorCategory.SCHEMA_BOUND.value: "The tool arguments failed a schema constraint outside the wire schema's supported keyword set.",
         ToolArgumentErrorCategory.SCHEMA_SHAPE.value: "The tool arguments failed a schema constraint that the wire schema can express.",
         ToolArgumentErrorCategory.SEMANTIC_RULE.value: "The tool arguments were not acceptable under a semantic rule for this operation.",
+        ToolArgumentErrorCategory.TOOL_NOT_OFFERED.value: "The call names a tool that was not in the list sent with its request.",
         ToolArgumentErrorCategory.WIRE_ENVELOPE.value: "The tool-call argument envelope is malformed.",
         ToolArgumentErrorCategory.WIRE_JSON_BOUNDS.value: "The tool-call JSON exceeds a bounded decoder limit.",
         ToolArgumentErrorCategory.WIRE_JSON_INVALID.value: "The supplied tool-call argument text is not valid JSON.",

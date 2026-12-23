@@ -53,7 +53,7 @@ elspeth resume <run_id> \
   --execute
 ```
 
-The resume skips rows that were already persisted and appends new results to the output files.
+The resume skips rows that were already persisted. Each output file ends up as an uninterrupted run would have left it.
 
 If the source lifecycle is still `interrupted` and there are no persisted rows left
 to replay, ELSPETH refuses to mark the run complete:
@@ -105,5 +105,5 @@ A second Ctrl-C force-kills immediately (no checkpoint, run marked `FAILED`).
 
 - **Checkpoints are stored in the Landscape database** — no separate checkpoint files
 - **Topology validation on resume**: ELSPETH verifies the pipeline config hasn't changed
-- **Sinks switch to append mode** on resume — no duplicate output
+- **Sinks keep their configured mode** on resume — the run's earlier rows come back from the audit trail, so there is no duplicate output and no leftover content from an earlier run
 - **Idempotent**: Resume is safe to run multiple times

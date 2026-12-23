@@ -297,7 +297,7 @@ async def test_noncanonical_retries_distinguish_payloads_with_the_same_sentinel(
     hints = [
         message["content"]
         for message in completion.requests[-1]["messages"]
-        if message["role"] == "user" and "failed with byte-identical arguments" in message["content"]
+        if message["role"] == "user" and "failed with identical effective arguments" in message["content"]
     ]
     assert len(hints) == (0 if changed else 1)
 

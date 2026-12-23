@@ -27,7 +27,6 @@ from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -42,6 +41,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.composer_effect_origins import effect_binder
+from tests.helpers.tool_calls import execute_tool
 from tests.integration.pipeline.test_colour_multi_query_contract_repair import ColourScenario, run_colour_pipeline
 from tests.integration.web.composer.test_prompt_review_card_end_to_end import _accept_as_drafted, _persist, _run_surfacer
 from tests.unit.web.composer.conftest import _fake_llm_response, _make_settings, build_test_sessions_service

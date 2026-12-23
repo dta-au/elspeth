@@ -30,6 +30,7 @@ from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, Reach, SurfaceCapability, SurfaceKey, eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
+from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, TOOL_NOT_OFFERED_ERROR, ToolOffer
 from elspeth.web.composer.tools import get_expression_grammar
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
@@ -155,7 +156,8 @@ async def _reload(sessions: Any, sid: UUID, context: Any, recorder: audit.Buffer
         body = json.loads(item.arguments.content)
         assert body["messages"] == request["messages"] and body["tools"] == request["tools"]
     stored = [entry for entry in envelopes if entry[0]["_kind"] == "audit"]
-    private = [item for item in evidence if item.tool_name == _GRAMMAR and item.status in {"success", "arg_error"}]
+    names = {inv.tool_name for inv in recorder.invocations}
+    private = [item for item in evidence if item.tool_name in names and item.status in {"success", "arg_error"}]
     received = []
     for index, (entry, item, inv) in enumerate(zip(stored, private, recorder.invocations, strict=True)):
         public, companion = entry
@@ -196,6 +198,8 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
     execute = planner.execute_discovery_tool_with_context
     decode = planner.decode_wire_arguments
     initial = planner.PlannerDiscoveryPolicy.initial
+    refusal = ToolOffer.refusal
+    offers: list[ToolOffer] = []
 
     def observe_admit(self: ToolArgumentBinding, tool_name: str, *args: Any, **kwargs: Any) -> BoundToolCall:
         bound = admit(self, tool_name, *args, **kwargs)
@@ -219,6 +223,12 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         outcomes.append(result)
         return result
 
+    def observe_refusal(offer: ToolOffer) -> ToolArgumentError:
+        error = refusal(offer)
+        offers.append(offer)
+        outcomes.append(error)
+        return error
+
     def narrowed(**kwargs: Any) -> planner.PlannerDiscoveryPolicy:
         policy = initial(**kwargs)
         assert name in policy.discovery_tool_names
@@ -241,6 +251,7 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
                 patch.setattr(ToolArgumentBinding, "admit", observe_admit)
                 patch.setattr(planner, "execute_discovery_tool_with_context", observe_dispatch)
                 patch.setattr(planner, "decode_wire_arguments", observe_decode)
+                patch.setattr(ToolOffer, "refusal", observe_refusal)
                 if case == "omitted":
                     patch.setattr(planner.PlannerDiscoveryPolicy, "initial", narrowed)
                 if case == "repeat":
@@ -258,9 +269,7 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
                         information_aware=True,
                         model_overrides={"tool_contract_dialect": dialect, "model_identifier": _PLANNER_MODEL},
                     )
-            assert terminal.value.planner_code is (
-                ComposerPlannerCode.DISCOVERY_ONLY if case == "excluded" else ComposerPlannerCode.DECLINED
-            )
+            assert terminal.value.planner_code is ComposerPlannerCode.DECLINED
             received = await _reload(sessions, UUID(origin.session_id), context, recorder, completion)
     finally:
         engine.dispose()
@@ -269,6 +278,10 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
     if case == "omitted":
         palette = tuple(tool for tool in palette if tool != name)
     assert (name in palette) is (case not in {"omitted", "excluded"})
+    # A refusal comes from the offer of the request that carried the call.
+    assert len(offers) == (1 if case in {"omitted", "excluded"} else 0)
+    for offer in offers:
+        assert offer.names == tuple(tool["function"]["name"] for tool in completion.requests[0]["tools"]) and not offer.admits(name)
     assert len(completion.requests) == len(recorder.planner_attempts) == len(outcomes) + 1
     for request in completion.requests:
         assert _provider_names(request["tools"], dialect) == palette
@@ -304,20 +317,39 @@ def assert_planner_meaning(run: PlannerExecution) -> None:
     case = run.ref.case_id
     strict = run.surface.member.dialect is _STRICT
     *discoveries, terminal = run.attempts
-    if case == "excluded":
-        assert not discoveries and not run.steps
-        assert terminal.outcome is ComposerPlannerAttemptOutcome.GUARD_FIRED and terminal.planner_code is ComposerPlannerCode.DISCOVERY_ONLY
-        assert terminal.selected_tools == ("undeclared_tool",) and not terminal.requested_information and not terminal.new_information
-        return
     assert terminal.outcome is ComposerPlannerAttemptOutcome.DECLINED
+    if case in {"omitted", "excluded"}:
+        # The request did not offer the tool: the call is refused undecoded and planning goes on.
+        (step,), (attempt,) = run.steps, discoveries
+        inv = step.invocation
+        name = run.ref.tool.value
+        (raw,) = _inputs(name, case, strict)
+        assert inv.tool_name == name and inv.tool_call_id == "call_0" and inv.cache_hit is False
+        assert step.received == json.dumps(raw) and step.admitted is None and type(step.actual) is ToolArgumentError
+        assert step.wire.strict_stamp is None and step.wire.wire_conformant is None
+        assert inv.status is ComposerToolStatus.ARG_ERROR and inv.version_after is None
+        assert inv.error_category is step.actual.category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+        assert step.actual.code == TOOL_NOT_OFFERED_CODE
+        assert json.loads(inv.arguments_canonical) == {"_redaction_status": TOOL_NOT_OFFERED_CODE}
+        (block,) = step.wire.blocks
+        assert block.role == "tool" and block.call_id == inv.tool_call_id
+        payload = json.loads(block.text)
+        assert inv.result_canonical == canonical_json(payload)
+        assert set(payload) == {"success", "error_code", "error", "repair_instruction"}
+        assert (payload["success"], payload["error_code"], payload["error"]) == (False, TOOL_NOT_OFFERED_CODE, TOOL_NOT_OFFERED_ERROR)
+        assert name not in block.text and "emit_pipeline_proposal" in payload["repair_instruction"]
+        assert attempt.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED
+        assert attempt.selected_tools == ((name,) if case == "omitted" else ("undeclared_tool",))
+        assert not attempt.to_dict()["new_information"]
+        return
     inputs = _inputs(_GRAMMAR, case, strict)
     for index, (step, attempt, raw) in enumerate(zip(run.steps, discoveries, inputs, strict=True)):
         inv = step.invocation
         assert inv.tool_name == _GRAMMAR and inv.tool_call_id == f"call_{index}" and inv.cache_hit is False
         assert step.received == json.dumps(raw) and inv.version_before == step.before.version
         refused = index == 0 and case in {"extra", "root-repair", "false-marker"}
-        assert step.wire.strict_stamp is (True if strict and case != "omitted" else None)
-        assert step.wire.wire_conformant is (None if case == "omitted" else not refused)
+        assert step.wire.strict_stamp is (True if strict else None)
+        assert step.wire.wire_conformant is (not refused)
         assert attempt.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED
         assert attempt.selected_tools == (_GRAMMAR,)
         assert attempt.to_dict()["requested_information"] == ([] if refused and strict else ["expression.grammar"])

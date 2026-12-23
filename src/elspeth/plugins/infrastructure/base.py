@@ -2259,7 +2259,8 @@ class BaseSink(ABC, SinkEffectContract):
         schema: dict[str, Any] = cls.config_model.model_json_schema()
         return schema
 
-    # Default: sinks don't support resume. Override in subclasses that can append.
+    # Default: the command line does not resume this sink. Override in
+    # subclasses it may resume.
     supports_resume: bool = False
 
     # Required-field enforcement (centralized in SinkExecutor).
@@ -2302,10 +2303,13 @@ class BaseSink(ABC, SinkEffectContract):
     _on_write_failure: str | None
 
     def configure_for_resume(self) -> None:
-        """Configure sink for resume mode (append instead of truncate).
+        """Prepare the sink for a command-line resume.
 
-        Called by engine when resuming a run. Override in sinks that support
-        resume to switch from truncate mode to append mode.
+        Called by the command line before sink-effect admission. A sink must
+        NOT change its write mode or collision policy here: the rows a run
+        already delivered come back from its effect chain, so the configured
+        mode stays correct, and switching a write-mode file sink to append
+        keeps another run's bytes under this run's rows.
 
         Default implementation raises NotImplementedError. Subclasses that
         set supports_resume=True MUST override this method.
@@ -2322,11 +2326,12 @@ class BaseSink(ABC, SinkEffectContract):
     def validate_output_target(self) -> OutputValidationResult:
         """Validate existing output target matches configured schema.
 
-        Called by engine/CLI before write operations in append/resume mode.
-        Default returns valid=True (dynamic schema or no existing target).
+        Called before a write that keeps the existing target's content
+        (append mode). Default returns valid=True (dynamic schema or no
+        existing target).
 
-        Sinks that set supports_resume=True SHOULD override this to validate
-        that the existing output target (file/table) matches the schema.
+        Sinks that can append SHOULD override this to validate that the
+        existing output target (file/table) matches the schema.
 
         Returns:
             OutputValidationResult indicating compatibility.

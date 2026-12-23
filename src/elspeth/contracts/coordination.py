@@ -63,11 +63,9 @@ DEFAULT_RUN_LIVENESS_WINDOW_SECONDS: Final[float] = 80.0
 
 # Item-level stall budget (design §A.5 :140): a registry-LIVE worker holding
 # an item far past its lease emits ``worker_stalled`` and the item is rotated.
-# Default = 2x scheduler_lease_seconds (the caller threads the configured
-# lease length; the constant here is the MULTIPLIER). Expressed as an absolute
-# seconds constant (not a multiplier) so it can be imported without the
-# scheduler module — callers that want a different budget pass it explicitly.
-# Equals 2x DEFAULT scheduler lease (300 s) = 600 s by default.
+# This is the part for the engine's own work between two renewals. The leader
+# adds the longest call that a configured transform states
+# (``engine/item_stall.py``), so a call within its stated time keeps its row.
 DEFAULT_ITEM_STALL_BUDGET_SECONDS: Final[float] = 600.0
 
 
