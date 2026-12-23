@@ -126,7 +126,8 @@ def test_the_search_for_failed_rows_never_compares_each_with_every_outcome(db: L
         with db.engine.begin() as conn:
             if state == "analyzed":
                 conn.execute(text("ANALYZE token_work_items, token_outcomes, scheduler_events, run_workers"))
-            [[[document]]] = conn.exec_driver_sql(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement}", parameters).fetchall()
-        dropped = _rows_dropped(document["Plan"])
-        print(f"{state}: {dropped} rows compared for nothing")
-        assert dropped < 10 * count, f"{state}: {dropped}\n{document}"
+            [[[document]]] = conn.exec_driver_sql(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}", parameters).fetchall()
+        plan = document["Plan"]
+        dropped, buffers = _rows_dropped(plan), plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]
+        print(f"{state}: {dropped} rows compared for nothing, {buffers} buffers")
+        assert dropped < 10 * count and buffers < 6 * count, f"{state}: {dropped} rows, {buffers} buffers\n{document}"
