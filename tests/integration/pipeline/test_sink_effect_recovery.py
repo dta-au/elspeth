@@ -1923,17 +1923,16 @@ def test_redrive_with_completed_failsink_primary_anchor_fails_closed(tmp_path: P
                 error_hash_by_token={t.token_id: None for t in tokens},
             )
 
-        # Corrupt the interrupted image through the repository itself: close
-        # the still-open divert anchor as COMPLETED, as a buggy rival caller
-        # could have done.
-        open_ids = factory.execution.get_open_node_state_ids(run_id, node_ids=(primary_id,), token_ids=(diverted.token_id,))
-        factory.execution.complete_node_state(
-            state_id=open_ids[diverted.token_id],
-            status=NodeStateStatus.COMPLETED,
-            output_data={"rival": True},
-            duration_ms=0.0,
-            member_token=leader_token_for(factory._db, run_id).membership,
-        )
+        # Corrupt the interrupted image: the refusal is recorded before the
+        # failsink writes, so the anchor is FAILED. Turn it into COMPLETED.
+        anchor = (node_states_table.c.node_id == primary_id) & (node_states_table.c.token_id == diverted.token_id)
+        with db.write_connection() as conn:
+            assert conn.execute(select(node_states_table.c.status).where(anchor)).scalars().all() == [NodeStateStatus.FAILED.value]
+            conn.execute(
+                update(node_states_table)
+                .where(anchor)
+                .values(status=NodeStateStatus.COMPLETED.value, output_hash=contracts_stable_hash({"rival": True}), error_json=None)
+            )
 
         recovered_factory = make_factory(db)
         recovered_primary = PartitioningObservableSink(primary_target, name="primary")

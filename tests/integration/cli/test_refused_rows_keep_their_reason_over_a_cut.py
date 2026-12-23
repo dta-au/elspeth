@@ -22,7 +22,6 @@ import elspeth
 from elspeth.cli import app
 from elspeth.contracts.hashing import stable_hash
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
     artifacts_table,
@@ -93,16 +92,25 @@ _CLOSED_ONCE = ("failed", "SinkDiversion", [("divert", "__failsink__")])
 
 
 def _prepare(root: Path, kind: str) -> Path:
-    """``bad`` is an ASCII file that gets the rejected rows, or every row."""
+    """``bad`` is an ASCII file that gets the rejected rows, or every row.
+
+    It refuses the last two rows for different reasons: a letter that ASCII
+    does not have, and a field that its first row did not have.
+    """
     settings = _settings(root, "csv", fallback={"mode": "observed"})
     config = yaml.safe_load(settings.read_text(encoding="utf-8"))
     config["sinks"]["bad"]["options"].update(schema={"mode": "observed"}, encoding="ascii")
     if kind == "rejected":
-        rows = [{"id": 1, "name": "first"}, {"id": "a", "name": "\u0142"}, {"id": "b", "name": "held"}, {"id": "c", "name": "\u0142\u0142"}]
+        rows = [
+            {"id": 1, "name": "first"},
+            {"id": "a", "name": "\u0142"},
+            {"id": "b", "name": "held"},
+            {"id": "c", "name": "long", "note": "new"},
+        ]
     else:
-        rows = [{"id": 1, "name": "held"}, {"id": 2, "name": "\u0142"}, {"id": 3, "name": "\u0142\u0142"}]
+        rows = [{"id": 1, "name": "held"}, {"id": 2, "name": "\u0142"}, {"id": 3, "name": "long", "note": "new"}]
         config["sources"]["rows"]["on_success"] = "bad"
-        config["sources"]["rows"]["options"]["on_validation_failure"] = "discard"
+        config["sources"]["rows"]["options"].update(schema={"mode": "observed"}, on_validation_failure="discard")
         del config["sinks"]["out"]
     (root / "in.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     settings.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
@@ -223,6 +231,10 @@ def test_an_abandoned_run_never_says_that_the_fallback_has_the_rows(tmp_path: Pa
     settings = _prepare(root, kind)
     run_id = _die(root, settings, point="before_reservation", nth=_FALLBACK_WRITE[kind])
 
+    # The run could still be resumed, so its undecided rows get no end.
+    abandoned = runner.invoke(app, ["abandon", run_id, "--settings", str(settings), "--execute"])
+
+    assert (abandoned.exit_code, _status(root)) == (0, "interrupted"), abandoned.output
     assert not (root / "fallback.jsonl").exists()
     assert [(status, error.get("type"), routes) for status, error, routes in _refusals(root, run_id)] == [_CLOSED_ONCE] * 2
     db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)
@@ -242,7 +254,7 @@ def test_an_abandoned_run_never_says_that_the_fallback_has_the_rows(tmp_path: Pa
             )
         accounting = load_run_accounting_from_db(db, landscape_run_id=run_id)
         assert (accounting.tokens.structural, accounting.tokens.pending) == (0, 2)
-        diagnostics = load_run_diagnostics_from_db(db, run_id=run_id, landscape_run_id=run_id, run_status="running")
+        diagnostics = load_run_diagnostics_from_db(db, run_id=run_id, landscape_run_id=run_id, run_status="cancelled")
         assert [token.terminal_outcome for token in diagnostics.tokens if token.token_id in refused] == [None, None]
         assert not [artifact for artifact in diagnostics.artifacts if "fallback" in artifact.sink_node_id]
         reader = RecorderFactory(db)
@@ -253,8 +265,6 @@ def test_an_abandoned_run_never_says_that_the_fallback_has_the_rows(tmp_path: Pa
             assert not [
                 state for state in told["node_states"] if state["node_id"].startswith("sink_fallback_") and state["status"] == "completed"
             ]
-        ends = [record for record in LandscapeExporter(db).export_run(run_id) if record["record_type"] == "token_outcome"]
-        assert not [record for record in ends if record["token_id"] in refused]
     finally:
         db.close()
 
