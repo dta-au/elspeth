@@ -43,6 +43,7 @@ from elspeth.core.landscape.schema import (
     payload_obligations_table,
     payload_publications_table,
     run_coordination_events_table,
+    run_workers_table,
     token_work_items_table,
 )
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -444,19 +445,20 @@ def test_completion_publishes_generated_sink_and_rejects_inconsistent_resume_byt
         run.cold_scheduler().claim_pending_sink(coordination_token=run.leader, lease_owner=run.leader.worker_id, lease_seconds=60)
 
 
-@pytest.mark.parametrize("failed", [True, False], ids=["failed", "expired"])
-def test_rotation_keeps_prior_evidence_and_publishes_new_attempt(run: _Run, failed: bool) -> None:
+@pytest.mark.parametrize("ended", ["failed", "expired", "holder left"])
+def test_rotation_keeps_prior_evidence_and_publishes_new_attempt(run: _Run, ended: str) -> None:
     item = _enqueue(run.scheduler, run.member, claimed=True)
-    if failed:
+    if ended == "failed":
         run.scheduler.mark_failed(member_token=run.member, work_item_id=item.work_item_id, expected_lease_owner=run.member.worker_id)
         assert run.cold_scheduler().leases.requeue_undecided_failed_work(coordination_token=run.leader) == 1
     else:
+        lease = {"lease_owner": "departed"} | ({"lease_expires_at": item.created_at - timedelta(minutes=5)} if ended == "expired" else {})
         with run.store.db.write_connection() as conn:
-            conn.execute(
-                token_work_items_table.update()
-                .where(token_work_items_table.c.work_item_id == item.work_item_id)
-                .values(lease_owner="departed", lease_expires_at=item.created_at - timedelta(minutes=5))
-            )
+            if ended == "holder left":
+                at = item.created_at
+                left = {"worker_id": "departed", "run_id": run.store.run_id, "role": "follower", "status": "departed"}
+                conn.execute(run_workers_table.insert().values(**left, registered_at=at, heartbeat_expires_at=at, departed_at=at))
+            conn.execute(token_work_items_table.update().where(token_work_items_table.c.work_item_id == item.work_item_id).values(**lease))
         assert run.cold_scheduler().recover_expired_leases(coordination_token=run.leader) == 1
     rotated = run.cold_scheduler().claim_ready(member_token=run.member, lease_owner=run.member.worker_id, lease_seconds=60)
     assert rotated is not None and rotated.attempt == 2 and rotated.work_item_id != item.work_item_id
