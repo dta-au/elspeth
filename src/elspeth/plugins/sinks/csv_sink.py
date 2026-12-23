@@ -105,8 +105,8 @@ _AUDIT_CONTEXT_FIELDS = (
 class _Columns:
     """The columns of one CSV file: row keys, their header texts, and the keys a direct row may have."""
 
-    data_fields: list[str]
-    display_fields: list[str]
+    data_fields: tuple[str, ...]
+    display_fields: tuple[str, ...]
     direct_fields: frozenset[str]
 
 
@@ -293,7 +293,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1acd21751e08e429"
+    source_file_hash: str | None = "sha256:59afee4ebdb1e585"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -628,7 +628,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                 earlier_members=[member for member in target_snapshot_members if member.member_effect_id not in current_by_effect_id],
             )
         elif self._include_audit_context:
-            audit_fields = list(self._audit_context_fields())
+            audit_fields = tuple(self._audit_context_fields())
             columns = _Columns(audit_fields, audit_fields, frozenset(audit_fields))
         else:
             columns = self._new_file_columns(emitted_members)
@@ -751,9 +751,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         """Columns of a file written in full: those of the direct rows, then what fallback rows add."""
         first_direct = next((member.row for member in members if member.primary_effect_id is None), {})
         data_fields, display_fields = self._get_field_names_and_display(dict(first_direct))
-        columns = _Columns(list(data_fields), list(display_fields), frozenset(data_fields))
-        self._add_fallback_columns(columns, members)
-        return columns
+        columns = _Columns(tuple(data_fields), tuple(display_fields), frozenset(data_fields))
+        return self._with_fallback_columns(columns, members)
 
     def _append_columns(
         self,
@@ -766,8 +765,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         display_map = get_effective_display_headers(self) or {}
         field_by_display = {value: key for key, value in display_map.items()}
         field_by_display |= {_unmapped_column_name(name, display_map): name for name in display_map.values()}
-        data_fields = [display_name_for(field_by_display, header) for header in existing_headers]
-        columns = _Columns(data_fields, list(existing_headers), frozenset(data_fields))
+        data_fields = tuple(display_name_for(field_by_display, header) for header in existing_headers)
+        columns = _Columns(data_fields, tuple(existing_headers), frozenset(data_fields))
         first_direct = next((member.row for member in emitted_members if member.primary_effect_id is None), None)
         if (
             first_direct is not None
@@ -778,17 +777,18 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         ):
             # Only this run's fallback rows made the header so far. The first
             # direct row still decides the direct columns, as in a new file.
-            for field, display in zip(*self._get_field_names_and_display(dict(first_direct)), strict=True):
-                if field not in columns.data_fields:
-                    columns.data_fields.append(field)
-                    columns.display_fields.append(display)
-            columns = replace(columns, direct_fields=frozenset(columns.data_fields))
+            added = [
+                pair
+                for pair in zip(*self._get_field_names_and_display(dict(first_direct)), strict=True)
+                if pair[0] not in columns.data_fields
+            ]
+            data_fields += tuple(field for field, _display in added)
+            columns = _Columns(data_fields, columns.display_fields + tuple(display for _field, display in added), frozenset(data_fields))
         elif self._schema_config.mode == "fixed":
             columns = replace(columns, direct_fields=frozenset(field.name for field in self._schema_config.fields or ()))
-        self._add_fallback_columns(columns, emitted_members)
-        return columns
+        return self._with_fallback_columns(columns, emitted_members)
 
-    def _add_fallback_columns(self, columns: _Columns, members: Sequence[SinkEffectMember]) -> None:
+    def _with_fallback_columns(self, columns: _Columns, members: Sequence[SinkEffectMember]) -> _Columns:
         """Give every field of a fallback row a column.
 
         A fallback row has the fields of the output that refused it and the
@@ -797,15 +797,15 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         output for it.
         """
         display_map = get_effective_display_headers(self) or {}
-        known = set(columns.data_fields)
+        added: dict[str, str] = {}
+        known = frozenset(columns.data_fields)
         for member in members:
             if member.primary_effect_id is None:
                 continue
             for field in member.row:
-                if field not in known:
-                    known.add(field)
-                    columns.data_fields.append(field)
-                    columns.display_fields.append(display_map[field] if field in display_map else _unmapped_column_name(field, display_map))
+                if field not in known and field not in added:
+                    added[field] = display_map[field] if field in display_map else _unmapped_column_name(field, display_map)
+        return replace(columns, data_fields=(*columns.data_fields, *added), display_fields=(*columns.display_fields, *added.values()))
 
     def _get_field_names_and_display(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
         """Get data field names and display names for CSV output.
