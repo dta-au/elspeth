@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import fields, replace
+from typing import Final
 
 from pydantic import JsonValue
 
@@ -21,6 +22,14 @@ from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES, validate
 from elspeth.web.composer.inventory_response_contracts import parse_plugin_inventory
 from elspeth.web.composer.planner_authoring_aids import read_planner_plugin_contract_wire
 from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
+from elspeth.web.composer.redaction import (
+    hidden_response_field_names,
+    is_projected_response_structure,
+    is_response_projection_limit,
+    is_withheld_response_mapping,
+    is_withheld_response_sequence,
+    projected_response_field_names,
+)
 from elspeth.web.composer.stored_tool_invocation import (
     StoredToolInvocation,
     is_stored_tool_invocation_envelope,
@@ -29,9 +38,12 @@ from elspeth.web.composer.stored_tool_invocation import (
 )
 from elspeth.web.composer.tool_error_payloads import UNKNOWN_TOOL_REDACTION_STATUS
 from elspeth.web.composer.tools._generation_responses import PLUGIN_ASSISTANCE_RESPONSE_CONTRACT
-from elspeth.web.composer.tools._generation_schema_response import read_plugin_schema_wire
+from elspeth.web.composer.tools._generation_schema_response import PluginSchemaSnapshot, read_plugin_schema_wire
 from elspeth.web.composer.tools._registry import response_contract_for, should_augment_with_plugin_schemas
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
+
+# The field names a stored display copy carries in place of those of a plugin schema card.
+_REDACTED_SCHEMA_CARD_FIELDS: Final = projected_response_field_names(frozenset(field.name for field in fields(PluginSchemaSnapshot)))
 
 
 def _record_tool_name(tool_name: JsonValue) -> str:
@@ -72,6 +84,15 @@ def _project_schema_card(card: JsonValue, select_hints: _SelectHints, record: st
     return _project_hints(card, schema.composer_hints, select_hints, record)
 
 
+def _are_redacted_schema_cards(attachments: dict[str, JsonValue]) -> bool:
+    """Whether every attached card is the redacted copy of a plugin schema card, which has no hints to render."""
+    return (
+        attachments.keys() == hidden_response_field_names(len(attachments))
+        and all(type(card) is dict and card.keys() == _REDACTED_SCHEMA_CARD_FIELDS for card in attachments.values())
+        and is_projected_response_structure(attachments)
+    )
+
+
 def _project_planner_contract(card: JsonValue, select_hints: _SelectHints, record: str) -> bool:
     if type(card) is not dict:
         raise CorruptDiscoveryResultError(f"{record} has an invalid planner plugin contract card")
@@ -88,11 +109,11 @@ def _project_completed(
     success = result.get("success")
     if type(success) is not bool:
         raise CorruptDiscoveryResultError(f"{record} lacks its completed discovery outcome")
+    validation = result.get("validation")
     affected = result.get("affected_nodes")
     if (
-        type(result.get("validation")) is not dict
-        or type(affected) is not list
-        or any(type(node) is not str for node in affected)
+        not (type(validation) is dict or is_withheld_response_mapping(validation))
+        or not ((type(affected) is list and all(type(node) is str for node in affected)) or is_response_projection_limit(affected))
         or type(result.get("version")) is not int
     ):
         raise CorruptDiscoveryResultError(f"{record} has an invalid completed discovery envelope")
@@ -104,7 +125,7 @@ def _project_completed(
         data = result.get("data")
         if data is None and "_unknown_response" in result:
             return False
-        if data == "<redacted-response-projection-limit>":
+        if is_response_projection_limit(data):
             return False
         if type(data) is not dict:
             raise CorruptDiscoveryResultError(f"{record} lacks its successful discovery data contract")
@@ -128,10 +149,12 @@ def _project_completed(
         return _project_schema_card(data, select_hints, record)
     if should_augment_with_plugin_schemas(tool_name):
         attachments = result.get("plugin_schemas")
-        if attachments is None or attachments == "<redacted-response-mapping>":
+        if attachments is None or is_withheld_response_mapping(attachments):
             return False
         if success or type(attachments) is not dict:
             raise CorruptDiscoveryResultError(f"{record} has invalid failure schema attachments")
+        if _are_redacted_schema_cards(attachments):
+            return False
         changed = False
         for card in attachments.values():
             changed = _project_schema_card(card, select_hints, record) or changed
@@ -163,7 +186,7 @@ def _project_feedback(result: dict[str, JsonValue], select_hints: _SelectHints, 
 def _project_post_call_hints(result: dict[str, JsonValue], select_hints: _SelectHints, record: str) -> None:
     """Render only the envelope field. A tool's data may contain arbitrary user JSON."""
     raw = result["post_call_hints"]
-    if raw in ("<redacted-response-sequence>", "<redacted-response-projection-limit>"):
+    if is_withheld_response_sequence(raw):
         del result["post_call_hints"]
         return
     if type(raw) is not list or not raw:
@@ -215,7 +238,7 @@ def _project_result(
         return result, False
     if variant is ToolResultVariant.SUBSTITUTION:
         return result, False
-    if type(result) is str and result == "<redacted-response-projection-limit>":
+    if is_response_projection_limit(result):
         return result, False
     if type(result) is not dict:
         raise CorruptDiscoveryResultError(f"{record} requires a JSON object")

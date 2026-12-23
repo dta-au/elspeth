@@ -359,6 +359,58 @@ def _summarize_external_response_value(value: object) -> str:
     return _REDACTED_RESPONSE_VALUE
 
 
+def _hidden_response_field(position: int) -> str:
+    """The name written in place of the ``position``-th field name that is not shown."""
+    return f"_redacted_response_field_{position}"
+
+
+def hidden_response_field_names(count: int) -> frozenset[str]:
+    """The names a projected mapping carries when it has ``count`` fields and shows none of their names."""
+    return frozenset(_hidden_response_field(position) for position in range(1, count + 1))
+
+
+def projected_response_field_names(names: AbstractSet[str]) -> frozenset[str]:
+    """The names ``_project_untrusted_response_structure`` writes for a mapping with these field names."""
+    shown = _SAFE_UNTRUSTED_RESPONSE_STRUCTURE_KEYS & names
+    return shown | hidden_response_field_names(len(names) - len(shown))
+
+
+def is_response_projection_limit(value: JsonValue) -> bool:
+    """Whether a stored value is the text that stands in for one value over the projection budget."""
+    return value == _REDACTED_RESPONSE_PROJECTION_LIMIT
+
+
+def is_withheld_response_mapping(value: JsonValue) -> bool:
+    """Whether a stored value is one of the two texts that stand in for a whole mapping."""
+    return is_response_projection_limit(value) or value == _REDACTED_RESPONSE_MAPPING
+
+
+def is_withheld_response_sequence(value: JsonValue) -> bool:
+    """Whether a stored value is one of the two texts that stand in for a whole list."""
+    return is_response_projection_limit(value) or value == _REDACTED_RESPONSE_SEQUENCE
+
+
+def is_projected_response_structure(value: JsonValue, *, depth: int = 0) -> bool:
+    """Whether a stored value has exactly the form ``_project_untrusted_response_structure`` writes.
+
+    Such a value holds shape only: shown or numbered field names, null,
+    booleans and the fixed summary texts. Integers do not occur, because no
+    shown field name is a public counter. Any other text, number or field name
+    means that the value is not a projection.
+    """
+    if depth > RESPONSE_PROJECTION_MAX_DEPTH:
+        return False
+    if type(value) is dict:
+        return value.keys() == projected_response_field_names(value.keys()) and all(
+            is_projected_response_structure(child, depth=depth + 1) for child in value.values()
+        )
+    if type(value) is list:
+        return all(is_projected_response_structure(child, depth=depth + 1) for child in value)
+    if value is None or type(value) is bool:
+        return True
+    return value in _STABLE_RESPONSE_SENTINELS
+
+
 def _summarize_arg_error_text(value: str | None, *, label: str) -> str | None:
     if value is None:
         return None
@@ -537,7 +589,7 @@ def _project_untrusted_response_structure(
                 projected_key = key
             else:
                 hidden_index += 1
-                projected_key = f"_redacted_response_field_{hidden_index}"
+                projected_key = _hidden_response_field(hidden_index)
             projected[projected_key] = _project_untrusted_response_structure(
                 child,
                 path=(*path, projected_key),

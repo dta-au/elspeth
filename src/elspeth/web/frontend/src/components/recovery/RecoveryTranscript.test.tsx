@@ -155,6 +155,50 @@ describe("RecoveryTranscript", () => {
     fetchSpy.mockRestore();
   });
 
+  it("shows the stored copy of a refused call with its error code", async () => {
+    // The content the messages route returns for a set_pipeline call whose LLM step lacks a schema.
+    const withheld = "<redacted-response-text>";
+    const content = JSON.stringify({
+      affected_nodes: [],
+      plugin_schemas: "<redacted-response-projection-limit>",
+      success: false,
+      validation: {
+        errors: [
+          {
+            coalesce_union_type: null,
+            component: withheld,
+            contract: null,
+            error_code: "plugin_options_invalid",
+            message: withheld,
+            missing_controls: null,
+            rejected_component: withheld,
+            row_union_schema: null,
+            severity: "high",
+          },
+        ],
+        graph_repair_suggestions: [],
+        is_valid: false,
+        semantic_contracts: [],
+        suggestions: [],
+        warnings: [],
+      },
+      validation_guidance: "<redacted-response-mapping>",
+      version: 1,
+    });
+    const fetchSpy = mockTranscript([makeAssistantRow(), makeToolRow({ content })]);
+
+    render(
+      <RecoveryTranscript
+        sessionId="session-1"
+        failedTurn={makeFailedTurn()}
+      />,
+    );
+
+    expect(await screen.findByText(content)).toBeInTheDocument();
+    expect(screen.getByText(/"error_code":"plugin_options_invalid"/)).toBeInTheDocument();
+    fetchSpy.mockRestore();
+  });
+
   it("shows degraded diagnostics when no assistant id is available", () => {
     render(
       <RecoveryTranscript
