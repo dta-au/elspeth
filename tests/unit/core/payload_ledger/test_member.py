@@ -177,6 +177,9 @@ class MemberCases:
         publication = writer.prepare(
             (PayloadAssociation("response", ref, False),), operation_id="op", publication_id="pub", owner_table="calls", owner_key="call"
         )
+        # Only a published payload outlives its writer's epoch: publication is what registers it.
+        with fenced_member_transaction(ledger_db.engine, member_token=member, verb="payload_test") as conn:
+            publication.publish_on(conn)
         expire_leader_seat(ledger_db, _RUN)
         successor = RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
             run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=80, entry_point="resume", payload_binding=writer.binding

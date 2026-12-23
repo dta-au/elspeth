@@ -29,6 +29,7 @@ SRC_ROOT = Path(__file__).resolve().parents[3] / "src"
 PACKAGE_ROOT = SRC_ROOT / "elspeth"
 CLI = PACKAGE_ROOT / "cli.py"
 MANAGER = PACKAGE_ROOT / "core/retention/purge.py"
+LEFTOVER_MANAGER = PACKAGE_ROOT / "core/retention/leftovers.py"
 RETENTION_PACKAGE = "elspeth.core.retention"
 
 # Production deletes payloads through ledger effects. No direct store.delete is admitted.
@@ -61,6 +62,12 @@ _EXPECTED_REFERENCES = Counter(
         ("cli.py", "purge", _MANAGER_IMPORT): 1,
         ("cli.py", "purge", "PurgeManager"): 1,
         ("cli.py", "purge", "manager.purge_payloads"): 1,
+        ("cli.py", "reconcile_payloads", "from elspeth.core.retention.leftovers import LeftoverManager"): 1,
+        ("cli.py", "reconcile_payloads", "from elspeth.core.retention.report import leftover_removal_line"): 1,
+        ("core/retention/leftovers.py", "<module>", "from elspeth.core.retention.purge import PurgeManager"): 1,
+        ("core/retention/leftovers.py", "<module>", "from elspeth.core.retention.purge import _POLICY"): 1,
+        ("core/retention/leftovers.py", "LeftoverManager", "PurgeManager"): 1,
+        ("cli_purge.py", "<module>", "from elspeth.core.retention.report import leftover_summary"): 1,
         ("cli_purge.py", "<module>", "from elspeth.core.retention.report import purge_summary"): 1,
         ("core/retention/purge.py", "<module>", "from elspeth.core.payload_ledger.discovery import preview_purge"): 1,
         ("core/retention/purge.py", "<module>", "from elspeth.core.payload_ledger.executor import execute_purge_pass"): 1,
@@ -241,6 +248,78 @@ def _check_manager(tree: ast.Module) -> None:
 
 def test_manager_admits_preview_and_qualified_execution() -> None:
     _check_manager(ast.parse(MANAGER.read_text(encoding="utf-8")))
+
+
+def _check_leftovers(tree: ast.Module) -> None:
+    """Reporting needs the inspection lease. Removal needs the launch lease and a qualification for this root."""
+    managers = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    assert len(managers) == 1 and [ast.unparse(base) for base in managers[0].bases] == ["PurgeManager"]
+    manager = managers[0]
+    assert [node.name for node in manager.body if isinstance(node, ast.FunctionDef)] == ["report_leftovers", "remove_leftovers"]
+
+    report = _body(_function(manager, "report_leftovers"))
+    assert len(report) == 4
+    _guard(report[0], "type(active) is not ActiveDeployment")
+    assert [ast.unparse(statement) for statement in report[1:3]] == ["active.require_inspection()", "binding, _ = self._admit(active, 1)"]
+    listed = _with(report[3], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as sweep")
+    assert _single(listed) == "return run_sweep(sweep, observe)"
+
+    remove = _body(_function(manager, "remove_leftovers"))
+    assert len(remove) == 2
+    _guard(remove[0], "not isinstance(target, ActivationTarget)")
+    launched = _with(remove[1], "target.launch() as active")
+    assert len(launched) == 7
+    assert ast.unparse(launched[0]) == "binding, _ = self._admit(active, 1)"
+    # A full pass with no qualification changes nothing. The caller confirms its counts before any removal.
+    counted = _with(launched[1], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as survey")
+    assert _single(counted) == "found = run_sweep(survey, _unobserved)"
+    assert ast.unparse(launched[2]) == "if not found.complete:\n    return found"
+    # Files later than every run on record stop the removal before the question, unless the caller states the database is current.
+    assert ast.unparse(launched[3]) == "if found.later and (not database_is_current):\n    found.refused = True\n    return found"
+    assert ast.unparse(launched[4]) == "confirm(found)"
+    assert ast.unparse(launched[5]) == (
+        "qualification = PurgeQualification(db=self._db, binding=binding, storage=effects.StorageProfile.LOCAL, "
+        "mount=effects.observe_mount(binding), activation_id=active.activation_id)"
+    )
+    removed = _with(
+        launched[6],
+        "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, actor_id=actor_id, "
+        "qualification=qualification, database_is_current=database_is_current, stop=stop) as sweep",
+    )
+    assert _single(removed) == "return run_sweep(sweep, observe)"
+
+
+def test_leftover_manager_uses_the_purge_admission() -> None:
+    _check_leftovers(ast.parse(LEFTOVER_MANAGER.read_text(encoding="utf-8")))
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("class LeftoverManager(PurgeManager):", "class LeftoverManager:"),
+        ("        active.require_inspection()\n", "        pass\n"),
+        ("        binding, _ = self._admit(active, 1)\n        with", "        binding = other\n        with"),
+        ("            binding, _ = self._admit(active, 1)\n", "            binding = other\n"),
+        ("with target.launch() as active:", "with other.launch() as active:"),
+        ("mount=effects.observe_mount(binding),", "mount=None,"),
+        ("storage=effects.StorageProfile.LOCAL,", "storage=other,"),
+        ("activation_id=active.activation_id,", "activation_id=other,"),
+        ("                qualification=qualification,\n", ""),
+        ("            confirm(found)\n", ""),
+        ("            if not found.complete:\n                return found\n", ""),
+        ("            if found.later and not database_is_current:\n", "            if found.later and not other:\n"),
+        ("                found.refused = True\n                return found\n", "                found.refused = True\n"),
+        ("                database_is_current=database_is_current,\n", ""),
+        ("policy=_POLICY, stop=stop) as survey:", "policy=_POLICY, stop=stop, qualification=other) as survey:"),
+        ("    def remove_leftovers(", "    def _admit(self, active, days):\n        return other\n\n    def remove_leftovers("),
+    ],
+)
+def test_leftover_manager_rejects_changed_admission(before: str, after: str) -> None:
+    source = LEFTOVER_MANAGER.read_text(encoding="utf-8")
+    assert source.count(before) == 1, before
+    _check_leftovers(ast.parse(source))
+    with pytest.raises(AssertionError):
+        _check_leftovers(ast.parse(source.replace(before, after)))
 
 
 @pytest.mark.parametrize(
@@ -703,6 +782,7 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
         ),
         ("core/payload_ledger/effects.py", "os.unlink(key, dir_fd=shard_fd)", "os.unlink(key, dir_fd=root_fd)"),
         ("core/payload_ledger/effects.py", "os.unlink(name, dir_fd=shard_fd)", "os.unlink(key, dir_fd=shard_fd)"),
+        ("core/payload_ledger/effects.py", "os.unlink(expected.name, dir_fd=shard_fd)", "os.unlink(expected.name, dir_fd=root_fd)"),
         (
             "core/payload_ledger/effects.py",
             "self._confirm_active(self._scope, permit, for_dispatch=True)",
@@ -767,6 +847,7 @@ def test_payload_operand_change(path: str, before: str, after: str) -> None:
         ),
         ("core/payload_ledger/effects.py", "PayloadIssuer.dispatch", "filesystem", "os.unlink(key, dir_fd=shard_fd)"),
         ("core/payload_ledger/effects.py", "cleanup_temp", "filesystem", "os.unlink(name, dir_fd=shard_fd)"),
+        ("core/payload_ledger/effects.py", "cleanup_orphan_temp", "filesystem", "os.unlink(expected.name, dir_fd=shard_fd)"),
         ("web/readiness.py", "_probe_directory", "filesystem", "tempfile.mkstemp(prefix='.readiness-probe-', dir=directory)"),
         ("cli.py", "abandon", "argument", "ready_binding[1] = settings_config.payload_store"),
         (

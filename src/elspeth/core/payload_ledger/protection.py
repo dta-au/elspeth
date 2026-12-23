@@ -699,6 +699,10 @@ class PayloadProtectionError(PayloadLedgerError):
     """An outstanding decision prevents acquiring or retiring this member."""
 
 
+class PayloadFrozenError(PayloadProtectionError):
+    """Retention is deciding the content. The caller can ask again when it has decided."""
+
+
 def require_unfrozen_on(conn: Connection, binding: PayloadBinding, versions: Iterable[tuple[str, int]]) -> None:
     """Gate exact incarnations under namespace arbitration held by the caller.
 
@@ -722,7 +726,7 @@ def require_unfrozen_on(conn: Connection, binding: PayloadBinding, versions: Ite
             p.sha256.in_([digest for digest, _ in page]),
         )
         if conn.scalar(select(blocked.exists() | issued.exists())):
-            raise PayloadProtectionError("Payload is frozen for retention")
+            raise PayloadFrozenError("Payload is frozen for retention")
 
 
 def require_open_on(conn: Connection, binding: PayloadBinding, *, sha256: str, incarnation: int) -> None:

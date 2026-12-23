@@ -1,0 +1,14 @@
+"""Purge beside live runs on disposable PostgreSQL."""
+
+import pytest
+from tests.testcontainer.core import test_payload_arbitration_postgres as postgres
+from tests.unit.core.payload_ledger import test_purge_live_runs as cases
+
+pytestmark = pytest.mark.testcontainer
+ledger_db = postgres.ledger_db
+postgres_url = postgres.postgres_url
+test_first = cases.test_content_that_a_live_run_stored_first_stays_for_it
+test_ended = cases.test_content_that_a_run_left_unrecorded_is_purged_once_the_run_has_ended
+test_turn = cases.test_a_retirement_that_waits_does_not_keep_a_later_one_from_its_turn
+test_started_later = cases.test_a_run_that_starts_after_the_retirement_does_not_keep_the_purge_waiting
+test_begun_earlier = cases.test_a_closure_that_was_begun_earlier_is_given_back_before_anything_is_frozen

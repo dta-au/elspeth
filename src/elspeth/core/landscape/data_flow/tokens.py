@@ -149,7 +149,8 @@ def _require_prior_on(conn: Connection, prepared: RunPayloadPublication | None, 
     table = receipt.owner_table
     publication_id = stable_hash((receipt.holder.holder_id, table, owner_key))
     expected = replace(receipt, owner_key=owner_key, publication_id=publication_id, operation_id=f"{table}:{publication_id}")
-    replace(prepared, receipt=expected).require_prior_on(conn)
+    rebound = replace(prepared, receipt=expected)
+    rebound.require_prior_on(conn)
 
 
 def _row_dependencies(

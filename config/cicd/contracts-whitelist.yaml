@@ -38,6 +38,10 @@ allowed_external_types:
   # The ledger owns grouping, settlement and progress interpretation.
   - "core/payload_ledger/discovery:PurgeProjection"
   - "core/payload_ledger/executor:PurgePass"
+  # CLI display reads the leftover sweep's per-page progress and running counts.
+  # The ledger owns what a page showed and what a removal decided.
+  - "core/payload_ledger/leftovers:LeftoverProgress"
+  - "core/payload_ledger/leftovers:LeftoverTotals"
   # Plugin bundle type shared between runtime construction, CLI, and web preflight
   - "plugins/infrastructure/runtime_factory:PluginBundle"
   # Application loading carries plugin-owned archived operational models into
