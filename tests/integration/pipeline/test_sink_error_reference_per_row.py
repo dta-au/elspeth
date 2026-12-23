@@ -187,16 +187,14 @@ _CUT_SEAMS = [
 
 @pytest.mark.parametrize("seam", _CUT_SEAMS, ids=[seam.value for seam in _CUT_SEAMS])
 @pytest.mark.parametrize("resume", [False, True], ids=["same-mode", "resume-append"])
-def test_run_cut_under_one_effect_per_reference_completes_under_a_shared_write(
+def test_a_restart_after_finished_writes_puts_the_rows_still_owed_into_one_write(
     setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seam: SinkEffectExecutionSeam, resume: bool
 ) -> None:
-    """A run cut while it still wrote one effect per error reference continues correctly.
+    """A run restarted after several writes of one output writes only what is still owed.
 
-    The first writes are made the way the previous grouping made them: one
-    write per reference, each with one row and its reference in the pending
-    outcome. The fourth is cut at ``seam``. The run then restarts and writes
-    every row still owed, and the rows already written, in one shared write.
-    Nothing is written twice and nothing is lost.
+    Three writes with one row each have finished and a fourth is cut at
+    ``seam``, as after repeated restarts. The next start gets all rows, each
+    with its own error reference. Nothing is written twice and nothing is lost.
     """
     count = 9
     rows = _rows(count)
@@ -216,6 +214,7 @@ def test_run_cut_under_one_effect_per_reference_completes_under_a_shared_write(
             pending_outcome=PendingOutcome(outcome=pair[0], path=pair[1], error_hash=references[index]),
             effect_mode="write",
             join_group_id_by_token={tokens[index].token_id: None},
+            error_hash_by_token={tokens[index].token_id: references[index]},
         )
 
     for index in range(3):

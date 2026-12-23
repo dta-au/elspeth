@@ -120,6 +120,7 @@ def test_csv_audit_context_retains_heterogeneous_rows_and_exact_provenance(setup
         pending_outcome=pending,
         effect_mode="write",
         join_group_id_by_token={token.token_id: None for token in tokens},
+        error_hash_by_token={token.token_id: pending.error_hash for token in tokens},
     )
 
     assert counts.total == 0
@@ -175,6 +176,7 @@ def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
         pending_outcome=PendingOutcome(outcome=TerminalOutcome.FAILURE, path=TerminalPath.ON_ERROR_ROUTED, error_hash="a" * 16),
         effect_mode="write",
         join_group_id_by_token={tokens[0].token_id: None},
+        error_hash_by_token={tokens[0].token_id: "a" * 16},
     )
     original_bytes = target.read_bytes()
     if corruption is not None:
@@ -214,6 +216,7 @@ def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.FAILURE, path=TerminalPath.QUARANTINED_AT_SOURCE, error_hash="b" * 16),
             effect_mode=effect_mode,
             join_group_id_by_token={tokens[1].token_id: None},
+            error_hash_by_token={tokens[1].token_id: "b" * 16},
         )
 
     if corruption is not None:
@@ -298,6 +301,7 @@ def test_linked_csv_context_keeps_real_diversion_and_primary_links_across_batche
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={token.token_id: None},
+            error_hash_by_token={token.token_id: None},
         )
     with target.open(newline="") as stream:
         records = list(csv.DictReader(stream))
@@ -337,6 +341,7 @@ def test_audit_context_csv_replay_compares_raw_rows_and_never_publishes(
         pending_outcome=pending,
         effect_mode="write",
         join_group_id_by_token={source_tokens[0].token_id: None},
+        error_hash_by_token={source_tokens[0].token_id: pending.error_hash},
     )
     original = target.read_bytes()
     replay = _new_run(setup.db, tmp_path / "payloads", "replay-worker")
@@ -374,6 +379,7 @@ def test_audit_context_csv_replay_compares_raw_rows_and_never_publishes(
         pending_outcome=pending,
         effect_mode="write",
         join_group_id_by_token={tokens[0].token_id: None},
+        error_hash_by_token={tokens[0].token_id: pending.error_hash},
     )
     assert artifact is not None and artifact.publication_performed is False
     assert target.read_bytes() == original
@@ -558,6 +564,7 @@ def test_finalized_readable_reason_refuses_changed_witness_without_mutating_arti
             pending_outcome=pending,
             effect_mode="write",
             join_group_id_by_token={token.token_id: None},
+            error_hash_by_token={token.token_id: pending.error_hash},
         )
 
     if seam is None:
@@ -619,6 +626,7 @@ def test_required_readable_failsink_stops_on_unavailable_durable_diversion(
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={token.token_id: None for token in tokens},
+            error_hash_by_token={token.token_id: None for token in tokens},
         )
 
     if interrupted:
@@ -663,6 +671,7 @@ def test_pending_legacy_csv_refuses_reason_opt_in_and_recovers_original_bytes(
             pending_outcome=pending,
             effect_mode="write",
             join_group_id_by_token={token.token_id: None},
+            error_hash_by_token={token.token_id: pending.error_hash},
         )
 
     with pytest.raises(SinkEffectInjectedFault):

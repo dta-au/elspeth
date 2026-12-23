@@ -286,15 +286,18 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     and will crash the pipeline (Tier 2 contract).
 
     The schema can be:
-        - Observed: {"mode": "observed"} - accept any fields (columns inferred from first row)
-        - Fixed: {"mode": "fixed", "fields": ["id: int", "name: str"]} - columns from schema
-        - Flexible: {"mode": "flexible", "fields": ["id: int"]} - columns from schema, extras allowed
+        - Observed: {"mode": "observed"} - any table
+        - Fixed: {"mode": "fixed", "fields": ["id: int", "name: str"]} - the table has exactly these fields
+        - Flexible: {"mode": "flexible", "fields": ["id: int"]} - the table has at least these fields
+
+    The columns come from the operator's table. A row with a field that the
+    table has no column for is refused on its own.
     """
 
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:57964f34762687b1"
+    source_file_hash: str | None = "sha256:59c3bc6a58a9434a"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -413,12 +416,6 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         # Store schema config for audit trail
         # DataPluginConfig ensures schema_config is not None
         self._schema_config = cfg.schema_config
-
-        # The operator's table holds the columns; this sink creates none.
-        # - mode='fixed': the table has exactly the declared fields
-        # - mode='flexible': the table has at least the declared fields
-        # - mode='observed': any table
-        # A row with a field the table has no column for is refused on its own.
 
         # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
         # Sinks receive PIPELINE DATA (already validated by source)
@@ -813,6 +810,9 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     ) -> tuple[list[dict[str, Any]], tuple[int, ...], tuple[int, ...], tuple[DiversionAttribution, ...]]:
         """Insert the rows that fit the table and refuse the others with a recorded reason."""
         fitting = [member.row for member in members if member.refusal is None]
+        # Inline: SQLAlchemy otherwise reads the generated key of a one-row
+        # insert back, and then the role also needs SELECT on the target.
+        insert_row = insert(target).inline()
         batch_savepoint = conn.begin_nested()
         try:
             # A bulk insert takes its columns from the first row it is given
@@ -822,7 +822,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             # The runs keep the row order, and a field a row does not have is
             # left out, so the column's own default applies.
             for _fields, same_fields in groupby(fitting, key=frozenset):
-                conn.execute(insert(target), list(same_fields))
+                conn.execute(insert_row, list(same_fields))
             batch_savepoint.commit()
             batch_inserted = True
         except (IntegrityError, DataError):
@@ -838,7 +838,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             if reason is None and not batch_inserted:
                 row_savepoint = conn.begin_nested()
                 try:
-                    conn.execute(insert(target), [row])
+                    conn.execute(insert_row, [row])
                     row_savepoint.commit()
                 except (IntegrityError, DataError) as exc:
                     row_savepoint.rollback()

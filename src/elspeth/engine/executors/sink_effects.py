@@ -724,6 +724,7 @@ class SinkEffectCoordinator:
             self._bind_original_headers(contract)
         ctx = self._context(effect)
         plan = self._prepare(effect, request, sink, ctx, coordination_token=coordination_token)
+        self._require_plan_members(plan, len(request.finalization_members))
         effect = self._require_effect(effect.effect_id)
         if effect.state is SinkEffectState.FINALIZED:
             return self._load_finalized(effect.effect_id)
@@ -1683,6 +1684,14 @@ class SinkEffectCoordinator:
             raise
         except (KeyError, TypeError, ValueError) as exc:
             raise LandscapeRecordError("prepared sink effect durable plan is incomplete or divergent") from exc
+
+    @staticmethod
+    def _require_plan_members(plan: SinkEffectPlan, member_count: int) -> None:
+        """Hold a durable plan's member lists to the check its writer made."""
+        try:
+            plan.require_member_count(member_count)
+        except ValueError as exc:
+            raise LandscapeRecordError("durable sink effect plan does not name exactly the effect's members") from exc
 
     def _lease(self, effect: SinkEffect, *, coordination_token: CoordinationToken) -> SinkEffectLease:
         try:
