@@ -38,6 +38,7 @@ from elspeth.web.execution.recovery import (
 from elspeth.web.execution.service import ExecutionServiceImpl, WorkerRecoveryRefusalResult
 from elspeth.web.execution.settlement import (
     BUILD_CHANGED_IMPLEMENTATION,
+    ENDED_IN_AUDIT,
     MID_READ,
     POLICY_CHANGED,
     PROGRESS_UNUSABLE,
@@ -852,13 +853,14 @@ async def test_sessions_landscape_contradiction_sets_the_run_aside_unchanged(wor
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history", ["owner-interrupted", "operator-abandoned"])
-async def test_interrupted_complete_run_takes_base_reconcile_without_drift_check(
+async def test_interrupted_complete_run_takes_the_terminal_reconcile_without_drift_check(
     world_factory, monkeypatch: pytest.MonkeyPatch, history: str
 ) -> None:
-    """An already-interrupted run with complete sources keeps base's plain terminal reconcile, even with drift.
+    """An already-interrupted run with complete sources takes the terminal reconcile, even with drift.
 
     ``operator-abandoned`` is what the operator CLI's ``elspeth abandon`` leaves
-    in Landscape; that workflow keeps base's outcome.
+    in Landscape; that run ends with the neutral message, an owner's own
+    interruption with none.
     """
     world = await world_factory(status="running", finalize_fails=False)
     if history == "owner-interrupted":
@@ -870,18 +872,22 @@ async def test_interrupted_complete_run_takes_base_reconcile_without_drift_check
     await _recover_once(world, monkeypatch, RecoveryObservation(RunStatus.INTERRUPTED, False, _fanout_accounting(), sources_complete=True))
 
     row = world.row()
-    assert (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason) == (
-        "cancelled",
-        "terminal",
-        None,
-        None,
-        None,
-    )
-    assert stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source) is None
+    outcome = (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason)
+    settlement = stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source)
+    if history == "owner-interrupted":
+        assert outcome == ("cancelled", "terminal", None, None, None)
+        assert settlement is None
+    else:
+        assert outcome == ("cancelled", "terminal", ENDED_IN_AUDIT.message, "reconciler", "unknown")
+        assert settlement == "stopped_by_system"
     assert world.event_count() == 1
     world.execution.recover_run.assert_not_awaited()
-    world.blobs.finalize_run_output_blobs.assert_awaited_once()
-    assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
+    if history == "operator-abandoned":
+        # What the run has written is kept, as its message says.
+        world.blobs.finalize_run_output_blobs.assert_not_awaited()
+    else:
+        world.blobs.finalize_run_output_blobs.assert_awaited_once()
+        assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
 
 
 @pytest.mark.asyncio
@@ -1170,21 +1176,22 @@ def test_unparseable_leadership_event_context_is_an_integrity_failure(tmp_path: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("history", "later_leaderships", "settles"),
+    ("history", "later_leaderships", "settlement"),
     [
-        pytest.param("owner-drained", 0, True, id="owner-drained"),
-        pytest.param("owner-drained", _INTERRUPTION_LOOKUP_LEADERSHIPS - 1, True, id="owner-drained-within-lookup"),
-        pytest.param("owner-drained", _INTERRUPTION_LOOKUP_LEADERSHIPS, False, id="owner-drained-past-lookup"),
-        pytest.param("operator-abandoned", 0, False, id="operator-abandoned"),
+        pytest.param("owner-drained", 0, MID_READ, id="owner-drained"),
+        pytest.param("owner-drained", _INTERRUPTION_LOOKUP_LEADERSHIPS - 1, MID_READ, id="owner-drained-within-lookup"),
+        pytest.param("owner-drained", _INTERRUPTION_LOOKUP_LEADERSHIPS, None, id="owner-drained-past-lookup"),
+        pytest.param("operator-abandoned", 0, ENDED_IN_AUDIT, id="operator-abandoned"),
     ],
 )
-async def test_interrupted_mid_read_run_settles_only_when_its_owner_interrupted_it(
-    world_factory, monkeypatch: pytest.MonkeyPatch, history: str, later_leaderships: int, settles: bool
+async def test_interrupted_mid_read_run_ends_as_its_interruption_shows(
+    world_factory, monkeypatch: pytest.MonkeyPatch, history: str, later_leaderships: int, settlement: RecoverySettlement | None
 ) -> None:
-    """An interrupted mid-read run settles only when Landscape positively shows its owner's interruption; otherwise base's plain cancel.
+    """An interrupted mid-read run says so only when Landscape positively shows its owner's interruption.
 
     ``operator-abandoned`` is what the operator CLI's ``elspeth abandon`` leaves
-    on a run that died mid-read; that workflow keeps base's outcome.
+    on a run that died mid-read; that run ends with the neutral message. An
+    interruption that the lookup does not find is a plain cancel.
     """
     world = await world_factory(status="running", finalize_fails=False)
     if history == "owner-drained":
@@ -1196,33 +1203,39 @@ async def test_interrupted_mid_read_run_settles_only_when_its_owner_interrupted_
 
     row = world.row()
     outcome = (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason)
-    if settles:
-        assert outcome == ("cancelled", "terminal", MID_READ.message, "reconciler", "incomplete_source")
-    else:
+    stored = stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source)
+    if settlement is None:
         assert outcome == ("cancelled", "terminal", None, None, None)
-        assert stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source) is None
+        assert stored is None
+    else:
+        assert outcome == ("cancelled", "terminal", settlement.message, "reconciler", settlement.reason.value)
+        assert stored == "stopped_by_system"
     assert world.event_count() == 1
-    world.blobs.finalize_run_output_blobs.assert_awaited_once()
-    assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
+    if settlement is ENDED_IN_AUDIT:
+        # What the run has written is kept, as its message says.
+        world.blobs.finalize_run_output_blobs.assert_not_awaited()
+    else:
+        world.blobs.finalize_run_output_blobs.assert_awaited_once()
+        assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("entry_point", "settles"),
+    ("entry_point", "settlement"),
     [
-        ("prepared-restart", True),
-        ("resume", True),
-        ("cancel-prepared", False),
-        ("orphan-finalize", False),
-        ("web-durable-cancel", False),
-        ("web-admission-refusal", False),
-        ("abandon", False),
+        pytest.param("prepared-restart", MID_READ, id="prepared-restart"),
+        pytest.param("resume", MID_READ, id="resume"),
+        pytest.param("cancel-prepared", None, id="cancel-prepared"),
+        pytest.param("orphan-finalize", None, id="orphan-finalize"),
+        pytest.param("web-durable-cancel", None, id="web-durable-cancel"),
+        pytest.param("web-admission-refusal", None, id="web-admission-refusal"),
+        pytest.param("abandon", ENDED_IN_AUDIT, id="abandon"),
     ],
 )
-async def test_interrupted_mid_read_run_settles_only_under_an_owner_leadership(
-    world_factory, monkeypatch: pytest.MonkeyPatch, entry_point: str, settles: bool
+async def test_interrupted_mid_read_run_ends_as_its_last_leadership_shows(
+    world_factory, monkeypatch: pytest.MonkeyPatch, entry_point: str, settlement: RecoverySettlement | None
 ) -> None:
-    """Only a leadership under which the owner executes the run positively shows its own interruption; every other status-changing leadership takes base's plain cancel."""
+    """Only a leadership under which the owner executes the run shows its own interruption; an abandon ends with the neutral message, every other one with a plain cancel."""
     from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
     from elspeth.core.landscape.database import LandscapeDB
     from tests.fixtures.landscape import leader_token_for, make_factory
@@ -1246,10 +1259,10 @@ async def test_interrupted_mid_read_run_settles_only_under_an_owner_leadership(
 
     row = world.row()
     outcome = (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason)
-    if settles:
-        assert outcome == ("cancelled", "terminal", MID_READ.message, "reconciler", "incomplete_source")
-    else:
+    if settlement is None:
         assert outcome == ("cancelled", "terminal", None, None, None)
+    else:
+        assert outcome == ("cancelled", "terminal", settlement.message, "reconciler", settlement.reason.value)
 
 
 @pytest.mark.asyncio
