@@ -1,7 +1,7 @@
 {
   "src/elspeth/web/async_workers.py": {
     "protected_exports": [],
-    "sha256": "c87008b211974a180058150d0a28847be2c354d58da3f2e15526545aa0d68ae2"
+    "sha256": "e8696a9c37ede41a893e8000ac7f392c4e1535e1a3c0e56632136c70b73c413a"
   },
   "src/elspeth/web/coordination/composer_operation_authority.py": {
     "protected_exports": [],

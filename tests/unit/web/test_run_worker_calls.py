@@ -199,6 +199,59 @@ async def test_a_runs_call_waits_for_a_worker_while_its_lease_holds() -> None:
 
 
 @pytest.mark.asyncio
+async def test_the_time_a_runs_call_waits_for_a_worker_is_counted_while_it_still_waits() -> None:
+    """Whoever bounds the call by a time of its own reads the count during the wait, from another thread."""
+    from elspeth.web.async_workers import RunPlaceWait, RunWorkerCall, run_worker_call
+
+    wait = RunPlaceWait(lease_holds=lambda: True)
+    assert wait.waited_seconds == 0.0
+    async with _a_full_worker_pool() as free:
+        with run_worker_call(RunWorkerCall(place_wait=wait)):
+            asking = asyncio.create_task(run_sync_in_worker(lambda: "served"))
+        await asyncio.sleep(1.5)
+        assert not asking.done()
+        during = await asyncio.to_thread(lambda: wait.waited_seconds)
+        await asyncio.sleep(0.5)
+        later = await asyncio.to_thread(lambda: wait.waited_seconds)
+        free.set()
+        assert await asking == "served"
+    assert 1.4 <= during < 2.5
+    assert during + 0.4 <= later < during + 1.5
+    ended = wait.waited_seconds
+    assert later <= ended < later + 1.0
+    # A wait that has ended adds nothing more.
+    await asyncio.sleep(0.3)
+    assert wait.waited_seconds == ended
+
+
+@pytest.mark.asyncio
+async def test_two_calls_of_one_run_that_wait_at_once_count_their_time_once() -> None:
+    from elspeth.web.async_workers import RunPlaceWait, RunWorkerCall, run_worker_call
+
+    wait = RunPlaceWait(lease_holds=lambda: True)
+    async with _a_full_worker_pool() as free:
+        began = time.monotonic()
+        with run_worker_call(RunWorkerCall(place_wait=wait)):
+            asking = [asyncio.create_task(run_sync_in_worker(lambda: "served")) for _ in range(2)]
+        await asyncio.sleep(1.5)
+        during, clock = wait.waited_seconds, time.monotonic() - began
+        free.set()
+        assert await asyncio.gather(*asking) == ["served", "served"]
+    assert 1.4 <= during <= clock
+    assert wait.waited_seconds <= time.monotonic() - began
+
+
+@pytest.mark.asyncio
+async def test_the_count_of_a_runs_wait_is_read_and_never_set_by_its_reader() -> None:
+    from elspeth.web.async_workers import RunPlaceWait
+
+    wait = RunPlaceWait(lease_holds=lambda: True)
+    reader: Any = wait
+    with pytest.raises(AttributeError):
+        reader.waited_seconds = 0.0
+
+
+@pytest.mark.asyncio
 async def test_a_runs_wait_for_a_worker_ends_when_its_lease_no_longer_holds() -> None:
     from elspeth.web.async_workers import RunPlaceWait, RunWorkerCall
 

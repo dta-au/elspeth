@@ -81,16 +81,41 @@ class RunPlaceWait:
     and nothing is repeated. ``lease_holds`` is asked on the event loop at every
     poll and must not block. ``waited_seconds`` is the time the run's calls spent
     waiting for a worker so far: whoever bounds such a call by a time of its own
-    takes it off.
+    takes it off. It rises while a call still waits and may be read from any
+    thread; calls that wait at the same time count that time once.
     """
 
-    __slots__ = ("lease_holds", "waited_seconds")
+    __slots__ = ("_ended_seconds", "_lock", "_waiting", "_waiting_since", "lease_holds")
 
     def __init__(self, *, lease_holds: Callable[[], bool]) -> None:
         if not callable(lease_holds):
             raise TypeError("lease_holds must be callable")
         self.lease_holds = lease_holds
-        self.waited_seconds = 0.0
+        self._lock = threading.Lock()
+        self._ended_seconds = 0.0
+        self._waiting = 0
+        self._waiting_since = 0.0
+
+    @property
+    def waited_seconds(self) -> float:
+        with self._lock:
+            if self._waiting == 0:
+                return self._ended_seconds
+            return self._ended_seconds + (time.monotonic() - self._waiting_since)
+
+    @contextmanager
+    def _a_call_waits(self) -> Iterator[None]:
+        with self._lock:
+            if self._waiting == 0:
+                self._waiting_since = time.monotonic()
+            self._waiting += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._waiting -= 1
+                if self._waiting == 0:
+                    self._ended_seconds += time.monotonic() - self._waiting_since
 
 
 @final
@@ -824,7 +849,7 @@ async def _wait_for_admission_while_the_lease_holds(wait: RunPlaceWait, *, passe
     began = loop.time()
     ordinary_deadline = began + ADMISSION_WAIT_SECONDS
     stopping_deadline: float | None = None
-    try:
+    with wait._a_call_waits():
         while True:
             await asyncio.sleep(_ADMISSION_POLL_SECONDS)
             if _try_admit():
@@ -839,8 +864,6 @@ async def _wait_for_admission_while_the_lease_holds(wait: RunPlaceWait, *, passe
                     f"async worker pool saturated: {ADMISSION_CAPACITY} submissions outstanding "
                     f"for {now - began:.1f}s, to the end of the run's lease"
                 )
-    finally:
-        wait.waited_seconds += loop.time() - began
 
 
 async def _wait_for_admission(try_admit: Callable[[], bool], capacity: int, pool_name: str) -> None:
