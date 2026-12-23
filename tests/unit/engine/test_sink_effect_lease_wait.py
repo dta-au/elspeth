@@ -23,7 +23,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReconcileResult,
     SinkEffectState,
 )
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import sink_effect_lifecycle
@@ -1363,6 +1363,59 @@ def test_heartbeat_failure_after_last_inflight_check_fails_the_execution(
             ).execute(request, sink)
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("seam", [SinkEffectExecutionSeam.AFTER_INSPECTION, SinkEffectExecutionSeam.BEFORE_EFFECT])
+@pytest.mark.parametrize("stored", ["a_finding", "no_answer", "nothing"])
+def test_a_finding_of_the_lease_renewal_leaves_in_place_of_the_error_that_ends_its_work(
+    monkeypatch: pytest.MonkeyPatch, seam: SinkEffectExecutionSeam, stored: str
+) -> None:
+    """What the renewal thread stored is on no chain of the error that ends the work it covered."""
+    from elspeth.engine.executors import sink_effects as sink_effects_module
+    from tests.fixtures.landscape import make_factory, make_landscape_db
+
+    db = make_landscape_db()
+    factory = make_factory(db)
+    run_id, sink_id, members = _pipeline_members(factory, 1)
+    request = _execution_request(run_id, sink_id, members)
+    sink = DuplicateObservableSink(DuplicateObservableTarget())
+
+    heartbeats: list[sink_effects_module._SinkEffectLeaseHeartbeat] = []
+    start = sink_effects_module._SinkEffectLeaseHeartbeat.start
+
+    def remember_and_start(heartbeat: sink_effects_module._SinkEffectLeaseHeartbeat) -> None:
+        heartbeats.append(heartbeat)
+        start(heartbeat)
+
+    monkeypatch.setattr(sink_effects_module._SinkEffectLeaseHeartbeat, "start", remember_and_start)
+    finding = LandscapeRecordError("the lease's record is damaged")
+    ending = SQLiteBeginBusy("the next statement got no answer")
+
+    def the_renewal_stores_and_the_work_ends(reached: SinkEffectExecutionSeam) -> None:
+        if reached is not seam:
+            return
+        if stored != "nothing":
+            heartbeats[-1]._error = finding if stored == "a_finding" else SQLiteBeginBusy("the renewal got no answer")
+            heartbeats[-1]._failed_event.set()
+        raise ending
+
+    expected = finding if stored == "a_finding" else ending
+    try:
+        with pytest.raises(type(expected)) as raised:
+            SinkEffectCoordinator(
+                factory=factory,
+                worker_id="holder",
+                lease_ttl=timedelta(seconds=30),
+                fault_hook=the_renewal_stores_and_the_work_ends,
+                coordination_token=leader_token_for(db, run_id),
+            ).execute(request, sink)
+    finally:
+        db.close()
+
+    assert raised.value is expected
+    assert len(heartbeats) >= 1
+    if stored == "a_finding":
+        assert finding.__context__ is ending
 
 
 def test_execution_heartbeat_retires_before_its_own_successful_finalization(
