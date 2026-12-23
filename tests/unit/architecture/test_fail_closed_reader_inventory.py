@@ -182,7 +182,7 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
     ): "Checkpoint failure after recording a discard stops processing with a chained AuditIntegrityError.",
     (
         "src/elspeth/engine/executors/sink.py",
-        "elspeth.engine.executors.sink.SinkExecutor.write",
+        "elspeth.engine.executors.sink.SinkExecutor._write_group",
     ): "Checkpoint failure after a durable sink effect becomes an AuditIntegrityError to prevent silent replay.",
     (
         "src/elspeth/engine/executors/sink_effects.py",
