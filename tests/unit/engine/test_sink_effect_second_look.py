@@ -371,7 +371,7 @@ def test_a_write_behind_a_written_one_is_never_planned_again(
     target.unlink()
     if found is not None:
         target.write_text(found, encoding="utf-8")
-    refusal: tuple[type[Exception], str] = (SinkEffectUnknownError, "refusing to commit")
+    refusal: tuple[type[Exception], str] = (SinkEffectUnknownError, "reconciliation is UNKNOWN")
     if asked == "repository":
         monkeypatch.setattr(SinkEffectCoordinator, "_needs_new_plan", lambda *_args: True)
         refusal = (LandscapeRecordError, "only the first pipeline write of a chain")
