@@ -11,7 +11,9 @@ from __future__ import annotations
 import codecs
 import csv
 import io
-from collections.abc import Callable, Iterator, Mapping
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -24,6 +26,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.sink_effects import (
+    FALLBACK_ROW_FIELDS,
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
     ResolvedSinkEffectMode,
@@ -35,6 +38,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectInputKind,
     SinkEffectInspection,
     SinkEffectInspectionRequest,
+    SinkEffectMember,
     SinkEffectPipelineMembersInput,
     SinkEffectPlan,
     SinkEffectPrepareRequest,
@@ -93,6 +97,75 @@ _AUDIT_CONTEXT_FIELDS = (
     "primary_effect_id",
     "row_json",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _Columns:
+    """The columns of one CSV file: row keys, their header texts, and the keys a direct row may have."""
+
+    data_fields: list[str]
+    display_fields: list[str]
+    direct_fields: frozenset[str]
+
+
+# The csv module's cell size limit is one value for the whole process.
+_CELL_LIMIT_LOCK = threading.Lock()
+_NO_CELL_LIMIT = 2**31 - 1
+
+
+def _unmapped_column_name(field: str, display_map: Mapping[str, str]) -> str:
+    """Header text for a fallback field that ``headers`` does not map: its own name, unless another column shows that text."""
+    return f"{field}__fallback" if field in display_map.values() else field
+
+
+def _widened_records(target: Path, *, encoding: str, delimiter: str, added: Sequence[str]) -> Iterator[str]:
+    """Yield the file's text with ``added`` columns at the right: named in the header, empty in every record.
+
+    Records are found by the csv reader, because a quoted cell can hold line
+    breaks. The text of each record is kept as it is and only gets empty cells
+    at its end.
+    """
+    names = io.StringIO(newline="")
+    csv.writer(names, delimiter=delimiter, lineterminator="").writerow(added)
+    consumed: list[str] = []
+    ended = False
+
+    def lines(stream: Iterable[str]) -> Iterator[str]:
+        nonlocal ended
+        for line in stream:
+            consumed.append(line)
+            yield line
+        ended = True
+
+    with target.open(encoding=encoding, newline="") as stream:
+        reader = csv.reader(lines(stream), delimiter=delimiter)
+        header_width: int | None = None
+        while True:
+            # A cell this sink wrote may be longer than the reader's limit.
+            with _CELL_LIMIT_LOCK:
+                limit = csv.field_size_limit(_NO_CELL_LIMIT)
+                try:
+                    record = next(reader, None)
+                finally:
+                    csv.field_size_limit(limit)
+            if record is None:
+                return
+            if ended:
+                # The reader wanted more text to finish this record.
+                raise ValueError("Existing CSV output ends inside a quoted cell; it cannot get further columns")
+            text = "".join(consumed)
+            consumed.clear()
+            body = text.rstrip("\r\n") if record else ""
+            ending = text[len(body) :] or "\r\n"
+            if header_width is None:
+                header_width = len(record)
+                yield body + (delimiter if record else "") + names.getvalue() + ending
+            elif not record:
+                yield text
+            elif len(record) > header_width:
+                raise ValueError("Existing CSV output has a record with more cells than its header; it cannot get further columns")
+            else:
+                yield body + delimiter * (header_width - len(record) + len(added)) + ending
 
 
 class CSVSinkConfig(SinkPathConfig):
@@ -218,7 +291,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:66d4c075d79775c5"
+    source_file_hash: str | None = "sha256:34a7af55fd2c3e10"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -333,7 +406,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         """Validate existing CSV file headers against configured schema.
 
         Checks that:
-        - Strict mode: Headers match schema fields exactly (including order)
+        - Strict mode: Headers match schema fields exactly (including order);
+          a file that holds fallback rows has their columns to the right
         - Free mode: All schema fields present (extras allowed)
         - Dynamic mode: No validation (schema adapts to existing headers)
 
@@ -391,8 +465,11 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         existing_set, expected_set = set(existing), set(expected)
 
         if self._schema_config.mode == "fixed":
-            # Fixed: exact match including order
-            if existing != expected:
+            # Fixed: exact match including order. Fallback rows add their
+            # columns to the right, always with the three that say why a row
+            # is there; without those the extra columns are not ours.
+            fallback_columns = {display_name_for(display_map, field) for field in FALLBACK_ROW_FIELDS}
+            if existing != expected and not (existing[: len(expected)] == expected and fallback_columns <= set(existing[len(expected) :])):
                 return OutputValidationResult.failure(
                     message="CSV headers do not match schema (fixed mode)",
                     target_fields=existing,
@@ -543,18 +620,18 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
                 raise ValueError(f"Existing CSV output is incompatible: {validation.error_message}")
             with target.open(encoding=self._encoding, newline="") as stream:
                 existing_headers = list(csv.DictReader(stream, delimiter=self._delimiter).fieldnames or ())
-            display_map = get_effective_display_headers(self)
-            if display_map is not None:
-                reverse_map = {value: key for key, value in display_map.items()}
-                data_fields = [display_name_for(reverse_map, header) for header in existing_headers]
-            else:
-                data_fields = existing_headers
-            display_fields = existing_headers
+            columns = self._append_columns(
+                existing_headers,
+                emitted_members=emitted_members,
+                earlier_members=[member for member in target_snapshot_members if member.member_effect_id not in current_by_effect_id],
+            )
         elif self._include_audit_context:
-            data_fields = list(self._audit_context_fields())
-            display_fields = data_fields
+            audit_fields = list(self._audit_context_fields())
+            columns = _Columns(audit_fields, audit_fields, frozenset(audit_fields))
         else:
-            data_fields, display_fields = self._get_field_names_and_display(rows[0])
+            columns = self._new_file_columns(emitted_members)
+        data_fields = columns.data_fields
+        display_fields = columns.display_fields
 
         accepted: list[int] = []
         diverted: list[int] = []
@@ -567,18 +644,23 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
 
         def chunks() -> Iterator[bytes]:
             encoder = codecs.getincrementalencoder(self._encoding)()
-            if baseline_nonempty:
+            if baseline_nonempty and len(display_fields) == len(existing_headers):
                 yield from iter_path_chunks(target)
                 encoder.setstate(0)
+            elif baseline_nonempty:
+                for text in _widened_records(
+                    target, encoding=self._encoding, delimiter=self._delimiter, added=display_fields[len(existing_headers) :]
+                ):
+                    yield encoder.encode(text)
             else:
                 yield encoder.encode(header_text())
-            locked_fields = set(data_fields)
+            all_fields = frozenset(data_fields)
             for snapshot_member, row in zip(emitted_members, rows, strict=True):
                 if snapshot_member.member_effect_id in current_by_effect_id:
                     current_member = current_by_effect_id[snapshot_member.member_effect_id]
                 else:
                     current_member = None
-                extra_fields = set(row) - locked_fields
+                extra_fields = set(row) - (all_fields if snapshot_member.primary_effect_id is not None else columns.direct_fields)
                 if extra_fields:
                     reason = "CSV row contains fields outside the established columns: " + ", ".join(
                         sorted(str(field) for field in extra_fields)
@@ -656,6 +738,66 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx
         raise RuntimeError("CSVSink publication requires the recoverable sink effect coordinator") from None
+
+    def _new_file_columns(self, members: Sequence[SinkEffectMember]) -> _Columns:
+        """Columns of a file written in full: those of the direct rows, then what fallback rows add."""
+        first_direct = next((member.row for member in members if member.primary_effect_id is None), {})
+        data_fields, display_fields = self._get_field_names_and_display(dict(first_direct))
+        columns = _Columns(list(data_fields), list(display_fields), frozenset(data_fields))
+        self._add_fallback_columns(columns, members)
+        return columns
+
+    def _append_columns(
+        self,
+        existing_headers: list[str],
+        *,
+        emitted_members: Sequence[SinkEffectMember],
+        earlier_members: Sequence[SinkEffectMember],
+    ) -> _Columns:
+        """Columns of a file that is extended: those it has, then what the new rows may add at the right."""
+        display_map = get_effective_display_headers(self) or {}
+        field_by_display = {value: key for key, value in display_map.items()}
+        field_by_display |= {_unmapped_column_name(name, display_map): name for name in display_map.values()}
+        data_fields = [display_name_for(field_by_display, header) for header in existing_headers]
+        columns = _Columns(data_fields, list(existing_headers), frozenset(data_fields))
+        first_direct = next((member.row for member in emitted_members if member.primary_effect_id is None), None)
+        if (
+            first_direct is not None
+            and self._schema_config.is_observed
+            and earlier_members
+            and all(member.primary_effect_id is not None for member in earlier_members)
+            and set(data_fields) == {field for member in earlier_members for field in member.row}
+        ):
+            # Only this run's fallback rows made the header so far. The first
+            # direct row still decides the direct columns, as in a new file.
+            for field, display in zip(*self._get_field_names_and_display(dict(first_direct)), strict=True):
+                if field not in columns.data_fields:
+                    columns.data_fields.append(field)
+                    columns.display_fields.append(display)
+            columns = replace(columns, direct_fields=frozenset(columns.data_fields))
+        elif self._schema_config.mode == "fixed":
+            columns = replace(columns, direct_fields=frozenset(field.name for field in self._schema_config.fields or ()))
+        self._add_fallback_columns(columns, emitted_members)
+        return columns
+
+    def _add_fallback_columns(self, columns: _Columns, members: Sequence[SinkEffectMember]) -> None:
+        """Give every field of a fallback row a column.
+
+        A fallback row has the fields of the output that refused it and the
+        three that say why it is here, so it does not have to fit the columns
+        of the direct rows. It was already refused once; there is no further
+        output for it.
+        """
+        display_map = get_effective_display_headers(self) or {}
+        known = set(columns.data_fields)
+        for member in members:
+            if member.primary_effect_id is None:
+                continue
+            for field in member.row:
+                if field not in known:
+                    known.add(field)
+                    columns.data_fields.append(field)
+                    columns.display_fields.append(display_map[field] if field in display_map else _unmapped_column_name(field, display_map))
 
     def _get_field_names_and_display(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
         """Get data field names and display names for CSV output.

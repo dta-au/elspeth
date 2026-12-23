@@ -629,7 +629,6 @@ class SinkEffectStreamLoader:
             stream_id=row.stream_id,
             run_id=row.run_id,
             sink_node_id=row.sink_node_id,
-            role=SinkEffectRole(row.role),
             requested_target_hash=row.requested_target_hash,
             resolved_target=row.resolved_target,
             next_sequence=row.next_sequence,

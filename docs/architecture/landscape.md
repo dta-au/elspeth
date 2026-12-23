@@ -149,8 +149,10 @@ Every supported sink publication follows one persisted lifecycle:
 RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
 ```
 
-- `sink_effect_streams` orders effects for one target/role and prevents a
-  successor from overtaking an uncertain predecessor.
+- `sink_effect_streams` orders all effects of one output in a run and prevents
+  a successor from overtaking an uncertain predecessor. An output that is a
+  normal target and another output's fallback has one stream; each effect and
+  member records in which role its rows came.
 - `sink_effects` stores the immutable target binding and plan, current fenced
   lease generation, reconciliation result, and final descriptor.
 - `sink_effect_members` binds the ordered pipeline tokens and per-member

@@ -1,0 +1,254 @@
+"""A CSV output holds direct rows and rows another output refused in one file.
+
+Direct rows decide the direct columns, as before. A fallback row has the
+fields of the output that refused it and three that say why it is here; the
+columns it needs are added at the right and are empty in every other record.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from elspeth.contracts.sink_effects import (
+    SinkEffectCommitResult,
+    SinkEffectInspectionRequest,
+    SinkEffectPipelineMembersInput,
+    SinkEffectPrepareRequest,
+)
+from elspeth.plugins.sinks.csv_sink import CSVSink
+from tests.fixtures.base_classes import inject_write_failure
+from tests.unit.plugins.sinks.test_local_file_sink_effects import _CTX, _member
+
+type Row = dict[str, object]
+
+_WHY: Row = {"__diversion_reason": "r", "__diverted_from": "out", "__diversion_timestamp": "t"}
+_FIXED = {"mode": "fixed", "fields": ["id: str", "name: str"]}
+_FLEXIBLE = {"mode": "flexible", "fields": ["id: str", "name: str"]}
+_OBSERVED = {"mode": "observed"}
+
+
+def _fallback(**fields: object) -> Row:
+    return {**fields, **_WHY}
+
+
+class _File:
+    """One output written effect by effect, each time by a new sink, as after a cut."""
+
+    def __init__(self, path: Path, **options: Any) -> None:
+        self.path = path
+        self.options = {"path": str(path), "schema": _OBSERVED, **options}
+        self._written: list[Any] = []
+        self._last: SinkEffectCommitResult | None = None
+        self._effects = 0
+
+    def plan(self, *rows: Row) -> tuple[CSVSink, Any, tuple[Any, ...]]:
+        self._effects += 1
+        members = tuple(
+            replace(
+                _member(ordinal, row, generation=f"write{self._effects}"),
+                primary_effect_id="e" * 64 if "__diverted_from" in row else None,
+            )
+            for ordinal, row in enumerate(rows)
+        )
+        snapshot = tuple(replace(member, ordinal=ordinal) for ordinal, member in enumerate((*self._written, *members)))
+        effect_id = f"{self._effects:064x}"
+        sink = inject_write_failure(CSVSink(self.options))
+        inspection = sink.inspect_effect(
+            SinkEffectInspectionRequest(
+                effect_id=effect_id, target="{}", predecessor_descriptor=None if self._last is None else self._last.descriptor
+            ),
+            _CTX,
+        )
+        plan = sink.prepare_effect(
+            SinkEffectPrepareRequest(
+                effect_id=effect_id,
+                effect_input=SinkEffectPipelineMembersInput(
+                    members=members, target_snapshot_members=snapshot, target_delivered_member_count=len(snapshot)
+                ),
+                inspection=inspection,
+            ),
+            _CTX,
+        )
+        return sink, plan, members
+
+    def write(self, *rows: Row) -> list[int]:
+        """Publish ``rows`` and return the ordinals the file refused."""
+        sink, plan, members = self.plan(*rows)
+        self._last = sink.commit_effect(plan, _CTX)
+        self._written += [members[ordinal] for ordinal in self._last.accepted_ordinals]
+        return list(self._last.diverted_ordinals)
+
+    def rows(self, *, delimiter: str = ",", encoding: str = "utf-8") -> list[dict[str, str]]:
+        text = self.path.read_bytes().decode(encoding)
+        rows = list(csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True))
+        # No record has more or fewer cells than the header.
+        assert all(None not in row and None not in row.values() for row in rows)
+        return rows
+
+
+def _full(**fields: str) -> dict[str, str]:
+    return {"id": "", "name": "", **dict.fromkeys(_WHY, ""), **fields}
+
+
+_WHY_TEXT = {name: str(value) for name, value in _WHY.items()}
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE, _FIXED], ids=["observed", "flexible", "fixed"])
+@pytest.mark.parametrize("direct_first", [True, False], ids=["direct_first", "fallback_first"])
+def test_both_kinds_of_rows_are_in_the_file_in_every_mode(tmp_path: Path, mode: str, schema: dict[str, Any], direct_first: bool) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode, schema=schema)
+    direct, fallback = {"id": "1", "name": "a"}, _fallback(id="2", other="x")
+
+    refused = [file.write(*rows) for rows in ([[direct], [fallback]] if direct_first else [[fallback], [direct]])]
+    refused.append(file.write({"id": "3", "name": "c"}))
+
+    assert refused == [[], [], []]
+    expected = [
+        _full(id="1", name="a", other=""),
+        _full(id="2", other="x", **_WHY_TEXT),
+    ]
+    assert file.rows() == [*(expected if direct_first else reversed(expected)), _full(id="3", name="c", other="")]
+    if direct_first or mode == "write" or schema is not _OBSERVED:
+        assert file.path.read_text().splitlines()[0].startswith("id,name,")
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("direct_first", [True, False], ids=["direct_first", "fallback_first"])
+def test_a_direct_row_with_a_new_field_is_still_refused(tmp_path: Path, mode: str, direct_first: bool) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode)
+    direct, fallback = {"id": "1", "name": "a"}, _fallback(id="2", other="x")
+    for row in [direct, fallback] if direct_first else [fallback, direct]:
+        assert file.write(row) == []
+
+    assert file.write({"id": "3", "name": "c"}, {"id": "4", "extra": "no"}) == [1]
+
+    assert [row["id"] for row in file.rows()] == (["1", "2", "3"] if direct_first else ["2", "1", "3"])
+    assert "extra" not in file.rows()[0]
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_fallback_rows_of_two_outputs_with_different_fields_fit_one_file(tmp_path: Path, mode: str) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode)
+
+    assert file.write(_fallback(id="1", left="l")) == []
+    assert file.write(_fallback(id="2", right="r"), _fallback(id="3", third="t")) == []
+
+    assert [(row["id"], row["left"], row["right"], row["third"]) for row in file.rows()] == [
+        ("1", "l", "", ""),
+        ("2", "", "r", ""),
+        ("3", "", "", "t"),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("direct_first", [True, False], ids=["direct_first", "fallback_first"])
+def test_mapped_headers_name_the_columns_they_map(tmp_path: Path, mode: str, direct_first: bool) -> None:
+    headers = {"id": "ID", "name": "other", "__diverted_from": "Refused by"}
+    file = _File(tmp_path / "out.csv", mode=mode, headers=headers, schema=_FIXED)
+    direct, fallback = {"id": "1", "name": "a"}, _fallback(id="2", other="x")
+    for row in [direct, fallback, direct] if direct_first else [fallback, direct, fallback]:
+        assert file.write(row) == []
+
+    header = file.path.read_text().splitlines()[0].split(",")
+    # ``name`` is shown as "other", so the field ``other`` needs a name of its own.
+    assert header[:2] == ["ID", "other"]
+    assert sorted(header[2:]) == sorted(["other__fallback", "__diversion_reason", "Refused by", "__diversion_timestamp"])
+    by_id = {row["ID"]: row for row in file.rows()}
+    assert (by_id["1"]["other"], by_id["1"]["other__fallback"], by_id["1"]["Refused by"]) == ("a", "", "")
+    assert (by_id["2"]["other"], by_id["2"]["other__fallback"], by_id["2"]["Refused by"]) == ("", "x", "out")
+
+
+@pytest.mark.parametrize(
+    ("text", "delimiter", "encoding", "earlier"),
+    [
+        pytest.param("id,name\n1,a\n2,b\n", ",", "utf-8", [("1", "a"), ("2", "b")], id="plain"),
+        pytest.param('id,name\r\n1,"two\nlines"\r\n2,"a, ""b"""\r\n', ",", "utf-8", [("1", "two\nlines"), ("2", 'a, "b"')], id="quoted"),
+        pytest.param("id,name\n1,a", ",", "utf-8", [("1", "a")], id="no_newline_at_the_end"),
+        pytest.param('id,name\n1,"a\n', ",", "utf-8", None, id="open_quote_at_the_end"),
+        pytest.param("id,name\n1,a,b\n", ",", "utf-8", None, id="more_cells_than_columns"),
+        pytest.param("id,name\n1\n", ",", "utf-8", [("1", "")], id="fewer_cells_than_columns"),
+        pytest.param("id,name\n\n1,a\n", ",", "utf-8", [("1", "a")], id="blank_line"),
+        pytest.param("id;name\n1;a,b\n", ";", "utf-8", [("1", "a,b")], id="semicolon"),
+        pytest.param("id\tname\n1\t\n", "\t", "utf-8", [("1", "")], id="tab_and_empty_last_cell"),
+        pytest.param("id,name\n1,\u00e9\n", ",", "latin-1", [("1", "\u00e9")], id="latin-1"),
+        pytest.param("id,name\n1,\u00e9\n", ",", "utf-8-sig", [("1", "\u00e9")], id="byte_order_mark"),
+        pytest.param("id,name\n1,\u00e9\n", ",", "utf-16", [("1", "\u00e9")], id="utf-16"),
+        pytest.param("id,name\n1," + "x" * 200_000 + "\n", ",", "utf-8", [("1", "x" * 200_000)], id="cell_over_the_reader_limit"),
+    ],
+)
+def test_append_widens_an_earlier_file_and_keeps_its_records(
+    tmp_path: Path, text: str, delimiter: str, encoding: str, earlier: list[tuple[str, str]] | None
+) -> None:
+    path = tmp_path / "out.csv"
+    before = text.encode(encoding)
+    path.write_bytes(before)
+    limit = csv.field_size_limit()
+    file = _File(path, mode="append", delimiter=delimiter, encoding=encoding)
+
+    if earlier is None:
+        with pytest.raises(ValueError, match="cannot get further columns"):
+            file.write(_fallback(id="9", other="x"))
+        assert path.read_bytes() == before
+        assert sorted(tmp_path.iterdir()) == [path]
+        return
+
+    # Until the one replacement at the end the old file is the whole file.
+    sink, plan, _members = file.plan(_fallback(id="9", other="x"))
+    assert path.read_bytes() == before
+    sink.commit_effect(plan, _CTX)
+
+    assert csv.field_size_limit() == limit
+    csv.field_size_limit(300_000)
+    try:
+        rows = file.rows(delimiter=delimiter, encoding=encoding)
+    finally:
+        csv.field_size_limit(limit)
+    assert [(row["id"], row["name"]) for row in rows] == [*earlier, ("9", "")]
+    assert rows[-1] == _full(id="9", other="x", **_WHY_TEXT)
+    assert all(row[name] == "" for row in rows[:-1] for name in ("other", *_WHY))
+    # One byte order mark, at the start.
+    assert path.read_bytes().decode(encoding).count("\ufeff") == 0
+
+
+@pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE, _FIXED], ids=["observed", "flexible", "fixed"])
+def test_the_next_run_appends_direct_rows_to_a_widened_file(tmp_path: Path, schema: dict[str, Any]) -> None:
+    path = tmp_path / "out.csv"
+    first_run = _File(path, mode="append", schema=schema)
+    first_run.write({"id": "1", "name": "a"})
+    first_run.write(_fallback(id="2", other="x"))
+    before = path.read_bytes()
+
+    next_run = _File(path, mode="append", schema=schema)
+    assert CSVSink(next_run.options).validate_output_target().valid
+    assert next_run.write({"id": "3", "name": "c"}) == []
+
+    assert path.read_bytes().startswith(before)
+    assert next_run.rows()[-1] == _full(id="3", name="c", other="")
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "id,name,other",
+        "id,name,other,__diverted_from",
+        "name,id,__diversion_reason,__diverted_from,__diversion_timestamp",
+        "__diversion_reason,__diverted_from,__diversion_timestamp,id,name",
+    ],
+)
+def test_a_header_that_is_not_ours_is_still_refused(tmp_path: Path, header: str) -> None:
+    path = tmp_path / "out.csv"
+    path.write_text(header + "\n")
+    file = _File(path, mode="append", schema=_FIXED)
+
+    assert not CSVSink(file.options).validate_output_target().valid
+    for row in ({"id": "3", "name": "c"}, _fallback(id="2", other="x")):
+        with pytest.raises(ValueError, match="incompatible"):
+            file.write(row)
+    assert path.read_text() == header + "\n"

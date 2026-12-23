@@ -386,7 +386,6 @@ def _pipeline_effect_hashes(
         "sink-effect-stream-v1",
         {
             "requested_target_hash": requested_target_hash,
-            "role": role.value,
             "run_id": run_id,
             "sink_node_id": sink_node_id,
         },
@@ -540,7 +539,6 @@ def compute_audit_export_effect_identity(
         "sink-effect-stream-v1",
         {
             "requested_target_hash": target_config_hash,
-            "role": role.value,
             "run_id": snapshot.source_run_id,
             "sink_node_id": sink_node_id,
         },

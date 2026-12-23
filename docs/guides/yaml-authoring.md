@@ -630,6 +630,10 @@ sinks:
 Routing a failed row to a file preserves the data for inspection; it does not
 turn that row into a successful result. Failure reasons remain in Landscape,
 so do not assume an error sink adds an `error` column to the original row.
+A row that an output refused goes to its failsink with its own fields and
+`__diversion_reason`, `__diverted_from` and `__diversion_timestamp`; a CSV
+failsink puts the columns it does not have yet at the right of its header and
+leaves them empty in all other records.
 `discard` retains audit evidence but writes no recovery copy to an error sink.
 Sink contract violations and uncertain external effects can stop or refuse the
 run; `on_write_failure` is not a blanket exception handler.

@@ -57,6 +57,9 @@ from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_f
 from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.sink_effect_http import HTTPSinkEffectCapability, SinkEffectHTTPEnvironment, SinkEffectHTTPPostFactory
 from elspeth.contracts.sink_effects import (
+    DIVERSION_REASON_FIELD,
+    DIVERSION_TIMESTAMP_FIELD,
+    DIVERTED_FROM_FIELD,
     SinkEffectAttemptAction,
     SinkEffectAttemptState,
     SinkEffectAuditContextCapability,
@@ -1251,9 +1254,9 @@ class SinkExecutor:
             reason_hash = diversion_reason_hashes[index]
             raw_row = {
                 **diversion.row_data,
-                "__diversion_reason": f"effect-diversion:{reason_hash}",
-                "__diverted_from": sink_name,
-                "__diversion_timestamp": stable_timestamp,
+                DIVERSION_REASON_FIELD: f"effect-diversion:{reason_hash}",
+                DIVERTED_FROM_FIELD: sink_name,
+                DIVERSION_TIMESTAMP_FIELD: stable_timestamp,
             }
             try:
                 row = normalize_for_canonical(raw_row)

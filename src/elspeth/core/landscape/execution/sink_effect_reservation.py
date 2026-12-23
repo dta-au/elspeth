@@ -150,7 +150,6 @@ def _pipeline_identity(request: SinkEffectReservationRequest, members: Sequence[
         "sink-effect-stream-v1",
         {
             "requested_target_hash": request.requested_target_hash,
-            "role": request.role.value,
             "run_id": request.run_id,
             "sink_node_id": request.sink_node_id,
         },
@@ -204,7 +203,6 @@ def _export_identity(request: SinkEffectReservationRequest, snapshot: Row[Any]) 
         "sink-effect-stream-v1",
         {
             "requested_target_hash": request.requested_target_hash,
-            "role": request.role.value,
             "run_id": request.run_id,
             "sink_node_id": request.sink_node_id,
         },
@@ -728,6 +726,14 @@ class SinkEffectReservation:
         *,
         create: bool,
     ) -> Row[Any] | None:
+        """Lock the one stream of this output in this run.
+
+        The stream orders every effect that replaces the output's target,
+        whatever role its rows have. An output that is both a normal target
+        and another output's fallback has one file, so each effect must
+        build on the last one of either role; the role is recorded on the
+        effect and on its members.
+        """
         if not request.replacing_target:
             return None
         if create:
@@ -740,7 +746,6 @@ class SinkEffectReservation:
                 "stream_id": stream_id,
                 "run_id": request.run_id,
                 "sink_node_id": request.sink_node_id,
-                "role": request.role.value,
                 "requested_target_hash": request.requested_target_hash,
                 "resolved_target": None,
                 "next_sequence": 0,
@@ -748,7 +753,7 @@ class SinkEffectReservation:
                 "head_effect_id": None,
                 "head_descriptor_hash": None,
             }
-            natural_key = ["run_id", "sink_node_id", "role", "requested_target_hash"]
+            natural_key = ["run_id", "sink_node_id", "requested_target_hash"]
             if conn.dialect.name == "sqlite":
                 conn.execute(sqlite_insert(sink_effect_streams_table).values(**values).on_conflict_do_nothing(index_elements=natural_key))
             elif conn.dialect.name == "postgresql":
@@ -762,7 +767,6 @@ class SinkEffectReservation:
             .where(
                 sink_effect_streams_table.c.run_id == request.run_id,
                 sink_effect_streams_table.c.sink_node_id == request.sink_node_id,
-                sink_effect_streams_table.c.role == request.role.value,
                 sink_effect_streams_table.c.requested_target_hash == request.requested_target_hash,
             )
             .with_for_update()

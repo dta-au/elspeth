@@ -512,6 +512,9 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        Landscape and matching payload store.
 #   54 → pending sink failures retain the producing decision through
 #        terminalization. Earlier stores cannot identify it unambiguously.
+#        One sink effect stream orders all effects of an output, whatever
+#        role they have. No release had epoch 54 before this, so it carries
+#        no bump; the renamed stream index refuses an earlier 54 store.
 SQLITE_SCHEMA_EPOCH = 54
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -3587,7 +3590,6 @@ sink_effect_streams_table = Table(
     Column("stream_id", String(64), primary_key=True),
     Column("run_id", String(64), nullable=False),
     Column("sink_node_id", String(NODE_ID_COLUMN_LENGTH), nullable=False),
-    Column("role", String(16), nullable=False),
     Column("requested_target_hash", String(64), nullable=False),
     Column("resolved_target", String(512)),
     Column("next_sequence", Integer, nullable=False),
@@ -3595,18 +3597,17 @@ sink_effect_streams_table = Table(
     Column("head_effect_id", String(64)),
     Column("head_descriptor_hash", String(64)),
     UniqueConstraint("stream_id", "run_id"),
-    CheckConstraint("role IN ('primary','failsink')", name="ck_sink_effect_streams_role"),
     CheckConstraint("next_sequence >= 0", name="ck_sink_effect_streams_next_sequence"),
     CheckConstraint(_LowerHex64Check("requested_target_hash"), name="ck_sink_effect_streams_requested_target_hash_hex"),
     CheckConstraint(_OptionalLowerHex64Check("head_descriptor_hash"), name="ck_sink_effect_streams_head_descriptor_hash_hex"),
     ForeignKeyConstraint(["run_id"], ["runs.run_id"]),
     ForeignKeyConstraint(["sink_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
 )
+# One stream per output of a run, whatever role its effects have.
 Index(
-    "uq_sink_effect_stream_identity",
+    "uq_sink_effect_stream_output",
     sink_effect_streams_table.c.run_id,
     sink_effect_streams_table.c.sink_node_id,
-    sink_effect_streams_table.c.role,
     sink_effect_streams_table.c.requested_target_hash,
     unique=True,
 )
