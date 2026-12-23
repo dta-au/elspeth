@@ -37,7 +37,7 @@ from tenacity import (
 )
 
 from elspeth.contracts.config import RuntimeRetryProtocol
-from elspeth.contracts.errors import MaxRetriesExceeded, RuntimePreflightFailedError
+from elspeth.contracts.errors import CapacityError, MaxRetriesExceeded, PluginRetryableError, RuntimePreflightFailedError
 from elspeth.contracts.generation import MalformedGenerationError
 from elspeth.engine.admission import WorkAdmissionRefused, admit_work
 
@@ -48,11 +48,27 @@ class RetryShutdownRequestedError(WorkAdmissionRefused):
     """RetryManager stopped at an explicit cooperative shutdown boundary."""
 
 
+def is_transient_error(error: BaseException) -> bool:
+    """Classify an error from plugin work as worth another attempt."""
+    if isinstance(error, InterruptedError):
+        return False
+    if isinstance(error, PluginRetryableError):
+        return error.retryable
+    # Engine-classified transport signals (see PluginRetryableError's
+    # contract): ConnectionError/TimeoutError are the Python runtime's
+    # canonical transient network failures beneath provider SDKs, and
+    # CapacityError is retryable by nominal classification. Bare OSError is
+    # deliberately NOT here: it spans plugin bug-classes
+    # (FileNotFoundError, PermissionError) that must crash, not retry.
+    return isinstance(error, ConnectionError | TimeoutError | CapacityError)
+
+
 class RetryManager:
-    """Manages retry logic for transform execution.
+    """Manages retry logic for transform execution and an LLM source's provider call.
 
     Uses tenacity for exponential backoff with jitter. The transform executor
-    records each attempt in Landscape. Callers can observe scheduled retries by
+    records each attempt in Landscape; an LLM source's attempts are recorded as
+    calls of its source_load operation. Callers can observe scheduled retries by
     passing an on_retry callback to execute_with_retry.
     """
 

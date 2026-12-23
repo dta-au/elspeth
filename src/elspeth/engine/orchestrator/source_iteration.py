@@ -178,6 +178,7 @@ class SourceIterationDriver:
             payload_store=source_ctx.payload_store,
             rate_limit_registry=source_ctx.rate_limit_registry,
             concurrency_config=source_ctx.concurrency_config,
+            retry_config=source_ctx.retry_config,
             shutdown_event=source_ctx.shutdown_event,
             llm_call_governance=source_ctx.llm_call_governance,
             contract=source_ctx.contract,

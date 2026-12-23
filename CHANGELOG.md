@@ -539,6 +539,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- The `llm` source retries a passing provider error (429, 5xx or a lost
+  connection) under the run's `retry` settings, and the audit trail records
+  every attempt.
 - The LLM gateway guide's derived image installs an adapter with a pinned `uv`
   that the finished image does not keep.
 - The JSON source's Composer hint names `snapshot_for_resume` as what lets a
