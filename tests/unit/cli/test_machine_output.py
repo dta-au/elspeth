@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from elspeth.cli import _MACHINE_OUTPUTS, _MachineOutput
+from elspeth.cli import _JSON_FLAG, _JSON_FORMAT, _MACHINE_OUTPUTS, _MachineOutput
 from elspeth.cli_output import machine_document, reserve_stdout
 
 
@@ -120,3 +120,52 @@ def test_document_gate_rejects_lost_events_and_allows_explicit_stderr() -> None:
     assert _unowned_writes("typer.echo(json_mod.dumps(event))") == [1]
     assert _unowned_writes("typer.echo(json.dumps(error), err=True)") == []
     assert _unowned_writes("typer.echo(json.dumps(error), err=True, file=sys.stdout)") == [1]
+
+
+def test_only_commands_with_error_events_on_stderr_log_as_json_lines() -> None:
+    """The deployment jobs select a doctor report as the only JSON line of a merged container log."""
+    assert _JSON_FORMAT.events_on_stderr
+    assert not _JSON_FLAG.events_on_stderr
+
+
+def _stderr_event_problems(source: str) -> list[tuple[int, str]]:
+    """Error events that a reader of stderr could not find as one line without a log level."""
+    problems: list[tuple[int, str]] = []
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict) and any(isinstance(key, ast.Constant) and key.value == "level" for key in node.keys):
+            problems.append((node.lineno, "level"))
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value == "level":
+            problems.append((node.lineno, "level"))
+        if not (isinstance(node, ast.Call) and any(kw.arg == "err" and ast.unparse(kw.value) == "True" for kw in node.keywords)):
+            continue
+        for part in ast.walk(node):
+            if isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == "dumps":
+                if any(kw.arg == "indent" for kw in part.keywords):
+                    problems.append((part.lineno, "indent"))
+                document = part.args[0]
+                if isinstance(document, ast.Dict) and not any(
+                    isinstance(key, ast.Constant) and key.value == "event" for key in document.keys
+                ):
+                    problems.append((part.lineno, "event"))
+    return problems
+
+
+@pytest.mark.parametrize("module", ["cli.py", "cli_formatters.py"])
+def test_an_error_event_is_one_line_that_no_log_record_resembles(module: str) -> None:
+    source = (Path(__file__).resolve().parents[3] / "src" / "elspeth" / module).read_text(encoding="utf-8")
+    assert "err=True" in source and "dumps" in source
+    assert _stderr_event_problems(source) == []
+
+
+@pytest.mark.parametrize(
+    ("statement", "problem"),
+    [
+        ("typer.echo(json.dumps({'event': 'refused'}, indent=2), err=True)", "indent"),
+        ("typer.echo(json.dumps({'error': 'refused'}), err=True)", "event"),
+        ("payload = {'event': 'refused', 'level': 'error'}", "level"),
+        ("payload['level'] = 'error'", "level"),
+    ],
+)
+def test_error_event_controls(statement: str, problem: str) -> None:
+    assert _stderr_event_problems(statement) == [(1, problem)]

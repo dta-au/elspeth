@@ -28,7 +28,8 @@ guarantee (§A.2).
 All write transactions use the slice-1 write-intent discipline
 (:func:`~elspeth.core.landscape.database.begin_write` — ``BEGIN IMMEDIATE``,
 WAL write lock at BEGIN, ``OperationalError("database is locked")`` after the
-5000 ms ``busy_timeout`` poll).
+run liveness window; heartbeats and best-effort events ask once, for the
+5000 ms ``busy_timeout``).
 
 Slice ownership of the §G verb surface (this module is slice 2):
 

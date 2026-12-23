@@ -148,7 +148,7 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
             "with other.begin_nested():\n        _record_on(conn, decision, receipt)",
         ),
         ("inline", "conn.execute(\n        attempts.insert(),", "other.execute(\n        attempts.insert(),"),
-        ("inline", "durability import _require_local, durable_phase,", "foreign import _require_local, durable_phase,"),
+        ("inline", "durability import POSTGRES_DURABILITY_COLUMNS,", "foreign import POSTGRES_DURABILITY_COLUMNS,"),
         ("landscape/run_lifecycle_repository", "with admit_run_on(conn,", "with admit_run_on(other,"),
         ("landscape/data_flow/tokens", "self.publication.publish_on(conn)", "self.publication.publish_on(other)"),
         ("landscape/scheduler/payloads", "prepared.publish_on(conn)", "prepared.publish_on(other)"),

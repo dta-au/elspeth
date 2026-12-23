@@ -91,8 +91,8 @@ def test_nested_command_invokes_with_parsed_leaf_options_and_root_object(monkeyp
     def leaf(output_format: Annotated[str, typer.Option("--format")], count: Annotated[int, typer.Option("--count")]) -> None:
         events.append("leaf callback")
 
-    def record_stderr_routing() -> None:
-        events.append("route to stderr")
+    def record_stderr_routing(*, json_lines: bool) -> None:
+        events.append(f"route to stderr, JSON lines {json_lines}")
 
     monkeypatch.setitem(cli._MACHINE_OUTPUTS, leaf, cli._JSON_FORMAT)
     monkeypatch.setattr(cli, "route_elspeth_logs_to_stderr", record_stderr_routing)
@@ -103,7 +103,7 @@ def test_nested_command_invokes_with_parsed_leaf_options_and_root_object(monkeyp
 
     assert result.exit_code == 0, result.output
     assert len(invocations) == 1
-    assert events == ["root callback", "invoke", "route to stderr", "leaf callback"]
+    assert events == ["root callback", "invoke", "route to stderr, JSON lines True", "leaf callback"]
     parsed_params, root_object = invocations[0]
     assert parsed_params == {"output_format": "json", "count": 7}
     assert type(parsed_params["count"]) is int

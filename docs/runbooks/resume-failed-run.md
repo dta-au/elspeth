@@ -352,6 +352,10 @@ logged once as a warning:
 A Landscape write is waiting for the SQLite write lock. It asks again for up to 80 s.
 ```
 
+With `--format json` the warning is a log record on stderr, separate from the
+error event that may follow
+([Errors in JSON Mode](../guides/user-manual.md#errors-in-json-mode)).
+
 A write that is still refused at the end of the window fails the run with
 `database is locked`, and a note on that error says how long it waited and
 that nothing was written. Check as in step 1, then resume the run. A run

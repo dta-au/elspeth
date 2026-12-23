@@ -50,7 +50,7 @@ from elspeth.core.payload_ledger.arbitration import PayloadContentionError, Payl
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
 from elspeth.core.payload_ledger.authority import reserve_holder_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
-from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadRemovalRefused
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.protection import has_live_sources_on
 from elspeth.core.payload_ledger.provisioning import provision_share_root
@@ -69,7 +69,7 @@ from tests.unit.core.payload_ledger.test_store import _store
 
 HOUR = leftovers.MIN_AGE_FLOOR_SECONDS
 # One more than the ledger transactions of one removal, so the last case lets the process finish.
-_KILL_POINTS = 32
+_KILL_POINTS = 34
 
 
 @pytest.fixture
@@ -1412,7 +1412,10 @@ class LeftoverCases:
             totals, _ = _run(root.db, root.binding, remove=True, stop=stop)
         assert totals.complete and (totals.removed, totals.removed_temps) == (1, 1)
 
-    @pytest.mark.parametrize("way", ["stop", "deadline", "refused by the folder", "crash", "crash, then a takeover that stops"])
+    @pytest.mark.parametrize(
+        "way",
+        ["stop", "deadline", "refused by the folder", "crash", "crash, then a takeover that stops", "crash, then a refused command"],
+    )
     def test_file_whose_removal_ended_after_its_reservation_is_found_again(self, root: _Root, way: str) -> None:
         """The record never says DELETED while the file exists, and the next command removes the file."""
         key = _orphan(root.binding, b"reserved and not removed")
@@ -1460,6 +1463,16 @@ class LeftoverCases:
                     path.parent.chmod(0o700)
                 assert first.exit_code == 1 and first.failed >= 1 and first.removed == 0
                 never_recorded_as_deleted()
+            elif way == "crash, then a refused command":
+                refuse = PayloadRemovalRefused("the server may not record a removal")
+                with (
+                    patch.object(executor, "require_removal_route", side_effect=refuse),
+                    patch.object(effects, "require_removal_route", side_effect=refuse),
+                    pytest.raises(PayloadRemovalRefused, match="No unfinished removal holds content"),
+                ):
+                    _run(root.db, root.binding, remove=True)
+                never_recorded_as_deleted()
+                assert _digest(root.db, key) == ("ACTIVE", 1)
             elif way != "crash":
                 with patch.object(effects.PayloadIssuer, "issue", stopped):
                     first, _ = _run(root.db, root.binding, remove=True, stop=stop)

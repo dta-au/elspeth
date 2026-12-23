@@ -377,7 +377,8 @@ def _assert_all_green_report(stdout: str) -> None:
     assert all(isinstance(item, dict) and item.get("ok") is True for item in payload)
     names = [item["name"] for item in payload]
     assert len(names) == len(set(names))
-    assert names[-2:] == ["session_schema", "landscape_schema"]
+    assert names[-3:] == ["landscape_commit_route", "session_schema", "landscape_schema"]
+    assert payload[-3]["detail"].startswith("Locally durable PostgreSQL commits. Observed: service=postgresql, ")
 
 
 def _assert_redacted(rendered: str, databases: _DatabasePair) -> None:
@@ -654,6 +655,7 @@ def test_aca_doctor_untrusted_ca_prevents_all_schema_initialization(
     assert report["separate_db_targets"]["ok"] is True
     assert report[failed_tls]["ok"] is False
     assert report[healthy_tls]["ok"] is True
+    assert report["landscape_commit_route"]["ok"] is (field == "session_db_url")
     assert report["session_schema"]["ok"] is False
     assert report["landscape_schema"]["ok"] is False
     for url in (session_url, landscape_url):

@@ -2136,8 +2136,13 @@ before the web service is enabled:
 - `rds_trust_root`
 - `session_tls`
 - `landscape_tls`
+- `landscape_commit_route`
 - `session_schema`
 - `landscape_schema`
+
+`landscape_commit_route` applies the
+[commit requirements](database-maintenance.md#commit-requirements) that every run applies.
+Aurora PostgreSQL needs `synchronous_commit=on` and a connection to the writer.
 
 `session_tls` and `landscape_tls` attest only the connection that inspected
 each schema: TLS is proven on the same connection the schema probe ran over,

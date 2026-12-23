@@ -97,7 +97,7 @@ from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.schema import token_work_items_table as work_items
 from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.arbitration import PhaseWaits, _transaction
-from elspeth.core.payload_ledger.durability import _require_local, durable_phase, require_postgres_local
+from elspeth.core.payload_ledger.durability import POSTGRES_DURABILITY_COLUMNS, _require_local, durable_phase, require_postgres_route
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
 from elspeth.core.payload_ledger.provisioning import _owned_fd
 from elspeth.core.payload_ledger.publication import PublicationReceipt, write_publication_on
@@ -432,13 +432,6 @@ _open_claim = (
     & _c.retirement_id.is_(None)
     & _c.protection_ended_by.is_(None)
 )
-_POSTGRES_ROUTE = (
-    func.current_setting("fsync").label("fsync"),
-    func.current_setting("full_page_writes").label("pages"),
-    func.current_setting("synchronous_commit").label("sync"),
-    func.current_setting("synchronous_standby_names").label("standbys"),
-    func.pg_is_in_recovery().label("recovery"),
-)
 
 
 # Digest rows for the keys, with this RUN's open claims under the held attempts and the retention flags.
@@ -478,7 +471,7 @@ _OUTSIDE_MEMBER = _outside_columns.add_columns(_member_live.exists().label("curr
 _OUTSIDE_ITEM = _outside_columns.add_columns(_item_live.exists().label("current"))
 # Inside the owner's transaction the same read also samples the clock behind the locks, counts a prior
 # publication of this operation and, on PostgreSQL, reads the commit route without another round trip.
-_INSIDE_POSTGRES = _view.add_columns(func.clock_timestamp().label("now"), _prior.label("prior"), *_POSTGRES_ROUTE)
+_INSIDE_POSTGRES = _view.add_columns(func.clock_timestamp().label("now"), _prior.label("prior"), *POSTGRES_DURABILITY_COLUMNS)
 _INSIDE_SQLITE = _view.add_columns(func.strftime("%Y-%m-%d %H:%M:%f", "now", type_=DateTime()).label("now"), _prior.label("prior"))
 
 
@@ -1293,7 +1286,7 @@ def decide_on(
     view = _View.of(conn.execute(_inside_view(conn.dialect.name), values).all())
     if conn.dialect.name == "postgresql":
         first = view.first
-        require_postgres_local(first.fsync, first.pages, first.sync, first.standbys, first.recovery)
+        require_postgres_route(first.fsync, first.pages, first.sync, first.standbys, first.recovery, first.aurora)
     staged: list[Staged] = []
     for entry in written:
         kept = view.holds(entry)

@@ -69,6 +69,76 @@ psql -d elspeth -c "
 "
 ```
 
+## Commit requirements
+
+ELSPETH continues only after the Landscape server has stored a commit durably.
+It reads the settings below on its own connection before every payload ledger
+or journal write. If the server does not meet them, ELSPETH refuses to start a
+run, and the message names each setting with its observed and required value.
+The Sessions database has no such check.
+
+| Setting | PostgreSQL | Aurora PostgreSQL |
+|---------|------------|-------------------|
+| `synchronous_commit` | `on`, `remote_apply`, `remote_write` or `local` | `on` |
+| `fsync` | `on` | Not checked: storage acknowledges the commit |
+| `full_page_writes` | `on` | Not checked: storage acknowledges the commit |
+| `pg_is_in_recovery()` | `false`: connect to the primary | `false`: connect to the writer |
+
+Check them with the runtime role and URL, because a role or database default
+can differ from the server's setting:
+
+```sql
+SELECT current_setting('fsync'), current_setting('full_page_writes'),
+       current_setting('synchronous_commit'), current_setting('synchronous_standby_names'),
+       pg_is_in_recovery();
+```
+
+The web deployment checks of `elspeth doctor` report the same result as
+`landscape_commit_route`.
+
+**Standbys and failover.** On PostgreSQL a commit is durable on the primary.
+ELSPETH does not confirm that a standby has it, so work it already treated as
+confirmed can be missing after a standby takes over:
+
+- With an asynchronous standby, or with `synchronous_commit=local` even when
+  standby names are set, any of the most recent commits can be missing. They
+  never waited for a standby.
+- With `remote_write`, the standby has received the commit but may not have
+  stored it. It can lose the commit if it fails as well.
+- With `on` or `remote_apply` and a synchronous standby, a commit can be
+  missing only if its wait for the standby was cut short.
+
+The missing commits can hold run status and results, row, node and call
+records, payload ledger records and the receipts of change journal entries.
+A sink can already have delivered output whose audit record is lost, and a
+repeated run delivers it again. After a failover, compare the latest sink
+output and the change journal, if enabled, with the audit before you repeat
+any work. Do not use `local` where a standby may take over and this loss is
+not acceptable.
+
+**Payload removal.** On PostgreSQL, purge refuses to start while
+`synchronous_standby_names` is set, because a removed file cannot be restored
+if a failover loses the record of its removal. `reconcile-payloads --delete`
+is refused for the same reason, after it has counted the files and you have
+confirmed. On Aurora the setting has no effect on either command.
+
+An unfinished purge keeps content reserved. A run that writes the same bytes
+waits, and ends as failed when nothing works on the purge for about 30
+seconds. Finish a pending purge before you set standby names. If the names are
+already set, start purge once: before it refuses, it gives the reserved content back and removes nothing. The message
+says whether that is complete. Repeat the command if it says so.
+
+Some content cannot be given back: another part of its group was already
+removed, the result of a removal is not known, or its file is missing or
+changed after an earlier attempt. The message then counts the payloads that
+stay held. To release them:
+
+1. Empty `synchronous_standby_names` and reload the server.
+2. Repeat purge until it exits 0. See
+   [Interpret progress and retry](#interpret-progress-and-retry) for a removal
+   whose result is not known and for quarantined content.
+3. Set the standby names again.
+
 ## Payload Retention
 
 Purge runs only on request. **Finish pending exports first.** Once purge marks
@@ -94,10 +164,9 @@ storage is planned for 0.8.22.
 
 Use one Linux host with persistent local ext4, XFS or Btrfs storage.
 Shared storage is excluded. Use a fresh file-backed SQLite database
-(`synchronous=FULL`) or, for CLI only, an empty PostgreSQL database with
-locally durable commits (primary with `fsync` and `full_page_writes` on,
-`synchronous_commit=on` and empty `synchronous_standby_names` is one example).
-Require release validation on both databases
+(`synchronous=FULL`) or, for CLI only, an empty PostgreSQL database that meets
+the [commit requirements](#commit-requirements) and has an empty
+`synchronous_standby_names`. Require release validation on both databases
 before deployment. This procedure does not cover standby promotion.
 
 Stop all clients and schedules. Preserve old databases and payloads with

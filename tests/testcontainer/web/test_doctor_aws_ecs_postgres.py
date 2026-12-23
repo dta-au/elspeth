@@ -176,6 +176,9 @@ def _assert_trust_and_transport_green(report: list[dict[str, Any]]) -> None:
     assert checks["landscape_tls"]["ok"] is True
     assert "TLSv" in checks["session_tls"]["detail"]
     assert "TLSv" in checks["landscape_tls"]["detail"]
+    # The runtime role reads every setting. The test server is ordinary PostgreSQL.
+    assert checks["landscape_commit_route"]["ok"] is True
+    assert "Observed: service=postgresql, " in checks["landscape_commit_route"]["detail"]
 
 
 def _assert_schemas_current(databases: _DatabasePair) -> None:
