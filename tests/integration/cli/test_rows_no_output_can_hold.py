@@ -398,7 +398,7 @@ def test_a_refused_row_without_a_field_the_fallback_requires_is_discarded_there(
     assert discard["context"]["payload"]["missing"] == ["more"]
 
 
-def _settings_with_rejected_rows(root: Path, *, output: str, rejected: tuple[dict[str, object], ...]) -> Path:
+def _settings_with_rejected_rows(root: Path, *, output: str, rejected: tuple[object, ...]) -> Path:
     """Valid rows before and after the rejected ones; the output of the rejected rows requires ``name``."""
     root.mkdir()
     rows = [{"id": 1, "name": "first"}, *rejected, {"id": 9, "name": "last"}]
@@ -435,14 +435,16 @@ payload_store:
     return settings
 
 
-@pytest.mark.parametrize("cut", [None, ("before_discard_is_recorded", 1)], ids=["uncut", "cut"])
+@pytest.mark.parametrize("cut", [None, ("before_discard_is_recorded", 2)], ids=["uncut", "cut"])
 @pytest.mark.parametrize("output", ["text", "csv"])
 @pytest.mark.parametrize("beside", [True, False], ids=["beside_a_written_one", "alone"])
 def test_a_rejected_source_row_without_a_field_its_output_requires_is_discarded(
     tmp_path: Path, output: str, beside: bool, cut: tuple[str, int] | None
 ) -> None:
+    """A row that is no object at all (bare text, a number) has no field either."""
     root = tmp_path / "run"
-    rejected = ({"id": 2}, *([{"id": "x", "name": "held"}] if beside else []))
+    refused = ({"id": 2}, "bare text", 7)
+    rejected = (*refused, *([{"id": "x", "name": "held"}] if beside else []))
     settings = _settings_with_rejected_rows(root, output=output, rejected=rejected)
     if cut is None:
         result = runner.invoke(app, ["run", "--settings", str(settings), "--execute"])
@@ -461,29 +463,32 @@ def test_a_rejected_source_row_without_a_field_its_output_requires_is_discarded(
     db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)
     try:
         with db.connection() as conn:
-            [(token_id, sink_name)] = conn.execute(
+            discarded = conn.execute(
                 select(token_outcomes_table.c.token_id, token_outcomes_table.c.sink_name).where(
                     token_outcomes_table.c.path == "sink_discarded"
                 )
             ).all()
             errors = [
-                json.loads(text)
-                for text in conn.execute(
-                    select(node_states_table.c.error_json)
-                    .where(node_states_table.c.token_id == token_id)
-                    .order_by(node_states_table.c.step_index)
-                ).scalars()
+                [
+                    json.loads(text)
+                    for text in conn.execute(
+                        select(node_states_table.c.error_json)
+                        .where(node_states_table.c.token_id == token_id)
+                        .order_by(node_states_table.c.step_index)
+                    ).scalars()
+                ]
+                for token_id, _sink_name in discarded
             ]
             paths = conn.execute(select(token_outcomes_table.c.path)).scalars().all()
     finally:
         db.close()
-    assert sink_name == "__discard__"
-    assert sorted(paths) == ["default_flow"] * 2 + ["quarantined_at_source"] * beside + ["sink_discarded"]
-    # Both reasons, each once: why the source rejected the row, and what the output needs.
-    rejection, discard = errors
-    assert (rejection["type"], discard["type"]) == ("ValidationError", "SinkDiscard")
-    assert discard["context"]["exception_type"] == "SinkRequiredFieldsViolation"
-    assert discard["context"]["payload"]["missing"] == ["name"]
+    assert [sink_name for _token_id, sink_name in discarded] == ["__discard__"] * len(refused)
+    assert sorted(paths) == ["default_flow"] * 2 + ["quarantined_at_source"] * beside + ["sink_discarded"] * len(refused)
+    # Both reasons of each row, each once: why the source rejected it, and what the output needs.
+    for rejection, discard in errors:
+        assert (rejection["type"], discard["type"]) == ("ValidationError", "SinkDiscard")
+        assert discard["context"]["exception_type"] == "SinkRequiredFieldsViolation"
+        assert discard["context"]["payload"]["missing"] == ["name"]
 
 
 def test_an_accepted_row_without_a_field_its_output_requires_still_ends_the_run(tmp_path: Path) -> None:

@@ -61,7 +61,7 @@ from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
 from elspeth.engine.spans import SpanFactory
-from tests.fixtures.base_classes import create_observed_contract
+from tests.fixtures.base_classes import as_sink, create_observed_contract
 from tests.fixtures.landscape import leader_coordination_token, leader_token_for, make_factory, member_token_for, register_test_node
 from tests.fixtures.plugins import ListSource
 from tests.fixtures.sink_effects import (
@@ -1773,14 +1773,14 @@ def test_a_row_the_failsink_refuses_too_is_discarded_there(tmp_path: Path) -> No
         finished: list[str] = []
 
         _artifact, counts = _executor_for(factory, run_id).write(
-            primary,  # type: ignore[arg-type]
+            as_sink(primary),
             tokens,
             ctx,
             1,
             sink_name="output",
             pending_outcome=_PENDING_SUCCESS,
             effect_mode="write",
-            failsink=failsink,  # type: ignore[arg-type]
+            failsink=as_sink(failsink),
             failsink_name="failsink",
             failsink_effect_mode="write",
             failsink_edge_id=edge_id,
