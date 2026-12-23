@@ -533,13 +533,14 @@ def never_proposed(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
 
 
 def refused_when_omitted(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
-    """A turn whose offer leaves the tool out refuses its call and says that it was not offered."""
+    """A turn whose offer leaves the tool out refuses its call and says so, to the model and in the record of its attempt."""
     if cell.scenario is not Scenario.REVIEWED or cell.subject != (OMITTED,) or run.surface.offer_profile is not OfferProfile.NARROWED:
         return None
     for step in run.steps:
         assert step.actual["kind"] == "raised" and step.actual["code"] == "tool_not_offered"
         answer = step.answer()
         assert (answer["success"], answer["error_code"]) == (False, "tool_not_offered") and ground.tool not in json.dumps(answer)
+        assert "tool_not_offered" in step.resources["attempt"], "the record of the attempt does not say why it names nothing"
         assert step.before == step.after
     return Facet.SHOWN
 

@@ -34,7 +34,8 @@ _OWNER = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.generation", "get_
 def sample_claim(tool: ToolId, assertion: str, cases: tuple[str, ...], runs: tuple[Run, ...]) -> ReviewedClaim:
     rows = []
     for case in cases:
-        strict = json.dumps(_arguments(tool.value, case, True))
+        # Outside the offer nothing is decoded, so that the call is the same on every wire.
+        strict = "{}" if case == "omitted" else json.dumps(_arguments(tool.value, case, True))
         # A case about the marker exists on the strict wire alone.
         text = INPUTS[tool.value, case] if (tool.value, case) in INPUTS else strict
         named = tuple(ObservationBinding(case, run.ref.variant_id) for run in runs if run.ref.case_id == case)

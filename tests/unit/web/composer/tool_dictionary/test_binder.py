@@ -289,7 +289,7 @@ async def test_the_attempt_record_names_what_a_readable_call_asked_for(live: Reg
 @pytest.mark.asyncio
 async def test_the_attempt_record_says_that_a_call_could_not_be_read(live: RegistrarSnapshot, tmp_path: Path) -> None:
     found: list[Run] = []
-    for case in ("read", "extra", "array"):
+    for case in ("read", "extra", "array", "omitted"):
         observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path / case, _TOOL, case))
         found.extend(decode_runs(case_bytes(_TOOL, case, "test", observed), _TOOL, case))
 
@@ -302,7 +302,9 @@ async def test_the_attempt_record_says_that_a_call_could_not_be_read(live: Regis
         )
 
     # The record as it has to be, whatever the planner writes today.
-    planner = ended(tuple(found), "extra", "planner.openai_strict", "discovery_executed", "wire_envelope")
+    planner = ended(tuple(found), "extra", "planner.openai_strict", "discovery_executed", "invalid_wire_envelope")
+    for variant in ("planner.none", "planner.openai_strict"):
+        planner = ended(planner, "omitted", variant, "discovery_executed", "tool_not_offered")
     entry = _entry(planner, {"attempt_says_unread": ("extra", "array")})
     (claim,) = entry.claims
     assert _proven_beside_a_question(live, planner, entry)
@@ -310,13 +312,17 @@ async def test_the_attempt_record_says_that_a_call_could_not_be_read(live: Regis
     assert not _proven_beside_a_question(live, planner, _entry(planner, {"attempt_says_unread": ("read",)}))
     for case, variant, says in (
         ("extra", "planner.openai_strict", ("discovery_executed",)),
-        ("extra", "planner.none", ("discovery_executed", "wire_envelope")),
-        ("read", "planner.openai_strict", ("discovery_executed", "wire_envelope")),
+        ("extra", "planner.none", ("discovery_executed", "invalid_wire_envelope")),
+        ("read", "planner.openai_strict", ("discovery_executed", "invalid_wire_envelope")),
         ("array", "planner.none", ("discovery_executed",)),
         ("read", "planner.none", ("malformed_response", "malformed_response")),
     ):
         with pytest.raises(ValueError, match=f"contradicts {claim.id}: get_expression_grammar/{case}/{variant}"):
             _assess(live, ended(planner, case, variant, *says), entry)
+    left_out = _entry(planner, {"refused_when_omitted": ("omitted",)})
+    assert _proven_beside_a_question(live, planner, left_out)
+    with pytest.raises(ValueError, match=r"get_expression_grammar/omitted/planner\.none"):
+        _assess(live, ended(planner, "omitted", "planner.none", "discovery_executed"), left_out)
 
 
 @pytest.mark.asyncio

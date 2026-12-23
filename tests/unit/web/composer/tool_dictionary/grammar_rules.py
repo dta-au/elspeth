@@ -63,7 +63,7 @@ def reference_is_taught(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
 ATTEMPT = "the planner's record of what a call asked for"
 UNREAD = "the planner's record of a call whose wire form it could not read"
 _ASKED = ["expression.grammar"]
-_WIRE_ENVELOPE = "wire_envelope"
+_BROKEN_WIRE = "invalid_wire_envelope"
 
 
 def attempt_recorded(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
@@ -87,7 +87,7 @@ def attempt_says_unread(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
     shown = None
     for step in run.steps:
         ended = step.resources["attempt"]
-        assert (_WIRE_ENVELOPE in ended) is _broke_the_wire(step), (ended, step.received)
+        assert (_BROKEN_WIRE in ended) is _broke_the_wire(step), (ended, step.received)
         assert (ended == ["malformed_response"] * 2) is step.unread, (ended, step.received)
         if step.unread or _broke_the_wire(step):
             shown = Facet.SHOWN
@@ -95,7 +95,7 @@ def attempt_says_unread(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
 
 
 def _broke_the_wire(step: Step) -> bool:
-    return bool(step.refused_arguments and step.actual["category"] == _WIRE_ENVELOPE)
+    return bool(step.refused_arguments and step.actual["code"] == _BROKEN_WIRE)
 
 
 def _planned(surface: SurfaceKey) -> tuple[str, ...]:
