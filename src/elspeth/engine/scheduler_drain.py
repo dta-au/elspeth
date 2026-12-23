@@ -1043,10 +1043,16 @@ class SchedulerDrainCoordinator:
         terminalization happens later via the sink-write callback
         (``mark_sink_bound_scheduler_terminal``).
 
-        ``recover_expired_leases`` is run on every iteration so that a prior
-        worker's expired sink-bound lease (recovered as PENDING_SINK by
-        scheduler_repository.recover_expired_leases) is picked up in the same
-        drain pass. Any number of stranded pending sinks is recovered. The
+        ``recover_expired_leases`` returns a prior worker's expired sink-bound
+        lease as PENDING_SINK, so that the same pass picks it up. It runs at
+        the first iteration, every ``SCHEDULER_MAINTENANCE_INTERVAL``
+        iterations, and again when no row is left; the loop ends only after a
+        sweep that left it nothing to claim. A sweep visits every expired
+        lease of this worker, and in a pass longer than a lease those are most
+        of the rows it has claimed, so a sweep per claim would cost the square
+        of their number.
+
+        Any number of stranded pending sinks is recovered. The
         progress guard ends the loop only if the number left does not go down,
         as when some other code path keeps recreating PENDING_SINK rows behind us.
 
@@ -1071,14 +1077,19 @@ class SchedulerDrainCoordinator:
             "Possible infinite loop in PENDING_SINK recovery.",
         )
         repair_due = True
+        until_sweep = 0
         while True:
             guard.next_iteration()
 
-            if self._scheduler.recover_expired_leases(
-                coordination_token=coordination_token,
-                stall_budget_seconds=self._item_stall_seconds,
-            ):
-                repair_due = True
+            swept = until_sweep == 0
+            if swept:
+                until_sweep = SCHEDULER_MAINTENANCE_INTERVAL
+                if self._scheduler.recover_expired_leases(
+                    coordination_token=coordination_token,
+                    stall_budget_seconds=self._item_stall_seconds,
+                ):
+                    repair_due = True
+            until_sweep -= 1
             if repair_due:
                 repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
                     caller_owner=self._scheduler_lease_owner,
@@ -1097,7 +1108,10 @@ class SchedulerDrainCoordinator:
                 edge_ids=self._edge_ids,
             )
             if pending_sink is None:
-                return
+                if swept:
+                    return
+                until_sweep = 0
+                continue
             results.append(self.row_result_from_pending_sink(pending_sink))
 
     def claim_attempt_offset(self, claimed: TokenWorkItem, token: TokenInfo) -> int:
