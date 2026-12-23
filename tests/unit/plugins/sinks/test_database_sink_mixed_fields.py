@@ -62,8 +62,8 @@ def _sink(engine: Engine) -> DatabaseSink:
     )
 
 
-def _write(engine: Engine, rows: Sequence[Row]) -> SinkEffectCommitResult:
-    sink = _sink(engine)
+def _write(engine: Engine, rows: Sequence[Row], *, sink: DatabaseSink | None = None) -> SinkEffectCommitResult:
+    sink = sink or _sink(engine)
     effect_input = _effect_input(list(rows))
     inspection = sink.inspect_effect(SinkEffectInspectionRequest(effect_id="a" * 64, target="{}", predecessor_descriptor=None), _CTX)
     plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), _CTX)
@@ -142,9 +142,65 @@ def test_rows_with_different_fields_are_written_in_one_transaction(engine: Engin
     assert len(_stored(engine)) == len(_FIELD_SETS)
 
 
-def test_a_field_the_table_does_not_have_stops_the_write_by_name(engine: Engine) -> None:
-    # Unchanged behaviour: nothing is written and the message names the field, not its value.
-    with pytest.raises(DatabaseEffectLedgerError, match=r"member 1 has fields absent from target table: \['colour'\]"):
-        _write(engine, [{"id": 1}, {"id": 2, "colour": "private"}])
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("duplicate", [False, True], ids=["batch", "row-by-row"])
+def test_only_the_row_with_a_field_the_table_does_not_have_is_refused(engine: Engine, position: int, duplicate: bool) -> None:
+    rows: list[Row] = [{"id": 1}, {"id": 2, "amount": "two"}]
+    rows.insert(position, {"id": 3, "colour": "private", "amount": "not stored either", "shape": "x"})
+    if duplicate:
+        rows.append({"id": 1, "note": "a duplicate id"})
+    sink = _sink(engine)
+
+    result = _write(engine, rows, sink=sink)
+
+    refused = [position, 3] if duplicate else [position]
+    assert list(result.diverted_ordinals) == refused
+    assert _stored(engine) == _expected(rows, result)
+    # The reason names the fields and none of the values.
+    reasons = {diversion.row_index: diversion.reason for diversion in sink._get_diversions()}
+    assert sorted(reasons) == refused
+    assert reasons[position] == "Row contains fields the database table does not have: colour, shape"
+
+
+def test_a_write_whose_rows_all_have_unknown_fields_stores_nothing(engine: Engine) -> None:
+    result = _write(engine, [{"id": 1, "colour": "a"}, {"colour": "b"}])
+
+    assert result.accepted_ordinals == ()
+    assert result.diverted_ordinals == (0, 1)
+    assert _stored(engine) == []
+
+
+def test_another_process_refuses_the_same_rows_from_the_stored_plan(engine: Engine) -> None:
+    rows: list[Row] = [{"id": 1}, {"id": 2, "colour": "private"}, {"id": 3, "note": "three"}]
+    effect_input = _effect_input(list(rows))
+    first = _sink(engine)
+    inspection = first.inspect_effect(SinkEffectInspectionRequest(effect_id="a" * 64, target="{}", predecessor_descriptor=None), _CTX)
+    plan = first.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), _CTX)
+    first.close()
+
+    second = _sink(engine)
+    second.restage_effect(plan, effect_input, _CTX)
+    result = second.commit_effect(plan, _CTX)
+
+    assert (result.accepted_ordinals, result.diverted_ordinals) == ((0, 2), (1,))
+    assert _stored(engine) == _expected(rows, result)
+    # A repeat of the write returns the recorded result and adds no row.
+    third = _sink(engine)
+    third.restage_effect(plan, effect_input, _CTX)
+    assert third.commit_effect(plan, _CTX) == result
+    assert len(_stored(engine)) == 2
+
+
+@pytest.mark.parametrize(("mode", "match"), [("fixed", "do not match the fixed"), ("flexible", "missing flexible sink schema columns")])
+def test_a_declared_field_without_a_column_stops_the_write(engine: Engine, mode: str, match: str) -> None:
+    # A declared field is configuration, not row content: no row is refused for it.
+    url = engine.url.render_as_string(hide_password=False)
+    schema = {"mode": mode, "fields": ["id: int", "colour: str?"]}
+    sink = inject_write_failure(
+        DatabaseSink({"url": url, "table": "output", "schema": schema, "if_exists": "append", "effect_ledger": _LEDGER})
+    )
+
+    with pytest.raises(DatabaseEffectLedgerError, match=match):
+        _write(engine, [{"id": 1}], sink=sink)
 
     assert _stored(engine) == []

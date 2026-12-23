@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
@@ -33,7 +33,8 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
-from elspeth.core.landscape.execution.result_payloads import SinkPayloads
+from elspeth.core.landscape.execution.result_payloads import SinkMemberPayload, SinkPayloads
+from elspeth.core.landscape.execution.sink_effect_identity import EMPTY_TARGET_JSON
 from elspeth.core.landscape.model_loaders import SinkEffectLoader
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
@@ -59,7 +60,6 @@ _LOWER_HEX_64: Final = re.compile(r"[0-9a-f]{64}\Z")
 # 999 bound-parameter ceiling with headroom for the fixed predicates
 # (same convention as node_states.py and data_flow/outcomes.py).
 _TOKEN_ID_CHUNK_SIZE = 500
-_EMPTY_TARGET_JSON: Final = "{}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +99,10 @@ class _PipelineWitness:
 
     def __post_init__(self) -> None:
         freeze_fields(self, "state_ids_by_token")
+
+
+def _member_payloads(bindings: Iterable[Row[Any]]) -> list[SinkMemberPayload]:
+    return [SinkMemberPayload(row.effect_id, row.ordinal, row.member_effect_id, row.payload_hash) for row in bindings]
 
 
 def _labeled_hash(tag: str, payload: object) -> str:
@@ -150,7 +154,6 @@ def _pipeline_identity(request: SinkEffectReservationRequest, members: Sequence[
         "sink-effect-stream-v1",
         {
             "requested_target_hash": request.requested_target_hash,
-            "role": request.role.value,
             "run_id": request.run_id,
             "sink_node_id": request.sink_node_id,
         },
@@ -204,7 +207,6 @@ def _export_identity(request: SinkEffectReservationRequest, snapshot: Row[Any]) 
         "sink-effect-stream-v1",
         {
             "requested_target_hash": request.requested_target_hash,
-            "role": request.role.value,
             "run_id": request.run_id,
             "sink_node_id": request.sink_node_id,
         },
@@ -254,7 +256,7 @@ def _effect_row_values(
         "group_payload_hash": identity.group_payload_hash,
         "artifact_id": identity.artifact_id,
         "artifact_idempotency_key": identity.artifact_idempotency_key,
-        "target_json": _EMPTY_TARGET_JSON,
+        "target_json": EMPTY_TARGET_JSON,
         "inspection_mode": None,
         "inspection_attempt_id": None,
         "plan_json": None,
@@ -520,15 +522,7 @@ class SinkEffectReservation:
         bindings = self._member_bindings(conn, request, token_ids)
         self._validate_existing_members(request, bindings)
         if payloads is not None:
-            for prior in bindings.values():
-                payloads.publish_on(
-                    conn,
-                    effect_id=prior.effect_id,
-                    ordinal=prior.ordinal,
-                    member_id=prior.member_effect_id,
-                    digest=prior.payload_hash,
-                    prior=True,
-                )
+            payloads.publish_on(conn, _member_payloads(bindings.values()), prior=True)
         unbound = tuple(member for member in request.members if member.token_id not in bindings)
         finalized, opened = self._partition_effects(effects)
         if not unbound:
@@ -560,15 +554,7 @@ class SinkEffectReservation:
                 self._validate_existing_members(request, winners)
                 if len(winners) != len(unbound) or any(row.effect_id != effect.effect_id for row in winners.values()):
                     raise AuditIntegrityError("Missing sink payload membership for a committed winner")
-                for winner in winners.values():
-                    payloads.publish_on(
-                        conn,
-                        effect_id=winner.effect_id,
-                        ordinal=winner.ordinal,
-                        member_id=winner.member_effect_id,
-                        digest=winner.payload_hash,
-                        prior=True,
-                    )
+                payloads.publish_on(conn, _member_payloads(winners.values()), prior=True)
             category = (effect.effect_id,)
             if effect.state is SinkEffectState.FINALIZED:
                 return SinkEffectReservationResult(tuple(sorted(set(finalized) | set(category))), opened, None)
@@ -577,15 +563,14 @@ class SinkEffectReservation:
         self._insert_members(conn, request, identity)
         self._insert_or_compare_operation(conn, request, effect)
         if payloads is not None:
-            for member in identity.members:
-                payloads.publish_on(
-                    conn,
-                    effect_id=effect.effect_id,
-                    ordinal=member.ordinal,
-                    member_id=member.member_effect_id,
-                    digest=member.payload_hash,
-                    prior=False,
-                )
+            payloads.publish_on(
+                conn,
+                [
+                    SinkMemberPayload(effect.effect_id, member.ordinal, member.member_effect_id, member.payload_hash)
+                    for member in identity.members
+                ],
+                prior=False,
+            )
         if stream is not None:
             assert sequence is not None
             result = conn.execute(
@@ -728,6 +713,14 @@ class SinkEffectReservation:
         *,
         create: bool,
     ) -> Row[Any] | None:
+        """Lock the one stream of this output in this run.
+
+        The stream orders every effect that replaces the output's target,
+        whatever role its rows have. An output that is both a normal target
+        and another output's fallback has one file, so each effect must
+        build on the last one of either role; the role is recorded on the
+        effect and on its members.
+        """
         if not request.replacing_target:
             return None
         if create:
@@ -740,7 +733,6 @@ class SinkEffectReservation:
                 "stream_id": stream_id,
                 "run_id": request.run_id,
                 "sink_node_id": request.sink_node_id,
-                "role": request.role.value,
                 "requested_target_hash": request.requested_target_hash,
                 "resolved_target": None,
                 "next_sequence": 0,
@@ -748,7 +740,7 @@ class SinkEffectReservation:
                 "head_effect_id": None,
                 "head_descriptor_hash": None,
             }
-            natural_key = ["run_id", "sink_node_id", "role", "requested_target_hash"]
+            natural_key = ["run_id", "sink_node_id", "requested_target_hash"]
             if conn.dialect.name == "sqlite":
                 conn.execute(sqlite_insert(sink_effect_streams_table).values(**values).on_conflict_do_nothing(index_elements=natural_key))
             elif conn.dialect.name == "postgresql":
@@ -762,7 +754,6 @@ class SinkEffectReservation:
             .where(
                 sink_effect_streams_table.c.run_id == request.run_id,
                 sink_effect_streams_table.c.sink_node_id == request.sink_node_id,
-                sink_effect_streams_table.c.role == request.role.value,
                 sink_effect_streams_table.c.requested_target_hash == request.requested_target_hash,
             )
             .with_for_update()
@@ -926,7 +917,7 @@ class SinkEffectReservation:
         )
         if any(observed != expected for observed, expected in immutable_fields):
             raise ValueError("sink effect identity winner is divergent")
-        if inserted and row.target_json != _EMPTY_TARGET_JSON:
+        if inserted and row.target_json != EMPTY_TARGET_JSON:
             raise ValueError("new sink effect did not preserve its empty target sentinel")
         return inserted, self._effect_loader.load(row)
 

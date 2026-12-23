@@ -899,6 +899,10 @@ on_validation_failure: quarantine  # quarantine or discard
 | `flexible` | At least these fields must be present (extras allowed) |
 | `observed` | Infer schema from data (no explicit field definitions) |
 
+A rejected row that lacks a field its quarantine sink requires, such as the
+`field` of a `text` sink, is dropped and counted as failed. The audit record
+holds both reasons, and the run goes on.
+
 An `observed` or `flexible` schema infers its contract from the first valid
 row and holds at most 1024 fields in total. A `csv` source whose header (or
 `columns`) is wider is refused at header read, before any row is ingested: the
@@ -1031,6 +1035,16 @@ sinks:
 | `on_write_failure` | string | **Yes** | Per-row write failure handling: `discard` to drop with audit record, or a sink name to divert to a failsink |
 | `options` | object | No | Plugin-specific configuration |
 
+A failsink can also be a normal target of the same run. All its rows go to one
+output, in every mode. In a CSV failsink, a diverted row adds the columns it
+needs at the right of the header (its own fields, `__diversion_reason`,
+`__diverted_from` and `__diversion_timestamp`), and all other records have
+empty cells there, including those of an earlier file in `mode: append`.
+
+A failsink's own `on_write_failure` is always `discard`. A row that it cannot
+write either, or that lacks a field its schema requires, is dropped and counted
+as failed. The audit record holds the reason of both sinks, and the run goes on.
+
 For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can make output-path collisions explicit:
 
 | Policy | Use with | Behavior |
@@ -1062,10 +1076,11 @@ does not coerce other values. Embedded CR or LF characters are rejected so each
 row remains exactly one record, and every written record ends with canonical LF.
 Supported encodings are `utf-8`, `ascii`, `latin-1`, and `cp1252`.
 
-Use `mode: append` with `collision_policy: append_or_create` for append or
-resume. Before appending, ELSPETH verifies that existing bytes decode in the
-configured encoding, contain no CR separators, and end on an LF record
-boundary. The text sink is not eligible as a generic failure sink because it
+Use `mode: append` with `collision_policy: append_or_create` to add to an
+existing file. Before appending, ELSPETH verifies that existing bytes decode in
+the configured encoding, contain no CR separators, and end on an LF record
+boundary. `elspeth resume` does not need `mode: append`: a resumed run keeps the
+configured mode. The text sink is not eligible as a generic failure sink because it
 writes only one selected field and therefore cannot preserve an arbitrary
 rejected row losslessly.
 
@@ -3156,7 +3171,9 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-54). The extra fields change record hashes.
+columns](#landscape-schema-epoch-54). The `sink_effect_stream` record has no
+`role` field; the `sink_effect` and `sink_effect_member` records have it. These
+differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
 bundles. This release refuses `audit-export-v3` settings, bundles and pending
 exports. For new runs, remove an explicit `landscape.export.serialization_version`

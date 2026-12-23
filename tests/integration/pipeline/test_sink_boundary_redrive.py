@@ -34,6 +34,7 @@ def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) ->
             pending_outcome=_PENDING_SUCCESS,
             effect_mode="write",
             join_group_id_by_token={tokens[0].token_id: None},
+            error_hash_by_token={tokens[0].token_id: None},
         )
         finalized_state = factory.query.get_node_states_for_token(tokens[0].token_id)
         finalized_outcome = factory.data_flow.get_token_outcome(tokens[0].token_id)
@@ -51,6 +52,7 @@ def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) ->
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={token.token_id: None for token in tokens},
+                error_hash_by_token={token.token_id: None for token in tokens},
             )
 
         assert factory.query.get_node_states_for_token(tokens[0].token_id) == finalized_state
@@ -99,6 +101,7 @@ def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path)
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={tokens[0].token_id: None},
+                error_hash_by_token={tokens[0].token_id: None},
             )
         assert target.publication_count == 1
         before_operations = factory.execution.get_operations_for_run(run_id)
@@ -113,6 +116,7 @@ def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path)
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={token.token_id: None for token in tokens},
+                error_hash_by_token={token.token_id: None for token in tokens},
             )
 
         a_states = [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == sink_id]
@@ -136,6 +140,7 @@ def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path)
             pending_outcome=_PENDING_SUCCESS,
             effect_mode="write",
             join_group_id_by_token={tokens[0].token_id: None},
+            error_hash_by_token={tokens[0].token_id: None},
         )
         a_states = [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == sink_id]
         assert len(a_states) == 1 and a_states[0].status is NodeStateStatus.COMPLETED
@@ -179,6 +184,7 @@ def test_primary_boundary_fails_open_nonmember_interrupted_before_reservation(tm
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={token.token_id: None for token in batch},
+                error_hash_by_token={token.token_id: None for token in batch},
             )
 
         with pytest.raises(SinkEffectInjectedFault):
@@ -237,6 +243,7 @@ def test_primary_boundary_preserves_diverted_member_with_open_anchor(tmp_path: P
                 failsink_effect_mode="write",
                 failsink_edge_id=edge_id,
                 join_group_id_by_token={token.token_id: None for token in batch},
+                error_hash_by_token={token.token_id: None for token in batch},
             )
 
         seen = [0]
@@ -306,6 +313,7 @@ def test_failsink_executor_contract_preserves_finalized_member(tmp_path: Path) -
                 failsink_effect_mode="write",
                 failsink_edge_id=edge_id,
                 join_group_id_by_token={token.token_id: None for token in batch},
+                error_hash_by_token={token.token_id: None for token in batch},
             )
 
         write(tokens[:1])
@@ -381,6 +389,7 @@ def test_failsink_boundary_preserves_published_interrupted_member(tmp_path: Path
                 failsink_effect_mode="write",
                 failsink_edge_id=edge_id,
                 join_group_id_by_token={token.token_id: None for token in batch},
+                error_hash_by_token={token.token_id: None for token in batch},
             )
 
         with pytest.raises(SinkEffectInjectedFault):

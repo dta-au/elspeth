@@ -33,6 +33,8 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRoutingContext,
 )
 
+# The target of an effect that is not planned yet.
+EMPTY_TARGET_JSON: Final = "{}"
 MAX_LINEAGE_DEPTH: Final = 256
 MAX_LINEAGE_NODES_PER_MEMBER: Final = 4_096
 MAX_LINEAGE_PARENTS: Final = 1_024
@@ -386,7 +388,6 @@ def _pipeline_effect_hashes(
         "sink-effect-stream-v1",
         {
             "requested_target_hash": requested_target_hash,
-            "role": role.value,
             "run_id": run_id,
             "sink_node_id": sink_node_id,
         },
@@ -540,7 +541,6 @@ def compute_audit_export_effect_identity(
         "sink-effect-stream-v1",
         {
             "requested_target_hash": target_config_hash,
-            "role": role.value,
             "run_id": snapshot.source_run_id,
             "sink_node_id": sink_node_id,
         },

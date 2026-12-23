@@ -7,10 +7,9 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC
 from functools import reduce
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from pydantic import ValidationError
 
@@ -44,6 +43,7 @@ from elspeth.contracts.errors import (
     RunLeadershipLostError,
     RunMembershipLostError,
     SinkDiversionReason,
+    SinkRequiredFieldsViolation,
     SinkTransactionalInvariantError,
 )
 from elspeth.contracts.field_spelling import DeclaredSpellings
@@ -57,6 +57,9 @@ from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_f
 from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.sink_effect_http import HTTPSinkEffectCapability, SinkEffectHTTPEnvironment, SinkEffectHTTPPostFactory
 from elspeth.contracts.sink_effects import (
+    DIVERSION_REASON_FIELD,
+    DIVERSION_TIMESTAMP_FIELD,
+    DIVERTED_FROM_FIELD,
     SinkEffectAttemptAction,
     SinkEffectAttemptState,
     SinkEffectAuditContextCapability,
@@ -192,6 +195,44 @@ class DiversionCounts:
     @property
     def total(self) -> int:
         return self.failsink_mode + self.discard_mode
+
+
+@dataclass(frozen=True, slots=True)
+class _MemberDiversion:
+    """Why one output refused one row."""
+
+    reason: str
+    reason_hash: str
+    error_hash: str
+    # Set when the sink never saw the row, because a field it requires is missing.
+    missing_fields: SinkRequiredFieldsViolation | None = None
+
+
+class _UnpromisedRow(NamedTuple):
+    """A row on its way to an output without the promise of a schema: its source or another output refused it."""
+
+    token: TokenInfo
+    row: dict[str, object]
+
+
+class _FallbackRow(NamedTuple):
+    """A row its output refused, as it goes to the fallback, with its state at that output."""
+
+    enriched: _UnpromisedRow
+    caller_index: int
+    primary_state: NodeState
+
+
+@dataclass(frozen=True, slots=True)
+class _DurablePartition:
+    """Which rows one output accepted and which it refused, from its recorded effects."""
+
+    effect_id_by_token: Mapping[str, str]
+    accepted_token_ids: frozenset[str]
+    diversion_by_token: Mapping[str, _MemberDiversion]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "effect_id_by_token", "diversion_by_token")
 
 
 @dataclass(frozen=True, slots=True)
@@ -853,6 +894,34 @@ class SinkExecutor:
             states.append((token, state))
         return states, durable_token_ids
 
+    @staticmethod
+    def _member_error_hashes(
+        *,
+        tokens: list[TokenInfo],
+        pending_outcome: PendingOutcome,
+        error_hash_by_token: Mapping[str, str | None],
+        sink_name: str,
+    ) -> dict[str, str | None]:
+        """Return each token's own error reference, checked against the batch's outcome and path."""
+        token_ids = [token.token_id for token in tokens]
+        if len(error_hash_by_token) != len(token_ids) or set(error_hash_by_token) != set(token_ids):
+            raise OrchestrationInvariantError(f"Sink '{sink_name}' received error references that do not name exactly the batch's tokens.")
+        member_error_hashes: dict[str, str | None] = {}
+        checked: set[str | None] = {pending_outcome.error_hash}
+        for token_id in token_ids:
+            member_error_hash = error_hash_by_token[token_id]
+            if member_error_hash not in checked:
+                # Same pair/error-reference rules as the queued outcome.
+                try:
+                    replace(pending_outcome, error_hash=member_error_hash)
+                except ValueError as exc:
+                    raise OrchestrationInvariantError(
+                        f"Sink '{sink_name}' received an error reference that its outcome and path do not allow."
+                    ) from exc
+                checked.add(member_error_hash)
+            member_error_hashes[token_id] = member_error_hash
+        return member_error_hashes
+
     def _write_primary_effect(
         self,
         *,
@@ -866,13 +935,27 @@ class SinkExecutor:
         sink_name: str,
         sink_node_id: str,
         join_group_id_by_token: Mapping[str, str | None],
+        error_hash_by_token: Mapping[str, str | None],
         ctx: PluginContext,
     ) -> _EffectPrimaryWrite:
-        """Publish one primary batch through the durable effect coordinator."""
+        """Publish one primary batch through the durable effect coordinator.
+
+        ``pending_outcome`` supplies the batch's common outcome and path.
+        Each member's error reference comes from ``error_hash_by_token``, so
+        rows with different errors share one effect and keep their own
+        reference in the member identity, the routing context and the
+        finalization record.
+        """
         if self._factory is None:
             raise OrchestrationInvariantError("effect-capable sink execution requires the owning RecorderFactory")
         if pending_outcome.outcome is None:
             raise OrchestrationInvariantError("buffered outcomes cannot cross the sink-effect publication boundary")
+        member_error_hashes = self._member_error_hashes(
+            tokens=tokens,
+            pending_outcome=pending_outcome,
+            error_hash_by_token=error_hash_by_token,
+            sink_name=sink_name,
+        )
 
         row_contracts = [token.row_data.contract for token in tokens]
         try:
@@ -908,16 +991,7 @@ class SinkExecutor:
             )
             raise
 
-        pending_identity = {
-            "error_hash": pending_outcome.error_hash,
-            "outcome": pending_outcome.outcome.value,
-            "path": pending_outcome.path.value,
-        }
-        routing_context = (
-            SinkEffectRoutingContext(outcome=pending_outcome.outcome, path=pending_outcome.path, error_hash=pending_outcome.error_hash)
-            if isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_audit_context
-            else None
-        )
+        requires_audit_context = isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_audit_context
         canonical_rows: list[dict[str, object]] = []
         for row in rows:
             normalized = canonical_json_loads(pipeline_canonical_json(row))
@@ -926,7 +1000,12 @@ class SinkExecutor:
             canonical_rows.append(normalized)
         candidates_list = []
         for token, row in zip(tokens, canonical_rows, strict=True):
-            member_context = routing_context
+            member_error_hash = member_error_hashes[token.token_id]
+            member_context = (
+                SinkEffectRoutingContext(outcome=pending_outcome.outcome, path=pending_outcome.path, error_hash=member_error_hash)
+                if requires_audit_context
+                else None
+            )
             if isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_error_reason:
                 from elspeth.engine.executors.sink_error_reason import resolve_sink_error_reason
 
@@ -943,7 +1022,7 @@ class SinkExecutor:
                         sink_name=sink_name,
                         outcome=pending_outcome.outcome,
                         path=pending_outcome.path,
-                        error_hash=pending_outcome.error_hash,
+                        error_hash=member_error_hash,
                     ),
                 )
             if isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_disposition_reason:
@@ -962,7 +1041,7 @@ class SinkExecutor:
                         sink_name=sink_name,
                         outcome=pending_outcome.outcome,
                         path=pending_outcome.path,
-                        error_hash=pending_outcome.error_hash,
+                        error_hash=member_error_hash,
                         row=row,
                     ),
                 )
@@ -970,7 +1049,15 @@ class SinkExecutor:
                 SinkEffectMemberCandidate(
                     token_id=token.token_id,
                     row=row,
-                    pending_identity=member_context.pending_identity() if member_context is not None else pending_identity,
+                    pending_identity=(
+                        member_context.pending_identity()
+                        if member_context is not None
+                        else {
+                            "error_hash": member_error_hash,
+                            "outcome": pending_outcome.outcome.value,
+                            "path": pending_outcome.path.value,
+                        }
+                    ),
                     routing_context=member_context,
                 )
             )
@@ -1010,7 +1097,7 @@ class SinkExecutor:
                 path=pending_outcome.path,
                 sink_name=sink_name,
                 join_group_id=(join_group_id_by_token[member.token_id] if pending_outcome.path is TerminalPath.COALESCED else None),
-                error_hash=pending_outcome.error_hash,
+                error_hash=member_error_hashes[member.token_id],
             )
             for member in members
         )
@@ -1056,16 +1143,49 @@ class SinkExecutor:
             ),
             cast(_SinkEffectAdapter, effect_adapter),  # live capability was admitted; replay adapter is owned
         )
-        requested_token_ids = tuple(member.token_id for member in members)
+        partition = self._durable_partition(
+            sink=sink,
+            sink_node_id=sink_node_id,
+            role=SinkEffectRole.PRIMARY,
+            token_ids=tuple(member.token_id for member in members),
+        )
+        diversions: list[RowDiversion] = []
+        diversion_error_hashes: dict[int, str] = {}
+        diversion_reason_hashes: dict[int, str] = {}
+        for index, token in enumerate(tokens):
+            if token.token_id not in partition.diversion_by_token:
+                continue
+            diversion = partition.diversion_by_token[token.token_id]
+            diversions.append(RowDiversion(row_index=index, reason=diversion.reason, row_data=token.row_data.to_dict()))
+            diversion_error_hashes[index] = diversion.error_hash
+            diversion_reason_hashes[index] = diversion.reason_hash
+        return _EffectPrimaryWrite(
+            artifact=result.artifact,
+            diversions=tuple(diversions),
+            diversion_error_hashes=diversion_error_hashes,
+            diversion_reason_hashes=diversion_reason_hashes,
+            accepted_token_ids=partition.accepted_token_ids,
+            primary_effect_id_by_token=partition.effect_id_by_token,
+        )
+
+    def _durable_partition(
+        self,
+        *,
+        sink: SinkProtocol,
+        sink_node_id: str,
+        role: SinkEffectRole,
+        token_ids: tuple[str, ...],
+    ) -> _DurablePartition:
+        """Read which of these rows the output accepted, and why it refused the others."""
         durable_members = self._execution.sink_effects.get_members_for_tokens(
             run_id=self._run_id,
             sink_node_id=sink_node_id,
-            role=SinkEffectRole.PRIMARY,
-            token_ids=requested_token_ids,
+            role=role,
+            token_ids=token_ids,
         )
-        if {member.token_id for member in durable_members} != set(requested_token_ids):
-            raise AuditIntegrityError("durable effect partition does not cover every requested primary token")
-        caller_index_by_token = {token.token_id: index for index, token in enumerate(tokens)}
+        requested = frozenset(token_ids)
+        if {member.token_id for member in durable_members} != requested:
+            raise AuditIntegrityError("durable effect partition does not cover every requested token")
         # A recovered batch may span several effects whose member ordinals each
         # restart at zero, so dispositions and attribution are keyed by
         # (effect_id, ordinal), never by ordinal alone (elspeth-a6eba4b4e2).
@@ -1095,6 +1215,9 @@ class SinkExecutor:
             if effect is None:
                 raise AuditIntegrityError("durable effect partition references a missing effect")
             plan = SinkEffectCoordinator._load_plan(effect)
+            # The caller may hold only some rows of a finished effect, so the plan
+            # is held to the effect's own members and not to this batch.
+            SinkEffectCoordinator._require_plan_members(plan, len(self._execution.sink_effects.get_members(effect_id)))
             plan_evidence = deep_thaw(plan.safe_evidence)
             if type(plan_evidence) is not dict:
                 raise AuditIntegrityError("durable effect plan evidence must be an object")
@@ -1125,45 +1248,42 @@ class SinkExecutor:
                 else:
                     attempt_attribution = []
                 merge_attribution(effect_id, attempt_attribution)
-        if returned_by_ordinal and set(returned_by_ordinal) != {ordinal for _effect_id, ordinal in diverted_keys}:
+        # The live log holds what this process refused. After a cut, rows that an
+        # earlier process refused are known from durable attribution alone; the
+        # next check requires that attribution for every one of them.
+        if not {(effect_ids[0], ordinal) for ordinal in returned_by_ordinal} <= diverted_keys:
             raise AuditIntegrityError("effect result diversion evidence does not match the durable member partition")
-        if set(attribution_by_key) != diverted_keys:
+        # A finished effect can also have refused rows whose end was recorded
+        # before a cut; those are not asked for again.
+        already_ended = attribution_by_key.keys() - diverted_keys
+        if already_ended:
+            recorded_as_diverted = {
+                (member.effect_id, member.ordinal)
+                for effect_id in {effect_id for effect_id, _ordinal in already_ended}
+                for member in self._execution.sink_effects.get_members(effect_id)
+                if member.prepared_disposition == "diverted" and member.token_id not in requested
+            }
+            if not already_ended <= recorded_as_diverted:
+                raise AuditIntegrityError("effect attributes a diversion to a member it did not divert")
+        if not diverted_keys <= attribution_by_key.keys():
             raise AuditIntegrityError("effect is missing durable diversion attribution")
-        diversions: list[RowDiversion] = []
-        diversion_error_hashes: dict[int, str] = {}
-        diversion_reason_hashes: dict[int, str] = {}
-        token_by_id = {token.token_id: token for token in tokens}
-        for diverted_key in sorted(diverted_keys):
-            _diverted_effect_id, durable_ordinal = diverted_key
-            durable = durable_by_key[diverted_key]
-            caller_index = caller_index_by_token[durable.token_id]
-            returned = None
-            if durable_ordinal in returned_by_ordinal:
-                returned = returned_by_ordinal[durable_ordinal]
+        diversion_by_token: dict[str, _MemberDiversion] = {}
+        for diverted_key in diverted_keys:
+            _effect_id, ordinal = diverted_key
             reason_hash, error_hash = attribution_by_key[diverted_key]
-            if returned is None:
-                reason = f"effect-diversion:{reason_hash}"
-            else:
-                reason = returned.reason
+            if ordinal in returned_by_ordinal:
+                reason = returned_by_ordinal[ordinal].reason
                 if stable_hash({"diversion_reason": reason}) != reason_hash or compute_error_hash(reason) != error_hash:
                     raise AuditIntegrityError("live reason disagrees with durable attribution")
-            diversions.append(
-                RowDiversion(
-                    row_index=caller_index,
-                    reason=reason,
-                    row_data=token_by_id[durable.token_id].row_data.to_dict(),
-                )
+            else:
+                reason = f"effect-diversion:{reason_hash}"
+            diversion_by_token[durable_by_key[diverted_key].token_id] = _MemberDiversion(
+                reason=reason, reason_hash=reason_hash, error_hash=error_hash
             )
-            diversion_error_hashes[caller_index] = error_hash
-            diversion_reason_hashes[caller_index] = reason_hash
-        accepted_token_ids = frozenset(member.token_id for member in durable_members if member.prepared_disposition == "accepted")
-        return _EffectPrimaryWrite(
-            artifact=result.artifact,
-            diversions=tuple(diversions),
-            diversion_error_hashes=diversion_error_hashes,
-            diversion_reason_hashes=diversion_reason_hashes,
-            accepted_token_ids=accepted_token_ids,
-            primary_effect_id_by_token={member.token_id: member.effect_id for member in durable_members},
+        return _DurablePartition(
+            effect_id_by_token={member.token_id: member.effect_id for member in durable_members},
+            accepted_token_ids=frozenset(member.token_id for member in durable_members if member.prepared_disposition == "accepted"),
+            diversion_by_token=diversion_by_token,
         )
 
     @staticmethod
@@ -1220,8 +1340,13 @@ class SinkExecutor:
         step_in_pipeline: int,
         ctx: PluginContext,
         on_token_written: Callable[[TokenInfo], None] | None,
-    ) -> int:
-        """Publish one linked failsink effect and then close its per-member primary anchors."""
+    ) -> DiversionCounts:
+        """Publish one linked failsink effect and then close its per-member primary anchors.
+
+        A row the failsink refuses as well is discarded there: a failsink's own
+        ``on_write_failure`` is always ``discard``. So is a row without a field
+        the failsink requires; it does not reach the effect.
+        """
         if self._factory is None or failsink.node_id is None:
             raise OrchestrationInvariantError("linked failsink effects require an owning factory and sink node")
         failsink_node_id = failsink.node_id
@@ -1242,18 +1367,16 @@ class SinkExecutor:
             if source_run is None:
                 raise AuditIntegrityError("linked failsink source run ancestry is missing")
             run = source_run
-        stable_timestamp = run.started_at.astimezone(UTC).isoformat()
-        enriched_rows: list[dict[str, object]] = []
-        enriched_by_token: dict[str, dict[str, object]] = {}
-        diverted_tokens: list[TokenInfo] = []
-        for token, index, _state in primary_divert_states:
+        stable_timestamp = SinkEffectCoordinator._utc(run.started_at).isoformat()
+        fallback_rows: list[_FallbackRow] = []
+        for token, index, primary_state in primary_divert_states:
             diversion = diversion_by_index[index]
             reason_hash = diversion_reason_hashes[index]
             raw_row = {
                 **diversion.row_data,
-                "__diversion_reason": f"effect-diversion:{reason_hash}",
-                "__diverted_from": sink_name,
-                "__diversion_timestamp": stable_timestamp,
+                DIVERSION_REASON_FIELD: f"effect-diversion:{reason_hash}",
+                DIVERTED_FROM_FIELD: sink_name,
+                DIVERSION_TIMESTAMP_FIELD: stable_timestamp,
             }
             try:
                 row = normalize_for_canonical(raw_row)
@@ -1261,179 +1384,30 @@ class SinkExecutor:
                 raise AuditIntegrityError(
                     f"Sink effect lineage audit integrity violation: member {token.token_id!r} has non-canonical sink-boundary input"
                 ) from exc
-            enriched_rows.append(row)
-            enriched_by_token[token.token_id] = row
-            diverted_tokens.append(token)
+            fallback_rows.append(_FallbackRow(_UnpromisedRow(token, row), index, primary_state))
 
-        failsink_states, failsink_durable_member_ids = self._open_or_reuse_effect_states(
-            tokens=diverted_tokens,
-            rows=enriched_rows,
+        enriched = [entry.enriched for entry in fallback_rows]
+        refused = self._rows_without_required_fields(failsink, sink_node_id=failsink_node_id, rows=enriched)
+        failsink_states = self._reuse_or_open_states(
+            rows=[row for row in enriched if row.token.token_id in refused],
             sink_node_id=failsink_node_id,
             step_in_pipeline=step_in_pipeline + 1,
-            role=SinkEffectRole.FAILSINK,
         )
-        try:
-            self._run_sink_boundary_checks(
-                sink=failsink,
-                rows=enriched_rows,
-                tokens=diverted_tokens,
-                run_id=self._run_id,
-                node_id=failsink_node_id,
-                row_contracts=None,
-                run_mode=ctx.run_mode,
+        writable = [entry for entry in fallback_rows if entry.enriched.token.token_id not in refused]
+        if writable:
+            partition, written_states = self._publish_fallback_effect(
+                failsink=failsink,
+                failsink_name=failsink_name,
+                failsink_node_id=failsink_node_id,
+                failsink_effect_mode=failsink_effect_mode,
+                primary_effect_id_by_token=primary_effect_id_by_token,
+                fallback_rows=writable,
+                diversion_error_hashes=diversion_error_hashes,
+                step_in_pipeline=step_in_pipeline,
+                ctx=ctx,
             )
-            self._validate_sink_input(failsink, enriched_rows, skip_schema=True)
-        except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
-            # Terminalize fresh open failsink members and their primary divert
-            # anchors. Durable members retain their recovery witnesses.
-            boundary_error = self._build_boundary_error(exc=violation, phase="failsink_write")
-            failing = [
-                (token, state)
-                for token, state in failsink_states
-                if type(state) is NodeStateOpen and token.token_id not in failsink_durable_member_ids
-            ]
-            failing_ids = {token.token_id for token, _state in failing}
-            self._complete_states_failed(
-                states=failing,
-                duration_ms=0.0,
-                error=boundary_error,
-            )
-            self._complete_states_failed(
-                states=[
-                    (token, state)
-                    for token, _index, state in primary_divert_states
-                    if type(state) is NodeStateOpen and token.token_id in failing_ids
-                ],
-                duration_ms=0.0,
-                error=boundary_error,
-            )
-            self._record_boundary_failure_outcomes(
-                tokens=[token for token, _state in failing],
-                sink_name=failsink_name,
-                phase="failsink_write",
-                violation=violation,
-            )
-            # No failsink effect was reserved for this attempt's fresh members.
-            # The primary effect already completed its operation, so record
-            # the boundary rejection as a failed operation here.
-            self._record_boundary_failure_operation(
-                sink_node_id=failsink_node_id,
-                sink_name=failsink_name,
-                violation=violation,
-            )
-            raise
-        if isinstance(failsink, SinkEffectAuditContextCapability) and (
-            failsink.requires_error_reason or failsink.requires_disposition_reason
-        ):
-            from elspeth.contracts.errors import SinkEffectCapabilityError
-
-            raise SinkEffectCapabilityError("Readable CSV error retention lacks a durable linked-diversion cause")
-        candidates = tuple(
-            SinkEffectMemberCandidate(
-                token_id=token.token_id,
-                row=enriched_by_token[token.token_id],
-                pending_identity={
-                    "error_hash": diversion_error_hashes[index],
-                    "outcome": TerminalOutcome.TRANSIENT.value,
-                    "path": TerminalPath.SINK_FALLBACK_TO_FAILSINK.value,
-                    "primary_effect_id": primary_effect_id_by_token[token.token_id],
-                },
-                primary_effect_id=primary_effect_id_by_token[token.token_id],
-                routing_context=(
-                    SinkEffectRoutingContext(
-                        outcome=TerminalOutcome.TRANSIENT,
-                        path=TerminalPath.SINK_FALLBACK_TO_FAILSINK,
-                        error_hash=diversion_error_hashes[index],
-                        primary_effect_id=primary_effect_id_by_token[token.token_id],
-                    )
-                    if isinstance(failsink, SinkEffectAuditContextCapability) and failsink.requires_audit_context
-                    else None
-                ),
-            )
-            for token, index, _state in primary_divert_states
-        )
-        members = resolve_sink_effect_members(self._factory, candidates)  # type: ignore[arg-type]
-        config_hash, requested_target_hash = compute_pipeline_effect_request_hashes(
-            run_id=self._run_id,
-            sink_node_id=failsink_node_id,
-            role=SinkEffectRole.FAILSINK,
-            sink_config={
-                "effect_mode": failsink_effect_mode,
-                "sink_name": failsink_name,
-                "sink_type": f"{type(failsink).__module__}.{type(failsink).__qualname__}",
-            },
-            target_config=dict(failsink.config),
-            members=members,
-        )
-        reservation = SinkEffectReservationRequest(
-            run_id=self._run_id,
-            sink_node_id=failsink_node_id,
-            role=SinkEffectRole.FAILSINK,
-            input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
-            requested_target_hash=requested_target_hash,
-            members=members,
-            audit_export_snapshot_id=None,
-            config_hash=config_hash,
-            replacing_target=True,
-            primary_effect_id=None,
-        )
-        caller_index_by_token = {token.token_id: index for token, index, _state in primary_divert_states}
-        finalization_members = tuple(
-            SinkEffectFinalizationMember(
-                ordinal=member.ordinal,
-                output_data={"row": dict(member.row)},
-                duration_ms=0.0,
-                outcome=TerminalOutcome.TRANSIENT,
-                path=TerminalPath.SINK_FALLBACK_TO_FAILSINK,
-                sink_name=failsink_name,
-                error_hash=diversion_error_hashes[caller_index_by_token[member.token_id]],
-            )
-            for member in members
-        )
-        failsink._reset_diversion_log()
-        effect_adapter: SinkProtocol | VirtualReplaySinkEffect
-        if ctx.run_mode is RunMode.LIVE:
-            effect_adapter = failsink
-        else:
-            if ctx.replay_from is None:
-                raise OrchestrationInvariantError("replay failsink execution requires a source run")
-            effect_adapter = VirtualReplaySinkEffect(
-                factory=self._factory, source_run_id=ctx.replay_from, sink_node_id=failsink_node_id, role=SinkEffectRole.FAILSINK
-            )
-        http_factory = self._http_factory_for_sink(failsink_name, failsink, ctx)
-        result = SinkEffectCoordinator(
-            bind_original_headers=failsink.bind_original_header_contract
-            if ctx.run_mode is RunMode.LIVE and failsink.needs_resume_field_resolution
-            else None,
-            factory=self._factory,
-            worker_id=self._worker_id,
-            coordination_token=self._require_coordination_token(),
-            clock=self._clock,
-            fault_hook=self._sink_effect_fault_hook,
-            shutdown_event=self._shutdown_event,
-            check_coordination_latch=self._check_coordination_latch,
-            make_shutdown_error=self._make_shutdown_error,
-            http_post_factory=http_factory,
-            http_environment=(
-                SinkEffectHTTPEnvironment(telemetry_emit=ctx.telemetry_emit, rate_limit_registry=ctx.rate_limit_registry)
-                if http_factory is not None
-                else None
-            ),
-        ).execute_with_lease_wait(
-            SinkEffectExecutionRequest(
-                reservation=reservation,
-                effect_input=SinkEffectPipelineMembersInput(
-                    members=members,
-                    target_snapshot_members=members,
-                    target_delivered_member_count=len(members),
-                ),
-                finalization_members=finalization_members,
-            ),
-            cast(_SinkEffectAdapter, effect_adapter),
-        )
-        durable = self._execution.sink_effects.get_members(result.effect.effect_id)
-        if any(member.prepared_disposition != "accepted" for member in durable):
-            raise FrameworkBugError(f"Failsink '{failsink_name}' diverted a linked failsink member")
+            refused.update(partition.diversion_by_token)
+            failsink_states.extend(written_states)
 
         for token, index, primary_state in primary_divert_states:
             current = self._execution.get_node_state(primary_state.state_id)
@@ -1476,24 +1450,317 @@ class SinkExecutor:
                     raise AuditIntegrityError("finalized linked failsink has divergent primary routing evidence")
             else:
                 raise AuditIntegrityError("finalized linked failsink primary anchor is not OPEN or FAILED")
-            if on_token_written is not None:
+            if on_token_written is not None and token.token_id not in refused:
                 on_token_written(token)
-        return len(primary_divert_states)
+        discard_count = self._handle_discard_diversions(
+            divert_states=[(token, state, refused[token.token_id]) for token, state in failsink_states if token.token_id in refused],
+            on_token_written=on_token_written,
+        )
+        return DiversionCounts(failsink_mode=len(primary_divert_states) - discard_count, discard_mode=discard_count)
+
+    def _rows_without_required_fields(
+        self, sink: SinkProtocol, *, sink_node_id: str, rows: Sequence[_UnpromisedRow]
+    ) -> dict[str, _MemberDiversion]:
+        """Name, per row, the fields the sink requires and the row lacks (ADR-017).
+
+        A row that its source or another output refused can lack a field because
+        of what made it be refused, so the violation reaches only that row.
+
+        A required field that the row carries under its normalized name is not
+        missing: the setting spells it as in the header. That is no fault of the
+        row, and the boundary checks refuse it for the run.
+        """
+        refused: dict[str, _MemberDiversion] = {}
+        if not sink.declared_required_fields:
+            return refused
+        declared = DeclaredSpellings.of(reads=sink.declared_read_fields, creates=())
+        for token, row in rows:
+            if declared.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract):
+                continue
+            try:
+                run_boundary_checks(
+                    inputs=BoundaryInputs(
+                        plugin=sink,
+                        node_id=sink_node_id,
+                        run_id=self._run_id,
+                        row_id=token.row_id,
+                        token_id=token.token_id,
+                        static_contract=sink.declared_required_fields,
+                        row_data=row,
+                        row_contract=None,
+                    ),
+                    outputs=BoundaryOutputs(),
+                )
+            except SinkRequiredFieldsViolation as violation:
+                reason = str(violation)
+                refused[token.token_id] = _MemberDiversion(
+                    reason=reason,
+                    reason_hash=stable_hash({"diversion_reason": reason}),
+                    error_hash=compute_error_hash(reason),
+                    missing_fields=violation,
+                )
+        return refused
+
+    def _discard_rejected_rows_without_required_fields(
+        self,
+        sink: SinkProtocol,
+        *,
+        sink_node_id: str,
+        step_in_pipeline: int,
+        tokens: list[TokenInfo],
+        on_token_written: Callable[[TokenInfo], None] | None,
+    ) -> frozenset[str]:
+        """Discard the source-rejected rows that lack a field their output requires; return their tokens.
+
+        Why the source rejected a row stays on its state there; what the output
+        needs goes on its state here.
+        """
+        rejected = [_UnpromisedRow(token, token.row_data.to_dict()) for token in tokens]
+        refused = self._rows_without_required_fields(sink, sink_node_id=sink_node_id, rows=rejected)
+        states = self._reuse_or_open_states(
+            rows=[row for row in rejected if row.token.token_id in refused],
+            sink_node_id=sink_node_id,
+            step_in_pipeline=step_in_pipeline,
+        )
+        self._handle_discard_diversions(
+            divert_states=[(token, state, refused[token.token_id]) for token, state in states], on_token_written=on_token_written
+        )
+        return frozenset(refused)
+
+    def _reuse_or_open_states(
+        self,
+        *,
+        rows: Sequence[_UnpromisedRow],
+        sink_node_id: str,
+        step_in_pipeline: int,
+    ) -> list[tuple[TokenInfo, NodeState]]:
+        """Return each row's state at a sink that writes no effect for it; a state from before a cut is used again."""
+        if self._factory is None:
+            raise OrchestrationInvariantError("sink state recovery requires the owning RecorderFactory")
+        states: list[tuple[TokenInfo, NodeState]] = []
+        fresh: list[_UnpromisedRow] = []
+        for entry in rows:
+            token = entry.token
+            earlier = [state for state in self._factory.query.get_node_states_for_token(token.token_id) if state.node_id == sink_node_id]
+            if earlier:
+                states.append((token, max(earlier, key=lambda state: (state.attempt, state.started_at, state.state_id))))
+            else:
+                fresh.append(entry)
+        if fresh:
+            states.extend(
+                self._open_primary_states(
+                    tokens=[entry.token for entry in fresh],
+                    rows=[entry.row for entry in fresh],
+                    sink_node_id=sink_node_id,
+                    step_in_pipeline=step_in_pipeline,
+                )
+            )
+        return states
+
+    def _publish_fallback_effect(
+        self,
+        *,
+        failsink: SinkProtocol,
+        failsink_name: str,
+        failsink_node_id: str,
+        failsink_effect_mode: str,
+        primary_effect_id_by_token: Mapping[str, str],
+        fallback_rows: Sequence[_FallbackRow],
+        diversion_error_hashes: Mapping[int, str],
+        step_in_pipeline: int,
+        ctx: PluginContext,
+    ) -> tuple[_DurablePartition, list[tuple[TokenInfo, NodeState]]]:
+        """Write the refused rows to the failsink as one effect; return what it accepted and the rows' states there."""
+        if self._factory is None:
+            raise OrchestrationInvariantError("linked failsink effects require an owning factory")
+        diverted_tokens = [entry.enriched.token for entry in fallback_rows]
+        enriched_rows = [entry.enriched.row for entry in fallback_rows]
+        failsink_states, failsink_durable_member_ids = self._open_or_reuse_effect_states(
+            tokens=diverted_tokens,
+            rows=enriched_rows,
+            sink_node_id=failsink_node_id,
+            step_in_pipeline=step_in_pipeline + 1,
+            role=SinkEffectRole.FAILSINK,
+        )
+        try:
+            self._run_sink_boundary_checks(
+                sink=failsink,
+                rows=enriched_rows,
+                tokens=diverted_tokens,
+                run_id=self._run_id,
+                node_id=failsink_node_id,
+                row_contracts=None,
+                run_mode=ctx.run_mode,
+            )
+            self._validate_sink_input(failsink, enriched_rows, skip_schema=True)
+        except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
+            # Terminalize fresh open failsink members and their primary divert
+            # anchors. Durable members retain their recovery witnesses.
+            boundary_error = self._build_boundary_error(exc=violation, phase="failsink_write")
+            failing = [
+                (token, state)
+                for token, state in failsink_states
+                if type(state) is NodeStateOpen and token.token_id not in failsink_durable_member_ids
+            ]
+            failing_ids = {token.token_id for token, _state in failing}
+            self._complete_states_failed(
+                states=failing,
+                duration_ms=0.0,
+                error=boundary_error,
+            )
+            self._complete_states_failed(
+                states=[
+                    (token, state)
+                    for (token, _row), _index, state in fallback_rows
+                    if type(state) is NodeStateOpen and token.token_id in failing_ids
+                ],
+                duration_ms=0.0,
+                error=boundary_error,
+            )
+            self._record_boundary_failure_outcomes(
+                tokens=[token for token, _state in failing],
+                sink_name=failsink_name,
+                phase="failsink_write",
+                violation=violation,
+            )
+            # No failsink effect was reserved for this attempt's fresh members.
+            # The primary effect already completed its operation, so record
+            # the boundary rejection as a failed operation here.
+            self._record_boundary_failure_operation(
+                sink_node_id=failsink_node_id,
+                sink_name=failsink_name,
+                violation=violation,
+            )
+            raise
+        if isinstance(failsink, SinkEffectAuditContextCapability) and (
+            failsink.requires_error_reason or failsink.requires_disposition_reason
+        ):
+            from elspeth.contracts.errors import SinkEffectCapabilityError
+
+            raise SinkEffectCapabilityError("Readable CSV error retention lacks a durable linked-diversion cause")
+        candidates = tuple(
+            SinkEffectMemberCandidate(
+                token_id=token.token_id,
+                row=row,
+                pending_identity={
+                    "error_hash": diversion_error_hashes[index],
+                    "outcome": TerminalOutcome.TRANSIENT.value,
+                    "path": TerminalPath.SINK_FALLBACK_TO_FAILSINK.value,
+                    "primary_effect_id": primary_effect_id_by_token[token.token_id],
+                },
+                primary_effect_id=primary_effect_id_by_token[token.token_id],
+                routing_context=(
+                    SinkEffectRoutingContext(
+                        outcome=TerminalOutcome.TRANSIENT,
+                        path=TerminalPath.SINK_FALLBACK_TO_FAILSINK,
+                        error_hash=diversion_error_hashes[index],
+                        primary_effect_id=primary_effect_id_by_token[token.token_id],
+                    )
+                    if isinstance(failsink, SinkEffectAuditContextCapability) and failsink.requires_audit_context
+                    else None
+                ),
+            )
+            for (token, row), index, _state in fallback_rows
+        )
+        members = resolve_sink_effect_members(self._factory, candidates)  # type: ignore[arg-type]
+        config_hash, requested_target_hash = compute_pipeline_effect_request_hashes(
+            run_id=self._run_id,
+            sink_node_id=failsink_node_id,
+            role=SinkEffectRole.FAILSINK,
+            sink_config={
+                "effect_mode": failsink_effect_mode,
+                "sink_name": failsink_name,
+                "sink_type": f"{type(failsink).__module__}.{type(failsink).__qualname__}",
+            },
+            target_config=dict(failsink.config),
+            members=members,
+        )
+        reservation = SinkEffectReservationRequest(
+            run_id=self._run_id,
+            sink_node_id=failsink_node_id,
+            role=SinkEffectRole.FAILSINK,
+            input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+            requested_target_hash=requested_target_hash,
+            members=members,
+            audit_export_snapshot_id=None,
+            config_hash=config_hash,
+            replacing_target=True,
+            primary_effect_id=None,
+        )
+        caller_index_by_token = {entry.enriched.token.token_id: entry.caller_index for entry in fallback_rows}
+        finalization_members = tuple(
+            SinkEffectFinalizationMember(
+                ordinal=member.ordinal,
+                output_data={"row": dict(member.row)},
+                duration_ms=0.0,
+                outcome=TerminalOutcome.TRANSIENT,
+                path=TerminalPath.SINK_FALLBACK_TO_FAILSINK,
+                sink_name=failsink_name,
+                error_hash=diversion_error_hashes[caller_index_by_token[member.token_id]],
+            )
+            for member in members
+        )
+        failsink._reset_diversion_log()
+        effect_adapter: SinkProtocol | VirtualReplaySinkEffect
+        if ctx.run_mode is RunMode.LIVE:
+            effect_adapter = failsink
+        else:
+            if ctx.replay_from is None:
+                raise OrchestrationInvariantError("replay failsink execution requires a source run")
+            effect_adapter = VirtualReplaySinkEffect(
+                factory=self._factory, source_run_id=ctx.replay_from, sink_node_id=failsink_node_id, role=SinkEffectRole.FAILSINK
+            )
+        http_factory = self._http_factory_for_sink(failsink_name, failsink, ctx)
+        SinkEffectCoordinator(
+            bind_original_headers=failsink.bind_original_header_contract
+            if ctx.run_mode is RunMode.LIVE and failsink.needs_resume_field_resolution
+            else None,
+            factory=self._factory,
+            worker_id=self._worker_id,
+            coordination_token=self._require_coordination_token(),
+            clock=self._clock,
+            fault_hook=self._sink_effect_fault_hook,
+            shutdown_event=self._shutdown_event,
+            check_coordination_latch=self._check_coordination_latch,
+            make_shutdown_error=self._make_shutdown_error,
+            http_post_factory=http_factory,
+            http_environment=(
+                SinkEffectHTTPEnvironment(telemetry_emit=ctx.telemetry_emit, rate_limit_registry=ctx.rate_limit_registry)
+                if http_factory is not None
+                else None
+            ),
+        ).execute_with_lease_wait(
+            SinkEffectExecutionRequest(
+                reservation=reservation,
+                effect_input=SinkEffectPipelineMembersInput(
+                    members=members,
+                    target_snapshot_members=members,
+                    target_delivered_member_count=len(members),
+                ),
+                finalization_members=finalization_members,
+            ),
+            cast(_SinkEffectAdapter, effect_adapter),
+        )
+        partition = self._durable_partition(
+            sink=failsink,
+            sink_node_id=failsink_node_id,
+            role=SinkEffectRole.FAILSINK,
+            token_ids=tuple(token.token_id for token in diverted_tokens),
+        )
+        return partition, failsink_states
 
     def _handle_discard_diversions(
         self,
         *,
-        primary_divert_states: list[tuple[TokenInfo, int, NodeState]],
-        diversion_by_index: Mapping[int, RowDiversion],
-        diversion_error_hashes: Mapping[int, str],
-        diversion_reason_hashes: Mapping[int, str],
+        divert_states: list[tuple[TokenInfo, NodeState, _MemberDiversion]],
         on_token_written: Callable[[TokenInfo], None] | None,
     ) -> int:
-        """PHASE 3 (discard mode): drop diverted tokens with a FAILED primary state.
+        """PHASE 3 (discard mode): drop diverted tokens with a FAILED state at the output that refused them.
 
-        No routing_event (no DAG edge for discard) and no failsink write — the
-        row does not reach its destination. Records SINK_DISCARDED outcomes and
-        checkpoints. Returns the number of discarded tokens.
+        That output is the primary sink, or the failsink when it refuses a row
+        as well. No routing_event (no DAG edge for discard) — the row does not
+        reach its destination. Records SINK_DISCARDED outcomes and checkpoints.
+        Returns the number of discarded tokens.
 
         The FAILED state's error is this token's ONLY disclosure of why the sink
         refused the row: discard-mode leaves no operation failed (the batch
@@ -1511,26 +1778,24 @@ class SinkExecutor:
         that field can afford to vary where ``output_data`` cannot.
         """
         discard_count = 0
-        # Discard mode: complete primary states and record DIVERTED outcomes.
-        # No routing_event (no DAG edge for discard), no failsink write.
-        for token, idx, primary_state in primary_divert_states:
-            recovery_stable_reason = f"effect-diversion:{diversion_reason_hashes[idx]}"
+        for token, state, diversion in divert_states:
+            recovery_stable_reason = f"effect-diversion:{diversion.reason_hash}"
             # The sink's own words when they can be disclosed verbatim, else the
             # hash form; the reason hash rides along in `context` either way, so
             # the recorded text always checks out against the durable evidence.
-            disclosed_reason = self._disclosable_diversion_reason(
-                reason=diversion_by_index[idx].reason,
-                reason_hash=diversion_reason_hashes[idx],
-            )
+            disclosed_reason = self._disclosable_diversion_reason(reason=diversion.reason, reason_hash=diversion.reason_hash)
 
             # FAILED — the row didn't reach its destination (discarded).
             discard_error = ExecutionError(
                 exception=disclosed_reason,
                 exception_type="SinkDiscard",
                 phase="write",
-                context={"diversion_reason_hash": diversion_reason_hashes[idx]},
+                context={
+                    **({} if diversion.missing_fields is None else diversion.missing_fields.to_audit_dict()),
+                    "diversion_reason_hash": diversion.reason_hash,
+                },
             )
-            current = self._execution.get_node_state(primary_state.state_id)
+            current = self._execution.get_node_state(state.state_id)
             if isinstance(current, NodeStateOpen):
                 self._execution.complete_node_state(
                     member_token=self._require_coordination_token().membership,
@@ -1541,9 +1806,9 @@ class SinkExecutor:
                     error=discard_error,
                 )
             elif not isinstance(current, NodeStateFailed):
-                raise AuditIntegrityError("recovered sink discard primary anchor is not OPEN or FAILED")
+                raise AuditIntegrityError("recovered sink discard anchor is not OPEN or FAILED")
 
-            error_hash = diversion_error_hashes[idx]
+            error_hash = diversion.error_hash
             # ADR-019: discard-mode diversions are predicate-input
             # failures, not transient failsink bookkeeping.
             existing = self._data_flow.get_token_outcome(token.token_id)
@@ -1571,7 +1836,7 @@ class SinkExecutor:
         # Checkpoint diverted tokens — discard recording is now durable.
         # Discard is idempotent, but checkpointing keeps resume state consistent.
         if on_token_written is not None:
-            for token, _idx, _state in primary_divert_states:
+            for token, _state, _diversion in divert_states:
                 try:
                     on_token_written(token)
                 except (RunLeadershipLostError, RunMembershipLostError):
@@ -1596,6 +1861,7 @@ class SinkExecutor:
         sink_name: str,
         pending_outcome: PendingOutcome | None,
         join_group_id_by_token: Mapping[str, str | None],
+        error_hash_by_token: Mapping[str, str | None],
         effect_mode: str | None = None,
         failsink: SinkProtocol | None = None,
         failsink_name: str | None = None,
@@ -1634,6 +1900,10 @@ class SinkExecutor:
                     TokenInfo, so this map is the only source for the COALESCED
                     finalization member's join_group_id. Callers pass an
                     all-None map for non-coalesce lanes.
+            error_hash_by_token: Per-token error reference. The rows of one batch
+                    share an outcome and path but can have failed for different
+                    reasons, so the map names exactly the batch's tokens. A
+                    missing or extra token is refused.
             effect_mode: Validated sink-effect mode. Required for non-empty batches.
             failsink: Resolved failsink instance (or None for discard mode)
             failsink_name: Config-level name of the failsink (for outcome recording)
@@ -1670,13 +1940,25 @@ class SinkExecutor:
                 f"Sink '{sink_name}' received pending_outcome=None — all sink-bound tokens must have a PendingOutcome."
             )
 
-        # Extract exact member payloads for effect identity and preparation.
-        rows = [t.row_data.to_dict() for t in tokens]
-
         # Sink must have node_id assigned by orchestrator before execution
         if sink.node_id is None:
             raise OrchestrationInvariantError(f"Sink '{sink.name}' executed without node_id - orchestrator bug")
         sink_node_id: str = sink.node_id
+
+        discarded_at_sink = 0
+        if pending_outcome.path is TerminalPath.QUARANTINED_AT_SOURCE:
+            discarded = self._discard_rejected_rows_without_required_fields(
+                sink, sink_node_id=sink_node_id, step_in_pipeline=step_in_pipeline, tokens=tokens, on_token_written=on_token_written
+            )
+            discarded_at_sink = len(discarded)
+            tokens = [token for token in tokens if token.token_id not in discarded]
+            if not tokens:
+                return None, DiversionCounts(discard_mode=discarded_at_sink)
+            join_group_id_by_token = {key: value for key, value in join_group_id_by_token.items() if key not in discarded}
+            error_hash_by_token = {key: value for key, value in error_hash_by_token.items() if key not in discarded}
+
+        # Extract exact member payloads for effect identity and preparation.
+        rows = [t.row_data.to_dict() for t in tokens]
 
         # Scope the sink row contract to the primary operation. The caller's
         # context may be reused by later operations with different row shapes.
@@ -1704,6 +1986,7 @@ class SinkExecutor:
             sink_name=sink_name,
             sink_node_id=sink_node_id,
             join_group_id_by_token=join_group_id_by_token,
+            error_hash_by_token=error_hash_by_token,
             ctx=primary_ctx,
         )
         diversions = effect_write.diversions
@@ -1736,8 +2019,7 @@ class SinkExecutor:
         # the pre-phase. These are the routing anchors — routing_event.state_id
         # points here. Failsink-mode tokens ALSO get a NEW state at the
         # failsink node (the destination).
-        failsink_count = 0
-        discard_count = 0
+        diversion_counts = DiversionCounts()
         if diverted_tokens:
             state_by_token_id = {token.token_id: state for token, state in all_states}
             primary_divert_states = [(token, idx, state_by_token_id[token.token_id]) for token, idx in diverted_tokens]
@@ -1748,7 +2030,7 @@ class SinkExecutor:
                     raise OrchestrationInvariantError("effect-capable failsink execution requires its name, mode, and routing edge")
                 failsink_ctx = ctx.for_contract(None)
                 failsink_ctx.state_id = None
-                failsink_count = self._handle_failsink_effect_diversions(
+                diversion_counts = self._handle_failsink_effect_diversions(
                     failsink=failsink,
                     failsink_name=failsink_name,
                     failsink_effect_mode=failsink_effect_mode,
@@ -1765,11 +2047,20 @@ class SinkExecutor:
                 )
             else:
                 discard_count = self._handle_discard_diversions(
-                    primary_divert_states=primary_divert_states,
-                    diversion_by_index=diversion_by_index,
-                    diversion_error_hashes=effect_write.diversion_error_hashes,
-                    diversion_reason_hashes=effect_write.diversion_reason_hashes,
+                    divert_states=[
+                        (
+                            token,
+                            state,
+                            _MemberDiversion(
+                                reason=diversion_by_index[index].reason,
+                                reason_hash=effect_write.diversion_reason_hashes[index],
+                                error_hash=effect_write.diversion_error_hashes[index],
+                            ),
+                        )
+                        for token, index, state in primary_divert_states
+                    ],
                     on_token_written=on_token_written,
                 )
+                diversion_counts = DiversionCounts(discard_mode=discard_count)
 
-        return artifact, DiversionCounts(failsink_mode=failsink_count, discard_mode=discard_count)
+        return artifact, replace(diversion_counts, discard_mode=diversion_counts.discard_mode + discarded_at_sink)

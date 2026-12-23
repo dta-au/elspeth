@@ -40,6 +40,7 @@ from elspeth.contracts.sink_effects import (
     AuditExportFormat,
     FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestagingSinkEffectCapability,
     SinkEffectContract,
@@ -101,6 +102,12 @@ def _validate_instance_extension_capabilities(sink: object, sink_name: object) -
         raise SinkEffectCapabilityError(
             f"Sink {sink_name!r} nominally declares effect restaging but does not implement a callable restage_effect method"
         )
+    if isinstance(sink, ReplanningSinkEffectCapability) and (
+        type(sink).effect_needs_new_plan is ReplanningSinkEffectCapability.effect_needs_new_plan or not callable(sink.effect_needs_new_plan)
+    ):
+        raise SinkEffectCapabilityError(
+            f"Sink {sink_name!r} nominally declares effect replanning but does not implement a callable effect_needs_new_plan method"
+        )
     if isinstance(sink, FreshMemberReconcileCapability) and (
         type(sink).reconcile_fresh_member_effect is FreshMemberReconcileCapability.reconcile_fresh_member_effect
         or not callable(sink.reconcile_fresh_member_effect)
@@ -122,6 +129,13 @@ def _validate_type_extension_capabilities(sink_type: type[object], sink_name: ob
         )
     if issubclass(sink_type, RestagingSinkEffectCapability) and sink_type.restage_effect is RestagingSinkEffectCapability.restage_effect:
         raise SinkEffectCapabilityError(f"Sink {sink_name!r} nominally declares effect restaging but does not implement restage_effect")
+    if (
+        issubclass(sink_type, ReplanningSinkEffectCapability)
+        and sink_type.effect_needs_new_plan is ReplanningSinkEffectCapability.effect_needs_new_plan
+    ):
+        raise SinkEffectCapabilityError(
+            f"Sink {sink_name!r} nominally declares effect replanning but does not implement effect_needs_new_plan"
+        )
     if (
         issubclass(sink_type, FreshMemberReconcileCapability)
         and sink_type.reconcile_fresh_member_effect is FreshMemberReconcileCapability.reconcile_fresh_member_effect
@@ -431,6 +445,13 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
     else:
         restaging_capable = False
         restaging_methods = ()
+    replanning_methods: tuple[object, ...]
+    if isinstance(sink, ReplanningSinkEffectCapability):
+        replanning_capable = True
+        replanning_methods = (sink.effect_needs_new_plan,)
+    else:
+        replanning_capable = False
+        replanning_methods = ()
     fresh_member_methods: tuple[object, ...]
     if isinstance(sink, FreshMemberReconcileCapability):
         fresh_member_capable = True
@@ -445,6 +466,7 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
         sink_type.effect_mode_remediation,
         member_capable,
         restaging_capable,
+        replanning_capable,
         fresh_member_capable,
         effect_sink._validate_sink_effect_capability_configuration,
         effect_sink.inspect_effect,
@@ -453,6 +475,7 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
         effect_sink.reconcile_effect,
         *member_methods,
         *restaging_methods,
+        *replanning_methods,
         *fresh_member_methods,
     )
 

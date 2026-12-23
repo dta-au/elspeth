@@ -14,7 +14,7 @@ Dependencies held by the coordinator:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.coordination import CoordinationToken
@@ -128,6 +128,39 @@ class SinkFlushCoordinator:
         self._checkpoints = checkpoints
         self._clock = clock
 
+    @staticmethod
+    def _open_writes_first(
+        factory: RecorderFactory,
+        run_id: str,
+        pending_tokens: PendingTokenMap,
+    ) -> Iterator[tuple[str, list[tuple[TokenInfo, PendingOutcome | None]]]]:
+        """Yield the rows of each write a cut left open, then every sink's remaining rows.
+
+        The writes to one output form a chain, and only this thread finishes
+        them. New rows reserved behind an open write would wait for work that
+        comes later in this same flush, so each open write goes first, with
+        exactly the rows it was reserved for. An open fallback write is
+        finished by writing the rows of the output that refused them.
+
+        The caller writes the yielded rows before it asks for the next item,
+        so they leave ``pending_tokens`` only once they are written.
+        """
+        if any(pending_tokens.values()):
+            open_effects = factory.execution.sink_effects.get_open_pipeline_effects(run_id)
+            if open_effects:
+                sink_name_by_token = {token.token_id: name for name, pairs in pending_tokens.items() for token, _pending in pairs}
+                for effect in open_effects:
+                    token_ids = {member.token_id for member in factory.execution.sink_effects.get_members(effect.effect_id)}
+                    if not token_ids <= sink_name_by_token.keys():
+                        # Not all of its rows are here, so it cannot be finished
+                        # now. The write that meets it below refuses by name.
+                        continue
+                    [sink_name] = {sink_name_by_token[token_id] for token_id in token_ids}
+                    pairs = pending_tokens[sink_name]
+                    yield sink_name, [pair for pair in pairs if pair[0].token_id in token_ids]
+                    pairs[:] = [pair for pair in pairs if pair[0].token_id not in token_ids]
+        yield from pending_tokens.items()
+
     def write_pending_to_sinks(
         self,
         factory: RecorderFactory,
@@ -214,7 +247,7 @@ class SinkFlushCoordinator:
         step = sink_step
         total_diversions = DiversionCounts()
 
-        for sink_name, token_outcome_pairs in pending_tokens.items():
+        for sink_name, token_outcome_pairs in self._open_writes_first(factory, run_id, pending_tokens):
             if not token_outcome_pairs:
                 continue
             if sink_name not in config.sinks:
@@ -252,15 +285,21 @@ class SinkFlushCoordinator:
                         f"created a DIVERT edge in from_plugin_instances()."
                     ) from exc
 
-            # Group tokens by pending_outcome for separate write() calls
-            # (sink_executor.write() takes a single PendingOutcome for all tokens in a batch)
-            # PendingOutcome carries error_hash for QUARANTINED tokens
-            def pending_sort_key(pair: tuple[TokenInfo, PendingOutcome | None]) -> tuple[bool, str, str, str]:
+            # Group tokens by (outcome, path) for separate write() calls: the
+            # counter reconciliation after a write is defined per pair, and the
+            # pairs are a small fixed set. The error reference is NOT part of
+            # the key. It differs per row whenever the message names a line or
+            # a position, and each group becomes one durable sink effect, so
+            # grouping by it made the number of effects grow with the number
+            # of distinct messages. It travels per token instead, like
+            # join_group_id. The sort is stable, so rows keep intake order
+            # within a group.
+            def pending_sort_key(pair: tuple[TokenInfo, PendingOutcome | None]) -> tuple[bool, str, str]:
                 pending = pair[1]
                 if pending is None:
-                    return (True, "", "", "")  # None sorts last
+                    return (True, "", "")  # None sorts last
                 outcome_value = pending.outcome.value if pending.outcome is not None else ""
-                return (False, outcome_value, pending.path.value, pending.error_hash or "")
+                return (False, outcome_value, pending.path.value)
 
             sorted_pairs = sorted(token_outcome_pairs, key=pending_sort_key)
 
@@ -272,6 +311,9 @@ class SinkFlushCoordinator:
                     group_tokens = [token for token, _pending in group_pairs]
                     join_group_id_by_token = {
                         token.token_id: (pending.join_group_id if pending is not None else None) for token, pending in group_pairs
+                    }
+                    error_hash_by_token = {
+                        token.token_id: (pending.error_hash if pending is not None else None) for token, pending in group_pairs
                     }
                     # Every queued token carries a durable PENDING_SINK handoff
                     # (``_route_to_sink`` refuses one without): drain outputs,
@@ -311,6 +353,7 @@ class SinkFlushCoordinator:
                             sink_name=sink_name,
                             pending_outcome=pending_outcome,
                             join_group_id_by_token=join_group_id_by_token,
+                            error_hash_by_token=error_hash_by_token,
                             effect_mode=effect_modes[sink_name],
                             failsink=failsink,
                             failsink_name=failsink_config_name,

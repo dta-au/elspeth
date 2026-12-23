@@ -230,7 +230,8 @@ or an image.
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52 and epoch-53 stores from earlier 0.8.21 builds. Adding
+  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds,
+  because the output write chains changed within epoch 54. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -558,6 +559,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   variable name.
 - Composer: a targeted plugin-schema read always returns the compact planner contract, and repair feedback no longer
   resends a contract already delivered in the same request.
+- A database output refuses only the row that has a field its table has no column for. The recorded reason names the
+  fields, and the row follows the output's `on_write_failure`.
+- A Dataverse output refuses only the row that cannot be sent, with a recorded reason, and the row follows the output's
+  `on_write_failure`: a row whose alternate key is missing, empty or not text, a row without a mapped field, a row with
+  an invalid lookup value, and each later row of one write with the same alternate key. The first row with a key is sent.
 
 ### Removed
 
@@ -565,6 +571,26 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- `elspeth resume` writes each CSV, text and JSON Lines output in its configured
+  mode and with its configured collision policy, so the files are those of an
+  uninterrupted run.
+- An output that receives rows directly and as the `on_write_failure` output of
+  another now holds all of them in one file, in every mode. A CSV output adds
+  the columns of the diverted rows at the right.
+- A resumed run finishes the output writes that were left open before it writes
+  new rows to the same output. It no longer waits for its own open write and
+  then fails.
+- A row that neither an output nor its `on_write_failure` output can write, or
+  that lacks a field the latter requires, is discarded and counted as failed.
+  So is a row rejected by its source that lacks a field its output requires.
+  Such a row no longer ends the run.
+- A run that was cut while it recorded discarded rows can be resumed.
+- `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
+  a SQLite audit database it was off by the machine's own offset from UTC.
+- A resumed run replaces the earlier file of a `mode: write` output also when
+  that file was changed, removed or put back after the run was cut. It no longer
+  refuses, and it no longer reports rows as written when an earlier file with
+  the same content was removed.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
@@ -795,6 +821,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- A database output needs INSERT and not SELECT on its target table, also when it inserts a single row.
+- Rows that an output receives from `on_validation_failure` or from a transform's `on_error` are written together,
+  whatever their error messages are. Each row keeps its own error reference in the audit trail, and within one route the
+  rows are in source order. Rows that reach one output by different routes are written route by route.
+- The number of rows in one write of an output is not limited by the size of the write's audit record. Each accepted and
+  each refused row is recorded.
+- A write of many rows to one output reserves its rows in pages of 100, with a fixed number of database statements per page.
 
 ### Dependencies
 

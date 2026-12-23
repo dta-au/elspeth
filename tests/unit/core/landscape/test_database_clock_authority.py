@@ -195,7 +195,9 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # Export renewal, its live-seat predicate, fresh readback and the four
 # transaction callbacks that consume that readback.
 # Scheduler discovery and rotation preparation use their own decision clocks.
-_CLOCK_BOUNDARY_DIGEST = "68dc30aca9ae89ba1924d7f5f24690855a787f81c896213c8e15077a59090d71"
+# SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction: 68dc30ac… → the
+# value below, +1 identity. Re-derived by RUNNING the gate.
+_CLOCK_BOUNDARY_DIGEST = "93ce4ebd1fa6ee1e2506ada8aa15266c3a4f96284d11794c558ddf7b8af5c074"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -306,6 +308,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.heartbeat_lease"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.mark_response_lost"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.record_attempt_result"),
+        ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.reopen_plan"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.takeover_expired"),
         ("src/elspeth/core/landscape/execution/sink_effect_reservation.py", "SinkEffectReservation._reserve_export"),
         ("src/elspeth/core/landscape/execution/sink_effect_reservation.py", "SinkEffectReservation.reserve"),

@@ -18,6 +18,7 @@ from elspeth.contracts.plugin_semantics import InputSemanticRequirements
 from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectCommitResult,
@@ -40,6 +41,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     continuation_emission,
     inspect_local_effect,
     iter_path_chunks,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
@@ -76,13 +78,13 @@ class TextSinkConfig(LocalFileSinkConfig):
         return self
 
 
-class TextSink(BaseSink):
+class TextSink(BaseSink, ReplanningSinkEffectCapability):
     """Write one configured string field per canonical LF-delimited record."""
 
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ae7267acdd4eb477"
+    source_file_hash: str | None = "sha256:4f485f9bdf8d31c8"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -130,12 +132,11 @@ class TextSink(BaseSink):
         *,
         purpose: SinkEffectExecutionPurpose,
     ) -> ResolvedSinkEffectMode | None:
+        # Every purpose runs the configured mode. A resumed run does too: the
+        # effect chain in the Landscape carries the rows this run already
+        # delivered, so resume never needs "append".
+        del purpose
         cfg = TextSinkConfig.from_dict(dict(config), plugin_name=cls.name)
-        if purpose is SinkEffectExecutionPurpose.RESUME:
-            # configure_for_resume() switches the live sink to canonical
-            # append before admission is issued; the resolved mode must claim
-            # the mode resume actually executes (elspeth-fc9906e398).
-            return ResolvedSinkEffectMode("append")
         return ResolvedSinkEffectMode(cfg.mode)
 
     def __init__(self, config: dict[str, Any]) -> None:
@@ -157,9 +158,11 @@ class TextSink(BaseSink):
         self.declared_required_fields = self._schema_config.get_effective_required_fields() | {self._field}
 
     def configure_for_resume(self) -> None:
-        """Switch a configured write sink to canonical append mode."""
-        self._mode = "append"
-        self._collision_policy = "append_or_create"
+        """Configure text sink for resume: nothing to switch.
+
+        A resumed run keeps the configured mode and collision policy; the
+        rows this run already delivered come back from its effect chain.
+        """
 
     def validate_output_target(self) -> OutputValidationResult:
         """Validate that an existing target is canonical for safe append."""
@@ -274,7 +277,13 @@ class TextSink(BaseSink):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan)
+        return reconcile_local_effect(plan, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._mode != "append" and self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx
@@ -385,7 +394,7 @@ class TextSink(BaseSink):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "Use mode: append with collision_policy: append_or_create for append/resume; existing bytes must decode cleanly and end with canonical LF.",
+                        "Use mode: append with collision_policy: append_or_create to add to an existing file; its bytes must decode cleanly and end with canonical LF. A resumed run keeps the configured mode, so resume does not need append.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

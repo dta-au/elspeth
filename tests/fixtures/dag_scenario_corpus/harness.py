@@ -629,7 +629,7 @@ def _stable_audit_records(
             node_keys, record["sink_node_id"], source=source, record_type="sink_effect_stream", field="sink_node_id"
         )
         assert stream_node_key is not None
-        key = f"{stream_node_key}|{record['role']}"
+        key = stream_node_key
         stream_keys[str(record["stream_id"])] = key
 
     effect_keys: dict[str, str] = {}
@@ -772,7 +772,6 @@ def _stable_audit_records(
                 "head_descriptor_witness": head_key,
                 "next_sequence": record["next_sequence"],
                 "requested_target": "$CORPUS_RUNTIME_PATH",
-                "role": record["role"],
             },
             stream_node_key,
             head_key,
@@ -1966,7 +1965,6 @@ _DURABLE_EXPORT_PARITY_SCHEMA: tuple[tuple[str, tuple[str, ...], tuple[str, ...]
         ("stream_id",),
         (
             "sink_node_id",
-            "role",
             "requested_target_hash",
             "next_sequence",
             "tail_effect_id",
@@ -2394,7 +2392,6 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
             "run_id",
             "stream_id",
             "sink_node_id",
-            "role",
             "requested_target_hash",
             "next_sequence",
             "tail_effect_id",

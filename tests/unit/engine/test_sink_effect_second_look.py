@@ -1,0 +1,217 @@
+"""Looking at a target again never writes a row twice, and a contradiction on record stays a refusal."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import Column, Integer, MetaData, Table, Text, create_engine
+
+from elspeth.contracts.sink_effects import SinkEffectState
+from elspeth.engine.executors.sink_effects import (
+    SinkEffectCoordinator,
+    SinkEffectExecutionRequest,
+    SinkEffectExecutionSeam,
+    SinkEffectInjectedFault,
+    SinkEffectUnknownError,
+)
+from elspeth.plugins.sinks.csv_sink import CSVSink
+from elspeth.plugins.sinks.database_sink import DatabaseSink, database_effect_ledger_table
+from tests.fixtures.base_classes import inject_write_failure
+from tests.fixtures.landscape import RecorderSetup, make_landscape_db, make_recorder_with_run
+from tests.unit.engine.test_sink_effect_fresh_member import _dataverse_sink, _request, _TracingDataverseClient
+from tests.unit.plugins.sinks import test_remote_object_sink_effects as remote
+
+_CUT_BEFORE_THE_COMMIT = "before the commit is begun"
+_CUTS = [_CUT_BEFORE_THE_COMMIT, SinkEffectExecutionSeam.BEFORE_EFFECT, SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN]
+_KINDS = ["csv_append", "csv_write", "database", "s3", "dataverse"]
+
+
+@dataclass
+class _Output:
+    row: dict[str, object]
+    sink: Any
+    contradict: Callable[[], object]
+    restore: Callable[[], object]
+    writes: Callable[[], int]
+
+
+@pytest.fixture
+def setup() -> Iterator[RecorderSetup]:
+    with closing(make_landscape_db()) as db:
+        yield make_recorder_with_run(db=db)
+
+
+def _csv(tmp_path: Path, mode: str) -> _Output:
+    target, aside = tmp_path / "out.csv", tmp_path / "aside.csv"
+    target.write_text("name\nold\n", encoding="utf-8")
+
+    def contradict() -> None:
+        target.rename(aside)
+        target.write_text("name\nother\n", encoding="utf-8")
+
+    policy = "append_or_create" if mode == "append" else None
+    options = {"path": str(target), "mode": mode, "schema": {"mode": "observed"}, **({"collision_policy": policy} if policy else {})}
+    return _Output(
+        {"name": "ann"},
+        inject_write_failure(CSVSink(options)),
+        contradict,
+        lambda: aside.rename(target),
+        lambda: target.read_text(encoding="utf-8").split().count("ann"),
+    )
+
+
+def _database(tmp_path: Path) -> _Output:
+    path = tmp_path / "target.db"
+    metadata = MetaData()
+    Table("deals", metadata, Column("id", Integer), Column("customer", Text))
+    ledger = database_effect_ledger_table(metadata, "_elspeth_effects")
+    engine = create_engine(f"sqlite:///{path}")
+    metadata.create_all(engine)
+    engine.dispose()
+
+    def run(statement: str) -> list[Any]:
+        with closing(sqlite3.connect(path)) as conn, conn:
+            return conn.execute(statement).fetchall()
+
+    sink = DatabaseSink(
+        {
+            "url": f"sqlite:///{path}",
+            "table": "deals",
+            "if_exists": "append",
+            "schema": {"mode": "fixed", "fields": ["id: int", "customer: str"]},
+            "effect_ledger": {"table": ledger.name, "schema_version": 1, "permissions": ["select", "insert"]},
+        }
+    )
+    return _Output(
+        {"id": 1, "customer": "ann"},
+        inject_write_failure(sink),
+        lambda: run("ALTER TABLE _elspeth_effects RENAME TO aside"),
+        lambda: run("ALTER TABLE aside RENAME TO _elspeth_effects"),
+        lambda: int(run("SELECT count(*) FROM deals")[0][0]),
+    )
+
+
+def _s3() -> _Output:
+    store = remote._S3Store()
+    kept: list[remote._Object | None] = []
+
+    def contradict() -> None:
+        kept.append(store.value)
+        store.value = remote._Object(b"other", '"other"', {})
+
+    def restore() -> None:
+        store.value = kept.pop()
+
+    return _Output({"id": 1}, remote._s3(store), contradict, restore, lambda: sum(r["operation"] == "put" for r in store.requests))
+
+
+def _dataverse(monkeypatch: pytest.MonkeyPatch) -> _Output:
+    client = _TracingDataverseClient()
+    key = "a@example.com"
+    kept: list[dict[str, dict[str, object]]] = []
+
+    def contradict() -> None:
+        kept.append(dict(client.records))
+        client.records[key] = {"emailaddress1": key, "fullname": "Somebody Else"}
+
+    def restore() -> None:
+        client.records.clear()
+        client.records.update(kept.pop())
+
+    return _Output(
+        {"email": key, "name": "Ann"},
+        _dataverse_sink(monkeypatch, client),
+        contradict,
+        restore,
+        lambda: sum(client.patch_count_by_key.values()),
+    )
+
+
+@pytest.fixture
+def output(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Output:
+    monkeypatch.setenv("ELSPETH_EFFECT_SPOOL_DIR", str(tmp_path / "spool"))
+    return {
+        "csv_append": lambda: _csv(tmp_path, "append"),
+        "csv_write": lambda: _csv(tmp_path, "write"),
+        "database": lambda: _database(tmp_path),
+        "s3": _s3,
+        "dataverse": lambda: _dataverse(monkeypatch),
+    }[request.param]()
+
+
+def _execute(setup: RecorderSetup, output: _Output, request: SinkEffectExecutionRequest, *, cut: object = None) -> Any:
+    def lose(seam: SinkEffectExecutionSeam) -> None:
+        if seam is cut:
+            raise SinkEffectInjectedFault(seam)
+
+    coordinator = SinkEffectCoordinator(
+        factory=setup.factory,
+        worker_id=setup.coordination_token.worker_id,
+        coordination_token=setup.coordination_token,
+        fault_hook=lose,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        if cut == _CUT_BEFORE_THE_COMMIT:
+
+            def refuse(*_args: object, **_kwargs: object) -> None:
+                raise SinkEffectInjectedFault(SinkEffectExecutionSeam.BEFORE_EFFECT)
+
+            patch.setattr(coordinator, "_commit", refuse)
+            patch.setattr(coordinator, "_commit_member", refuse)
+        return coordinator.execute(request, output.sink)
+
+
+@pytest.mark.parametrize("output", _KINDS, indirect=True)
+@pytest.mark.parametrize("cut", _CUTS, ids=str)
+def test_the_rows_are_written_once_however_often_the_target_is_looked_at(setup: RecorderSetup, output: _Output, cut: object) -> None:
+    request = _request(setup, output.sink.name, output.row)
+    for _ in range(2):
+        with pytest.raises(SinkEffectInjectedFault):
+            _execute(setup, output, request, cut=cut)
+        if cut is SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN:
+            break
+
+    for _ in range(2):
+        assert _execute(setup, output, request).effect.state is SinkEffectState.FINALIZED
+        assert output.writes() == 1
+
+
+@pytest.mark.parametrize("output", _KINDS, indirect=True)
+def test_a_written_target_that_contradicted_once_stays_refused(setup: RecorderSetup, output: _Output) -> None:
+    """Also when the target fits again: what it held in between is for a person to judge."""
+    request = _request(setup, output.sink.name, output.row)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, output, request, cut=SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
+    assert output.writes() == 1
+
+    output.contradict()
+    with pytest.raises(SinkEffectUnknownError):
+        _execute(setup, output, request)
+    output.restore()
+    with pytest.raises(SinkEffectUnknownError):
+        _execute(setup, output, request)
+
+    assert output.writes() == 1
+
+
+@pytest.mark.parametrize("output", [kind for kind in _KINDS if kind != "csv_write"], indirect=True)
+def test_an_unwritten_target_that_contradicted_once_stays_refused(setup: RecorderSetup, output: _Output) -> None:
+    """Only a file output that replaces whatever it finds goes on; see the tests of the earlier file."""
+    request = _request(setup, output.sink.name, output.row)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, output, request, cut=SinkEffectExecutionSeam.BEFORE_EFFECT)
+
+    output.contradict()
+    with pytest.raises(SinkEffectUnknownError):
+        _execute(setup, output, request)
+    output.restore()
+    with pytest.raises(SinkEffectUnknownError):
+        _execute(setup, output, request)
+
+    assert output.writes() == 0

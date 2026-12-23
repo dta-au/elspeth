@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import Connection, event, func, select
 
 from elspeth.contracts import (
     AggregationResultMember,
@@ -28,7 +29,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import AggregationMemberAction
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.node_state_context import AggregationFlushContext
-from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadUnregisteredError
+from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAttemptError, PayloadAuthorityError, PayloadUnregisteredError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.sink_effects import (
@@ -52,7 +53,9 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import result_payloads
 from elspeth.core.landscape.execution.batches import add_batch_member_guarded
+from elspeth.core.landscape.execution.result_payloads import SinkPayloads
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
+from elspeth.core.landscape.execution.sink_effect_reservation import SinkEffectReservation
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -65,6 +68,7 @@ from elspeth.core.landscape.schema import (
     payload_audit_events_table,
     payload_declarations_table,
     payload_publications_table,
+    run_coordination_table,
     sink_effect_attempts_table,
     sink_effect_members_table,
     sink_effects_table,
@@ -72,9 +76,9 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
-from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore, publish_page_on, require_prior_page_on
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
-from tests.fixtures.landscape import make_factory
+from tests.fixtures.landscape import make_factory, record_statement_binds
 from tests.unit.core.landscape.test_sink_effect_finalization import _descriptor, _request
 from tests.unit.core.landscape.test_sink_effect_lifecycle import _returned_member_attempt
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_request
@@ -104,10 +108,21 @@ class _Writer:
         fresh = RunPayloadStore.resume(self.db, binding=self.store.binding, token=self.leader, dependencies=self.store.dependencies)
         return make_factory(self.db, payload_store=fresh)
 
-    def sink_members(self, *, same_payload: bool = False) -> tuple[SinkEffectMember, ...]:
+    def sink_members(self, *, count: int = 2, same_payload: bool = False) -> tuple[SinkEffectMember, ...]:
         candidates = []
-        for i in range(2):
+        for i in range(count):
             data = {"ordinal": 0 if same_payload else i}
+            if i >= 2:
+                self.factory.data_flow.create_row_with_token(
+                    "source",
+                    i,
+                    {"source": i},
+                    row_id=f"row-{i}",
+                    token_id=f"tok-{i}",
+                    source_row_index=i,
+                    ingest_sequence=i,
+                    coordination_token=self.leader,
+                )
             self.factory.execution.begin_node_state(
                 f"tok-{i}",
                 "sink",
@@ -194,6 +209,13 @@ def _omit(db: LandscapeDB, table: str, key: str) -> None:
         else:
             conn.exec_driver_sql("DROP TRIGGER trg_payload_declarations_delete")
         assert conn.execute(d.delete().where(d.c.publication_id == identity)).rowcount == 1
+
+
+def _nothing_reserved(db: LandscapeDB) -> None:
+    with db.read_only_connection() as conn:
+        for table in (sink_effects_table, sink_effect_members_table):
+            assert conn.scalar(select(func.count()).select_from(table)) == 0
+    assert _roles(db, "sink_effect_members") == set()
 
 
 class ResultPayloadCases:
@@ -295,6 +317,130 @@ class ResultPayloadCases:
             result_payloads.require_sink_members_on(conn, run_id=run_id, effect_id=effect.effect_id, ordinal=0)
             with pytest.raises(PayloadPublicationDiscrepancy):
                 result_payloads.require_sink_members_on(conn, run_id=run_id, effect_id=effect.effect_id)
+
+    def test_every_place_of_a_two_page_reservation_is_checked(self, writer: _Writer, monkeypatch: pytest.MonkeyPatch) -> None:
+        """102 members: the first, a middle and the last place of a page, and both sides of the page border."""
+        places = (0, 50, 99, 100, 101)
+        members = writer.sink_members(count=102)
+        effects = writer.factory.execution.sink_effects
+        request = _pipeline_request(writer.leader.run_id, "sink", members)
+        acquire = SinkPayloads.acquire
+        for place in places:
+
+            def spoiled(*args: Any, place: int = place, **kwargs: Any) -> SinkPayloads | None:
+                payloads = acquire(*args, **kwargs)
+                assert payloads is not None
+                digest = members[place].payload_hash
+                hold = payloads.holds[digest]
+                wrong = replace(hold.sealed, members=(replace(hold.sealed.members[0], incarnation=2),))
+                return replace(payloads, holds={**payloads.holds, digest: replace(hold, sealed=wrong)})
+
+            monkeypatch.setattr(SinkPayloads, "acquire", spoiled)
+            with pytest.raises(PayloadAttemptError, match="Payload seal does not match acquisition"):
+                effects.reserve(request, coordination_token=writer.leader)
+            _nothing_reserved(writer.db)
+        monkeypatch.setattr(SinkPayloads, "acquire", acquire)
+        effect = effects.reserve(request, coordination_token=writer.leader).new_effect
+        assert effect is not None
+        roles = _roles(writer.db, "sink_effect_members")
+        assert roles == {
+            (canonical_json((effect.effect_id, ordinal)), "payload_hash", member.payload_hash, False, 0)
+            for ordinal, member in enumerate(members)
+        }
+
+        # A new process confirms all 102 earlier publications, and one incomplete record at any place stops it.
+        assert writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect is None
+        p, d = payload_publications_table.c, payload_declarations_table
+        for place in places:
+            key = canonical_json((effect.effect_id, place))
+            with writer.db.write_connection() as conn:
+                if place == places[0]:
+                    drop = "DROP TRIGGER trg_payload_declarations_delete"
+                    conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON payload_declarations")
+                identity = conn.execute(
+                    select(p.publication_id).where(p.owner_table == "sink_effect_members", p.owner_key == key)
+                ).scalar_one()
+                kept = conn.execute(select(d).where(d.c.publication_id == identity)).mappings().one()
+                conn.execute(d.delete().where(d.c.publication_id == identity))
+            with pytest.raises(PayloadPublicationDiscrepancy, match="does not match the prior publication"):
+                writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
+            with writer.db.write_connection() as conn:
+                conn.execute(d.insert().values(**kept))
+        assert writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect is None
+
+    @pytest.mark.parametrize("ending", ["seat-lost", "process-ends"])
+    def test_a_reservation_that_stops_between_two_pages_leaves_nothing(
+        self, writer: _Writer, monkeypatch: pytest.MonkeyPatch, ending: str
+    ) -> None:
+        members = writer.sink_members(count=102)
+        effects = writer.factory.execution.sink_effects
+        request = _pipeline_request(writer.leader.run_id, "sink", members)
+        publish = result_payloads.publish_page_on
+        pages: list[int] = []
+
+        def stop_after_the_first(conn: Connection, page: Sequence[RunPayloadPublication]) -> None:
+            publish(conn, page)
+            pages.append(len(page))
+            if len(pages) == 1 and ending == "process-ends":
+                raise KeyboardInterrupt
+            if len(pages) == 1:
+                seat = run_coordination_table
+                conn.execute(seat.update().where(seat.c.run_id == writer.leader.run_id).values(leader_epoch=seat.c.leader_epoch + 1))
+
+        monkeypatch.setattr(result_payloads, "publish_page_on", stop_after_the_first)
+        with pytest.raises(KeyboardInterrupt if ending == "process-ends" else PayloadAuthorityError):
+            effects.reserve(request, coordination_token=writer.leader)
+        assert pages == [100]
+        _nothing_reserved(writer.db)
+        monkeypatch.setattr(result_payloads, "publish_page_on", publish)
+        effect = writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect
+        assert effect is not None
+        assert len(_roles(writer.db, "sink_effect_members")) == 102
+
+    def test_a_page_takes_the_publications_of_one_writer(self, writer: _Writer) -> None:
+        """The authority is proven once for a page, so it may not carry another writer's publication."""
+        resumed = writer.resume().payload_store
+        assert isinstance(resumed, RunPayloadStore)
+        digest = writer.store.store(b"shared")
+        page = tuple(
+            store.prepare(
+                (PayloadAssociation("payload_hash", digest, False),),
+                hold=store.journal_hold(refs=(digest,)),
+                owner_table="sink_effect_members",
+                owner_key=str(place),
+                publication_id=str(place),
+                operation_id=str(place),
+            )
+            for place, store in enumerate((writer.store, resumed))
+        )
+        for paged in (publish_page_on, require_prior_page_on):
+            with (
+                fenced_leader_transaction(writer.db.engine, token=writer.leader, window_seconds=300, verb="publish") as conn,
+                pytest.raises(PayloadAuthorityError, match="one payload writer"),
+            ):
+                paged(conn, page)
+        assert _roles(writer.db, "sink_effect_members") == set()
+
+    def test_a_reservation_sends_statements_per_page_and_not_per_member(self, writer: _Writer, monkeypatch: pytest.MonkeyPatch) -> None:
+        reserve = SinkEffectReservation._reserve_pipeline_locked
+        sent: list[int] = []
+
+        def counted(self: SinkEffectReservation, conn: Connection, *args: Any, **kwargs: Any) -> Any:
+            with record_statement_binds() as statements:
+                result = reserve(self, conn, *args, **kwargs)
+            sent.append(statements.executions)
+            return result
+
+        monkeypatch.setattr(SinkEffectReservation, "_reserve_pipeline_locked", counted)
+        members = writer.sink_members(count=102)
+        run_id = writer.leader.run_id
+        for group in (members[:2], members[2:102]):
+            effect = writer.factory.execution.sink_effects.reserve(
+                _pipeline_request(run_id, "sink", group), coordination_token=writer.leader
+            ).new_effect
+            assert effect is not None
+        two, hundred = sent
+        assert 0 < two == hundred
 
     def test_cold_sink_recovery_rechecks_member_before_retrieval(self, writer: _Writer) -> None:
         request = _pipeline_request(writer.leader.run_id, "sink", writer.sink_members(), replacing_target=True)
