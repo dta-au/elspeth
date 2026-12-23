@@ -11039,13 +11039,15 @@ _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
     "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
-    "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
+    # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
+    "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     "SinkEffectReservation": "a76c00a26b80e5cf1ca3865fc994016b8b99c94ec65578e30017eaeae0877fcd",
     # Reviewed: a member write that was provably refused is looked up as if it had not been tried. The coordinator
     # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
     # already recorded can also name the cause "not sent".
-    "SinkEffectCoordinator": "79273df6bb61099126927020c1a90e82e3c88a889e61674a9cfebce272acf625",
+    # It takes the descriptor of an earlier effect from published_before.
+    "SinkEffectCoordinator": "ab9369479a58cb175834f4bc41a14664818dcc5518b0f2da19f7a5c9deb7d2d5",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11192,7 +11194,7 @@ _reserve_SINK_COORDINATOR_USES = {
     "_prepared_partition": ("self._effects.get_members()",),
     "_context": ("self._factory.execution.get_operations_for_run()", "self._factory.run_lifecycle.get_run()"),
     "_require_predecessor": ("self._effects.get_effect()",),
-    "_predecessor_descriptor": ("self._effects.get_effect()", "self._factory.execution.get_artifacts()"),
+    "_predecessor_descriptor": ("self._effects.published_before()",),
     "_load_finalized": ("self._factory.execution.get_artifacts()",),
     "_require_effect": ("self._effects.get_effect()",),
 }

@@ -710,7 +710,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A resumed run replaces the earlier file of a `mode: write` output also when
   that file was changed, removed or put back after the run was cut. It no longer
   refuses, and it no longer reports rows as written when an earlier file with
-  the same content was removed.
+  the same content was removed. This also holds when the output had refused
+  rows that the source rejected before that write.
 - An output that could not be reached no longer blocks a run for good. A
   database, Dataverse, local file or audit bundle output that gives no answer
   when ELSPETH checks what it already holds ends the command with exit code 1

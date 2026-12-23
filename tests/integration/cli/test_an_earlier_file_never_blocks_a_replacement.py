@@ -43,13 +43,16 @@ _CHILD = """
 import os
 import sys
 
-seam, args = sys.argv[1], sys.argv[2:]
+seam, nth, args = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
 
 
 def _fault(self, reached):
+    global nth
     if reached.value == seam:
-        os._exit(137)
+        nth -= 1
+        if nth == 0:
+            os._exit(137)
 
 
 SinkEffectCoordinator._fault = _fault
@@ -143,14 +146,15 @@ def _release_leases(root: Path) -> str:
     return run_id
 
 
-def _die(root: Path, settings: Path, seam: SinkEffectExecutionSeam) -> str:
+def _die(root: Path, settings: Path, seam: SinkEffectExecutionSeam, *, nth: int = 1) -> str:
+    """Run in a process of its own that dies when it reaches ``seam`` for the ``nth`` time."""
     child = root / "child.py"
     child.write_text(_CHILD)
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join([str(Path(elspeth.__file__).resolve().parents[1]), *filter(None, [env.get("PYTHONPATH")])])
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     died = subprocess.run(
-        [sys.executable, str(child), seam.value, "run", "--settings", str(settings), "--execute"],
+        [sys.executable, str(child), seam.value, str(nth), "run", "--settings", str(settings), "--execute"],
         cwd=root,
         env=env,
         capture_output=True,
@@ -325,6 +329,43 @@ def test_a_row_the_output_refuses_is_refused_once_when_the_write_is_planned_agai
     held = _names(target, "csv")
     assert held == ["new0", "new1"]
     assert_delivered_rows_are_in_the_files_once(root / "audit.db", row_names=names, held={"out": held}, undelivered=1)
+
+
+@pytest.mark.parametrize(
+    "seam", [SinkEffectExecutionSeam.AFTER_PLAN_CAS, SinkEffectExecutionSeam.BEFORE_EFFECT], ids=lambda seam: seam.value
+)
+def test_a_rejected_row_that_the_output_refused_does_not_make_the_write_a_later_one(tmp_path: Path, seam: SinkEffectExecutionSeam) -> None:
+    """The refusal of the source's rejected row is recorded before the first write, and it leaves the earlier file alone."""
+    root = tmp_path / "run"
+    names = ("1", "not a number", "2")
+    settings = _settings(root, "csv", names=names)
+    text = settings.read_text(encoding="utf-8")
+    aux = f"{{path: {root / 'aux.csv'}, mode: write, schema: {{mode: observed}}}}"
+    for old, new in (
+        ('["name: str"]', '["name: int"]'),
+        ("schema: {mode: observed}", 'schema: {mode: fixed, fields: ["name: int"]}'),
+        ("on_write_failure: discard", "on_write_failure: aux"),
+        ("landscape:\n", f"  aux:\n    plugin: csv\n    on_write_failure: discard\n    options: {aux}\nlandscape:\n"),
+        ("on_validation_failure: discard", "on_validation_failure: out"),
+    ):
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    settings.write_text(text, encoding="utf-8")
+    target = root / "out.csv"
+    target.write_text(_EARLIER["csv"], encoding="utf-8")
+    # First the refused row is recorded and written to ``aux``. The record is planned too, but it never comes to a swap.
+    run_id = _die(root, settings, seam, nth=3 if seam is SinkEffectExecutionSeam.AFTER_PLAN_CAS else 2)
+    assert target.read_text(encoding="utf-8") == _EARLIER["csv"]
+    _rewrite(target)
+
+    resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
+
+    assert "reconciliation is UNKNOWN" not in resumed.output
+    held = _names(target, "csv")
+    assert held == ["1", "2"]
+    assert_delivered_rows_are_in_the_files_once(
+        root / "audit.db", row_names=names, held={"out": held, "aux": _names(root / "aux.csv", "csv")}
+    )
 
 
 def test_an_auto_increment_output_takes_the_next_free_name(tmp_path: Path) -> None:
