@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from functools import partial
 
-from sqlalchemy import insert
+from sqlalchemy import insert, select
 
 from elspeth.contracts import NodeStateStatus, NodeType
 from elspeth.contracts.audit import TokenRef
@@ -11,7 +11,7 @@ from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, Term
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.schema_contract import SchemaContract
-from elspeth.core.landscape.data_flow.tokens import _releases_query
+from elspeth.core.landscape.data_flow.tokens import _committed_release_ids
 from elspeth.core.landscape.database import begin_write
 from elspeth.core.landscape.scheduler_repository import record_group_loss
 from elspeth.core.landscape.schema import collector_group_failures_table, group_records_table
@@ -907,7 +907,9 @@ def test_finding_empty_groups_does_not_visit_the_rest_of_the_run() -> None:
 
 def _release_ids(setup: RecorderSetup, opener: str, closed: str) -> set[str]:
     with setup.db.engine.connect() as conn:
-        query = _releases_query(run_id=setup.run_id, representative_token_id=opener, closed_group_id=closed)
+        groups = group_records_table.c
+        found = _committed_release_ids(run_id=setup.run_id, representative_token_id=opener, closed_group_id=closed)
+        query = select(groups.group_id).where(groups.run_id == setup.run_id, groups.group_id.in_(found))
         return {row.group_id for row in conn.execute(query)}
 
 
