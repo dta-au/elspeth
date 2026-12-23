@@ -203,6 +203,12 @@ This adapter reconciles durable member sub-effects. Recovery is per member;
 one uncertain member must not cause already proven members to be submitted
 again.
 
+`elspeth resume` finishes a run that writes to Dataverse. A row with a recorded
+result is not sent again. A row without one is looked up first: an exact record
+means it was stored, and no record means it is sent, also when Dataverse
+refused it before. If the refused write was to a record that already existed,
+that record still differs from the row, and the lookup ends in `UNKNOWN`.
+
 When a member is first reconciled before any write attempt, a single existing
 record that differs from the plan does not block it: the member performs its
 declared upsert. An exact existing record lets the member finalize without a

@@ -398,11 +398,11 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:84c628b98a6dec87"
+    source_file_hash: str | None = "sha256:72a1fa5b3ab839b2"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
-    supports_resume = False  # Dataverse writes are not locally staged
+    supports_resume = True  # Each row is recorded and looked up by itself, so a resume sends only what is missing
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
     supported_effect_modes = frozenset({"upsert"})
@@ -966,6 +966,9 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx
         raise RuntimeError("DataverseSink publication requires the recoverable sink effect coordinator") from None
+
+    def configure_for_resume(self) -> None:
+        """Nothing to change: upsert is the only mode, and delivered rows come back from the effect records."""
 
     def flush(self) -> None:
         """No-op — Dataverse writes are immediate, no local staging buffer."""

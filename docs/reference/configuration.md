@@ -1063,7 +1063,7 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 | `aws_s3` | Write one bounded cumulative CSV, JSON, or JSONL object to AWS S3 |
 | `database` | Write to PostgreSQL or, on the CLI, SQLite using a [supported database URL](#database-urls) |
 | `azure_blob` | Write to Azure Blob Storage |
-| `dataverse` | Write to Microsoft Dataverse via OData v4 REST API |
+| `dataverse` | Write to Microsoft Dataverse via OData v4 REST API; `elspeth resume` [looks up each open row](../runbooks/sink-effect-recovery.md#dataverse) before it sends it |
 
 The `chroma_sink` sink was removed in 0.8.18; settings that name it are refused
 as an unknown plugin.
