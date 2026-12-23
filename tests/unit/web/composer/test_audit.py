@@ -41,7 +41,6 @@ from elspeth.web.composer.audit import (
     PrivateCandidateWithoutResult,
     PrivateCandidateWithResult,
     PrivatePlannerCandidate,
-    begin_dispatch,
     dispatch_with_audit,
     interleave_planner_audit_records,
     llm_call_audit_envelope,
@@ -50,6 +49,8 @@ from elspeth.web.composer.audit import (
 )
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.pipeline_commit import _bind_executor_content_hash
+from tests.helpers.proposal_admission import admitted
+from tests.helpers.tool_calls import begin_dispatch
 
 
 def _make_invocation(seq: int) -> ComposerToolInvocation:
@@ -440,7 +441,7 @@ def test_resolve_session_is_no_op() -> None:
 
 def test_audit_envelope_kind_discriminator() -> None:
     """Every audit envelope must carry the _kind: 'audit' discriminator."""
-    inv = replace(_make_invocation(1), tool_name="unregistered_test_tool")
+    inv = admitted(replace(_make_invocation(1), tool_name="unregistered_test_tool"))
     _, env = redacted_tool_invocation_content_and_envelope(inv)
     assert env["_kind"] == "audit"
     assert "invocation" in env
@@ -454,7 +455,7 @@ def test_audit_envelope_kind_discriminator() -> None:
 
 def test_audit_envelope_invocation_is_json_serializable() -> None:
     """The envelope must round-trip through json.dumps without raising."""
-    inv = replace(_make_invocation(1), tool_name="unregistered_test_tool")
+    inv = admitted(replace(_make_invocation(1), tool_name="unregistered_test_tool"))
     _, env = redacted_tool_invocation_content_and_envelope(inv)
     serialized = json.dumps(env)
     round_tripped = json.loads(serialized)

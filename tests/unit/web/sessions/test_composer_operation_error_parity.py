@@ -139,8 +139,9 @@ async def test_existing_earlier_release_errors_keep_their_public_409(
 ) -> None:
     if path == "messages":
         from elspeth.contracts.composer_audit import ComposerToolStatus
-        from elspeth.web.composer.audit import begin_dispatch, finish_success
+        from elspeth.web.composer.audit import finish_success
         from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
+        from tests.helpers.tool_calls import begin_dispatch
         from tests.unit.web.sessions.test_messages_route_tool_outcomes import _get, _seed_compose_turn_with_outcomes
 
         test_client.app.add_exception_handler(HTTPException, parity_app.exception_handlers[HTTPException])

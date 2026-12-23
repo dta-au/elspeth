@@ -6613,7 +6613,7 @@ _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operation
 _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
-    "src/elspeth/web/sessions/composer_turn.py": "ee051ff50c4d7f6d1f54bb22d28b162d04d4730b2a4cb89ea4016e701a01d468",
+    "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
     "src/elspeth/web/sessions/composer_async_worker.py": "6f401e07f254066a90e0941356d6e4f7bf62748704ae67773f9323560bbd210f",
 }
 
@@ -22334,6 +22334,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='SchedulerEventType'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.contracts.types', names=[alias(name='CollectorName')], level=0)",
         "ImportFrom(module='elspeth.core.config', names=[alias(name='validate_runtime_node_name')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape._helpers', names=[alias(name='mismatch_diagnostic_value')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.errors', names=[alias(name='LandscapeRecordError')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.events', names=[alias(name='SchedulerEventRecord')], level=0)",

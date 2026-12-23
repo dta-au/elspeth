@@ -84,7 +84,7 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
             assert_web_meaning(web)
             variants.append(web.observation())
     if case_id in ("rename", "multipart"):
-        # The default planner terminates before dispatch. There is no invocation to serialize.
+        # The default planner does not offer the tool. The refused call is checked, not serialized.
         excluded = await run_planner_case(snapshot, scratch("planner"), tool, "excluded")
         for run, dialect in zip(excluded, _DIALECTS, strict=True):
             assert run.ref == ObservationRef(tool, "excluded", f"planner.{dialect.value}")
@@ -92,7 +92,7 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
             assert_planner_meaning(run)
     if "planner.none" in expected:
         for planner in await run_planner_case(snapshot, scratch("planner"), tool, case_id):
-            # The omitted offer currently reaches execution without a strict stamp.
+            # A call outside a narrowed offer is refused undecoded, so it has no strict stamp.
             assert_planner_meaning(planner)
             variants.append(planner.observation())
     if "mcp" in expected:

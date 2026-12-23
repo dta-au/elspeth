@@ -18,12 +18,12 @@ from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.wire_projection import decode_wire_arguments
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_tools import _empty_state
 
 _TOOL = "get_plugin_assistance"

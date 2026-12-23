@@ -77,7 +77,6 @@ const PLANNER_CODES = new Set([
   "discovery_cycle",
   "discovery_exhausted",
   "discovery_no_gain",
-  "discovery_only",
   "malformed_response",
   "prose_reply",
   "provider_calls_exhausted",

@@ -42,9 +42,6 @@ from elspeth.web.composer.redaction import (
 )
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import (
-    execute_tool,
-)
 from elspeth.web.composer.tools._common import ToolContext as _ToolContext
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY
@@ -55,6 +52,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_tools import _mock_catalog as _mock_graph_catalog
 from tests.unit.web.composer.test_tools import execute_tool as execute_graph_tool
 

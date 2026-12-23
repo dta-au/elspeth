@@ -21,6 +21,7 @@ from elspeth.web.composer.service import (
 from elspeth.web.composer.state import OutputSpec, SourceSpec
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview
 from elspeth.web.execution.schemas import ValidationResult
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import (
     _clean_advisor_checkpoint,
     _empty_state,
@@ -141,6 +142,7 @@ async def test_preview_keeps_authoring_available_until_the_real_deadline(monkeyp
 
         def execute_with_page(tool_name, arguments, current_state, catalog, *args, **kwargs):
             if tool_name == "get_blob_content":
+                admit_stand_in(kwargs["admission"])
                 return replace(admitted.result, updated_state=current_state)
             return execute(tool_name, arguments, current_state, catalog, *args, **kwargs)
 

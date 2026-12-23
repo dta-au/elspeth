@@ -38,8 +38,9 @@ from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import ValidationSummary
 from elspeth.web.composer.tools import ToolResult
-from elspeth.web.composer.tools import execute_tool as _real_execute_tool
 from elspeth.web.sessions.models import chat_messages_table
+from tests.helpers.tool_calls import answering
+from tests.helpers.tool_calls import execute_tool as _real_execute_tool
 from tests.unit.web.composer._helpers import (
     FakeChoice,
     FakeFunction,
@@ -261,10 +262,8 @@ class TestWireFactParity:
         assert (outcome.strict_sent, outcome.wire_conformant) == expected
         assert (invocation.strict_sent, invocation.wire_conformant) == expected
         assert (entry["strict_sent"], entry["wire_conformant"]) == expected
-        expected_status = {
-            "call_success": ComposerToolStatus.SUCCESS,
-            "call_unknown": ComposerToolStatus.FAILED,
-        }.get(call_id, ComposerToolStatus.ARG_ERROR)
+        # A name the request did not offer is refused as an argument error too.
+        expected_status = ComposerToolStatus.SUCCESS if call_id == "call_success" else ComposerToolStatus.ARG_ERROR
         assert invocation.status is expected_status
 
     @pytest.mark.asyncio
@@ -355,11 +354,11 @@ class TestPersistedP4RowCarriesTheFacts:
             patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
-                side_effect=[
+                side_effect=answering(
                     success_result,
                     ToolArgumentError(argument="patch", expected="a string", actual_type="int", code="semantic_rule"),
                     RuntimeError("synthetic plugin bug"),
-                ],
+                ),
             ),
         ):
             mock_llm.side_effect = turns

@@ -57,7 +57,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionRefused
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
@@ -74,7 +74,7 @@ from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import compose_graph_recovery_refusal_message
-from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
+from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding, persisted_dispatch_binding
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.progress import context_budget_refusal_progress_event
@@ -732,8 +732,9 @@ def _turn_audit_cohort_drafts(
                 composition_state_id=str(tool_composition_state_id) if tool_composition_state_id is not None else None,
             )
         )
-        if invocation.tool_name == "set_pipeline" and invocation.status is ComposerToolStatus.SUCCESS:
-            bindings.append(PipelineDispatchAuditBinding.from_persisted_envelope(envelope))
+        binding = persisted_dispatch_binding(invocation, envelope)
+        if binding is not None:
+            bindings.append(binding)
     for call in llm_calls:
         from elspeth.web.composer.audit_storage import private_diagnostic_drafts
 

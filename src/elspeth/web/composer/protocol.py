@@ -1064,6 +1064,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
             "the exact node review requirement draft staged in options.interpretation_requirements",
             "the exact source review requirement draft staged in source.options.interpretation_requirements",
             "valid UTF-8 text",
+            "numbers that JSON can represent exactly",
             "well-formed interpretation authoring metadata",
             "a valid value",
             "an object conforming to the declared argument schema",
