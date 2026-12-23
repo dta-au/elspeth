@@ -12,6 +12,7 @@ from sqlalchemy import Engine, select
 
 from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.state import CompositionState
@@ -172,6 +173,7 @@ def test_nonready_claim_never_reads_paths_or_integrity(
         raise AssertionError("Nonready proof accessed a storage path")
 
     with _blob_operation(engine, session_id) as (authority, operation):
+        monkeypatch.setattr(blob_service_module, "_open_custody_content", forbidden)
         monkeypatch.setattr(Path, "read_bytes", forbidden)
         monkeypatch.setattr(Path, "exists", forbidden)
         proof = compute_proof_diagnostics(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))

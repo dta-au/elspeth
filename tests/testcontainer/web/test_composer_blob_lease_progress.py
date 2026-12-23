@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import AbstractContextManager
 from dataclasses import replace
+from io import BufferedReader
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,7 @@ from elspeth.contracts.advisory_locks import ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, 
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs import replacement as replacement_module
+from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash
 from elspeth.web.composer.tools.blobs import _locked_read_ready_blob
@@ -53,20 +56,20 @@ async def test_composer_storage_pause_does_not_hold_sessions_lock(deployment, mo
         entered.set()
         assert resume.wait(timeout=15), "storage pause was not released"
 
-    original_read = Path.read_bytes
+    original_open = blob_service_module._open_custody_content
     original_write = replacement_module._atomic_write_blob
 
-    def paused_read(path: Path) -> bytes:
-        if path == Path(old.storage_path):
+    def paused_open(storage: Path, *, blob_id: str, session_fd: int | None) -> AbstractContextManager[BufferedReader]:
+        if storage == Path(old.storage_path):
             pause()
-        return original_read(path)
+        return original_open(storage, blob_id=blob_id, session_fd=session_fd)
 
     def paused_write(*args, **kwargs) -> None:
         pause()
         original_write(*args, **kwargs)
 
     if operation == "read":
-        monkeypatch.setattr(Path, "read_bytes", paused_read)
+        monkeypatch.setattr(blob_service_module, "_open_custody_content", paused_open)
     else:
         monkeypatch.setattr(replacement_module, "_atomic_write_blob", paused_write)
 
@@ -130,4 +133,4 @@ async def test_composer_storage_pause_does_not_hold_sessions_lock(deployment, mo
         finally:
             event.remove(blob_engine, "before_cursor_execute", observe_custody)
             authority.release(context)
-    assert original_read(Path(old.storage_path)) == (b"old" if operation == "read" else b"new")
+    assert Path(old.storage_path).read_bytes() == (b"old" if operation == "read" else b"new")

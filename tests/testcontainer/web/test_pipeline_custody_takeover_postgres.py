@@ -9,7 +9,10 @@ an ARCHIVE lease through the same lifecycle as the blob DELETE route.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from io import BufferedReader
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -268,14 +271,15 @@ async def test_pipeline_custody_takeover_during_the_read(
             )
         )
 
-    real_read = Path.read_bytes
+    real_open = pipeline_custody.open_blob_custody_content
 
-    def read_then_take_over(self: Path) -> bytes:
-        content = real_read(self)
-        if armed and not fired and self == armed[0]:
-            fired.append(self)
+    @contextmanager
+    def read_then_take_over(storage: Path, *, session_id: str, blob_id: str) -> Iterator[BufferedReader]:
+        with real_open(storage, session_id=session_id, blob_id=blob_id) as handle:
+            yield handle
+        if armed and not fired and storage == armed[0]:
+            fired.append(storage)
             asyncio.run_coroutine_threadsafe(take_over(), loop).result(timeout=60)
-        return content
 
     if sync_finalizer:
         real_persist = pipeline_custody._persist_blob_content
@@ -298,7 +302,7 @@ async def test_pipeline_custody_takeover_during_the_read(
             return record
 
         monkeypatch.setattr(BlobServiceImpl, "reserve_inline_custody", reserve_then_arm)
-    monkeypatch.setattr(Path, "read_bytes", read_then_take_over)
+    monkeypatch.setattr(pipeline_custody, "open_blob_custody_content", read_then_take_over)
 
     try:
         with pytest.raises(SessionOperationFenceLost) as raised:
@@ -329,7 +333,7 @@ async def test_pipeline_custody_takeover_during_the_read(
         assert [lease.fence.operation_epoch for lease in successor_leases] == [context.fence.operation_epoch + 1]
         assert raised.value.reason is FenceLossReason.STALE_EPOCH
         _assert_custody_fence_loss(raised.value)
-        assert real_read(fired[0]) == custody.request.content
+        assert fired[0].read_bytes() == custody.request.content
     finally:
         try:
             for lease in successor_leases:
