@@ -91,6 +91,7 @@ from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.state import (
     CompositionState,
 )
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import (
     _BLOB_INLINE_REF_OWNERSHIP_SCHEMA_NOTE,
     _INTERPRETATION_REVIEW_FOLLOWUP,
@@ -2388,7 +2389,12 @@ def _blob_replacement_record(
 
 
 def admit_blob_mutation(
-    tool_name: str, arguments: ReceivedToolArguments, state: CompositionState, context: ToolContext
+    tool_name: str,
+    arguments: ReceivedToolArguments,
+    state: CompositionState,
+    context: ToolContext,
+    *,
+    admission: AdmissionCapture | None = None,
 ) -> ToolResult | None:
     """Observe update/delete prerequisites without invoking either effect handler.
 
@@ -2402,6 +2408,8 @@ def admit_blob_mutation(
     deleting = tool_name == "delete_blob"
     declaration = _DELETE_BLOB_DECLARATION if deleting else _UPDATE_BLOB_DECLARATION
     bound = declaration.binding.admit(tool_name, arguments, state, context, default_effects=declaration.default_effects())
+    if admission is not None:
+        admission.record(bound, state, context.plugin_snapshot)
     if bound.arguments is None:
         # A precondition refusal carries only its result, with no effect handler.
         return bound.run(state, context)

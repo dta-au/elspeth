@@ -31,13 +31,11 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
-from elspeth.web.composer.tools import (
-    execute_tool as _execute_tool,
-)
 from elspeth.web.composer.tools._common import _SERVER_OWNED_SOURCE_OPTION_KEYS, ToolContext
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, reconcile_authoritative_reviews
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 
 
 def _catalog() -> CatalogServiceImpl:

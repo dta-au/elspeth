@@ -951,7 +951,7 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
     # Reference content (Phase 7A) inherited from _PluginReferenceContent.
 
     # Resume capability
-    supports_resume: bool  # Can this sink append to existing output on resume?
+    supports_resume: bool  # May the command line resume a run that writes to this sink?
 
     def declared_display_headers(self) -> dict[str, str]:
         """Column names rendered even if the current rows omit them."""
@@ -1049,10 +1049,12 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
         ...
 
     def configure_for_resume(self) -> None:
-        """Configure sink for resume mode (append instead of truncate).
+        """Prepare the sink for a command-line resume.
 
-        Called by engine when resuming a run. Sinks that support resume
-        (supports_resume=True) MUST implement this to switch to append mode.
+        Called before sink-effect admission. Sinks that support resume
+        (supports_resume=True) MUST implement it and MUST NOT change their
+        write mode or collision policy: the run's effect chain already
+        carries the rows it delivered.
 
         Sinks that don't support resume (supports_resume=False) will never
         have this called - the CLI will reject resume before execution.
@@ -1065,10 +1067,11 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
     def validate_output_target(self) -> "OutputValidationResult":
         """Validate existing output target matches configured schema.
 
-        Called by engine/CLI before write operations in append/resume mode.
-        Returns valid=True by default (dynamic schema or no validation needed).
+        Called before a write that keeps the existing target's content
+        (append mode). Returns valid=True by default (dynamic schema or no
+        validation needed).
 
-        Sinks that support resume SHOULD override to validate that existing
+        Sinks that can append SHOULD override to validate that existing
         output target (file/table) schema matches configured schema.
 
         Returns:

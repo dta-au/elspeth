@@ -17,6 +17,7 @@ from elspeth.contracts.blobs import BlobPendingProposalError
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
@@ -61,6 +62,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.proposal_admission import staged_admission
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -462,12 +464,16 @@ async def test_create_composition_proposal_writes_created_event(service) -> None
     events = await service.list_proposal_events(session_id)
     assert [event.event_type for event in events] == ["proposal.created"]
     assert str(events[0].proposal_id) == str(proposal.id)
-    assert events[0].payload == {
-        "schema": "tool_proposal_created.v1",
+    payload = events[0].payload
+    assert {key: value for key, value in payload.items() if key not in {"private_arguments_hash", "admission"}} == {
+        "schema": "tool_proposal_created.v2",
         "tool_call_id": "call_set_pipeline",
         "tool_name": "set_pipeline",
         "status": "pending",
+        "base_state_id": None,
     }
+    assert is_lower_sha256_hex(payload["private_arguments_hash"])
+    assert set(payload["admission"]) == {"reference", "canonical", "hash"}
 
 
 @pytest.mark.asyncio
@@ -566,8 +572,10 @@ async def test_create_pipeline_proposal_writes_closed_bound_creation_event_and_r
         "provenance_hash",
         "audit_payload_hash",
         "composer_operation",
+        "admission_reference",
+        "candidate_evidence_id",
     }
-    assert events[0].payload["schema"] == "pipeline_proposal_created.v3"
+    assert events[0].payload["schema"] == "pipeline_proposal_created.v4"
     assert events[0].payload["composer_operation"] is None
     assert events[0].payload["base"] == {"kind": "absent"}
 
@@ -891,6 +899,7 @@ async def test_authoritative_pipeline_reload_admits_only_current_owned_state_sha
         )
         row.update(id=str(proposal_id), session_id=str(session_id), audit_event_id=str(event_id))
         event.update(id=str(event_id), session_id=str(session_id), proposal_id=str(proposal_id))
+        event["payload"]["admission_reference"] = staged_admission("set_pipeline", pipeline, session_id=session_id).reference
         if stored_shape == "missing-edge-label":
             # Keep the fixture's bindings consistent so reload exercises shape admission.
             stored = row["arguments_json"]
@@ -1325,6 +1334,7 @@ async def test_proposal_blob_validation_and_delete_share_one_serial_order(tmp_pa
                 arguments_json={"blob_id": str(blob.id)},
                 arguments_redacted_json={"blob_id": str(blob.id)},
                 base_state_id=None,
+                admission=staged_admission("set_source_from_blob", {"blob_id": str(blob.id)}, session_id=session_id),
                 actor="composer-web:user-alice",
             )
 
@@ -1713,7 +1723,9 @@ async def test_accept_composition_proposal_writes_forward_event(service) -> None
         "proposal.created",
         "proposal.accepted",
     ]
-    assert events[-1].payload == {"committed_state_id": str(committed.committed_state_id)}
+    assert set(events[-1].payload) == {"committed_state_id", "admission"}
+    assert events[-1].payload["committed_state_id"] == str(committed.committed_state_id)
+    assert events[-1].payload["admission"] == events[0].payload["admission"]
 
 
 @pytest.mark.asyncio

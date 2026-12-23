@@ -48,7 +48,6 @@ from elspeth.web.composer.state import (
     SourceSpec,
 )
 from elspeth.web.composer.tools import _common as common_tools
-from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.composer.tools import outputs as outputs_tools
 from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.composer.tools import sources as sources_tools
@@ -66,6 +65,7 @@ from elspeth.web.plugin_policy.models import (
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
 
 from .test_promote_set_source_from_blob import _session_engine_with_user_message
 from .test_set_source_from_blobs import _PNG, _create_ready_blob

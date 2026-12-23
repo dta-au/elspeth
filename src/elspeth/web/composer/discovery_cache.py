@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.contracts.secrets import SecretInventoryItem
@@ -199,8 +200,17 @@ def admitted_result_from_cached_discovery_payload(
     return AdmittedDiscoveryResult(result, response, contract)
 
 
-def make_cache_key(tool_name: str, arguments: dict[str, Any], offered: frozenset[str]) -> str:
-    """Build a deterministic key for arguments under the receiving offer."""
+def make_cache_key(operation: AdmittedOperation, offered: frozenset[str]) -> str:
+    """Partition reusable catalogue data by admitted meaning and receiving offer.
+
+    State and version are deliberately omitted here. Every call builds its
+    own validation, revision and audit envelope around the cached data.
+    """
+    if type(operation) is not AdmittedOperation:
+        raise TypeError("cache lookup requires an admitted operation")
     if type(offered) is not frozenset:
         raise TypeError("offered tools must be a frozenset")
-    return json.dumps([tool_name, arguments, sorted(offered)], sort_keys=True, separators=(",", ":"))
+    return json.dumps(
+        [operation.tool_name, operation.arguments_hash, operation.scope.subject_hash, operation.scope.policy_hash, sorted(offered)],
+        separators=(",", ":"),
+    )

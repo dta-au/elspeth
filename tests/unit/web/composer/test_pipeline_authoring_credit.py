@@ -10,6 +10,7 @@ from elspeth.web.composer import pipeline_planner as planner
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.discovery_response import admit_discovery_result
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.unit.web.composer.test_admitted_arguments import _bind
 from tests.unit.web.composer.test_authoring_document_unavailable_caveat import _named_upload_state
 from tests.unit.web.composer.test_authoring_reconciliation import _node, _state, _trained_context
 from tests.unit.web.composer.test_pipeline_planner import _plan, _response_with_call_id, _ScriptedCompletion, _text_response
@@ -35,7 +36,9 @@ def test_only_whole_graph_supplies_state_and_components(document: bool) -> None:
     else:
         assert "sources" in payload and payload["inspection"]["resolved_component"] == "full"
 
-    resolved = planner._resolved_discovery_information_keys(call, admitted)
+    projection = _bind(_READ, arguments).admitted_arguments
+    assert projection is not None
+    resolved = planner._resolved_discovery_information_keys(_READ, projection, admitted)
     assert resolved == planner.planner_discovery_information_keys(call, state=state)
     (identity,) = resolved
     manifest = planner.PlannerInformationManifest(supplied=frozenset()).with_result(resolved, available=result.success)
@@ -69,7 +72,9 @@ def test_requested_and_delivered_credit_follow_exact_component_before_alias(sele
     payload = admitted.response.to_wire()
     assert type(payload) is dict and product in payload
     assert planner.planner_discovery_information_keys(call, state=state) == (key,)
-    assert planner._resolved_discovery_information_keys(call, admitted) == (key,)
+    projection = _bind(_READ, arguments).admitted_arguments
+    assert projection is not None
+    assert planner._resolved_discovery_information_keys(_READ, projection, admitted) == (key,)
 
 
 @pytest.mark.asyncio

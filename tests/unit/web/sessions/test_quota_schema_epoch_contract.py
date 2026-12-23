@@ -1,4 +1,4 @@
-"""Epoch-83 admission preserves/refuses its distinct predecessors.
+"""Epoch-84 admission preserves/refuses its distinct predecessors.
 
 Fixtures are isolated synthetic stores. Historical epochs emulate declared
 reader identities; they do not execute old binaries or establish conversion.
@@ -188,6 +188,7 @@ def _assert_live_wal_preserved(path: Path, before: Snapshot, after: Snapshot) ->
         (80, "current"),
         (81, "current"),
         (82, "current"),
+        (83, "current"),
     ],
     ids=[
         "main75",
@@ -199,6 +200,7 @@ def _assert_live_wal_preserved(path: Path, before: Snapshot, after: Snapshot) ->
         "effect-receipts80",
         "replay-index81",
         "shared-imports82",
+        "composer-hints83",
     ],
 )
 @pytest.mark.parametrize("identity_only", [False, True], ids=["sqlite-header", "identity-row"])
@@ -244,7 +246,7 @@ def test_current_epoch_matching_identity_refuses_wrong_quota_shape_and_preserves
 
 
 def test_current_epoch_exact_quota_shape_and_numeric_history_remain_admitted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert SESSION_SCHEMA_EPOCH == schema._COORDINATION_HARD_CUT_EPOCH == 83
+    assert SESSION_SCHEMA_EPOCH == schema._COORDINATION_HARD_CUT_EPOCH == 84
     path = tmp_path / "current.db"
     _source_store(path, epoch=SESSION_SCHEMA_EPOCH, shape="current", identity_only=False, monkeypatch=monkeypatch, journal_mode="wal")
     before = _snapshot(path)

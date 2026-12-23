@@ -22,7 +22,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_semantics import FieldSemanticRequirement, SemanticEdgeContract, SemanticOutcome
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.composer import tool_result_envelope as env
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.pipeline_commit import _bind_executor_content_hash
@@ -31,6 +31,7 @@ from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import NodeSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.execution.schemas import ValidationCheck, ValidationReadiness, ValidationResult
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer._helpers import _empty_state
 
 REPO_ROOT = Path(__file__).resolve().parents[4]

@@ -37,8 +37,8 @@ from elspeth.web.composer.state import (
     SourceSpec,
 )
 from elspeth.web.composer.tools._common import ToolContext, _prevalidate_transform_for_context
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+from tests.helpers.tool_calls import execute_tool
 
 
 def _empty_state() -> CompositionState:

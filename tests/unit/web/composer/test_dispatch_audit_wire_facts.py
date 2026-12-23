@@ -30,7 +30,6 @@ from elspeth.contracts.composer_audit import (
 from elspeth.web.composer.audit import (
     BufferingRecorder,
     DispatchAudit,
-    begin_dispatch,
     begin_dispatch_or_arg_error,
     dispatch_with_audit,
     finish_arg_error,
@@ -40,6 +39,7 @@ from elspeth.web.composer.audit import (
     rebind_dispatch_arguments,
 )
 from elspeth.web.composer.protocol import ToolArgumentError
+from tests.helpers.tool_calls import begin_dispatch
 
 # Pairs chosen so that a builder that drops the copy (and so records the
 # ``None`` defaults) cannot pass by accident: every pair has at least one

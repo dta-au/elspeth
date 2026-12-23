@@ -18,10 +18,10 @@ from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carr
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _empty_state

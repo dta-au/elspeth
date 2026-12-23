@@ -1485,6 +1485,7 @@ _WITHOUT_REPAIR_REASONS: Mapping[str, frozenset[str]] = {
             "schema_validation",
             "semantic_rule",
             "terminal_call_not_alone",
+            "tool_not_offered",
             "validation_error",
             "wire_envelope",
             "wire_json_bounds",

@@ -148,7 +148,10 @@ class VirtualReplaySinkEffect:
             dispositions = dispositions_by_scope[scope]
             attribution: dict[int, tuple[str, str]] = {}
 
-            plan_evidence = SinkEffectCoordinator._load_plan(effect).safe_evidence
+            members = repository.get_members(effect.effect_id)
+            plan = SinkEffectCoordinator._load_plan(effect)
+            SinkEffectCoordinator._require_plan_members(plan, len(members))
+            plan_evidence = plan.safe_evidence
             if "diversion_attribution" in plan_evidence:
                 _merge_source_attribution(plan_evidence["diversion_attribution"], attribution)
             for attempt in repository.get_attempts(effect.effect_id):
@@ -160,7 +163,6 @@ class VirtualReplaySinkEffect:
                     evidence = decode_sink_effect_returned_result(attempt.action, attempt.evidence_json).evidence
                     if "diversion_attribution" in evidence:
                         _merge_source_attribution(evidence["diversion_attribution"], attribution)
-            members = repository.get_members(effect.effect_id)
             if set(attribution) != {member.ordinal for member in members if member.prepared_disposition == "diverted"}:
                 raise AuditIntegrityError("source sink effect is missing durable diversion attribution")
             for member in members:
