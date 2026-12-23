@@ -31,7 +31,7 @@ from elspeth.core.security.web import (
     validate_url_for_ssrf,
 )
 from elspeth.core.url_validation import parse_credential_url_components
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused, ResponseParse
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError, RetrievalNotSentError
@@ -573,9 +573,9 @@ class AzureSearchProvider:
             # The answer has a redirect target which the client refuses, although it does not follow it.
             raise RetrievalError(f"Azure AI Search answer refused: {exc}", retryable=False) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-            raise RetrievalError(f"Search request failed: {exc}", retryable=True) from exc
+            raise RetrievalError(f"Search request failed: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except httpx.HTTPError as exc:
-            raise RetrievalError(f"HTTP error during search: {exc}", retryable=True) from exc
+            raise RetrievalError(f"HTTP error during search: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except (ConnectionError, TimeoutError, OSError) as exc:
             raise RetrievalError(f"Search request failed: {exc}", retryable=True) from exc
 
@@ -786,9 +786,9 @@ class AzureSearchProvider:
         except SSRFBlockedError as exc:
             raise RetrievalError(f"Azure AI Search readiness answer refused: {exc}", retryable=False) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-            raise RetrievalError(f"Readiness probe failed: {exc}", retryable=True) from exc
+            raise RetrievalError(f"Readiness probe failed: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except httpx.HTTPError as exc:
-            raise RetrievalError(f"HTTP error during readiness probe: {exc}", retryable=True) from exc
+            raise RetrievalError(f"HTTP error during readiness probe: {safe_http_error_text(str(exc))}", retryable=True) from exc
         finally:
             client.close()
 

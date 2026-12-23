@@ -53,7 +53,7 @@ def test_per_value_retention(limited: str, limit: str) -> None:
     assert isinstance(verdict, fingerprinting.NotRetained) and verdict.limit.name == limit
     assert kept == fingerprinting.Retained(control)
     assert not assessment.exact
-    assert filter_response_headers({"Link": raw}) == {"Link": "<redacted-http-link>"}
+    assert filter_response_headers({"Link": raw}.items()) == {"Link": "<redacted-http-link>"}
 
 
 @pytest.mark.parametrize(
@@ -97,8 +97,10 @@ def test_link_development_mode(monkeypatch: pytest.MonkeyPatch, allow_raw: str, 
     monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
     public = "</n?page=2>; rel=next"
     sensitive = "</n?token=abc>; rel=next"
-    assert filter_response_headers({"Link": public}, honor_development_mode=honor) == {"Link": public}
-    assert filter_response_headers({"Link": sensitive}, honor_development_mode=honor) == {"Link": "<redacted-http-link>"}
+    assert fingerprinting.audited_response_headers({"Link": public}.items(), honor_development_mode=honor).joined() == {"Link": public}
+    assert fingerprinting.audited_response_headers({"Link": sensitive}.items(), honor_development_mode=honor).joined() == {
+        "Link": "<redacted-http-link>"
+    }
     with patch("elspeth.core.security.get_fingerprint_key", side_effect=ValueError("unavailable")) as lookup:
         assert fingerprinting.assess_links(sensitive, honor_development_mode=honor).evidence == (
             fingerprinting.NotRetained(fingerprinting.LinkRetention.CAPABILITY_QUERY),
@@ -311,7 +313,7 @@ class TestFilterResponseHeaders:
             "WWW-Authenticate": "Bearer",
             "X-Request-Id": "req-456",
         }
-        result = filter_response_headers(headers)
+        result = filter_response_headers(headers.items())
         assert "Set-Cookie" not in result
         assert "WWW-Authenticate" not in result
         assert result["Content-Type"] == "application/json"
@@ -324,7 +326,7 @@ class TestFilterResponseHeaders:
             "Content-Length": "1024",
             "Cache-Control": "no-cache",
         }
-        result = filter_response_headers(headers)
+        result = filter_response_headers(headers.items())
         assert result == headers
 
     def test_sanitizes_credential_bearing_location_header(self) -> None:
@@ -335,7 +337,7 @@ class TestFilterResponseHeaders:
         location = "https://o'connor:password@download.example.com/blob?token=!!!!&view=summary#access_token=FRAGMENT_SECRET"
 
         with patch.dict(os.environ, env, clear=True):
-            result = filter_response_headers({"Location": location})
+            result = filter_response_headers({"Location": location}.items())
 
         persisted = result["Location"]
         assert "download.example.com/blob" in persisted
@@ -348,7 +350,7 @@ class TestFilterResponseHeaders:
 
     def test_link_header_preserves_simple_page_links_for_replay(self) -> None:
         link = '</search?SearchText=Acme&page=2>; rel="next", </search?SearchText=Acme&page=3>; rel="last"'
-        assert filter_response_headers({"Link": link}) == {"Link": link}
+        assert filter_response_headers({"Link": link}.items()) == {"Link": link}
 
     @pytest.mark.parametrize(
         "link",
@@ -361,7 +363,7 @@ class TestFilterResponseHeaders:
         ],
     )
     def test_link_header_redacts_non_replay_safe_values(self, link: str) -> None:
-        result = filter_response_headers({"Link": link})
+        result = filter_response_headers({"Link": link}.items())
         assert result == {"Link": "<redacted-http-link>"}
         assert "RAW_SECRET" not in str(result)
 

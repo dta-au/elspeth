@@ -41,6 +41,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
     filter_response_headers,
     fingerprint_headers,
     fingerprint_url,
+    safe_http_error_text,
 )
 from elspeth.plugins.infrastructure.clients.response_text import decode_response_text, has_no_content
 
@@ -858,7 +859,7 @@ class DataverseClient:
             raise DataverseHeaderRefusal(url=url, request_headers=fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
         except httpx.TimeoutException as exc:
             raise DataverseClientError(
-                f"Request timed out: {exc}",
+                f"Request timed out: {safe_http_error_text(str(exc))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
@@ -867,7 +868,7 @@ class DataverseClient:
             ) from exc
         except httpx.ConnectError as exc:
             raise DataverseClientError(
-                f"Connection failed: {exc}",
+                f"Connection failed: {safe_http_error_text(str(exc))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
@@ -876,7 +877,7 @@ class DataverseClient:
             ) from exc
         except httpx.HTTPError as exc:
             raise DataverseClientError(
-                f"HTTP error: {exc}",
+                f"HTTP error: {safe_http_error_text(str(exc))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
@@ -918,7 +919,7 @@ class DataverseClient:
         limiter_wait_ms = timing.limiter_wait_ms
         # Filter sensitive headers (Set-Cookie, WWW-Authenticate, etc.) at
         # the DTO boundary — same pattern as AuditedHTTPClient.
-        resp_headers = filter_response_headers(dict(response.headers))
+        resp_headers = filter_response_headers(response.headers.multi_items())
 
         # Handle redirects — reject, don't follow
         if 300 <= response.status_code < 400:

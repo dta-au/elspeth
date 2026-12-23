@@ -60,7 +60,7 @@ from elspeth.contracts.malformed_response import (
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
     HTTPResponseBodyRefused,
@@ -582,10 +582,10 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 delay = min(delay * 2.0, self._CAPACITY_RETRY_MAX_DELAY_SECONDS)
             except httpx.RequestError as e:
                 if network_retry_deadline is None:
-                    raise PluginRetryableError(f"{self.service_label} network error: {e}", retryable=True) from e
+                    raise PluginRetryableError(f"{self.service_label} network error: {safe_http_error_text(str(e))}", retryable=True) from e
                 now = elapsed()
                 if now >= network_retry_deadline:
-                    raise PluginRetryableError(f"{self.service_label} network error: {e}", retryable=True) from e
+                    raise PluginRetryableError(f"{self.service_label} network error: {safe_http_error_text(str(e))}", retryable=True) from e
                 sleep_seconds = min(delay, network_retry_deadline - now)
                 if sleep_seconds > 0 and self._shutdown.wait(timeout=sleep_seconds):
                     raise _RowFailed(self._shutdown_result(elapsed())) from e

@@ -12,7 +12,7 @@ import json as json_module
 import math
 import re
 import zlib
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -84,14 +84,10 @@ from elspeth.plugins.infrastructure.clients.deadline import (
     http_deadline_scope,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    NOT_RETAINED_NON_ASCII_HEADER_VALUE,
-    assess_links,
-    audited_header_url,
+    AuditedHeaders,
+    audited_response_headers,
     audited_url,
-    is_url_header,
-)
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    filter_response_headers as _filter_response_headers,
+    safe_http_error_text,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     fingerprint_headers as _fingerprint_headers,
@@ -117,7 +113,6 @@ logger = structlog.get_logger(__name__)
 
 LOGICAL_URL_EXTENSION = "elspeth_logical_url"
 
-_HTTP_URL_IN_TEXT = re.compile(r"https?://\S+", re.IGNORECASE)
 _FINGERPRINTED_AUTH = re.compile(r"<fingerprint:[0-9a-f]{64}>\Z")
 
 
@@ -128,6 +123,8 @@ def _admit_raw_redirect_location(response: httpx.Response, *, manual_follow: boo
     that we follow is resolved against it.
     """
     if response.has_redirect_location or (manual_follow and response.is_redirect and "location" in response.headers):
+        if manual_follow and len(response.headers.get_list("location")) > 1:
+            raise SSRFBlockedError("Redirect names more than one target", kind="malformed_url")
         location = response.headers["location"]
         if not location.isascii():
             raise SSRFBlockedError("Redirect Location is not ASCII", kind="malformed_url")
@@ -161,21 +158,6 @@ def _received_headers(response: httpx.Response) -> httpx.Headers:
     if not isinstance(headers, httpx.Headers):
         raise contract_errors.FrameworkBugError("invalid received HTTP headers")
     return headers
-
-
-def _sanitize_http_error_message(message: str) -> str:
-    """Fingerprint URL candidates before an HTTP error enters the audit trail."""
-
-    def sanitize_match(match: re.Match[str]) -> str:
-        candidate = match.group(0)
-        try:
-            return _fingerprint_url(candidate)
-        except (ValueError, UnicodeError, contract_errors.FrameworkBugError):
-            # Audit persistence must neither leak an unparseable URL nor mask
-            # the original transport exception with a sanitization failure.
-            return "<redacted-http-url>"
-
-    return _HTTP_URL_IN_TEXT.sub(sanitize_match, message)
 
 
 # Transport failures a live call records as ERROR with no response payload
@@ -629,7 +611,7 @@ def _http_error_evidence(error: Exception, *, policy_code: HTTPFailureCode | Non
             status_code=error.response_payload.status_code if error.response_payload is not None else None,
             reason=error.reason,
         )
-    message = policy_code if policy_code is not None else _sanitize_http_error_message(str(error))
+    message = policy_code if policy_code is not None else safe_http_error_text(str(error))
     return HTTPCallError(
         type="HTTPPolicyError" if policy_code is not None else type(error).__name__,
         message=message if message.strip() else type(error).__name__,
@@ -940,41 +922,14 @@ class AuditedHTTPClient(AuditedClientBase):
         )
 
     def _audit_headers(self, response: httpx.Response) -> dict[str, str]:
-        return self._filter_response_headers(dict(_received_headers(response)), response=response)
+        return self._filter_response_headers(_received_headers(response), response=response).joined()
 
-    def _headers_replayable(self, headers: httpx.Headers, response: httpx.Response) -> bool:
-        # A literal Link field can equal the redaction marker. Admission
-        # requires the parser's decision even when rendering changed no bytes.
-        if (
-            "link" in headers
-            and not assess_links(headers["link"], response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC).exact
-        ):
-            return False
-        fields = self._without_fragments(dict(headers).items())
-        return self._filter_response_headers(dict(fields), response=response) == dict(fields)
-
-    def _without_fragments(self, headers: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
-        """The headers with each URL reference as the audit record holds it, if that hides nothing."""
-        found: list[tuple[str, str]] = []
-        for name, value in headers:
-            if is_url_header(name):
-                audited = audited_header_url(value, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
-                found.append((name, value if audited.hidden else audited.value))
-            else:
-                found.append((name, value))
-        return tuple(found)
-
-    def _filter_response_headers(self, headers: dict[str, str], *, response: httpx.Response | None = None) -> dict[str, str]:
+    def _filter_response_headers(self, headers: httpx.Headers, *, response: httpx.Response | None = None) -> AuditedHeaders:
+        fields = headers.multi_items()
         # h11 admits only ASCII token names, including for headers we exclude.
-        if any(not name.isascii() for name in headers):
+        if any(not name.isascii() for name, _value in fields):
             raise contract_errors.FrameworkBugError("HTTP transport returned a non-ASCII response header name")
-        # Mark before URL fingerprinting can percent-encode a guessed charset.
-        # Link has its own shared parser which emits the same marker.
-        received = {
-            name: value if value.isascii() or name.lower() == "link" else NOT_RETAINED_NON_ASCII_HEADER_VALUE
-            for name, value in headers.items()
-        }
-        return _filter_response_headers(received, response=response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
+        return audited_response_headers(fields, response=response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
 
     def _record_call(
         self,
@@ -994,7 +949,7 @@ class AuditedHTTPClient(AuditedClientBase):
     ) -> Call:
         """Sanitize HTTP error URLs at the shared audit persistence boundary."""
         if type(error) is HTTPCallError:
-            error = replace(error, message=_sanitize_http_error_message(error.message))
+            error = replace(error, message=safe_http_error_text(error.message))
         return super()._record_call(
             call_index=call_index,
             call_type=call_type,
@@ -1176,7 +1131,7 @@ class AuditedHTTPClient(AuditedClientBase):
             Call object from Landscape recording (contains request_ref and response_ref blob hashes).
         """
         if type(error_data) is HTTPCallError:
-            error_data = replace(error_data, message=_sanitize_http_error_message(error_data.message))
+            error_data = replace(error_data, message=safe_http_error_text(error_data.message))
         call = self._record_call(
             call_index=call_index,
             call_type=CallType.HTTP,
@@ -1281,7 +1236,10 @@ class AuditedHTTPClient(AuditedClientBase):
                 not name.isascii()
                 or not value.isascii()
                 or name.lower() == "content-encoding"
-                or (name.lower() != "link" and self._filter_response_headers({name: value}) != {name: value})
+                or (
+                    name.lower() != "link"
+                    and self._filter_response_headers(httpx.Headers([pair])) != AuditedHeaders(((name.lower(), value),), True)
+                )
             ):
                 raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport headers")
             headers.append((name, value))
@@ -1298,8 +1256,8 @@ class AuditedHTTPClient(AuditedClientBase):
         if body and has_no_content(response):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unexpected content")
         response.headers = httpx.Headers(headers)
-        # Validate Link as one received field and reuse the parse during replay.
-        if "link" in response.headers and not self._headers_replayable(response.headers, response):
+        # Reuse the parse of the links during replay.
+        if "link" in response.headers and not self._filter_response_headers(response.headers, response=response).exact:
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport headers")
         if redirect_hop:
             status, error = _redirect_hop_verdict(status_code, self._audit_policy)
@@ -1868,10 +1826,10 @@ class AuditedHTTPClient(AuditedClientBase):
             return None
         if "content-encoding" in response.headers:
             return None
-        received = _received_headers(response)
-        if not self._headers_replayable(received, response):
+        if not self._filter_response_headers(_received_headers(response), response=response).exact:
             return None
-        if response.headers.raw != received.raw and not self._headers_replayable(response.headers, response):
+        observed = self._filter_response_headers(response.headers, response=response)
+        if not observed.exact:
             return None
         try:
             request_url = str(response.request.url)
@@ -1889,7 +1847,7 @@ class AuditedHTTPClient(AuditedClientBase):
             return None
         return HTTPResponseTransport(
             body_b64=base64.b64encode(response.content).decode("ascii"),
-            headers=self._without_fragments(response.headers.multi_items()),
+            headers=observed.fields,
             request_url=request_address.value,
             logical_url=None if logical_address is None else logical_address.value,
             redirect_hops=redirect_hops,

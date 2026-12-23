@@ -800,6 +800,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
 - Replay goes on past an address such as `?q=a%20b`, `?t=10:30` or `?last`. The record and `fetch_url_final` now keep the
   address as given; they used to write its query anew.
+- A redirect that names more than one target fails its row.
+- When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
+  are not followed".
 - A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
   cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
   again.

@@ -1,0 +1,177 @@
+"""A response can have the same header field more than once; each one is an address of its own."""
+
+import gzip
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from typing import Any
+from unittest.mock import Mock, patch
+
+import httpx
+import pytest
+
+from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.core.security.web import SSRFBlockedError
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused
+from tests.fixtures.factories import make_context
+from tests.unit.plugins.transforms.test_blob_fetch import _call, _safe_request_for
+from tests.unit.plugins.transforms.test_web_scrape import _mock_getaddrinfo
+
+_CANARY = "canary-value"
+_PLAIN = "https://b.example/x"
+_USER = f"https://u:{_CANARY}@c.example/"
+_TOKEN = f"https://c.example/?token={_CANARY}"
+_HIDDEN = [
+    (_PLAIN, _USER),
+    (_PLAIN + "#part", _USER),
+    (_PLAIN + "#part", _TOKEN),
+    (_PLAIN, _TOKEN),
+    (_USER, _PLAIN),
+    (_PLAIN, _PLAIN, _USER),
+    (_USER,),
+]
+_NAMES = ["location", "content-location"]
+_SURFACES = ["get", "post", "pinned", "hop", "gzip", "refused", "power_automate"]
+
+
+class _Seen:
+    def __init__(self, requested: list[str]) -> None:
+        self.recorder: Any = None
+        self.requested = requested
+        self.telemetry: list[Any] = []
+
+    def responses(self) -> list[Any]:
+        return [call.kwargs["response_data"] for call in self.recorder.record_call.call_args_list]
+
+    def everything(self) -> str:
+        calls = [
+            {name: value.to_dict() if hasattr(value, "to_dict") else value for name, value in call.kwargs.items()}
+            for call in self.recorder.record_call.call_args_list
+        ]
+        events = [
+            (event, *(None if part is None else part.to_dict() for part in (event.request_payload, event.response_payload)))
+            for event in self.telemetry
+        ]
+        return repr((calls, events))
+
+
+@contextmanager
+def _client(surface: str, fields: list[tuple[bytes, bytes]]) -> Iterator[tuple[AuditedHTTPClient, _Seen]]:
+    requested: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if surface in ("twice", "twice-hop"):
+            requested.append(str(request.url))
+            if surface == "twice-hop" and len(requested) == 1:
+                return httpx.Response(302, headers={"location": "https://example.com/hop"})
+            return httpx.Response(302 if len(requested) < 3 else 200, headers=fields, stream=httpx.ByteStream(b""))
+        if surface == "hop":
+            if request.url.path == "/start":
+                return httpx.Response(302, headers={"location": "https://example.com/hop"})
+            if request.url.path == "/hop":
+                return httpx.Response(200, headers=fields, stream=httpx.ByteStream(b"ok"))
+        if surface == "gzip":
+            return httpx.Response(200, headers=[*fields, (b"content-encoding", b"gzip")], stream=httpx.ByteStream(gzip.compress(b"ok")))
+        return httpx.Response(200, headers=fields, stream=httpx.ByteStream(b"ok" if surface != "refused" else b"x" * 2000))
+
+    ctx = make_context()
+    seen = _Seen(requested)
+    seen.recorder = ctx.landscape
+    assert isinstance(seen.recorder, Mock)
+    seen.recorder.allocate_call_index.side_effect = iter(range(9))
+    seen.recorder.record_call.return_value = _call()
+    transport = httpx.MockTransport(respond)
+    with (
+        patch("socket.getaddrinfo", _mock_getaddrinfo("93.184.216.34")),
+        patch.object(httpx.HTTPTransport, "handle_request", new=transport.handle_request),
+        patch("elspeth.plugins.infrastructure.clients.http.DeadlineHTTPTransport", return_value=transport),
+        closing(
+            AuditedHTTPClient(
+                execution=seen.recorder,
+                state_id=ctx.state_id,
+                run_id=ctx.run_id,
+                member_token=ctx.require_member_token(),
+                work_item=ctx.require_work_item(),
+                telemetry_emit=seen.telemetry.append,
+                max_response_body_bytes=1024,
+                audit_policy=HTTPAuditPolicy.POWER_AUTOMATE_V1 if surface == "power_automate" else HTTPAuditPolicy.GENERIC,
+            )
+        ) as client,
+    ):
+        yield client, seen
+
+
+def _fetch(surface: str, name: str, values: tuple[str, ...]) -> _Seen:
+    url = "https://example.com/start"
+    with _client(surface, [(name.encode(), value.encode()) for value in values]) as (client, seen):
+        try:
+            if surface in ("get", "gzip", "refused"):
+                client.get(url, response_classifier=lambda _: None)
+            elif surface == "post":
+                client.post(url, response_classifier=lambda _: None)
+            else:
+                client.get_ssrf_safe(
+                    _safe_request_for(url, resolved_ip="93.184.216.34"),
+                    follow_redirects=surface == "hop",
+                    response_classifier=lambda _: None,
+                )
+        except HTTPResponseBodyRefused:
+            assert surface == "refused"
+    assert seen.telemetry
+    return seen
+
+
+@pytest.mark.parametrize("values", _HIDDEN)
+@pytest.mark.parametrize("name", _NAMES)
+@pytest.mark.parametrize("surface", _SURFACES)
+def test_each_field_is_judged_by_itself(surface: str, name: str, values: tuple[str, ...]) -> None:
+    seen = _fetch(surface, name, values)
+    assert _CANARY not in seen.everything()
+    recorded = seen.responses()[-1]
+    assert len(recorded.headers[name].split(", ")) == len(values)
+    assert recorded.transport is None
+
+
+@pytest.mark.parametrize(
+    ("values", "kept"),
+    [
+        ((_PLAIN, "/other"), (_PLAIN, "/other")),
+        ((_PLAIN + "#part", "/other#part"), (_PLAIN, "/other")),
+        (("/a,b", "/c, d"), ("/a,b", "/c, d")),
+        (("/a, b?x=1,2",), ("/a, b?x=1,2",)),
+    ],
+)
+@pytest.mark.parametrize("name", _NAMES)
+@pytest.mark.parametrize("surface", ["get", "post", "pinned", "hop", "gzip", "power_automate"])
+def test_fields_with_nothing_hidden_are_kept_apart(surface: str, name: str, values: tuple[str, ...], kept: tuple[str, ...]) -> None:
+    recorded = _fetch(surface, name, values).responses()[-1]
+    assert recorded.headers[name] == ", ".join(kept)
+    assert [value for field, value in recorded.transport.headers if field == name] == list(kept)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ("</a>; rel=next", f"<{_USER}>; rel=prev"),
+        ("</a>; rel=next", f"<{_TOKEN}>; rel=prev"),
+        ('</a>; rel="next', f'<{_USER}>; rel=prev"'),
+    ],
+)
+def test_each_link_field_is_judged_by_itself(values: tuple[str, ...]) -> None:
+    seen = _fetch("get", "link", values)
+    assert _CANARY not in seen.everything()
+    assert seen.responses()[-1].transport is None
+
+
+@pytest.mark.parametrize("values", [values for values in _HIDDEN if len(values) > 1] + [(_PLAIN, _PLAIN)])
+@pytest.mark.parametrize("surface", ["twice", "twice-hop"])
+def test_redirect_with_more_than_one_target_is_not_followed(surface: str, values: tuple[str, ...]) -> None:
+    fields = [(b"location", value.encode()) for value in values]
+    with _client(surface, fields) as (client, seen), pytest.raises(SSRFBlockedError) as error:
+        client.get_ssrf_safe(
+            _safe_request_for("https://example.com/start", resolved_ip="93.184.216.34"),
+            follow_redirects=True,
+            response_classifier=lambda _: None,
+        )
+    assert (error.value.kind, str(error.value)) == ("malformed_url", "Redirect names more than one target")
+    assert len(seen.requested) == (1 if surface == "twice" else 2)
+    assert _CANARY not in seen.everything() and "b.example" not in seen.everything()

@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from threading import Event
 from typing import Any
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from elspeth.contracts import TransformResult
+from elspeth.contracts.errors import PluginRetryableError
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
 from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
+from elspeth.plugins.transforms.azure.document_intelligence import AzureDocumentIntelligence
 from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.factories import make_context
+from tests.unit.plugins.transforms.azure.safety_http import _patch_httpx_client
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
@@ -46,3 +52,55 @@ def test_all_fields_rejects_row_with_no_scannable_text(plugin_type: type[AzureCo
         assert result.reason == {"reason": "no_scannable_fields"}
     finally:
         transform.close()
+
+
+def _process(plugin_type: type[AzureContentSafety] | type[AzurePromptShield], answer: Any) -> TransformResult:
+    options: dict[str, Any] = {
+        "endpoint": "https://test.cognitiveservices.azure.com",
+        "api_key": "test-key",
+        "fields": ["content"],
+        "schema": {"mode": "observed"},
+    }
+    if plugin_type is AzureContentSafety:
+        options["thresholds"] = {"hate": 2, "violence": 2, "sexual": 2, "self_harm": 2}
+    ctx = make_context()
+    with contextmanager(_patch_httpx_client)() as client:
+        client.post.side_effect = [answer]
+        transform = plugin_type(options)
+        transform.on_start(ctx)
+        return transform._process_single_with_state(make_pipeline_row({"content": "text"}), "test-state-id", ctx=ctx)
+
+
+@pytest.mark.parametrize("fields", [["https://b.example/x"], ["https://b.example/x", "https://c.example/y"]])
+@pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
+def test_reason_of_a_redirect_has_no_target(plugin_type: type[AzureContentSafety] | type[AzurePromptShield], fields: list[str]) -> None:
+    result = _process(plugin_type, httpx.Response(302, headers=[("location", value) for value in fields]))
+    assert result.reason == {
+        "reason": "api_error",
+        "error_type": "http_error",
+        "status_code": 302,
+        "message": "HTTP 302: redirects are not followed",
+    }
+    assert result.retryable is False
+
+
+@pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
+def test_error_text_has_the_recorded_address(plugin_type: type[AzureContentSafety] | type[AzurePromptShield]) -> None:
+    with pytest.raises(PluginRetryableError) as error:
+        _process(plugin_type, httpx.ReadError("line b'x: https://u:canary-value@c.example/a'"))
+    assert "https://c.example/a" in str(error.value) and "canary-value" not in str(error.value)
+
+
+@pytest.mark.parametrize("network_retry_deadline", [None, 0.0])
+def test_analyze_error_text_has_the_recorded_address(network_retry_deadline: float | None) -> None:
+    transform = AzureDocumentIntelligence.__new__(AzureDocumentIntelligence)
+    transform._shutdown = Event()
+
+    def fail() -> None:
+        raise httpx.ReadError("line b'x: https://u:canary-value@c.example/a'")
+
+    with pytest.raises(PluginRetryableError) as error:
+        transform._http_call_with_capacity_retry(
+            fail, deadline=1.0, elapsed=lambda: 0.0, error_type="submit", network_retry_deadline=network_retry_deadline
+        )
+    assert "https://c.example/a" in str(error.value) and "canary-value" not in str(error.value)

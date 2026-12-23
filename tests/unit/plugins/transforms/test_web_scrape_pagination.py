@@ -769,7 +769,7 @@ def test_logical_url_requires_a_string() -> None:
 def test_link_mode_refuses_headers_without_exact_replay_transport(value: str, reason: str) -> None:
     response = httpx.Response(200, headers={"link": value})
     config = PaginationConfig(mode="link_header")
-    assert fingerprinting.filter_response_headers({"link": value}) == {"link": "<redacted-http-link>"}
+    assert fingerprinting.filter_response_headers({"link": value}.items()) == {"link": "<redacted-http-link>"}
     if reason == "content.invalid":
         with pytest.raises(LinkGrammarError):
             discover_next_url(response, "https://example.com/page-1", config, audit_policy=HTTPAuditPolicy.GENERIC)
@@ -781,13 +781,13 @@ def test_link_mode_refuses_headers_without_exact_replay_transport(value: str, re
 def test_link_ipvfuture_prev_with_public_next() -> None:
     config = PaginationConfig(mode="link_header")
     raw = "<https://[v1.z]/p>; rel=prev, </n>; rel=next"
-    assert fingerprinting.filter_response_headers({"Link": raw}) == {"Link": raw}
+    assert fingerprinting.filter_response_headers({"Link": raw}.items()) == {"Link": raw}
     response = httpx.Response(200, headers={"Link": raw})
     outcome = discover_next_url(response, "https://example.com/", config, audit_policy=HTTPAuditPolicy.GENERIC)
     assert isinstance(outcome, Follow) and outcome.url == "https://example.com/n"
 
     malformed = "<https://[v1.]/p>; rel=prev, </n>; rel=next"
-    assert fingerprinting.filter_response_headers({"Link": malformed}) == {"Link": "<redacted-http-link>"}
+    assert fingerprinting.filter_response_headers({"Link": malformed}.items()) == {"Link": "<redacted-http-link>"}
     with pytest.raises(LinkGrammarError, match="cannot be retained as exact replay evidence"):
         discover_next_url(
             httpx.Response(200, headers={"Link": malformed}), "https://example.com/", config, audit_policy=HTTPAuditPolicy.GENERIC
@@ -969,9 +969,9 @@ def test_link_discovery_uses_client_audit_policy(policy: HTTPAuditPolicy) -> Non
     for href, allowed in (("/next?page=2", True), ("/next?token=abc", False)):
         value = f"<{href}>; rel=next"
         response = httpx.Response(200, headers={"link": value})
-        retained = fingerprinting.filter_response_headers(
-            dict(response.headers), response=response, honor_development_mode=policy is HTTPAuditPolicy.GENERIC
-        )
+        retained = fingerprinting.audited_response_headers(
+            response.headers.multi_items(), response=response, honor_development_mode=policy is HTTPAuditPolicy.GENERIC
+        ).joined()
         outcome = discover_next_url(response, "https://example.com/", PaginationConfig(mode="link_header"), audit_policy=policy)
         assert (retained["link"] == value) is allowed
         assert isinstance(outcome, Follow) is allowed

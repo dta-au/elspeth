@@ -44,6 +44,7 @@ from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.url_validation import validate_credential_safe_https_url
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
+from elspeth.plugins.infrastructure.clients.fingerprinting import safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
@@ -445,12 +446,14 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
             status_code = e.response.status_code
             if is_capacity_error(status_code):
                 raise CapacityError(status_code, str(e)) from e
+            # HTTPX writes the redirect target into its message. The call record has it.
+            message = f"HTTP {status_code}: redirects are not followed" if e.response.has_redirect_location else str(e)
             return TransformResult.error(
                 {
                     "reason": "api_error",
                     "error_type": "http_error",
                     "status_code": status_code,
-                    "message": str(e),
+                    "message": message,
                 },
                 retryable=False,
             )
@@ -458,7 +461,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
             # Network errors are transient — re-raise for engine retry.
             # TransformResult.error(retryable=True) was dead code: the engine
             # retries by catching PluginRetryableError, not by inspecting results.
-            raise PluginRetryableError(f"Azure API network error: {e}", retryable=True) from e
+            raise PluginRetryableError(f"Azure API network error: {safe_http_error_text(str(e))}", retryable=True) from e
         except HTTPResponseBodyRefused as e:
             return TransformResult.error(e.as_transform_reason(), retryable=False)
         except ResponseAdmissionError as e:

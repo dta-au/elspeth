@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -79,6 +79,7 @@ MAX_AUDIT_QUERY_FINGERPRINTS = 64
 _QUERY_REDACTION_SENTINEL_KEY = "__elspeth_query_redacted"
 _QUERY_REDACTION_SENTINEL_VALUE = "too_many_fields"
 _URL_BEARING_RESPONSE_HEADERS = frozenset({"content-location", "location"})
+_HTTP_URL_IN_TEXT = re.compile(r"https?://\S+", re.IGNORECASE)
 # Query keys whose value is a navigable capability (a session, an OAuth state,
 # or an opaque continuation handle) rather than a credential word. A URL that
 # carries one cannot be persisted as-is, and cannot be fingerprinted in place
@@ -333,33 +334,76 @@ def fingerprint_headers(
 NOT_RETAINED_NON_ASCII_HEADER_VALUE = "<not-retained-non-ascii-header-value>"
 
 
-def filter_response_headers(
-    headers: dict[str, str], *, response: httpx.Response | None = None, honor_development_mode: bool = True
-) -> dict[str, str]:
-    """Filter out sensitive response headers from audit recording.
+def safe_http_error_text(message: str) -> str:
+    """The text of an HTTP error for a record or a row reason, with each address as the audit record holds it."""
 
-    Response headers that may contain secrets (cookies, auth challenges)
-    are not recorded. Uses the same word-boundary matching as request
-    header filtering.
+    def sanitize_match(match: re.Match[str]) -> str:
+        candidate = match.group(0)
+        try:
+            return fingerprint_url(candidate)
+        except (ValueError, UnicodeError, FrameworkBugError):
+            # Audit persistence must neither leak an unparseable URL nor mask
+            # the original transport exception with a sanitization failure.
+            return "<redacted-http-url>"
 
-    Args:
-        headers: Full headers dict
+    return _HTTP_URL_IN_TEXT.sub(sanitize_match, message)
 
-    Returns:
-        Headers dict with sensitive headers removed
+
+@dataclass(frozen=True, slots=True)
+class AuditedHeaders:
+    """The received header fields, each in the form that the audit record may hold."""
+
+    fields: tuple[tuple[str, str], ...]
+    exact: bool
+
+    def joined(self) -> dict[str, str]:
+        """One value for each name; a repeated field is joined as HTTPX joins it."""
+        found: dict[str, str] = {}
+        for name, value in self.fields:
+            found[name] = f"{found[name]}, {value}" if name in found else value
+        return found
+
+
+def audited_response_headers(
+    fields: Iterable[tuple[str, str]], *, response: httpx.Response | None = None, honor_development_mode: bool = True
+) -> AuditedHeaders:
+    """Judge each received header field by itself.
+
+    A name can come more than once. Its values are judged before anything joins
+    them, because a joined value reads as one address. ``exact`` is false when a
+    field is left out or a part of it is hidden. Uses the same word-boundary
+    matching as request header filtering.
     """
-    result: dict[str, str] = {}
-    for key, value in headers.items():
-        if is_sensitive_header(key):
-            continue
-        if key.lower() == "link":
-            result[key] = safe_link_header_for_audit(value, response=response, honor_development_mode=honor_development_mode)
-            continue
-        if key.lower() in _URL_BEARING_RESPONSE_HEADERS:
-            result[key] = audited_header_url(value, honor_development_mode=honor_development_mode).value
-            continue
-        result[key] = value
-    return result
+    received = tuple(fields)
+    links = [value for name, value in received if name.lower() == "link"]
+    # The caller reads all links as one list, so the whole list has to pass too.
+    exact = len(links) < 2 or assess_links(", ".join(links), response, honor_development_mode=honor_development_mode).exact
+    found: list[tuple[str, str]] = []
+    for name, value in received:
+        if is_sensitive_header(name):
+            exact = False
+        elif name.lower() == "link":
+            # The response keeps the assessment of the whole list.
+            own = response if len(links) == 1 else None
+            found.append((name, safe_link_header_for_audit(value, response=own, honor_development_mode=honor_development_mode)))
+            # The received text can be equal to the marker, so ask the assessment.
+            exact = exact and assess_links(value, own, honor_development_mode=honor_development_mode).exact
+        elif not value.isascii():
+            # Mark before URL fingerprinting can percent-encode a guessed charset.
+            found.append((name, NOT_RETAINED_NON_ASCII_HEADER_VALUE))
+            exact = False
+        elif is_url_header(name):
+            address = audited_header_url(value, honor_development_mode=honor_development_mode)
+            found.append((name, address.value))
+            exact = exact and not address.hidden
+        else:
+            found.append((name, value))
+    return AuditedHeaders(tuple(found), exact)
+
+
+def filter_response_headers(fields: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """The received header fields for an audit record, without the sensitive ones."""
+    return audited_response_headers(fields).joined()
 
 
 def is_url_header(name: str) -> bool:

@@ -1207,6 +1207,30 @@ class TestConnectionErrors:
             client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
         assert exc_info.value.retryable is True
 
+    @pytest.mark.parametrize("status", [302, 400])
+    @pytest.mark.parametrize("last", ["https://u:canary-value@c.example/", "https://c.example/?token=canary-value"])
+    @pytest.mark.parametrize("first", ["https://b.example/x", "https://b.example/x#part"])
+    def test_each_field_is_judged_by_itself(
+        self, client: DataverseClient, transport: MockTransport, first: str, last: str, status: int
+    ) -> None:
+        transport.add_response(httpx.Response(status, headers=[("location", first), ("location", last)]))
+        with pytest.raises(DataverseClientError) as exc_info:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert "canary-value" not in repr((str(exc_info.value), vars(exc_info.value)))
+        assert ("https://b.example/x, https://" in str(exc_info.value)) is (status == 302)
+
+    @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError])
+    def test_error_text_has_the_recorded_address(self, client: DataverseClient, error: type[httpx.TransportError]) -> None:
+        def fail(_: httpx.Request) -> httpx.Response:
+            raise error("line b'x: https://u:canary-value@c.example/a'")
+
+        client._client.close()
+        client._client = httpx.Client(transport=httpx.MockTransport(fail), timeout=30.0)
+
+        with pytest.raises(DataverseClientError) as exc_info:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert "https://c.example/a" in str(exc_info.value) and "canary-value" not in str(exc_info.value)
+
 
 # ---------------------------------------------------------------------------
 # Upsert (PATCH)
