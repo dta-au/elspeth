@@ -218,7 +218,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5475acba40292443"
+    source_file_hash: str | None = "sha256:38b2447d18d0ad43"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -754,7 +754,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Resume appends must preserve established order.",
+                        "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Appends must preserve established order.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

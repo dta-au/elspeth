@@ -3902,11 +3902,16 @@ def resume(
             if sink.needs_resume_field_resolution:
                 from elspeth.contracts.types import SinkName
                 from elspeth.core.landscape.factory import RecorderFactory
-                from elspeth.engine.executors.sink import validate_original_header_target
+                from elspeth.engine.orchestrator.resume import check_original_header_output_for_resume
 
                 try:
-                    validation = validate_original_header_target(
-                        RecorderFactory(db), run_id, execution_graph.get_sink_id_map()[SinkName(sink_name)], sink, graph=execution_graph
+                    validation = check_original_header_output_for_resume(
+                        RecorderFactory(db),
+                        run_id,
+                        execution_graph.get_sink_id_map()[SinkName(sink_name)],
+                        sink,
+                        effect_mode=execution_sink_modes[sink_name],
+                        graph=execution_graph,
                     )
                 except (contract_errors.AuditIntegrityError, contract_errors.PluginContractViolation, NotImplementedError, ValueError) as e:
                     typer.echo(f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). {e}", err=True)

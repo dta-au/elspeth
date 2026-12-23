@@ -98,7 +98,15 @@ _EARLIER = {
 _ROW_COUNT = 6
 
 
-def _settings(root: Path, fmt: str, mode: str, collision_policy: str | None, *, sink_schema: str = "{mode: observed}") -> Path:
+def _settings(
+    root: Path,
+    fmt: str,
+    mode: str,
+    collision_policy: str | None,
+    *,
+    sink_schema: str = "{mode: observed}",
+    original_headers: bool = False,
+) -> Path:
     options = [f"path: {root / ('out.' + _SUFFIX[fmt])}", f"mode: {mode}", f"schema: {sink_schema}"]
     if collision_policy is not None:
         options.append(f"collision_policy: {collision_policy}")
@@ -106,8 +114,13 @@ def _settings(root: Path, fmt: str, mode: str, collision_policy: str | None, *, 
         options.append("field: name")
     if fmt == "jsonl":
         options.append("format: jsonl")
+    if original_headers:
+        options.append("headers: original")
     plugin = "json" if fmt == "jsonl" else fmt
-    (root / "in.csv").write_text("id,name\n" + "".join(f"{index},new{index}\n" for index in range(_ROW_COUNT)))
+    # Original headers differ from the field names, so a file that lost them shows it.
+    (root / "in.csv").write_text(
+        ("ID,Name\n" if original_headers else "id,name\n") + "".join(f"{index},new{index}\n" for index in range(_ROW_COUNT))
+    )
     settings = root / "settings.yaml"
     settings.write_text(
         f"""
@@ -150,11 +163,20 @@ payload_store:
     return settings
 
 
-def _start_directory(root: Path, fmt: str, mode: str, collision_policy: str | None, earlier: str | None, **kwargs: str) -> Path:
+def _start_directory(
+    root: Path,
+    fmt: str,
+    mode: str,
+    collision_policy: str | None,
+    earlier: str | None,
+    *,
+    sink_schema: str = "{mode: observed}",
+    original_headers: bool = False,
+) -> Path:
     root.mkdir()
     if earlier is not None:
         (root / ("out." + _SUFFIX[fmt])).write_text(earlier)
-    return _settings(root, fmt, mode, collision_policy, **kwargs)
+    return _settings(root, fmt, mode, collision_policy, sink_schema=sink_schema, original_headers=original_headers)
 
 
 def _outputs(root: Path) -> dict[str, bytes]:
@@ -314,35 +336,61 @@ def test_resumed_run_leaves_the_files_of_a_run_that_was_not_cut(
 
 
 _FIXED = '{mode: fixed, fields: ["id: int", "name: str"]}'
-_OTHER_COLUMNS = "sku,price\nA1,3\n"
+_OTHER_COLUMNS = {"csv": "sku,price\nA1,3\n", "jsonl": '{"sku": "A1", "price": 3}\n'}
 
 
-def test_resume_does_not_check_a_file_that_a_write_mode_sink_replaces(tmp_path: Path) -> None:
-    """An earlier file with other columns is replaced, as in an uncut run; it is no reason to refuse."""
+@pytest.mark.parametrize(
+    ("fmt", "collision_policy", "original_headers", "cut"),
+    [
+        pytest.param("csv", None, False, _NOTHING_PUBLISHED, id="csv-replace"),
+        pytest.param("csv", None, True, _NOTHING_PUBLISHED, id="csv-replace-original_headers"),
+        pytest.param("csv", "auto_increment", True, _NOTHING_PUBLISHED, id="csv-auto_increment-original_headers"),
+        pytest.param("jsonl", None, True, _NOTHING_PUBLISHED, id="jsonl-replace-original_headers"),
+        pytest.param("csv", None, True, _ONE_FINALIZED, id="csv-replace-original_headers-one_finalized"),
+    ],
+)
+def test_resume_does_not_check_a_file_that_a_write_mode_sink_replaces(
+    tmp_path: Path, fmt: str, collision_policy: str | None, original_headers: bool, cut: _Cut
+) -> None:
+    """An earlier file with other columns is replaced or left alone, as in an uncut run; it is no reason to refuse."""
+    other = _OTHER_COLUMNS[fmt]
     control_exit, control = _uncut_run(
         tmp_path / "control",
-        _start_directory(tmp_path / "control", "csv", "write", None, _OTHER_COLUMNS, sink_schema=_FIXED),
+        _start_directory(
+            tmp_path / "control", fmt, "write", collision_policy, other, sink_schema=_FIXED, original_headers=original_headers
+        ),
     )
     root = tmp_path / "cut"
-    settings = _start_directory(root, "csv", "write", None, _OTHER_COLUMNS, sink_schema=_FIXED)
-    run_id = _cut_run(root, settings, _NOTHING_PUBLISHED)
+    settings = _start_directory(root, fmt, "write", collision_policy, other, sink_schema=_FIXED, original_headers=original_headers)
+    run_id = _cut_run(root, settings, cut)
 
     resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
 
     assert resumed.exit_code == 0, resumed.output
     assert control_exit == 0
     assert _outputs(root) == control
-    assert "sku" not in control["out.csv"].decode()
+    name = "out." + _SUFFIX[fmt]
+    written_name = "out-1." + _SUFFIX[fmt] if collision_policy == "auto_increment" else name
+    assert set(control) == {name, written_name}
+    if written_name != name:
+        assert control[name] == other.encode()
+    written = control[written_name].decode()
+    assert "sku" not in written
+    assert [written.count(f"new{index}") for index in range(_ROW_COUNT)] == [1] * _ROW_COUNT
+    first_line = written.splitlines()[0]
+    assert ("ID" in first_line and "Name" in first_line) is original_headers
 
 
-def test_resume_still_refuses_an_append_target_with_other_columns(tmp_path: Path) -> None:
+@pytest.mark.parametrize("original_headers", [False, True], ids=["field_names", "original_headers"])
+def test_resume_still_refuses_an_append_target_with_other_columns(tmp_path: Path, original_headers: bool) -> None:
     """A sink set to append keeps the file, so a file it cannot extend is refused before any write."""
+    other = _OTHER_COLUMNS["csv"]
     root = tmp_path / "cut"
-    settings = _start_directory(root, "csv", "append", "append_or_create", _OTHER_COLUMNS, sink_schema=_FIXED)
+    settings = _start_directory(root, "csv", "append", "append_or_create", other, sink_schema=_FIXED, original_headers=original_headers)
     run_id = _cut_run(root, settings, _NOTHING_PUBLISHED)
 
     resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
 
     assert resumed.exit_code == 1, resumed.output
     assert "Output target schema mismatch" in resumed.output
-    assert _outputs(root) == {"out.csv": _OTHER_COLUMNS.encode()}
+    assert _outputs(root) == {"out.csv": other.encode()}

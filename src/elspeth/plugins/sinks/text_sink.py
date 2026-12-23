@@ -82,7 +82,7 @@ class TextSink(BaseSink):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6c2dee038a005f2d"
+    source_file_hash: str | None = "sha256:c2d1229ec6413011"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -386,7 +386,7 @@ class TextSink(BaseSink):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "Use mode: append with collision_policy: append_or_create for append/resume; existing bytes must decode cleanly and end with canonical LF.",
+                        "Use mode: append with collision_policy: append_or_create to add to an existing file; its bytes must decode cleanly and end with canonical LF. A resumed run keeps the configured mode, so resume does not need append.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
