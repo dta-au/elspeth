@@ -685,6 +685,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- An LLM call that waits for the rate limiter is no longer sent after its
+  worker stopped waiting for the row, for example because another worker took
+  the row over. The run also ends without waiting for the limiter then.
 - A gate after a coalesce can send merged rows on to a step. Such a pipeline
   passed validation, but its run failed at the first merged row; only routes to
   an output worked.

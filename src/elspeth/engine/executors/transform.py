@@ -1,5 +1,6 @@
 """TransformExecutor - wraps transform.process() with audit recording."""
 
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -46,7 +47,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
 from elspeth.contracts.field_spelling import DeclaredSpellings
-from elspeth.contracts.limiter_wait import exclude_limiter_waits, renew_claim_during_limiter_waits
+from elspeth.contracts.limiter_wait import cancel_limiter_waits_on, exclude_limiter_waits, renew_claim_during_limiter_waits
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -637,11 +638,17 @@ class TransformExecutor:
             # The engine waits for this row. Its worker can fan out into many
             # queries, so establish the shared budget before submitting work.
             # Provider time and AIMD backoff still count toward the timeout.
-            with exclude_limiter_waits() as waits:
-                # Snapshot claim authority. A timed-out worker can finish after
-                # the scheduler restores this context or starts another claim.
-                batch_runtime.accept(token.row_data, ctx.for_contract(ctx.contract))
-                result = waiter.wait(timeout=batch_runtime.batch_wait_timeout, shutdown_event=ctx.shutdown_event, waits=waits)
+            wait_ended = threading.Event()
+            with exclude_limiter_waits() as waits, cancel_limiter_waits_on(wait_ended):
+                try:
+                    # Snapshot claim authority. A timed-out worker can finish after
+                    # the scheduler restores this context or starts another claim.
+                    batch_runtime.accept(token.row_data, ctx.for_contract(ctx.contract))
+                    result = waiter.wait(timeout=batch_runtime.batch_wait_timeout, shutdown_event=ctx.shutdown_event, waits=waits)
+                finally:
+                    # Nobody takes this attempt's result any more. A worker that
+                    # still waits for the limiter ends there and sends nothing.
+                    wait_ended.set()
         else:
             # Regular transform: synchronous process()
             result = transform.process(token.row_data, ctx)
