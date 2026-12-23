@@ -681,6 +681,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   to the `on_write_failure` output of that output, or is discarded. Such rows no
   longer end the run.
 - A run that was cut while it recorded discarded rows can be resumed.
+- A CSV output with `include_disposition_reason` is written also when the process
+  died between a gate's decision and the hand-over of the row. Every resume of
+  such a run used to refuse.
 - `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
   a SQLite audit database it was off by the machine's own offset from UTC.
 - A resumed run replaces the earlier file of a `mode: write` output also when
