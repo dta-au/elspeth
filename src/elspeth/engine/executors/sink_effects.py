@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -23,6 +24,7 @@ from typing import ClassVar, Final, Literal, Protocol, cast, overload
 
 import rfc8785
 
+import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, TokenOutcome
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallType, TerminalOutcome, TerminalPath
@@ -201,6 +203,22 @@ class _SinkEffectLeaseHeartbeat:
     def stop(self) -> None:
         self._stop_event.set()
         self._thread.join()
+
+    def stop_at_the_end_of_its_work(self) -> None:
+        """Stop the renewal in the ``finally`` of the work it covered.
+
+        When an error ends that work, a finding that the renewal stored is on
+        no chain of it. The finding then leaves in the error's place, with the
+        error as its context. A Tier-1 error or an exit request stays as it is.
+        """
+        self.stop()
+        pending = sys.exception()
+        if (
+            isinstance(pending, Exception)
+            and not isinstance(pending, contract_errors.TIER_1_ERRORS)
+            and isinstance(self._error, contract_errors.TIER_1_ERRORS)
+        ):
+            raise self._error
 
     @property
     def failure_event(self) -> threading.Event:
@@ -639,11 +657,13 @@ class SinkEffectCoordinator:
         return self._effects.lease_validity_seconds(effect.effect_id)
 
     def _check_wait_interruptions(self) -> None:
+        # Authority first: a caller that no longer holds the run raises the
+        # same signal as a stop, and its refusal is the answer then.
+        self._guard_external_effect()
         if self._shutdown_event is not None and self._shutdown_event.is_set():
             if self._make_shutdown_error is None:
                 raise InterruptedError("shutdown requested during sink-effect lease wait")
             raise self._make_shutdown_error()
-        self._guard_external_effect()
 
     def _guard_external_effect(self) -> None:
         """Poll caller authority immediately before an external-effect cohort."""
@@ -754,7 +774,7 @@ class SinkEffectCoordinator:
                 coordination_token=coordination_token,
             )
         finally:
-            heartbeat.stop()
+            heartbeat.stop_at_the_end_of_its_work()
         # A heartbeat failure captured after the last in-flight
         # refresh_and_check would otherwise ride out inside the stopped
         # thread: authority was in doubt during the window, so the outcome
@@ -1636,7 +1656,7 @@ class SinkEffectCoordinator:
             plan = sink.prepare_effect(prepare_request, ctx)
             prepare_request.validate_plan(plan)
         finally:
-            heartbeat.stop()
+            heartbeat.stop_at_the_end_of_its_work()
         heartbeat.refresh_and_check(coordination_token=coordination_token)
         self._guard_export_result(request.reservation.input_kind)
         self._effects.complete_plan(effect.effect_id, plan, claim=claim, coordination_token=coordination_token)

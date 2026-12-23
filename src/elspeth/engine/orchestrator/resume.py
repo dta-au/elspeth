@@ -1181,7 +1181,9 @@ class ResumeCoordinator:
             prior_follower_results.update(factory.scheduler.reads.follower_results(run_id=run_id))
             # The token reaches each fenced collaborator by value (ADR-048 §3).
             resume_checkpoint_id = resume_point.checkpoint.checkpoint_id
-            shutdown_ctx = nullcontext(shutdown_event) if shutdown_event is not None else shutdown_handler_context()
+            # Without a stop signal of the caller's the engine handles the process's
+            # signals, and they name the cause of a stop unless the caller names it.
+            shutdown_ctx = nullcontext((shutdown_event, None)) if shutdown_event is not None else shutdown_handler_context()
 
             durable_run = factory.run_lifecycle.get_run(run_id)
             if durable_run is None:
@@ -1283,7 +1285,7 @@ class ResumeCoordinator:
                     duration_seconds=0.0,
                 )
 
-            with shutdown_ctx as active_event:
+            with shutdown_ctx as (active_event, signals_cause):
                 check_combined_coordination_latch()
                 # F1: bundle the journal-restore inputs (checkpoint scalars +
                 # batch remap) for the processor's construction-time restore
@@ -1307,7 +1309,7 @@ class ResumeCoordinator:
                     shutdown_event=active_event,
                     coordination_token=coordination_token,
                     check_coordination_latch=check_combined_coordination_latch,
-                    stop_cause=stop_cause,
+                    stop_cause=stop_cause if stop_cause is not None else signals_cause,
                     source_snapshot_rows=snapshot_rows,
                     next_ingest_sequence=next_ingest_sequence,
                 )

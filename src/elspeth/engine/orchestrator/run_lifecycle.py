@@ -846,8 +846,10 @@ class RunLifecycleCoordinator:
             )
             # When shutdown_event is provided (testing), skip signal handler
             # installation and use the caller's event directly.
-            shutdown_ctx = nullcontext(shutdown_event) if shutdown_event is not None else shutdown_handler_context()
-            with shutdown_ctx as active_event:
+            # Without a stop signal of the caller's the engine handles the process's
+            # signals, and they name the cause of a stop unless the caller names it.
+            shutdown_ctx = nullcontext((shutdown_event, None)) if shutdown_event is not None else shutdown_handler_context()
+            with shutdown_ctx as (active_event, signals_cause):
                 result = execute_run(
                     factory,
                     run.run_id,
@@ -865,7 +867,7 @@ class RunLifecycleCoordinator:
                     # epoch/membership fences — both independently refuse the same
                     # writes — but the latch surfaces the condition proactively.
                     check_coordination_latch=_check_combined_coordination_latch,
-                    stop_cause=stop_cause,
+                    stop_cause=stop_cause if stop_cause is not None else signals_cause,
                     before_plugin_effects=begin_plugin_effects,
                 )
 

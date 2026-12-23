@@ -2144,17 +2144,20 @@ def _emit_interrupted(
     *,
     command: Literal["Pipeline", "Resume"],
 ) -> None:
-    """Report an interrupted run, with the rows whose transform failed or was cancelled by the stop.
+    """Report an interrupted run: the rows whose transform failed or was cancelled by the stop, and how many rows wait for a resume.
 
     Never raises: exit code 3 must survive a report that cannot be read, so
     the output says that instead.
     """
+    from elspeth.core.landscape.scheduler import SchedulerReadModel
+
     try:
         failures = _completion_failures(db, exc.run_id, RunStatus.INTERRUPTED)
+        _items, rows_waiting = SchedulerReadModel(db.engine).count_work_awaiting_resume(run_id=exc.run_id)
     except Exception as read_error:  # the report must not mask the interrupted exit
         _write_interrupted(exc, output_format, read_error, command=command)
     else:
-        _write_interrupted(exc, output_format, failures, command=command)
+        _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
     if output_format == "console":
         _emit_interrupted_resume_guidance(db, exc.run_id)
 
@@ -2184,7 +2187,9 @@ def _write_interrupted(
     failures: TransformFailureSummary | Exception,
     *,
     command: Literal["Pipeline", "Resume"],
+    rows_waiting: int | None = None,
 ) -> None:
+    """Write the report. ``rows_waiting`` is known whenever the audit database could be read."""
     unreadable = "The failure report could not be read from the audit database."
     if output_format == "json":
         import json
@@ -2194,11 +2199,23 @@ def _write_interrupted(
             fields = {"rows_not_completed_error": {"error_type": type(failures).__name__, "message": unreadable}}
         else:
             fields = _failure_fields(failures)
+        waiting = {} if rows_waiting is None else {"rows_waiting_for_resume": rows_waiting}
         machine_document().write(
-            json.dumps({"event": "interrupted", "run_id": exc.run_id, "rows_processed": exc.rows_processed, "message": str(exc), **fields})
+            json.dumps(
+                {
+                    "event": "interrupted",
+                    "run_id": exc.run_id,
+                    "rows_processed": exc.rows_processed,
+                    **waiting,
+                    "message": str(exc),
+                    **fields,
+                }
+            )
         )
         return
     typer.echo(f"\n{command} interrupted after {exc.rows_processed} rows.")
+    if rows_waiting is not None:
+        typer.echo(f"Rows in work, waiting for resume: {rows_waiting}")
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
@@ -4016,7 +4033,7 @@ def resume(
 
         # Resume re-drives the run's durable scheduler work; it never
         # re-derives a source row.
-        scheduler_work_items = recovery_manager.count_active_scheduler_work(run_id)
+        scheduler_work_items, rows_waiting = recovery_manager.count_work_awaiting_resume(run_id)
 
         # F1: buffered barrier tokens live in the scheduler journal, not the
         # checkpoint — "what will be restored" is the journal's BLOCKED
@@ -4033,6 +4050,7 @@ def resume(
                 "blocked_barrier_rows": blocked_barrier_rows,
             },
             "scheduler_work_items": scheduler_work_items,
+            "rows_waiting_for_resume": rows_waiting,
         }
 
         if output_format == "json" and not execute:
@@ -4052,6 +4070,7 @@ def resume(
                 typer.echo("  Has barrier scalars: No")
             typer.echo(f"  Blocked barrier rows (journal): {blocked_barrier_rows}")
             typer.echo(f"  Scheduler work items (to re-drive): {scheduler_work_items}")
+            typer.echo(f"  Rows waiting for resume: {rows_waiting}")
 
         if not execute:
             if output_format != "json":
