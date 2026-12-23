@@ -6706,14 +6706,14 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
-    # The drain guard's progress measure: two read-only SELECTs over the journal
+    # The drain guard's progress measure: one read-only SELECT over the journal
     # under the same shared-connection lock. It exposes no connection.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.remaining_work",
         "<non-session-write-connection>",
         "write_connection",
-        "e4318ce8ee77c43d",
+        "03967b3b349f2fd8",
         1,
         None,
     ),
@@ -10872,7 +10872,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     # loop in _confirm, and again when durable_phase was added
                     # beside it. _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "c105eaf648e76c33edc5ca75010e19e7299527fdc0d76f31a50ae14e0c29b482"
+                    == "d76e391ced5a633a73e6ab81cdc95ad242eec4a698495e4a28d5db54233545a9"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -18222,7 +18222,11 @@ def test_enrollment_read_requires_both_reviewed_helpers(tmp_path: Path) -> None:
     assert live[0].authority is None and not live[0].connection_escape
 
     for path, marker, replacement in (
-        (durability, "SELECT current_setting('fsync')", "DELETE FROM sessions RETURNING current_setting('fsync')"),
+        (
+            durability,
+            "SELECT pg_catalog.current_setting('fsync')",
+            "DELETE FROM sessions RETURNING pg_catalog.current_setting('fsync')",
+        ),
         (durability, "if driver.autocommit is not False:", "if store(driver):"),
         (schema, "return _connection_target_is_empty(bind)", "return store(bind)"),
         (schema, "SELECT 1 FROM pg_catalog.pg_namespace", "DELETE FROM sessions"),
@@ -22210,7 +22214,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_inspect_via_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "cf7552be36f88c44",
+            "ad2ab72d9d62e206",
             1,
             None,
             connection_escape=True,
@@ -23021,14 +23025,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider._restore_retryable_verification",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/web/auth/local.py",
         "LocalAuthProvider.create_email_verification_token",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -23077,10 +23073,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider.verify_email_and_issue_token",
+        "LocalAuthProvider.verify_email",
         "<unresolved-session-write>",
         "unknown_execute",
-        3,
+        2,
     ),
     KnownDrift(
         "unexpected_writer",
@@ -23422,14 +23418,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider._restore_retryable_verification",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/web/auth/local.py",
         "LocalAuthProvider.create_email_verification_token",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -23478,10 +23466,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider.verify_email_and_issue_token",
+        "LocalAuthProvider.verify_email",
         "<unresolved-session-write>",
         "unknown_execute",
-        3,
+        2,
     ),
     KnownDrift(
         "writer_under_wrong_authority",

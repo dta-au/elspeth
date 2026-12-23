@@ -32,8 +32,17 @@ from elspeth.core.payload_ledger import arbitration, issuance, liveness
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope
 from elspeth.core.payload_ledger.attempts import attempt_disposition_complete
 from elspeth.core.payload_ledger.binding import PayloadBindingError
-from elspeth.core.payload_ledger.durability import durable_transaction
-from elspeth.core.payload_ledger.files import _check_directory, _check_root, _check_shard, _open_entry
+from elspeth.core.payload_ledger.durability import durable_transaction, require_removal_route
+from elspeth.core.payload_ledger.files import (
+    PayloadUnavailableError,
+    _check_directory,
+    _check_root,
+    _check_shard,
+    _open_entry,
+    _regular_file,
+    _still_verified,
+    _verify_bytes,
+)
 from elspeth.core.payload_ledger.issuance import Issuance, PurgeEpoch, Reservation
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, LOCK_NAME, _open_root, _owned_fd
@@ -84,6 +93,23 @@ def _shard(root_fd: int, prefix: str) -> Iterator[int]:
         _check_shard(root_fd, prefix, shard_fd)
         yield shard_fd
         _check_shard(root_fd, prefix, shard_fd)
+
+
+def file_verified(scope: ArbitrationScope, sha256: str) -> bool:
+    """Read the whole canonical file. Under exclusive arbitration no other purge can remove it afterwards."""
+    _require_exclusive(scope)
+    with _root(scope.binding) as root_fd:
+        try:
+            with _shard(root_fd, sha256[:2]) as shard_fd:
+                fd = _open_entry(shard_fd, sha256)
+                with _owned_fd(fd):
+                    info = _regular_file(fd)
+                    _verify_bytes(fd, sha256)
+                    verified = _still_verified(shard_fd, sha256, info)
+        except (OSError, IntegrityError, PayloadUnavailableError):
+            return False
+    _require_exclusive(scope)
+    return verified
 
 
 def _regular(info: os.stat_result) -> bool:
@@ -190,6 +216,7 @@ def cleanup_temp(
     if stop is not None and not isinstance(stop, Event):
         raise PayloadLedgerError("Expected a cooperative stop event")
     with durable_transaction(scope.db, transaction=scope.transaction, confirm=lambda conn: _terminal_temp(conn, expected)) as conn:
+        require_removal_route(conn)
         if not _terminal_temp(conn, expected):
             raise PayloadLedgerError("Missing terminal payload attempt or temporary file binding")
     _require_exclusive(scope)
@@ -525,6 +552,8 @@ class PayloadIssuer:
         permit: Issuance | None = None
 
         def confirm(conn: Connection) -> bool:
+            # The COMMIT itself can have waited on a standby named since the first check.
+            require_removal_route(conn)
             if permit is None or not issuance.confirm_issuance_on(conn, permit):
                 return False
             if previous is None:
@@ -533,6 +562,7 @@ class PayloadIssuer:
             return issuance.confirm_disposition_on(conn, prior.issuance, state=prior.state, disposition_id=disposition_id)
 
         with durable_transaction(scope.db, transaction=scope.transaction, confirm=confirm) as conn:
+            require_removal_route(conn)
             if previous is None:
                 permit = issuance.issue_on(conn, scope.binding, reservation, issuance_id=issuance_id)
             else:
@@ -563,8 +593,9 @@ class PayloadIssuer:
         # outstanding request in the bounded phase and release all DB locks
         # before any effect. A historical permit cannot pass this read.
         confirm = issuance.confirm_issuance_on if for_dispatch else issuance.confirm_pending_on
-        with durable_transaction(scope.db, transaction=scope.transaction, confirm=lambda conn: confirm(conn, permit)):
-            pass
+        with durable_transaction(scope.db, transaction=scope.transaction, confirm=lambda conn: confirm(conn, permit)) as conn:
+            if for_dispatch:
+                require_removal_route(conn)
         _require_exclusive(scope)
 
     def certify_unsent(self, permit: Issuance, *, disposition_scope: ArbitrationScope | None = None) -> CertifiedUnsent:
