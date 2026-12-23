@@ -16,8 +16,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol, TypedDict
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-
 
 class ComposerPlannerAttemptPhase(StrEnum):
     RESPONSE = "response"
@@ -64,7 +62,6 @@ class ComposerPlannerCode(StrEnum):
     DISCOVERY_CYCLE = "discovery_cycle"
     DISCOVERY_EXHAUSTED = "discovery_exhausted"
     DISCOVERY_NO_GAIN = "discovery_no_gain"
-    DISCOVERY_ONLY = ToolArgumentErrorCategory.DISCOVERY_ONLY.value
     MALFORMED_RESPONSE = "malformed_response"
     PROSE_REPLY = "prose_reply"
     PROVIDER_CALLS_EXHAUSTED = "provider_calls_exhausted"

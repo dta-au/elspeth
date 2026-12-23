@@ -20,4 +20,25 @@ HTTPFailureCode = Literal[
     "invalid_json",
     "authority_refused",
 ]
+# Which check refused a URL, and why its host name gave no address.
+SSRFRefusalKind = Literal[
+    "origin_not_allowed",
+    "malformed_url",
+    "invalid_port",
+    "missing_scheme",
+    "credentials_in_url",
+    "forbidden_scheme",
+    "missing_hostname",
+    "port_zero",
+    "unparseable_ip",
+    "always_blocked_range",
+    "blocked_range",
+    "archived_request_mismatch",
+]
+DNSFailureKind = Literal[
+    "dns_failed",
+    "dns_capacity_exhausted",
+    "dns_timeout",
+    "dns_no_addresses",
+]
 HTTP_FAILURE_CODES: frozenset[str] = frozenset(get_args(HTTPFailureCode))

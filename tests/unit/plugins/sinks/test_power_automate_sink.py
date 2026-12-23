@@ -121,7 +121,7 @@ def test_status_precedes_initial_write_and_uses_only_selected_data() -> None:
     assert flow.requests[1]["data"] == {"record_id": "same", "result": "approved"}
     assert flow.requests[1]["payload_sha256"] == selected_data_hash(flow.requests[1]["data"])
     assert result.descriptor == plan.expected_descriptor
-    assert result.accepted_ordinals == (0, 1)
+    assert result.accepted_ordinals == (0,)
     assert result.diverted_ordinals == ()
     assert result.evidence["receipt_id"] == "receipt-original"
     assert result.evidence["call_id"] == "call-2"
@@ -205,7 +205,7 @@ def test_sticky_rejection_after_response_loss_diverts_exact_member() -> None:
     assert status.kind is SinkEffectReconcileKind.NOT_APPLIED
     result = sink.commit_member_effect(plan, member, effect_input, ctx)
     assert result.descriptor == plan.expected_descriptor
-    assert result.accepted_ordinals == (0,)
+    assert result.accepted_ordinals == ()
     assert result.diverted_ordinals == (1,)
     assert result.evidence["diversion_attribution"][0]["ordinal"] == 1
     assert sink._get_diversions()[0].row_index == 1

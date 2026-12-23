@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.composer_effect_origins import effect_binder
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_planner_authoring_aids import _empty_state, _guardrail_profile_view
 from tests.unit.web.composer.test_queue_scope_admission import QUEUE, SCOPE, complete_queue, private_snapshot, scope_message
@@ -28,7 +29,9 @@ from tests.unit.web.sessions.test_routes import (
     _make_app,
 )
 
+from elspeth.contracts.composer_admission import AdmittedOperation, require_same_change
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.web.async_workers import run_sync_in_worker
@@ -364,7 +367,7 @@ async def _seed_graph(
     )
     async with _compose_session_operation_context(service, session_id) as context:
         built = await run_sync_in_worker(
-            routes.execute_tool,
+            execute_tool,
             "set_pipeline",
             arguments,
             _empty_state(),
@@ -475,7 +478,12 @@ def test_per_tool_proposal_accept_checks_new_required_control_gaps(tmp_path: Pat
     assert _proposal_status(service, session_id, proposal.id) == "rejected"
     assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]
     assert events[-1].actor == "system:required-controls-changed:user:alice"
-    assert dict(events[-1].payload) == {"status": "rejected"}
+    # The refused acceptance ran the recorded change, under whatever policy now applies.
+    outcome = dict(events[-1].payload)
+    attempted = AdmittedOperation.from_session_record(deep_thaw(outcome.pop("admission")), tool_name=tool_name, session_id=str(session_id))
+    recorded = asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).admission
+    require_same_change(recorded, attempted, state_bound=True)
+    assert outcome == {"status": "rejected"}
     assert client.post(endpoint).status_code == 409
 
 

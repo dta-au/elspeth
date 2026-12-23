@@ -14,7 +14,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.discovery_cache import tool_result_mutated_composition_state
 from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM, build_source_data_contract_draft
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import ToolContext, ToolResult, execute_tool
+from elspeth.web.composer.tools import ToolContext, ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
@@ -24,6 +24,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_authoring_reconciliation import _reconciler_stale_hash_state
 
 Surface = Literal["handler", "dispatch"]

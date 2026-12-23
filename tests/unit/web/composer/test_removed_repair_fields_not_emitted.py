@@ -24,6 +24,7 @@ from elspeth.web.composer.state import CompositionState, ValidationEntry, Valida
 from elspeth.web.composer.tools._common import _duplicate_consumer_repair_suggestions
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import _composer_chat_history
+from tests.helpers.proposal_admission import admitted
 from tests.unit.web.composer._fork_facts_graph import chain
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
@@ -59,24 +60,26 @@ def _invocation(tool: str, response: dict[str, object]) -> ComposerToolInvocatio
     arguments = canonical_json({})
     result = canonical_json(response)
     now = datetime(2026, 11, 20, tzinfo=UTC)
-    return ComposerToolInvocation(
-        tool_call_id="call_repair_old",
-        tool_name=tool,
-        arguments_canonical=arguments,
-        arguments_hash=hashlib.sha256(arguments.encode()).hexdigest(),
-        result_canonical=result,
-        result_hash=hashlib.sha256(result.encode()).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=1,
-        version_after=1,
-        started_at=now,
-        finished_at=now,
-        latency_ms=1,
-        actor="composer-web:test",
-        authority_arguments_canonical=arguments if tool == "set_pipeline" else None,
-        authority_arguments_hash=hashlib.sha256(arguments.encode()).hexdigest() if tool == "set_pipeline" else None,
+    return admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_repair_old",
+            tool_name=tool,
+            arguments_canonical=arguments,
+            arguments_hash=hashlib.sha256(arguments.encode()).hexdigest(),
+            result_canonical=result,
+            result_hash=hashlib.sha256(result.encode()).hexdigest(),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=1,
+            version_after=1,
+            started_at=now,
+            finished_at=now,
+            latency_ms=1,
+            actor="composer-web:test",
+            authority_arguments_canonical=arguments if tool == "set_pipeline" else None,
+            authority_arguments_hash=hashlib.sha256(arguments.encode()).hexdigest() if tool == "set_pipeline" else None,
+        )
     )
 
 

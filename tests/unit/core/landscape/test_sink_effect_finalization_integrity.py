@@ -10,11 +10,18 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import delete, select, update
 
-from elspeth.contracts.sink_effects import SinkEffectDescriptorMode, SinkEffectReconcileKind
+from elspeth.contracts.sink_effects import (
+    SinkEffectAttemptAction,
+    SinkEffectCommitResult,
+    SinkEffectDescriptorMode,
+    SinkEffectReconcileKind,
+    SinkEffectState,
+)
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
     artifacts_table,
@@ -27,7 +34,7 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
 )
 from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db
-from tests.unit.core.landscape.test_sink_effect_finalization import _descriptor, _prepared, _request
+from tests.unit.core.landscape.test_sink_effect_finalization import _damage_stored_attempt, _diverting_request, _prepared, _request
 
 
 @pytest.fixture
@@ -199,41 +206,64 @@ def test_finalized_retry_requires_unchanged_winner_evidence(
     assert _audit_snapshot(db) == before
 
 
+_ENTRY = {"error_hash": "b" * 16, "ordinal": 1, "reason_hash": "a" * 64}
+
+
 @pytest.mark.parametrize(
-    "attribution",
+    "change",
     [
-        None,
-        {},
-        [],
-        [None],
-        [{"ordinal": 1, "reason_hash": "a" * 64, "error_hash": "b" * 16}, {"ordinal": 1, "reason_hash": "a" * 64, "error_hash": "b" * 16}],
-        [{"ordinal": 1, "reason_hash": "A" * 64, "error_hash": "b" * 16}],
-        [{"ordinal": 1, "reason_hash": "a" * 64, "error_hash": "b" * 15}],
-        [{"ordinal": 0, "reason_hash": "a" * 64, "error_hash": "b" * 16}],
+        {"diversion_attribution": None},
+        {"diversion_attribution": {}},
+        {"diversion_attribution": []},
+        {"diversion_attribution": [None]},
+        {"diversion_attribution": [_ENTRY, _ENTRY]},
+        {"diversion_attribution": [{**_ENTRY, "reason_hash": "A" * 64}]},
+        {"diversion_attribution": [{**_ENTRY, "error_hash": "b" * 15}]},
+        {"diversion_attribution": [{**_ENTRY, "ordinal": 0}]},
+        {"accepted_ordinals": [0, 0]},
+        {"accepted_ordinals": []},
+        {"accepted_ordinals": "0"},
+        {"diverted_ordinals": [True]},
+        {"diverted_ordinals": [0]},
     ],
 )
-def test_result_derived_diversion_attribution_is_exact_and_atomic(
-    recorder: tuple[LandscapeDB, RecorderFactory],
-    attribution: object,
+def test_a_returned_attempt_whose_stored_member_lists_were_damaged_is_refused(
+    recorder: tuple[LandscapeDB, RecorderFactory], change: dict[str, object]
 ) -> None:
     db, factory = recorder
     effect, members, lease = _prepared(factory, count=2, descriptor_mode=SinkEffectDescriptorMode.RESULT_DERIVED)
-    descriptor = _descriptor()
-    evidence = {
-        "accepted_ordinals": [0],
-        "diverted_ordinals": [1],
-        "descriptor": {
-            "artifact_type": descriptor.artifact_type,
-            "path_or_uri": descriptor.path_or_uri,
-            "content_hash": descriptor.content_hash,
-            "size_bytes": descriptor.size_bytes,
-            "metadata": None,
-        },
-        "diversion_attribution": attribution,
-    }
-    request = _request(factory, effect, members, lease, evidence=evidence)
-    request = replace(request, accepted_ordinals=(0,), diverted_ordinals=(1,), members=request.members[:1])
+    request = _diverting_request(factory, effect, members, lease)
+    assert request.attempt_id is not None
+    stored = _damage_stored_attempt(db, request.attempt_id, **change)
+    # A resume reads the record, and a finalization compares it with what the sink returned.
+    with pytest.raises(LandscapeRecordError, match="incomplete or divergent"):
+        decode_sink_effect_returned_result(SinkEffectAttemptAction.COMMIT, stored)
     before = _audit_snapshot(db)
-    with pytest.raises(LandscapeRecordError, match="attribution"):
+    with pytest.raises(LandscapeRecordError, match="differs from the returned attempt winner"):
+        factory.execution.sink_effects.finalize(request, coordination_token=leader_coordination_token(factory, effect.run_id))
+    assert _audit_snapshot(db) == before
+
+
+def test_the_undamaged_diverting_result_is_read_and_finalized(recorder: tuple[LandscapeDB, RecorderFactory]) -> None:
+    db, factory = recorder
+    effect, members, lease = _prepared(factory, count=2, descriptor_mode=SinkEffectDescriptorMode.RESULT_DERIVED)
+    request = _diverting_request(factory, effect, members, lease)
+    assert request.attempt_id is not None
+    read = decode_sink_effect_returned_result(SinkEffectAttemptAction.COMMIT, _damage_stored_attempt(db, request.attempt_id))
+    assert isinstance(read, SinkEffectCommitResult)
+    assert (read.accepted_ordinals, read.diverted_ordinals, read.evidence) == ((0,), (1,), request.evidence)
+    winner = factory.execution.sink_effects.finalize(request, coordination_token=leader_coordination_token(factory, effect.run_id))
+    assert winner.effect.state is SinkEffectState.FINALIZED
+
+
+def test_result_derived_evidence_must_be_exactly_the_descriptor_and_the_partition(
+    recorder: tuple[LandscapeDB, RecorderFactory],
+) -> None:
+    db, factory = recorder
+    effect, members, lease = _prepared(factory, count=2, descriptor_mode=SinkEffectDescriptorMode.RESULT_DERIVED)
+    request = _diverting_request(factory, effect, members, lease)
+    request = replace(request, evidence={**request.evidence, "note": "extra"})
+    before = _audit_snapshot(db)
+    with pytest.raises(LandscapeRecordError, match="not the exact authoritative descriptor and member partition"):
         factory.execution.sink_effects.finalize(request, coordination_token=leader_coordination_token(factory, effect.run_id))
     assert _audit_snapshot(db) == before

@@ -109,6 +109,7 @@ from elspeth.web.sessions.service import InterpretationPlaceholderConsumedError,
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from tests.helpers.prompt_review import reviewed_anchor_for, reviewed_anchor_kwargs
 from tests.helpers.session_fences import acquire_compose_context, ensure_session_fence
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -946,6 +947,7 @@ async def test_pipeline_decision_draft_mismatch_returns_arg_error_not_crash(
     assert len(invocations) == 1
     assert invocations[0].tool_name == "request_interpretation_review"
     assert invocations[0].status.value == "arg_error"
+    assert invocations[0].admission is not None
     # The mismatched echo was not minted. Frozen-state finalization still
     # publishes the exact staged requirement through the honest backend
     # surfacer, so the user can review it without another model turn.
@@ -959,6 +961,8 @@ async def test_pipeline_decision_draft_mismatch_returns_arg_error_not_crash(
 async def test_provider_receives_bounded_review_limit_and_recovers_exact_staged_draft(
     tmp_path: Path, sessions_service: SessionServiceImpl
 ) -> None:
+    from elspeth.contracts.hashing import stable_hash
+
     composer = _build_composer(tmp_path, sessions_service)
     state = _state_with_pipeline_decision_review()
     draft = "Preserve the legitimate document wording in the reviewed pipeline decision. " * 130
@@ -984,6 +988,15 @@ async def test_provider_receives_bounded_review_limit_and_recovers_exact_staged_
         initial_state=state,
     )
     assert [item.status.value for item in result.tool_invocations] == ["arg_error", "success"]
+    rejected, recovered = result.tool_invocations
+    assert rejected.admission is None
+    admitted = recovered.admission
+    assert admitted is not None
+    assert admitted.scope.subject_hash == stable_hash({"session_scope": f"session:{session_id}"})
+    assert admitted.arguments_hash == stable_hash(
+        {"values": {**arguments, "llm_draft": None}, "supplied_paths": sorted([name] for name in arguments)}
+    )
+    assert "drop_raw_html_fields" not in admitted.canonical
     error_messages = [message for message in llm.messages[1] if message.get("tool_call_id") == "oversized_review"]
     assert len(error_messages) == 1
     payload = json.loads(error_messages[0]["content"])
@@ -5224,6 +5237,7 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
 
     def execute_with_page(tool_name, arguments, state, catalog, *args, **kwargs):
         if tool_name == "get_blob_content":
+            admit_stand_in(kwargs["admission"])
             return replace(admitted.result, updated_state=state)
         return original_execute(tool_name, arguments, state, catalog, *args, **kwargs)
 

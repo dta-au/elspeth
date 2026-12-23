@@ -12,7 +12,7 @@ import socket
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -23,7 +23,7 @@ import respx
 
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.audit import decode_call_error
-from elspeth.contracts.call_data import HTTPCallResponse
+from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse, HTTPRedirectReplayHop
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
@@ -32,7 +32,7 @@ from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.security import web as web_security
-from elspeth.core.security.web import SSRFSafeRequest
+from elspeth.core.security.web import NetworkError, SSRFBlockedError, SSRFSafeRequest
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients import http as http_client_module
 from elspeth.plugins.infrastructure.clients.base import CallTiming
@@ -487,6 +487,167 @@ def test_refused_redirect_replays_prior_sends_and_one_no_send(http_client, ssrf_
             assert copy["source_call_id"] == f"source-{source['call_index']}"
             if source["error"] is not None:
                 assert copy["error"].to_dict() == source["error"].to_dict()
+
+
+def test_url_refusal_and_failed_hop_records_are_closed():
+    request = HTTPCallRequest(method="GET", url="https://example.com/x", headers={}, hop_number=1, redirect_from="https://example.com/")
+    refused = HTTPCallError(type="SSRFBlockedError", message="refused", url_refusal="blocked_range")
+    assert HTTPRedirectReplayHop(request=request, error=refused).to_dict()["error"]["url_refusal"] == "blocked_range"
+    with pytest.raises(ValueError, match="URL refusal"):
+        HTTPCallError(type="SSRFBlockedError", message="refused", url_refusal="not_a_kind")
+    with pytest.raises(ValueError, match="cannot describe a response"):
+        HTTPRedirectReplayHop(request=request, error=HTTPCallError(type="HTTPError", message="HTTP 500", status_code=500))
+
+
+def _replay_calls(http_client, monkeypatch, damage) -> FakeCallRecorder:
+    """Replay the recorded calls after ``damage`` changed the hop's record, its copy in the parent and the parent's error."""
+    recorded = {}
+    for call in http_client._execution.calls:
+        error = None if call["error"] is None else call["error"].to_dict()
+        response = None if call["response_data"] is None else call["response_data"].to_dict()
+        recorded[call["call_index"]] = (call, response, error)
+    (_, _, hop_error), (_, archive, parent_error) = recorded.values()
+    damage(hop_error, archive["transport"]["redirect_hops"][-1], parent_error)
+
+    def replay_call(*, current_call_index, call_type, **_kwargs):
+        source, response, error = recorded[current_call_index]
+        assert source["call_type"] is call_type
+        return ReplayCallEvidence(
+            f"source-{current_call_index}",
+            source["status"],
+            response,
+            error,
+            source["latency_ms"],
+            limiter_wait_ms=source["limiter_wait_ms"],
+        )
+
+    replay = FakeCallRecorder()
+    monkeypatch.setattr(http_client, "_execution", replay)
+    monkeypatch.setattr(http_client, "_call_mode_session", SimpleNamespace(mode=RunMode.REPLAY, replay_call=replay_call))
+    return replay
+
+
+def _undamaged(_hop_error, _copy, _parent_error) -> None:
+    pass
+
+
+def _changed(*places, **values):
+    """Give the same wrong values to the named copies of the failure."""
+
+    def damage(hop_error, copy, parent_error) -> None:
+        for place, error in (("hop", hop_error), ("copy", copy["error"]), ("parent", parent_error)):
+            if place in places:
+                error.update(values)
+
+    return damage
+
+
+def _without_kind(hop_error, copy, parent_error) -> None:
+    for error in (hop_error, copy["error"], parent_error):
+        del error["url_refusal"]
+
+
+_EVERYWHERE = ("hop", "copy", "parent")
+
+
+@pytest.mark.parametrize(
+    ("damage", "replays"),
+    [
+        (_undamaged, True),
+        (_changed("hop", url_refusal="always_blocked_range"), False),
+        (_changed("copy", url_refusal="always_blocked_range"), False),
+        (_changed("parent", url_refusal="always_blocked_range"), False),
+        (_changed(*_EVERYWHERE, url_refusal="not_a_kind"), False),
+        (_changed(*_EVERYWHERE, url_refusal="dns_failed"), False),
+        (_changed(*_EVERYWHERE, type="ConnectError"), False),
+        (_changed(*_EVERYWHERE, extra="field"), False),
+        (_without_kind, False),
+    ],
+    ids=["same", "hop", "copy", "parent", "unknown-kind", "kind-of-other-type", "other-type", "extra-field", "no-kind"],
+)
+def test_refused_redirect_target_replays_only_from_a_consistent_record(http_client, ssrf_validator, monkeypatch, damage, replays):
+    initial = _make_ssrf_request("https://example.com/start")
+    http_client._test_ephemeral_client.queue_get(_make_redirect_response("https://inside.example/x", url=initial.connection_url))
+    refused = SSRFBlockedError("Blocked IP range", kind="blocked_range")
+    ssrf_validator.queue(refused)
+    with pytest.raises(SSRFBlockedError):
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True)
+    originals = http_client._execution.calls
+    assert [call["error"].to_dict()["url_refusal"] for call in originals] == ["blocked_range", "blocked_range"]
+    replay = _replay_calls(http_client, monkeypatch, damage)
+
+    with pytest.raises(SSRFBlockedError if replays else AuditIntegrityError) as caught:
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True)
+
+    assert len(ssrf_validator.calls) == 1
+    if not replays:
+        assert replay.calls == []
+        return
+    assert (str(caught.value), caught.value.kind) == (str(refused), refused.kind)
+    assert [(call["status"], call["error"].to_dict()) for call in replay.calls] == [
+        (call["status"], call["error"].to_dict()) for call in originals
+    ]
+
+
+@pytest.mark.parametrize("reason", ["dns_timeout", "connection"])
+def test_redirect_without_a_connection_replays_its_transport_error(http_client, ssrf_validator, monkeypatch, reason):
+    initial = _make_ssrf_request("https://example.com/start")
+    sends = http_client._test_ephemeral_client
+    sends.queue_get(_make_redirect_response("/end", url=initial.connection_url))
+    if reason == "dns_timeout":
+        ssrf_validator.queue(NetworkError("DNS timed out", kind="dns_timeout"))
+        expected: type[Exception] = httpx.ConnectTimeout
+    else:
+        ssrf_validator.queue(_make_ssrf_request("https://example.com/end"))
+        sends.queue_get(httpx.ConnectError("refused"))
+        expected = httpx.ConnectError
+    with pytest.raises(expected) as live:
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True)
+    originals = http_client._execution.calls
+    sent = len(sends.get_calls)
+    replay = _replay_calls(http_client, monkeypatch, _undamaged)
+
+    with pytest.raises(expected) as caught:
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True)
+
+    assert type(caught.value) is type(live.value) and str(caught.value) == str(live.value)
+    assert len(sends.get_calls) == sent
+    assert [call["error"].to_dict() for call in replay.calls] == [call["error"].to_dict() for call in originals]
+
+
+@pytest.mark.parametrize("change", [None, "limit", "last-hop", "parent-field"])
+def test_redirect_limit_replays_only_from_a_full_chain(http_client, ssrf_validator, monkeypatch, change):
+    initial = _make_ssrf_request("https://example.com/start")
+    http_client._test_ephemeral_client.queue_get(
+        _make_redirect_response("/middle", url=initial.connection_url),
+        _make_redirect_response("/end", status_code=302, url="https://93.184.216.34:443/middle"),
+    )
+    ssrf_validator.queue(_make_ssrf_request("https://example.com/middle"))
+    with pytest.raises(httpx.TooManyRedirects):
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True, max_redirects=1)
+
+    def damage(_hop_error, copy, parent_error) -> None:
+        if change == "last-hop":
+            copy["response"]["status_code"] = 200
+        if change == "parent-field":
+            parent_error["status_code"] = 301
+
+    replay = _replay_calls(http_client, monkeypatch, damage)
+    if change == "last-hop":
+        # The hop's own record agrees with its copy: the chain ended with an answer.
+        source = http_client._call_mode_session.replay_call
+
+        def answered(**kwargs):
+            evidence = source(**kwargs)
+            if kwargs["call_type"] is not CallType.HTTP_REDIRECT:
+                return evidence
+            return replace(evidence, response_data={**evidence.response_data, "status_code": 200})
+
+        http_client._call_mode_session.replay_call = answered
+    limit = 2 if change == "limit" else 1
+    with pytest.raises(AuditIntegrityError if change else httpx.TooManyRedirects):
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True, max_redirects=limit)
+    assert len(replay.calls) == (0 if change else 2)
 
 
 @pytest.mark.parametrize("terminal", [200, 404, 503, "refused"])

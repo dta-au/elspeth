@@ -488,3 +488,46 @@ class TestOwnedAuthorityShapes:
         blob_id = str(uuid4())
         arguments = self._owned(sources={"source": {"plugin": "csv", "options": {"blob_ref": blob_id, "path": "/raw.csv"}}})
         assert proposal_blob_reference_ids("set_pipeline", arguments) == (blob_id,)
+
+
+def _schema_positions(schema, path=()):
+    """Every place in a declared argument schema where a stored file can be named."""
+    for name, child in schema.get("properties", {}).items():
+        if name in {"options", "patch", "blob_id", "blob_ids"}:
+            yield (*path, name)
+        yield from _schema_positions(child, (*path, name))
+    for keyword, step in (("items", 0), ("additionalProperties", "main")):
+        if type(schema.get(keyword)) is dict:
+            yield from _schema_positions(schema[keyword], (*path, step))
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        for child in schema.get(keyword, []):
+            yield from _schema_positions(child, path)
+
+
+def _registered_positions():
+    from elspeth.web.composer.tools._dispatch import get_tool_definitions
+    from elspeth.web.composer.tools.discovery import is_mutation_tool
+
+    found = {
+        (definition["name"], position)
+        for definition in get_tool_definitions()
+        if is_mutation_tool(definition["name"])
+        for position in _schema_positions(definition["parameters"])
+    }
+    # The metadata patch holds a name and a description, never plugin options.
+    return sorted(found - {("set_metadata", ("patch",))}, key=repr)
+
+
+def test_registered_position_census_sees_nested_and_listed_positions():
+    found = _registered_positions()
+    assert ("splice_transform", ("node", "options")) in found
+    assert ("set_pipeline", ("nodes", 0, "options")) in found
+    assert ("delete_blob", ("blob_id",)) in found
+
+
+@pytest.mark.parametrize(("tool", "position"), _registered_positions())
+def test_every_declared_file_position_of_a_change_tool_is_retained(tool, position):
+    value = {"blob_id": BLOB_UUID, "blob_ids": [BLOB_UUID]}.get(position[-1], {"prompt_file": {"blob_ref": BLOB_UUID}})
+    for step in reversed(position):
+        value = [value] if step == 0 else {step: value}
+    assert proposal_blob_reference_ids(tool, value) == (BLOB_UUID,)

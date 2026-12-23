@@ -163,7 +163,7 @@ def test_document_sink_rejects_append_collision_policy() -> None:
 
 
 def test_document_sink_is_not_resumable_and_refuses_resume_configuration(tmp_path: Path) -> None:
-    """supports_resume is False because configure_for_resume means "switch to append"."""
+    """The command line does not resume a document output (supports_resume is False)."""
     sink = _sink(tmp_path / "out.txt")
 
     assert sink.supports_resume is False

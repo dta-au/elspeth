@@ -814,6 +814,18 @@ class SinkEffectFinalization:
         attempt = conn.execute(
             select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == request.attempt_id)
         ).fetchone()
+        if (
+            attempt is None
+            or attempt.effect_id != request.effect_id
+            or attempt.generation > request.generation
+            or attempt.state != SinkEffectAttemptState.RETURNED.value
+        ):
+            raise LandscapeRecordError("finalized retry attempt/evidence differs from the durable winner")
+        if attempt.member_ordinal is not None:
+            # As in the first finalization: one member's record names its own
+            # row, not the group partition, which _validate_partition checks.
+            SinkEffectFinalization._validate_member_scoped_attempt(request, attempt)
+            return
         if request.publication_evidence_kind == "reconciled":
             assert request.reconcile_kind is not None
             # Result-derived winners carry their accepted/diverted ordinal
@@ -838,13 +850,7 @@ class SinkEffectFinalization:
                 diverted_ordinals=request.diverted_ordinals,
             )
         expected_evidence_json = canonical_json(deep_thaw(encode_sink_effect_returned_result(returned_result)))
-        if (
-            attempt is None
-            or attempt.effect_id != request.effect_id
-            or attempt.generation > request.generation
-            or attempt.state != SinkEffectAttemptState.RETURNED.value
-            or attempt.evidence_json != expected_evidence_json
-        ):
+        if attempt.evidence_json != expected_evidence_json:
             raise LandscapeRecordError("finalized retry attempt/evidence differs from the durable winner")
 
     @staticmethod

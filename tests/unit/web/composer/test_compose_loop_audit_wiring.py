@@ -51,9 +51,10 @@ from elspeth.web.composer.state import (
     ValidationSummary,
 )
 from elspeth.web.composer.tools import ToolResult
-from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.config import WebSettings
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
+from tests.helpers.tool_calls import answering
+from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
 from tests.unit.web.composer._helpers import (
     _composer_service_with_session,
     _persisted_tool_responses,
@@ -272,7 +273,7 @@ async def test_compose_loop_records_success_arg_error_plugin_crash_sequence() ->
         patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
         patch(
             "elspeth.web.composer.tool_batch.execute_tool",
-            side_effect=[
+            side_effect=answering(
                 success_result,
                 ToolArgumentError(
                     code="semantic_rule",
@@ -281,7 +282,7 @@ async def test_compose_loop_records_success_arg_error_plugin_crash_sequence() ->
                     actual_type="int",
                 ),
                 RuntimeError("synthetic plugin bug"),
-            ],
+            ),
         ),
     ):
         mock_llm.side_effect = [turn1, turn2, turn3]
@@ -527,7 +528,7 @@ async def test_compose_loop_crashes_when_success_canonical_json_fails() -> None:
         patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight),
         patch(
             "elspeth.web.composer.tool_batch.execute_tool",
-            return_value=bad_result,
+            side_effect=answering(bad_result),
         ),
         pytest.raises(ComposerPluginCrashError) as exc_info,
     ):
@@ -591,7 +592,7 @@ async def test_timeout_after_successful_tool_carries_audit_invocations() -> None
         patch.object(service._provider_gateway, "_call_llm", new=first_tool_then_timeout_llm),
         patch(
             "elspeth.web.composer.tool_batch.execute_tool",
-            return_value=success_result,
+            side_effect=answering(success_result),
         ) as mock_execute_tool,
         pytest.raises(ComposerConvergenceError) as exc_info,
     ):
@@ -1318,9 +1319,10 @@ class TestComposerDiscoveryAuditPreservesResult:
 
 def test_historical_slim_cache_hit_remains_readable() -> None:
     """Historical cache rows remain successful lookups without new envelope keys."""
-    from elspeth.web.composer.audit import begin_dispatch, finish_success
+    from elspeth.web.composer.audit import finish_success
     from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
     from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id, _ToolCallOutcomeKind
+    from tests.helpers.tool_calls import begin_dispatch
     from tests.unit.web.sessions.routes.test_tool_call_outcomes import _tool_row
 
     historical = {"success": True, "data": {"grammar": "historical grammar"}, "cache_hit": True}

@@ -58,7 +58,6 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, NodeSpec
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate
 from elspeth.web.composer.tools import blobs as blob_tools
-from elspeth.web.composer.tools import execute_tool as _execute_tool
 from elspeth.web.composer.tools.sessions import _assert_affected_component, _handle_request_interpretation_review
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
@@ -82,6 +81,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _structured_llm_args, _trained_context
 from tests.unit.web.composer.test_set_pipeline_review_finalization import _wire_pending_tone_review

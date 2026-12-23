@@ -8,7 +8,7 @@ on its own connection and can match that same receipt after a lost reply.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -59,7 +59,7 @@ from elspeth.core.payload_ledger.admission import (
     run_header_publication_keys,
 )
 from elspeth.core.payload_ledger.arbitration import _transaction
-from elspeth.core.payload_ledger.attempts import require_holder_attempt_dispositions_on, require_seal_on
+from elspeth.core.payload_ledger.attempts import require_holder_attempt_dispositions_on, require_seal_on, require_seals_on
 from elspeth.core.payload_ledger.authority import require_authority_on, reserve_holder_on, retire_staging_on
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import durable_transaction
@@ -74,7 +74,10 @@ from elspeth.core.payload_ledger.publication import (
     matches_publication_on,
     prepare_receipt,
     publish_on,
+    publish_receipt_page_on,
+    require_derived_receipt,
     require_prior_publication_on,
+    require_prior_publication_page_on,
 )
 from elspeth.core.payload_ledger.store import LedgerStore
 
@@ -254,6 +257,40 @@ class RunPayloadPublication:
         """Validate a cold retry without replacing the original publication."""
         self.validate_on(conn)
         require_prior_publication_on(conn, self.receipt)
+
+
+def _one_writer(page: Sequence[RunPayloadPublication]) -> RunPayloadPublication:
+    """A page proves its authority once, so all of it must come from the same writer."""
+    if not page or any(type(publication) is not RunPayloadPublication for publication in page):
+        raise PayloadPublicationError("Expected a page of RUN publications")
+    first = page[0]
+    if any(publication._ledger is not first._ledger for publication in page):
+        raise PayloadAuthorityError("Expected publications of one payload writer")
+    return first
+
+
+def publish_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> None:
+    """Publish a bounded page inside the caller's fenced transaction, with the checks of ``RunPayloadPublication.publish_on``.
+
+    The transaction keeps the locks that prove the writer's authority, so one proof covers the page.
+    """
+    first = _one_writer(page)
+    first._require_active_on(conn)
+    ledger = first._ledger
+    publish_receipt_page_on(conn, ledger.binding, ledger.authority, tuple((publication.receipt, publication.seals) for publication in page))
+
+
+def require_prior_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> None:
+    """Validate a cold retry of a bounded page without replacing any original publication."""
+    first = _one_writer(page)
+    first._require_active_on(conn)
+    ledger = first._ledger
+    for publication in page:
+        require_derived_receipt(publication.receipt, ledger.binding, ledger.authority, publication.seals)
+    seals = {seal.attempt_id: seal for publication in page for seal in publication.seals}
+    if seals:
+        require_seals_on(conn, ledger.binding, ledger.authority, tuple(seals.values()))
+    require_prior_publication_page_on(conn, tuple(publication.receipt for publication in page))
 
 
 @dataclass(frozen=True, slots=True, eq=False)
