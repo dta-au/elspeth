@@ -80,7 +80,8 @@ _LIMITS = ArbitrationLimits(
     # Provisional until measured. A limit that is reached must not end a run
     # needlessly, so change these on evidence from the retry counters.
     # The lock wait covers BEGIN IMMEDIATE on SQLite, including unrelated
-    # writers, and matches the busy timeout of every other Landscape write.
+    # writers, and matches the busy timeout of a Landscape connection. Other
+    # Landscape writes repeat that wait; a ledger phase has its own budget.
     # A statement contains its lock wait, so its limit stays the longer one.
     lock_timeout_ms=5000,
     statement_timeout_ms=6000,

@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
+from itertools import groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -285,7 +286,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:10698bfb5af5b281"
+    source_file_hash: str | None = "sha256:3ac49371c1fdc743"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -808,7 +809,14 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         rows = [row for _ordinal, row in members]
         batch_savepoint = conn.begin_nested()
         try:
-            conn.execute(insert(target), rows)
+            # A bulk insert takes its columns from the first row it is given
+            # and drops every other field without an error. Rows of one write
+            # can carry different fields (observed schemas, rejected rows), so
+            # each run of rows with the same fields is inserted on its own.
+            # The runs keep the row order, and a field a row does not have is
+            # left out, so the column's own default applies.
+            for _fields, same_fields in groupby(rows, key=frozenset):
+                conn.execute(insert(target), list(same_fields))
             batch_savepoint.commit()
         except (IntegrityError, DataError):
             batch_savepoint.rollback()

@@ -6,14 +6,13 @@ import * as api from "../../api/client";
 import { SESSION_EXPIRED_MESSAGE, useAuthStore } from "../../stores/authStore";
 import { resetStore } from "../../test/store-helpers";
 
-// The guard is mounted in every case: the sign-in page it shows after a
-// sign-out starts its own check while the server is still being asked to end
-// the session, and that check once hid the notice.
+// The guard is mounted in every case, so that the notice is read where the user
+// reads it. A check of the stored sign-in can run while the server is still
+// being asked to end the session, and the notice outlasts it.
 vi.mock("../../api/client", () => ({
   fetchAuthConfig: vi.fn(),
   login: vi.fn(),
   register: vi.fn(),
-  verifyEmail: vi.fn(),
   completeSsoLogin: vi.fn(),
   logoutSession: vi.fn(),
   fetchCurrentUser: vi.fn(),
@@ -49,7 +48,7 @@ async function renderSignedIn() {
   await screen.findByTestId("app-shell");
 }
 
-/** Sign out and wait for the sign-in page, whose start-up check is then under way. */
+/** Sign out and wait for the sign-in page. */
 async function signOutToSignInPage(options?: { expired?: boolean }) {
   const signedOut = useAuthStore.getState().logout(options);
   await screen.findByLabelText("Username");
@@ -66,14 +65,13 @@ describe("notice of a sign-out that the server did not confirm", () => {
     vi.mocked(api.fetchAuthConfig).mockResolvedValue({ provider: "local", registration_mode: "closed", sso_start_url: null });
   });
 
-  it("shows on the sign-in page and outlasts that page's own check", async () => {
+  it("shows on the sign-in page and outlasts a check of the stored sign-in", async () => {
     await renderSignedIn();
     const revocation = holdRevocation();
     const { signedOut } = await signOutToSignInPage();
     revocation.fail(OUTAGE);
     await act(() => signedOut);
     expect(await screen.findByRole("alert")).toHaveTextContent(NOTICE);
-    // A further start-up check, as another mount of the page makes.
     await act(() => useAuthStore.getState().loadFromStorage());
     expect(screen.getByRole("alert")).toHaveTextContent(NOTICE);
     expect(localStorage.getItem("auth_token")).toBeNull();

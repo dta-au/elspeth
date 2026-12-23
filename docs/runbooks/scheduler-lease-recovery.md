@@ -25,7 +25,7 @@ for N>1.
 
 - A worker process crashed mid-run and you suspect work items are stuck `leased`.
 - The drain loop logs `Scheduler has N in-memory continuations ... but no READY work item could be claimed` — a Tier-1 SCREAM invariant.
-- The drain loop raises `Work queue exceeded 100000 iterations. Possible infinite loop in pipeline.`
+- The drain loop raises `Work queue exceeded 100000 iterations and its remaining work is not going down. Possible infinite loop in pipeline.`
 - A CAS write raises `AuditIntegrityError` referencing `expected_lease_owner` mismatch.
 - A run is `running` but no progress visible in `node_states` for several minutes.
 - The audit trail shows token `attempt` counts climbing without corresponding application-level retries — you suspect lease expiry churn.
@@ -322,11 +322,14 @@ resume until the divergence is explained.
 ## Step 6: Drain loop hit `MAX_WORK_QUEUE_ITERATIONS`
 
 ```
-RuntimeError: Work queue exceeded 100000 iterations. Possible infinite loop in pipeline.
+RuntimeError: Work queue exceeded 100000 iterations and its remaining work is not going down. Possible infinite loop in pipeline.
 ```
 
-This is `engine/processor.py` (`MAX_WORK_QUEUE_ITERATIONS = 100_000`).
-It indicates either:
+This is `engine/scheduler_drain.py` (`MAX_WORK_QUEUE_ITERATIONS = 100_000`).
+The size of a run never causes it: a drain that claims more items than this
+continues as long as the work left in the journal goes down between two
+checks. The recovery of pending sinks has the same guard and says
+`Pending-sink recovery exceeded ...`. The error indicates either:
 
 - A pipeline that produces more work than it consumes (a transform that
   enqueues N+1 child items per input — almost always a plugin bug), or
@@ -358,8 +361,8 @@ sqlite3 <DB> "
 "
 ```
 
-Do not restart the run blindly. The bounded loop exists precisely to
-prevent silent runaway resource consumption; treat the limit as evidence,
+Do not restart the run blindly. The guard exists precisely to
+prevent silent runaway resource consumption; treat the error as evidence,
 not as a transient to retry.
 
 ---
@@ -608,7 +611,9 @@ peer heartbeat, every claim, **and the takeover CAS itself** (ADR-030 D5; the
 design's §J risk 7). `elspeth resume` cannot simply take over, because its
 first durable act is a write that the frozen holder is blocking.
 
-**The signal.** When the takeover CAS times out on the write lock,
+**The signal.** The takeover waits for the write lock for up to the run
+liveness window (80 seconds) and logs once that it is waiting. When the
+takeover CAS times out on the write lock,
 `acquire_run_leadership` distinguishes a busy timeout from a clean CAS loss and
 raises **`WriteLockHeldError`**, not `NonResumableRunError`
 (`run_coordination_repository.py`, error at `contracts/errors.py:880-908`). Its
