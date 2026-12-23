@@ -11,6 +11,7 @@ Landscape through the production composition (``engine.tokens.ingest_source_quar
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -436,6 +437,51 @@ def test_reconciliation_refuses_a_rejected_row_whose_records_disagree(
     with pytest.raises(AuditIntegrityError, match=match):
         _reconcile(harness)
     assert _snapshot(harness) == before
+
+
+_MARKER = "marker-7f3a"
+_MARKED_ERROR_JSON = canonical_json(ExecutionError(exception=f"id: {_MARKER}", exception_type="ValidationError").to_dict())
+
+
+def _reported(text: str) -> str:
+    encoded = text.encode()
+    return f"<redacted bytes={len(encoded)} sha256={hashlib.sha256(encoded).hexdigest()}>"
+
+
+def test_reconciliation_reports_the_size_and_digest_of_a_rejected_rows_error_text(harness: _Harness) -> None:
+    _hold_rejected_row(harness)
+    with harness.db.engine.begin() as conn:
+        conn.execute(update(node_states_table).values(error_json=_MARKED_ERROR_JSON, attempt=1))
+    with pytest.raises(AuditIntegrityError) as raised:
+        _reconcile(harness)
+    message = str(raised.value)
+    assert f"'error_json': ('{_reported(_MARKED_ERROR_JSON)}', '{_reported(_REJECTION_ERROR_JSON)}')" in message
+    assert "'attempt': (1, 0)" in message
+    assert _MARKER not in message
+    assert _ERROR not in message
+
+
+def test_reconciliation_reports_the_size_and_digest_of_an_accepted_rows_free_text(harness: _Harness) -> None:
+    state = node_states_table.c.token_id == _hold_accepted_row(harness)
+    stored = {name: canonical_json({name: _MARKER}) for name in ("context_before_json", "context_after_json", "success_reason_json")}
+    with harness.db.engine.begin() as conn:
+        conn.execute(update(node_states_table).where(state).values(**stored))
+    with pytest.raises(AuditIntegrityError) as raised:
+        _reconcile(harness)
+    message = str(raised.value)
+    for name, text in stored.items():
+        assert f"'{name}': ('{_reported(text)}', '<redacted none>')" in message
+    assert _MARKER not in message
+
+    failed = {"status": NodeStateStatus.FAILED.value, "output_hash": None, "error_json": _MARKED_ERROR_JSON, "success_reason_json": None}
+    with harness.db.engine.begin() as conn:
+        conn.execute(update(node_states_table).where(state).values(**failed))
+    with pytest.raises(AuditIntegrityError) as raised:
+        _reconcile(harness)
+    message = str(raised.value)
+    assert f"'error_json': ('{_reported(_MARKED_ERROR_JSON)}', '<redacted none>')" in message
+    assert "'status': ('failed', 'completed')" in message
+    assert _MARKER not in message
 
 
 def test_reconciliation_refuses_a_rejected_row_its_source_state_calls_completed(harness: _Harness) -> None:

@@ -43,7 +43,7 @@ from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
-from elspeth.core.landscape._helpers import now
+from elspeth.core.landscape._helpers import mismatch_diagnostic_value, now
 from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash, recorded_text
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
@@ -608,7 +608,11 @@ class NodeStateRepository:
             "success_reason_json": None,
             "resume_checkpoint_id": None,
         }
-        mismatches = {field: (values[field], value) for field, value in expected.items() if values[field] != value}
+        mismatches = {
+            field: (mismatch_diagnostic_value(field, values[field]), mismatch_diagnostic_value(field, value))
+            for field, value in expected.items()
+            if values[field] != value
+        }
         if values["started_at"] != values["completed_at"]:
             mismatches["completed_at"] = (values["completed_at"], values["started_at"])
         if mismatches:
@@ -665,7 +669,11 @@ class NodeStateRepository:
             "success_reason_json": None,
             "resume_checkpoint_id": None,
         }
-        mismatches = {field: (values[field], value) for field, value in expected.items() if values[field] != value}
+        mismatches = {
+            field: (mismatch_diagnostic_value(field, values[field]), mismatch_diagnostic_value(field, value))
+            for field, value in expected.items()
+            if values[field] != value
+        }
         if values["started_at"] != values["completed_at"]:
             mismatches["completed_at"] = (values["completed_at"], values["started_at"])
         events = conn.execute(
