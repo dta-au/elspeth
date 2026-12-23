@@ -4627,7 +4627,7 @@ def abandon(
     For a replay or verify run, or a run with no checkpoint, no source
     records or an incomplete source, abandon also records undecided tokens
     as ABANDONED and marks open sink effects as failed (ADR-038).
-    An engine or canonical version mismatch alone leaves pending tokens
+    An engine or canonical version mismatch or a damaged resume record alone leaves pending tokens
     and open sink effects unchanged even though it prevents resume.
 
     The default dry run forecasts new abandonment records. Execution reports
@@ -4648,6 +4648,9 @@ def abandon(
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.core.landscape.errors import LandscapeRecordError
     from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
     from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 
@@ -4694,7 +4697,23 @@ def abandon(
         raise typer.Exit(1) from None
 
     try:
-        preflight = inspect_leaderless_run(db, run_id)
+        try:
+            preflight = inspect_leaderless_run(db, run_id)
+        except (contract_errors.AuditIntegrityError, ValueError) as damage:
+            if isinstance(damage, LandscapeRecordError) and isinstance(damage.__cause__, SQLAlchemyError):
+                raise  # The database did not answer, which says nothing about the run.
+            reason = f"its record is damaged and has to be repaired first ({damage})"
+            if output_format == "json":
+                refused = {
+                    "event": "abandon_refused",
+                    "run_id": run_id,
+                    "reason": reason,
+                    "cause": ResumeRefusalCause.RUN_RECORD_DAMAGED.value,
+                }
+                typer.echo(json.dumps(refused), err=True)
+            else:
+                typer.echo(f"\nCannot abandon run {run_id}: {reason}", err=True)
+            raise typer.Exit(1) from damage
         preflight_payload: _AbandonPreflightPayload = {
             "event": "abandon_preflight",
             "run_id": run_id,

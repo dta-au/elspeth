@@ -744,6 +744,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   checks is now reported once as a damaged run (`run_recovery_record_damaged`).
   Only its own session waits, and the run continues by itself when the record is
   repaired. Before, every recovery pass tried it again and failed.
+- `elspeth abandon` ends a run whose recorded release or latest checkpoint is
+  damaged, so that its session can start a new run. When the run's own row is
+  damaged, it refuses and names the reason.
 - An interrupted run that could not be resumed because its payload folder was
   away is resumed also when the folder is back before the failure is recorded.
   Before, such a run could end as failed.

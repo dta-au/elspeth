@@ -304,6 +304,7 @@ _RECOVERY_DECISIONS: Mapping[DriftCause, RecoverySettlement | RecoveryWait] = Ma
         ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE: RecoveryWait.NOT_MET_BY_RECOVERY,
         ResumeRefusalCause.NO_RECORDED_WORK: RecoveryWait.NOT_MET_BY_RECOVERY,
         ResumeRefusalCause.EXPORT_ALREADY_COMPLETED: RecoveryWait.NOT_MET_BY_RECOVERY,
+        ResumeRefusalCause.RUN_RECORD_DAMAGED: RecoveryWait.NOT_MET_BY_RECOVERY,
     }
 )
 

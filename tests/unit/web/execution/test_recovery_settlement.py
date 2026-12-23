@@ -128,6 +128,7 @@ _WAITS = {
     ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE: RecoveryWait.NOT_MET_BY_RECOVERY,
     ResumeRefusalCause.NO_RECORDED_WORK: RecoveryWait.NOT_MET_BY_RECOVERY,
     ResumeRefusalCause.EXPORT_ALREADY_COMPLETED: RecoveryWait.NOT_MET_BY_RECOVERY,
+    ResumeRefusalCause.RUN_RECORD_DAMAGED: RecoveryWait.NOT_MET_BY_RECOVERY,
     ResumeRefusalCause.LEADER_LIVE: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
     ResumeRefusalCause.RUN_NOT_FOUND: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
     ResumeRefusalCause.RUN_TERMINAL: RecoveryWait.FOR_THE_RUNS_OWN_STATE,

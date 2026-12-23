@@ -46,7 +46,7 @@ from elspeth.contracts.enums import TerminalPath
 from elspeth.contracts.errors import AbandonRefusedError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadBinding
-from elspeth.core.checkpoint import CheckpointManager
+from elspeth.core.checkpoint import CheckpointCorruptionError, CheckpointManager
 from elspeth.core.checkpoint.recovery import (
     check_recorded_work_resumable,
     check_run_canonical_version_resumable,
@@ -204,7 +204,13 @@ def inspect_leaderless_run(db: LandscapeDB, run_id: str) -> LeaderlessRunPreflig
 
     leader = RunCoordinationRepository(db.engine).seat_holder(run_id=run_id)
     source_gate = check_source_lifecycle_resumable(db, run_id)
-    resume_check = _resume_verdict(db, run_id, source_gate.check, source_gate.lifecycle_by_source)
+    try:
+        resume_check = _resume_verdict(db, run_id, source_gate.check, source_gate.lifecycle_by_source)
+    except CheckpointCorruptionError as damage:
+        # The recorded release and the checkpoint are needed to resume the run, not to end it.
+        resume_check = ResumeCheck(
+            can_resume=False, reason=f"its resume record is damaged ({damage})", cause=ResumeRefusalCause.RUN_RECORD_DAMAGED
+        )
 
     refusal: str | None
     refusal_cause: ResumeRefusalCause | None

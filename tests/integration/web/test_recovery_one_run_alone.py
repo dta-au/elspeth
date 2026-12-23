@@ -26,11 +26,13 @@ from elspeth.core.landscape.schema import checkpoints_table
 from elspeth.core.landscape.schema import runs_table as landscape_runs_table
 from elspeth.core.payload_ledger.arbitration import PayloadLedgerError
 from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, require_ready_payload_root
+from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.transforms.batch_replicate import BatchReplicate
 from elspeth.web.execution import recovery as recovery_module
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import HANDOVERS_AT_ONE_EPOCH_LIMIT, RecoveryObservation, RunRecoveryCoordinator, observe_run
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution.settlement import ENDED_IN_AUDIT
 from elspeth.web.sessions.models import run_start_permits_table, runs_table
 from elspeth.web.sessions.protocol import DAMAGED_RUN_DETAIL, SESSION_TERMINAL_RUN_STATUS_VALUES, RunRecord
 from tests.fixtures.landscape import expire_leader_seat
@@ -282,6 +284,53 @@ async def test_a_begun_run_with_a_damaged_resume_record_blocks_only_its_own_sess
             store(as_written)
             final = await ended(app, run)
     assert (final.status, len(calls)) == (("cancelled", 0) if cancelled else ("completed", 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize(
+    ("table", "column", "broken"),
+    [
+        pytest.param(landscape_runs_table, "runtime_val_manifest_json", '{"x": 1}', id="manifest"),
+        pytest.param(checkpoints_table, "sequence_number", -1, id="checkpoint"),
+    ],
+)
+async def test_an_administrator_can_end_a_run_whose_resume_record_is_damaged_and_free_its_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: Table, column: str, broken: str | int, cancelled: bool
+) -> None:
+    run = await kill_during_the_step(monkeypatch, tmp_path, **_STEP_ALLOWED)
+    app = recovery_app(tmp_path, **_STEP_ALLOWED)
+    landscape_url = app.state.settings.get_landscape_url()
+    with LandscapeDB.from_url(landscape_url, create_tables=False) as db, db.engine.begin() as conn:
+        conn.execute(update(table).where(table.c.run_id == str(run.id)).values({column: broken}))
+    passes = _count_passes(monkeypatch, lambda: None)
+    pass_often(monkeypatch)
+    async with app.router.lifespan_context(app):
+        await _until(lambda: len(passes) > _PASSES)
+        if cancelled:
+            assert (await request(app, "POST", f"/api/runs/{run.id}/cancel")).json()["detail"] == DAMAGED_RUN_DETAIL
+        looked = len(passes)
+        await _until(lambda: len(passes) > looked + _PASSES)
+        waiting = await app.state.session_service.get_run(run.id)
+        assert (waiting.status, waiting.cancel_requested_at is not None, _audit_status(landscape_url, run)) == (
+            "running",
+            cancelled,
+            "running",
+        )
+
+        with LandscapeDB.from_url(landscape_url, create_tables=False) as db:
+            binding = await asyncio.to_thread(app.state.execution_service.recovery_payload_binding, db, str(run.id))
+            await asyncio.to_thread(abandon_leaderless_run, db, str(run.id), payload_binding=binding)
+        final = await ended(app, run)
+
+        assert (final.status, final.error) == ("cancelled", None if cancelled else ENDED_IN_AUDIT.told_with(rows_written=False).message)
+        # The pass that closed the run takes it off the list at its end.
+        await _until(lambda: app.state.execution_service.get_damaged_run_ids() == frozenset())
+        async with asyncio.timeout(60):
+            # A pass may hold the session for a moment.
+            while (again := await request(app, "POST", f"/api/sessions/{run.session_id}/execute")).status_code == 409:
+                await asyncio.sleep(0.05)
+        assert again.status_code == 202, again.text
 
 
 def _audit_status(landscape_url: str, run: RunRecord) -> str:

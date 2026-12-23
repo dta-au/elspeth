@@ -78,6 +78,7 @@ class ResumeRefusalCause(StrEnum):
     GROUP_UNSATISFIABLE = "group_unsatisfiable"
     EXPORT_ALREADY_COMPLETED = "export_already_completed"
     RUN_OWNED_BY_ADMITTING_SERVICE = "run_owned_by_admitting_service"
+    RUN_RECORD_DAMAGED = "run_record_damaged"
 
 
 @dataclass(frozen=True, slots=True)
