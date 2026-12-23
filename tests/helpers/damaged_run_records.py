@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import UUID
@@ -18,6 +18,7 @@ from uuid import UUID
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import MetaData, Text, create_engine, select, update
+from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.audit import TokenRef
@@ -31,6 +32,7 @@ from elspeth.web import app as app_module
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationKind
+from elspeth.web.execution import recovery as recovery_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.sessions.models import metadata as session_metadata
 from elspeth.web.sessions.models import runs_table as session_runs_table
@@ -48,6 +50,7 @@ _BOUND_SECONDS = 60.0
 
 type EndedAs = Literal["completed", "interrupted_mid_read"]
 type DamageKind = Literal["run_row", "run_status", "leadership_event", "session_row"]
+type KeptOutBy = Literal["an operation in the session", "another server's lease", "a store that does not answer"]
 
 # How Landscape ended the run each kind damages, the status its session shows
 # once the record is repaired, and the error its reader raises. A leadership
@@ -408,6 +411,69 @@ async def damaged_run_beside_a_healthy_one(
             recovered = await client.get(f"/api/runs/{damaged.run_id}")
             assert (recovered.status_code, recovered.json()["status"]) == (200, STATUS_AFTER_REPAIR[kind])
             assert len(damage_reports(logs)) == 1
+
+
+async def assert_shown_as_damaged(client: AsyncClient, run: SeededRun) -> None:
+    assert (await client.get(f"/api/runs/{run.run_id}")).status_code == 500
+    listed = {row["id"]: row for row in (await client.get(f"/api/sessions/{run.session_id}/runs")).json()}
+    assert listed[run.run_id]["accounting_corruption"]["violations"] == [DAMAGED_RUN_DETAIL]
+
+
+def raising(failure: Exception) -> Any:
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise failure
+
+    return fail
+
+
+async def a_pass_that_cannot_look_keeps_the_run_damaged(
+    settings: WebSettings, monkeypatch: pytest.MonkeyPatch, kind: DamageKind, kept_out_by: KeptOutBy
+) -> None:
+    """A pass kept away from a damaged run has not seen it repaired: the run stays listed and is not reported again."""
+    with observed_recovery_passes() as passes, capture_logs() as logs:
+        app = make_app(settings)
+        async with app.router.lifespan_context(app), AsyncExitStack() as stack:
+            run = await seed_ended_run(app, await ensure_owner(app), "completed")
+            repair = damage_record(settings, run.run_id, kind)
+            client = await signed_in_client(app, stack)
+            passes.allow()
+            await passes.wait_for_more(app, 1)
+            passes.hold()
+            with ExitStack() as kept_out:
+                if kept_out_by == "an operation in the session":
+                    kept_out.enter_context(session_operation(app, UUID(run.session_id), SessionOperationKind.COMPOSE))
+                else:
+                    patch = kept_out.enter_context(monkeypatch.context())
+                    if kept_out_by == "another server's lease":
+                        service = app.state.session_service
+                        discover = service.list_recoverable_run_records
+                        taken: list[Any] = []
+
+                        async def discover_then_lose_the_session() -> Any:
+                            # The other server takes the session between this pass's discovery and its own acquire.
+                            found = await discover()
+                            if not taken:
+                                assert [str(candidate.id) for candidate in found] == [run.run_id]
+                                lease = session_operation(app, UUID(run.session_id), SessionOperationKind.EXECUTE)
+                                taken.append(kept_out.enter_context(lease))
+                            return found
+
+                        patch.setattr(service, "list_recoverable_run_records", discover_then_lose_the_session)
+                    else:
+                        patch.setattr(recovery_module, "observe_run", raising(OperationalError("SELECT 1", {}, Exception("no answer"))))
+                passes.allow()
+                await passes.wait_for_more(app, 3)
+                passes.hold()
+                await assert_shown_as_damaged(client, run)
+            passes.allow()
+            await passes.wait_for_more(app, 2)
+            passes.hold()
+            await assert_shown_as_damaged(client, run)
+            assert damage_reports(logs) == [(run.run_id, "AuditIntegrityError")]
+            repair()
+            passes.allow()
+            await passes.wait_for_more(app, 2)
+            assert (await client.get(f"/api/runs/{run.run_id}")).json()["status"] == "completed"
 
 
 async def stale_landscape_epoch_still_stops_the_start(settings: WebSettings) -> None:

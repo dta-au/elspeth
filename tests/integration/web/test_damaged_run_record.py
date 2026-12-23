@@ -15,10 +15,9 @@ from typing import Any, Literal
 from uuid import UUID
 
 import pytest
-from httpx import AsyncClient
 from sqlalchemy import delete, update
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -31,14 +30,18 @@ from tests.helpers.damaged_run_records import (
     DAMAGED_RUN_DETAIL,
     ENDED_AS,
     DamageKind,
+    KeptOutBy,
     SeededRun,
+    a_pass_that_cannot_look_keeps_the_run_damaged,
     assert_server_stays_up,
+    assert_shown_as_damaged,
     damage_record,
     damage_reports,
     damaged_run_beside_a_healthy_one,
     ensure_owner,
     make_app,
     observed_recovery_passes,
+    raising,
     seed_ended_run,
     session_operation,
     session_status,
@@ -83,12 +86,6 @@ async def test_a_store_of_another_epoch_still_stops_the_start(settings: WebSetti
     await stale_landscape_epoch_still_stops_the_start(settings)
 
 
-async def _assert_shown_as_damaged(client: AsyncClient, run: SeededRun) -> None:
-    assert (await client.get(f"/api/runs/{run.run_id}")).status_code == 500
-    listed = {row["id"]: row for row in (await client.get(f"/api/sessions/{run.session_id}/runs")).json()}
-    assert listed[run.run_id]["accounting_corruption"]["violations"] == [DAMAGED_RUN_DETAIL]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kind", "kept_out_by"),
@@ -101,52 +98,9 @@ async def _assert_shown_as_damaged(client: AsyncClient, run: SeededRun) -> None:
     ],
 )
 async def test_a_pass_that_cannot_look_keeps_the_run_damaged(
-    settings: WebSettings, monkeypatch: pytest.MonkeyPatch, kind: DamageKind, kept_out_by: str
+    settings: WebSettings, monkeypatch: pytest.MonkeyPatch, kind: DamageKind, kept_out_by: KeptOutBy
 ) -> None:
-    with observed_recovery_passes() as passes, capture_logs() as logs:
-        app = make_app(settings)
-        async with app.router.lifespan_context(app), AsyncExitStack() as stack:
-            run = await seed_ended_run(app, await ensure_owner(app), "completed")
-            repair = damage_record(settings, run.run_id, kind)
-            client = await signed_in_client(app, stack)
-            passes.allow()
-            await passes.wait_for_more(app, 1)
-            passes.hold()
-            with ExitStack() as kept_out:
-                if kept_out_by == "an operation in the session":
-                    kept_out.enter_context(session_operation(app, UUID(run.session_id), SessionOperationKind.COMPOSE))
-                else:
-                    patch = kept_out.enter_context(monkeypatch.context())
-                    if kept_out_by == "another server's lease":
-                        service = app.state.session_service
-                        discover = service.list_recoverable_run_records
-                        taken: list[Any] = []
-
-                        async def discover_then_lose_the_session() -> Any:
-                            # The other server takes the session between this pass's discovery and its own acquire.
-                            found = await discover()
-                            if not taken:
-                                assert [str(candidate.id) for candidate in found] == [run.run_id]
-                                lease = session_operation(app, UUID(run.session_id), SessionOperationKind.EXECUTE)
-                                taken.append(kept_out.enter_context(lease))
-                            return found
-
-                        patch.setattr(service, "list_recoverable_run_records", discover_then_lose_the_session)
-                    else:
-                        patch.setattr(recovery_module, "observe_run", _raise(OperationalError("SELECT 1", {}, Exception("no answer"))))
-                passes.allow()
-                await passes.wait_for_more(app, 3)
-                passes.hold()
-                await _assert_shown_as_damaged(client, run)
-            passes.allow()
-            await passes.wait_for_more(app, 2)
-            passes.hold()
-            await _assert_shown_as_damaged(client, run)
-            assert damage_reports(logs) == [(run.run_id, "AuditIntegrityError")]
-            repair()
-            passes.allow()
-            await passes.wait_for_more(app, 2)
-            assert (await client.get(f"/api/runs/{run.run_id}")).json()["status"] == "completed"
+    await a_pass_that_cannot_look_keeps_the_run_damaged(settings, monkeypatch, kind, kept_out_by)
 
 
 @pytest.mark.asyncio
@@ -204,7 +158,7 @@ async def test_a_repaired_run_taken_up_by_another_server_is_no_longer_damaged_he
             passes.allow()
             await passes.wait_for_more(app, 1)
             passes.hold()
-            await _assert_shown_as_damaged(client, run)
+            await assert_shown_as_damaged(client, run)
             repair()
             assert passes.coordinator is not None
             with ExitStack() as other_server:
@@ -248,7 +202,7 @@ async def test_two_records_that_contradict_each_other_block_only_that_run(settin
             client = await signed_in_client(app, stack)
             refused = await client.get(f"/api/runs/{contradicting.run_id}")
             assert (refused.status_code, refused.json()["detail"]) == (500, DAMAGED_RUN_DETAIL)
-            await _assert_shown_as_damaged(client, contradicting)
+            await assert_shown_as_damaged(client, contradicting)
 
 
 @pytest.mark.asyncio
@@ -298,13 +252,6 @@ async def test_a_landscape_file_that_cannot_be_read_still_stops_the_start(settin
     assert isinstance(stopped.value.__cause__, SQLAlchemyError)
 
 
-def _raise(failure: Exception) -> Any:
-    def fail(*_args: Any, **_kwargs: Any) -> Any:
-        raise failure
-
-    return fail
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_type", [AuditIntegrityError, ValueError])
 @pytest.mark.parametrize("step", ["opening the store", "building its readers", "reading its clock"])
@@ -321,11 +268,11 @@ async def test_a_failure_beside_the_runs_own_rows_still_stops_the_start(
         # Only recovery's own look at the run meets the failing store, not the rest of the start.
         with pytest.MonkeyPatch.context() as patch:
             if step == "opening the store":
-                patch.setattr(recovery_module.LandscapeDB, "from_url", _raise(failure))
+                patch.setattr(recovery_module.LandscapeDB, "from_url", raising(failure))
             elif step == "building its readers":
-                patch.setattr(recovery_module, "RecorderFactory", _raise(failure))
+                patch.setattr(recovery_module, "RecorderFactory", raising(failure))
             else:
-                patch.setattr(run_coordination_repository, "read_landscape_decision_time", _raise(failure))
+                patch.setattr(run_coordination_repository, "read_landscape_decision_time", raising(failure))
             return real_observe(*args, **kwargs)
 
     monkeypatch.setattr(recovery_module, "observe_run", observe_failing_store)
@@ -341,7 +288,7 @@ async def test_a_programming_error_in_a_run_reader_still_stops_the_start(setting
     await _seed_before_the_start(settings, "completed")
     app = make_app(settings)
     failure = FrameworkBugError("a reader broke its own contract")
-    monkeypatch.setattr(recovery_module, "load_run_accounting_from_db", _raise(failure))
+    monkeypatch.setattr(recovery_module, "load_run_accounting_from_db", raising(failure))
     with pytest.raises(FrameworkBugError) as stopped:
         async with app.router.lifespan_context(app):
             pytest.fail("the server started")
