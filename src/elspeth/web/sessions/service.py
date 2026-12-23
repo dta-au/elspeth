@@ -9592,7 +9592,7 @@ class SessionServiceImpl:
             else None,
         )
 
-    def _row_to_listed_run(self, row: Any) -> RunRecord | DamagedRunRow:
+    def _row_to_listed_run(self, row: Row[Any]) -> RunRecord | DamagedRunRow:
         """Convert a row for a list. A malformed run or state id names nothing to list and still raises."""
         try:
             return self._row_to_run_record(row)
