@@ -9,10 +9,8 @@ byte, with the files a run that was never cut leaves from the same starting
 directory.
 
 The starting directory may hold a file an earlier run left at the output path.
-A sink in the default ``write`` mode must not keep that file's rows: before
-0.8.21 the command line switched every csv, text and JSON Lines sink to append
-on resume, so a run cut before its first write to the file put its rows after
-the earlier run's rows and was still reported as completed.
+A sink in the default ``write`` mode must not keep that file's rows, also when
+the run was cut before its first write to the file.
 """
 
 from __future__ import annotations

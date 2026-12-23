@@ -31,9 +31,7 @@ class TestCSVSinkResumeContract:
 class TestCSVSinkResumeModeResolution:
     """elspeth-fc9906e398: resolved effect mode must claim what resume executes.
 
-    Resume executes the configured mode. These tests used to pin a switch to
-    append; that switch kept an earlier run's bytes under a resumed write-mode
-    run's rows, so the pin now says the opposite.
+    Resume executes the configured mode.
     """
 
     @pytest.mark.parametrize(

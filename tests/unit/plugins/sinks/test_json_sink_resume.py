@@ -95,8 +95,7 @@ class TestJSONSinkConfigureForResume:
 class TestJSONSinkResumeModeResolution:
     """elspeth-fc9906e398: resolved effect mode must claim what resume executes.
 
-    Resume executes the configured mode; the earlier pin on a switch to
-    append is reversed because that switch kept an earlier run's bytes.
+    Resume executes the configured mode.
     """
 
     @pytest.mark.parametrize(

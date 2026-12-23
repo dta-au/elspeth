@@ -4,9 +4,7 @@
 Tests that CLI resume properly uses the polymorphic sink resume capability
 instead of blindly injecting mode=append into all sinks.
 
-A resumed sink keeps its configured mode and collision policy. Several tests
-here used to pin a switch to append; that switch kept an earlier run's bytes
-under a resumed write-mode run's rows, so they now pin that nothing changes.
+A resumed sink keeps its configured mode and collision policy.
 
 BUG-CLI-02 FIX: The old code injected mode=append into sink options before
 instantiation. This crashed for sinks that don't have a 'mode' field

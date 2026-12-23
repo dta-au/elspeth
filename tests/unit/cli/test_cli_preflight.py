@@ -675,8 +675,7 @@ def test_cli_resume_rejects_legacy_sink_before_resume_mutation_or_payload_access
 
 def test_cli_resume_reissues_admission_for_post_resume_live_mode(tmp_path: Path) -> None:
     """elspeth-fc9906e398: modes and admission handed to execution must bind the
-    mode the live sink executes. Resume keeps the configured mode (write here);
-    this test used to pin a switch to append, which kept an earlier run's bytes."""
+    mode the live sink executes. Resume keeps the configured mode (write here)."""
     from elspeth.contracts.checkpoint import ResumeCheck
     from elspeth.contracts.sink_effects import SinkEffectInputKind
     from elspeth.engine.orchestrator.preflight import require_sink_effect_admission

@@ -244,7 +244,7 @@ class TestResumeSchemaValidationOrder:
     """Tests verifying validation after configure_for_resume."""
 
     def test_validation_uses_configured_mode(self, tmp_path: Path):
-        """configure_for_resume keeps the configured mode (it used to switch to append)."""
+        """configure_for_resume keeps the configured mode."""
         csv_path = tmp_path / "output.csv"
 
         # Create CSV with matching headers

@@ -86,7 +86,7 @@ def test_preflight_construction_never_mutates_or_resolves_output(tmp_path: Path)
     [("write", None), ("write", "fail_if_exists"), ("write", "auto_increment"), ("append", "append_or_create")],
 )
 def test_configure_for_resume_keeps_mode_and_collision_policy(tmp_path: Path, mode: str, collision_policy: str | None) -> None:
-    """Was: resume switches to append. That switch kept an earlier run's bytes, so resume now changes nothing."""
+    """Resume changes neither the mode nor the collision policy."""
     sink = inject_write_failure(TextSink(_config(tmp_path / "out.txt", mode=mode, collision_policy=collision_policy)))
 
     sink.configure_for_resume()
