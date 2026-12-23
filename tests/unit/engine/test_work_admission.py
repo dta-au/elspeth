@@ -6,8 +6,18 @@ from unittest.mock import Mock
 
 import pytest
 
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.errors import OrchestrationInvariantError
-from elspeth.engine.admission import CallerLatch, admit_work, advance_source, caller_latch, shutdown_requested, user_stop_requested
+from elspeth.engine.admission import (
+    CallerLatch,
+    StartedWorkHandedBack,
+    admit_work,
+    advance_source,
+    caller_latch,
+    hand_back_on_host_stop,
+    shutdown_requested,
+    user_stop_requested,
+)
 
 
 def test_permit_admits_only_one_source_advance() -> None:
@@ -122,3 +132,34 @@ def test_shutdown_signal_that_does_not_answer_a_boolean_is_refused(stand_in: Eve
         shutdown_requested(stand_in)
     with pytest.raises(OrchestrationInvariantError, match="not bool"):
         admit_work(stand_in)
+
+
+def test_only_a_hosts_stop_hands_a_row_in_work_back() -> None:
+    stop = Event()
+    stop.set()
+
+    hand_back_on_host_stop(stop, stop_cause=None)
+    hand_back_on_host_stop(stop, stop_cause=lambda: StopCause.USER)
+    with pytest.raises(StartedWorkHandedBack):
+        hand_back_on_host_stop(stop, stop_cause=lambda: StopCause.HOST)
+
+
+def test_the_cause_of_a_stop_is_asked_only_with_the_stop_in_hand() -> None:
+    """The caller settles the cause before it sets the signal, so an answer read earlier would be about no stop at all."""
+    cause = Mock(return_value=StopCause.HOST)
+
+    hand_back_on_host_stop(None, stop_cause=cause)
+    hand_back_on_host_stop(Event(), stop_cause=cause)
+
+    cause.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "answer", ["host", "user", True, None, Mock(spec=StopCause)], ids=["host-text", "user-text", "true", "none", "mock"]
+)
+def test_a_cause_that_is_no_stop_cause_is_refused(answer: object) -> None:
+    """A stand-in must not read as a host's stop, nor as a user's."""
+    stop = Event()
+    stop.set()
+    with pytest.raises(OrchestrationInvariantError, match="not StopCause"):
+        hand_back_on_host_stop(stop, stop_cause=Mock(return_value=answer))

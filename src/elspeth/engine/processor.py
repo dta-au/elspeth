@@ -188,6 +188,7 @@ from elspeth.engine.admission import (
     WorkPrevented,
     caller_latch,
     confirm_user_stop,
+    hand_back_on_host_stop,
     shutdown_requested,
     user_stop_requested,
 )
@@ -2299,8 +2300,10 @@ class RowProcessor:
         """
         # With a stop in hand the caller may have lost its authority, and then
         # no error of this row is its to record: neither the plugin's nor the
-        # caller's own refusal.
+        # caller's own refusal. Nor is it when the host is stopping: an
+        # error that arrives with that stop can be the stop's own doing.
         user_stop_requested(ctx.shutdown_event, check_coordination_latch=self._check_coordination_latch)
+        hand_back_on_host_stop(ctx.shutdown_event, stop_cause=self._stop_cause)
         on_error = transform.on_error
         # on_error is always set (required by TransformSettings) — Tier 1 invariant
         if on_error is None:
@@ -2376,8 +2379,10 @@ class RowProcessor:
         branch passes the tracked last-failed attempt instead, matching the
         shutdown and retry-exhaustion conversions beside it.
         """
-        # As for a retryable error: not this row's to record without authority.
+        # As for a retryable error: not this row's to record without
+        # authority, nor while the host is stopping.
         user_stop_requested(ctx.shutdown_event, check_coordination_latch=self._check_coordination_latch)
+        hand_back_on_host_stop(ctx.shutdown_event, stop_cause=self._stop_cause)
         on_error = transform.on_error
         # on_error is always set (required by TransformSettings) — Tier 1 invariant
         if on_error is None:
@@ -2473,9 +2478,10 @@ class RowProcessor:
         Returns:
             Tuple of (TransformResult, updated TokenInfo, error_sink)
         """
-        # One claim state decides both shutdown outcomes: an unstarted claim
-        # is handed back undecided; once a gate or transform has run in this
-        # traversal the row fails as cancelled after partial work.
+        # One claim state decides both outcomes of a user's stop: an
+        # unstarted claim is handed back undecided; once a gate or transform
+        # has run in this traversal the row fails as cancelled after partial
+        # work. A host's stop hands the claim back in either state.
         allow_unstarted_shutdown = claim_progress is ClaimProgress.UNSTARTED
         earlier_operation_ran = claim_progress is ClaimProgress.STARTED
         if allow_unstarted_shutdown and shutdown_requested(ctx.shutdown_event):
@@ -2499,9 +2505,11 @@ class RowProcessor:
                 # a row error, wherever inside the transform the stop was seen.
                 confirm_user_stop(self._check_coordination_latch)
                 state_id = stamped_node_state_id(e)
-                if isinstance(e, WorkAdmissionRefused) and state_id is None:
-                    if allow_unstarted_shutdown:
-                        raise UnstartedWorkInterrupted from e
+                never_begun = isinstance(e, WorkAdmissionRefused) and state_id is None
+                if never_begun and allow_unstarted_shutdown:
+                    raise UnstartedWorkInterrupted from e
+                hand_back_on_host_stop(ctx.shutdown_event, stop_cause=self._stop_cause)
+                if never_begun:
                     state_id = self._record_pre_attempt_shutdown_state(exc=e, transform=transform, token=token, attempt=attempt_offset)
                 return self._convert_retryable_to_error_result(
                     e,
@@ -2610,6 +2618,7 @@ class RowProcessor:
                 and last_failed_state_id is None
             ):
                 raise UnstartedWorkInterrupted from e
+            hand_back_on_host_stop(ctx.shutdown_event, stop_cause=self._stop_cause)
             # An earlier attempt of this transform is partial work too: the
             # stop arrived in its backoff wait (unstamped, citing the failed
             # attempt) or at or inside a later attempt.

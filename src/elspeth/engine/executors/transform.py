@@ -60,7 +60,14 @@ from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._error_hash import compute_error_hash
-from elspeth.engine.admission import AdmissionPermit, WorkAdmissionRefused, admit_work, confirm_user_stop, shutdown_requested
+from elspeth.engine.admission import (
+    AdmissionPermit,
+    WorkAdmissionRefused,
+    admit_work,
+    confirm_user_stop,
+    hand_back_on_host_stop,
+    shutdown_requested,
+)
 from elspeth.engine.executors.declaration_dispatch import (
     run_post_emission_checks,
     run_pre_emission_checks,
@@ -1020,7 +1027,10 @@ class TransformExecutor:
                     # A plugin that sees the stop while it waits returns it as
                     # an error result. This row's error is about to be
                     # recorded, and a lost authority is never a row error.
+                    # Nor is a host's stop: the attempt ends here, as failed,
+                    # and the row stays undecided.
                     confirm_user_stop(self._check_coordination_latch)
+                    hand_back_on_host_stop(ctx.shutdown_event, stop_cause=self._stop_cause)
 
                 # -- Post-processing (GUARDED by NodeStateGuard) --
                 # If any of the following steps raise before guard.complete() is

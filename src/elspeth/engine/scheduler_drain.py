@@ -64,7 +64,7 @@ from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
-from elspeth.engine.admission import AdmissionPermit, WorkPrevented, admit_work, shutdown_requested
+from elspeth.engine.admission import AdmissionPermit, StartedWorkHandedBack, WorkPrevented, admit_work, shutdown_requested
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -153,10 +153,12 @@ class UnstartedWorkInterrupted(Exception):
 class ClaimProgress(enum.Enum):
     """How far one traversal has run when a transform is about to be attempted.
 
-    One value decides both shutdown outcomes for that transform: an
+    One value decides both outcomes of a user's stop for that transform: an
     ``UNSTARTED`` claim is handed back undecided, and a ``STARTED`` traversal
     fails the row as cancelled after partial work, because resume would
-    repeat the gate or transform that already ran.
+    repeat the gate or transform that already ran. A host's stop hands the
+    claim back in either state (``StartedWorkHandedBack``): the run goes on
+    afterwards, and the repeat is the price of not losing the row.
     """
 
     UNCLAIMED = "unclaimed"  # no scheduler claim, nothing run yet
@@ -802,6 +804,12 @@ class SchedulerDrainCoordinator:
                     except UnstartedWorkInterrupted:
                         self._preserve_unstarted_claim(claimed)
                         return results
+                    except StartedWorkHandedBack:
+                        # As after a process death, only what the claim
+                        # committed stands; what it staged goes with it.
+                        self._discard_claim_state(claimed)
+                        self._return_claim_undecided(claimed)
+                        return results
                     except Exception as processing_exc:
                         # As after a process death, only what the claim committed
                         # stands. A member's own loss committed with its outcome.
@@ -1018,6 +1026,14 @@ class SchedulerDrainCoordinator:
         """
         if self._pending_group_losses:
             raise OrchestrationInvariantError("An unstarted scheduler claim cannot carry staged group losses")
+        self._return_claim_undecided(claimed)
+
+    def _return_claim_undecided(self, claimed: TokenWorkItem) -> None:
+        """Mark a claim FAILED without a token outcome, and record that the stop prevented its work.
+
+        Resume requeues such an item and drives it again from the first node
+        of its stretch, under attempt numbers above all that were used.
+        """
         try:
             self._scheduler.mark_failed(
                 work_item_id=claimed.work_item_id,

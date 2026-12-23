@@ -15,6 +15,7 @@ This avoids the anti-pattern of testing mocks instead of behavior."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -34,7 +35,7 @@ from elspeth.contracts import (
     TransformResult,
 )
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, StopCause
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
 from elspeth.contracts.enums import (
     FrameKind,
@@ -495,6 +496,7 @@ def _make_processor(
     stamp_blocked_rows_adopted: bool = True,
     structural_node_ids: frozenset[NodeID] | None = None,
     mode: ProcessorMode = ProcessorMode.LEADER,
+    stop_cause: Callable[[], StopCause] | None = None,
 ) -> RowProcessor:
     """Create a RowProcessor with sensible defaults.
 
@@ -655,7 +657,7 @@ def _make_processor(
         scheduler_lease_owner=scheduler_lease_owner,
         clock=clock,
         check_coordination_latch=None,
-        stop_cause=None,
+        stop_cause=stop_cause,
     )
 
 
