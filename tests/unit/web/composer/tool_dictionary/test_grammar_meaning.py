@@ -37,12 +37,19 @@ def grammar() -> str:
     return text
 
 
-def test_the_description_names_every_use_that_the_reference_covers(grammar: str) -> None:
+def _covered(grammar: str) -> str:
     (covered,) = (line.removeprefix("Applies to ") for line in grammar.splitlines() if line.startswith("Applies to "))
+    return covered.removesuffix(".")
+
+
+def test_the_description_names_every_use_that_the_reference_covers(grammar: str) -> None:
     (description,) = (tool["description"] for tool in get_tool_definitions() if tool["name"] == "get_expression_grammar")
-    assert description.startswith(f"Get the expression syntax reference for {covered} ")
+    assert description.startswith(f"Get the expression syntax reference for {_covered(grammar)}. ")
+
+
+def test_the_built_in_copy_names_every_use_that_the_reference_covers(grammar: str) -> None:
     guidance = planner_expression_grammar()["guidance"]
-    assert guidance.startswith(f"This is the expression syntax reference for {covered.removesuffix('.')}, verbatim ")
+    assert guidance.startswith(f"This is the expression syntax reference for {_covered(grammar)}, verbatim ")
 
 
 _CATEGORY = "row['category'] in ('A', 'B', 'C')"
