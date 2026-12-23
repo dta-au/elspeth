@@ -18,7 +18,7 @@ import json
 import multiprocessing
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1879,6 +1879,13 @@ def _custody_process(
         result_queue.put(("error", type(exc).__name__, str(exc)))  # type: ignore[attr-defined]
 
 
+def _assert_left(left: Mapping[str, Exception], session_id: UUID, error_type: type[Exception], message: str) -> None:
+    """The start left this session's files alone, for this reason."""
+    ((name, failure),) = left.items()
+    assert (name, type(failure)) == (str(session_id), error_type)
+    assert message in str(failure)
+
+
 class TestInlineCustodyStartupReconciliation:
     def test_startup_rejects_symbolic_link_custody_root(self, db_engine, session_id: UUID, tmp_path: Path) -> None:
         outside_root = tmp_path / "outside-blobs"
@@ -1927,8 +1934,9 @@ class TestInlineCustodyStartupReconciliation:
 
         monkeypatch.setattr(blob_service_module, "_blob_custody_session_lock", _swap_before_lock)
 
-        with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="session directory is not stable"):
-            blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        with require_stage_entry() as entered:
+            left = blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        _assert_left(left, session_id, AuditIntegrityError, "session directory is not stable")
 
         assert outside_temp.read_bytes() == b"external-inline-content\n"
 
@@ -1958,7 +1966,7 @@ class TestInlineCustodyStartupReconciliation:
         orphan_staging = blob_service_module.inline_custody_staging_path(orphan_storage)
         orphan_staging.write_bytes(b"rolled-back-inline-content\n")
 
-        blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        assert blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path) == {}
 
         assert storage.read_bytes() == content
         assert not staging.exists()
@@ -2031,8 +2039,8 @@ class TestInlineCustodyStartupReconciliation:
         staging = blob_service_module.inline_custody_staging_path(storage)
         staging.write_bytes(content)
 
-        with pytest.raises(AuditIntegrityError, match="regular file"):
-            blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        left = blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        _assert_left(left, session_id, AuditIntegrityError, "regular file")
 
         assert outside.read_bytes() == content
         assert storage.is_symlink()
@@ -2046,7 +2054,7 @@ class TestInlineCustodyStartupReconciliation:
         atomic_temp = staging.with_name(f".{staging.name}.custody.tmp")
         atomic_temp.write_bytes(b"partial-inline-content\n")
 
-        blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        assert blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path) == {}
 
         assert not atomic_temp.exists()
 
@@ -2073,8 +2081,8 @@ class TestInlineCustodyStartupReconciliation:
         atomic_temp = staging.with_name(f".{staging.name}.custody.tmp")
         storage.rename(atomic_temp)
 
-        with pytest.raises(BlobContentMissingError):
-            blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        left = blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        _assert_left(left, session_id, BlobContentMissingError, "")
 
         assert not storage.exists()
         assert not atomic_temp.exists()
@@ -2104,8 +2112,8 @@ class TestInlineCustodyStartupReconciliation:
         with db_engine.begin() as conn:
             conn.execute(blobs_table.update().where(blobs_table.c.id == str(record.id)).values(storage_path=str(tampered_storage)))
 
-        with pytest.raises(AuditIntegrityError, match="does not match its committed row"):
-            blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        left = blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        _assert_left(left, session_id, AuditIntegrityError, "does not match its committed row")
 
         assert staging.read_bytes() == content
         assert not storage.exists()
@@ -2155,7 +2163,7 @@ class TestInlineCustodyStartupReconciliation:
         monkeypatch.setattr(blob_service_module, "_blob_custody_session_lock", _tracked_lock)
         monkeypatch.setattr(blob_service_module, "_regular_custody_file_exists", _assert_locked_before_stage_inspection)
 
-        blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        assert blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path) == {}
 
         assert storage.read_bytes() == b"committed-inline-content\n"
         assert not staging.exists()
@@ -2187,7 +2195,7 @@ class TestInlineCustodyStartupReconciliation:
 
         def _reconcile() -> None:
             start.wait(timeout=5)
-            blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+            assert blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path) == {}
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             futures = [executor.submit(_reconcile) for _ in range(2)]
@@ -2214,8 +2222,8 @@ class TestInlineCustodyStartupReconciliation:
         malformed = session_dir / ".not-a-uuid.inline-custody-staged"
         malformed.write_bytes(b"unbound-inline-content\n")
 
-        with pytest.raises(AuditIntegrityError, match="invalid blob identity"):
-            blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        left = blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        _assert_left(left, session_id, AuditIntegrityError, "invalid blob identity")
 
         assert malformed.exists()
 
@@ -2768,7 +2776,7 @@ class TestInlineCustody:
         staged = blob_service_module.prepare_inline_custody_blob(data_dir=tmp_path, request=request, write_guard=lambda: None)
         publication = staged.publication
         assert publication.staging.exists()
-        blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+        assert blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path) == {}
 
         assert not publication.staging.exists()
         with db_engine.connect() as conn:
