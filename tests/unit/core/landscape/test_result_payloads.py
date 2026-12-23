@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -67,6 +68,7 @@ from elspeth.core.landscape.schema import (
     payload_associations_table,
     payload_audit_events_table,
     payload_declarations_table,
+    payload_obligations_table,
     payload_publications_table,
     run_coordination_table,
     sink_effect_attempts_table,
@@ -211,6 +213,23 @@ def _omit(db: LandscapeDB, table: str, key: str) -> None:
         assert conn.execute(d.delete().where(d.c.publication_id == identity)).rowcount == 1
 
 
+@contextmanager
+def _unreferenced(db: LandscapeDB) -> Iterator[Connection]:
+    """A connection on which one record can be damaged and put back while others refer to it."""
+    with db.engine.connect() as conn:
+        sqlite = conn.dialect.name == "sqlite"
+        # SQLite reads this pragma only outside a transaction: give it to the driver.
+        driver: Any = conn.connection.driver_connection
+        if sqlite:
+            driver.execute("PRAGMA foreign_keys = OFF")
+        else:
+            conn.exec_driver_sql("SET LOCAL session_replication_role = replica")
+        yield conn
+        conn.commit()
+        if sqlite:
+            driver.execute("PRAGMA foreign_keys = ON")
+
+
 def _nothing_reserved(db: LandscapeDB) -> None:
     with db.read_only_connection() as conn:
         for table in (sink_effects_table, sink_effect_members_table):
@@ -348,24 +367,33 @@ class ResultPayloadCases:
             for ordinal, member in enumerate(members)
         }
 
-        # A new process confirms all 102 earlier publications, and one incomplete record at any place stops it.
+        # A new process confirms all 102 earlier publications, and one damaged record at any place stops it.
         assert writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect is None
-        p, d = payload_publications_table.c, payload_declarations_table
-        for place in places:
-            key = canonical_json((effect.effect_id, place))
+        p = payload_publications_table.c
+        unlike, missing = "does not match the prior publication", "members differ from the prior publication"
+        for table, change, refusal in (
+            (payload_declarations_table, "delete", unlike),
+            (payload_obligations_table, "delete", missing),
+            (payload_publications_table, "update", unlike),
+        ):
+            drop = f"DROP TRIGGER trg_{table.name}_{change}"
             with writer.db.write_connection() as conn:
-                if place == places[0]:
-                    drop = "DROP TRIGGER trg_payload_declarations_delete"
-                    conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON payload_declarations")
-                identity = conn.execute(
-                    select(p.publication_id).where(p.owner_table == "sink_effect_members", p.owner_key == key)
-                ).scalar_one()
-                kept = conn.execute(select(d).where(d.c.publication_id == identity)).mappings().one()
-                conn.execute(d.delete().where(d.c.publication_id == identity))
-            with pytest.raises(PayloadPublicationDiscrepancy, match="does not match the prior publication"):
-                writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
-            with writer.db.write_connection() as conn:
-                conn.execute(d.insert().values(**kept))
+                conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON {table.name}")
+            for place in places:
+                key = canonical_json((effect.effect_id, place))
+                with _unreferenced(writer.db) as conn:
+                    identity = conn.scalars(
+                        select(p.publication_id).where(p.owner_table == "sink_effect_members", p.owner_key == key)
+                    ).one()
+                    damaged = table.c.publication_id == identity
+                    kept = conn.execute(select(table).where(damaged)).mappings().one()
+                    conn.execute(
+                        table.delete().where(damaged) if change == "delete" else table.update().where(damaged).values(owner_key="x")
+                    )
+                with pytest.raises(PayloadPublicationDiscrepancy, match=refusal):
+                    writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
+                with _unreferenced(writer.db) as conn:
+                    conn.execute(table.insert().values(**kept) if change == "delete" else table.update().where(damaged).values(**kept))
         assert writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect is None
 
     @pytest.mark.parametrize("ending", ["seat-lost", "process-ends"])
