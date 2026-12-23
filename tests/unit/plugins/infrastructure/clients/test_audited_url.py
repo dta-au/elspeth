@@ -1,7 +1,8 @@
 """What the audit record may hold of a URL.
 
 ``audited_url_cases.jsonl`` holds the answers from before the function kept a
-URL byte for byte. A hidden case has to give the same text for ever.
+URL byte for byte. A hidden case has to give the same text for ever. A fragment
+is always left out, and that alone hides nothing.
 """
 
 from __future__ import annotations
@@ -53,9 +54,9 @@ def _set_mode(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
 def test_answers_for_the_recorded_cases(monkeypatch: pytest.MonkeyPatch, kind: str, mode: str) -> None:
     _set_mode(monkeypatch, mode)
     cases = [case for case in _CASES if case["kind"] == kind and mode in case]
-    assert len(cases) >= {"hidden": 71, "control": 11, "shown": 25}[kind]
+    assert len(cases) >= {"hidden": 69, "control": 11, "shown": 27}[kind]
     for case in cases:
-        expected = {"value": case["url"]} if kind == "shown" else case[mode]
+        expected = {"value": case["url"].partition("#")[0]} if kind == "shown" else case[mode]
         answer: dict[str, Any]
         try:
             found = audited_url(case["url"], honor_development_mode=mode != "strict")
@@ -85,9 +86,9 @@ def test_each_sensitive_name_has_its_cases() -> None:
 
 def _former_answer(url: str, *, hide: bool = True) -> str:
     """The former function; without ``hide`` it only writes the query anew."""
-    parsed = urlsplit(url)
+    parsed = urlsplit(url)._replace(fragment="")
     if hide:
-        parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], fragment="")
+        parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1])
     redacted = urlunsplit(parsed._replace(query="__elspeth_query_redacted=too_many_fields"))
     if not parsed.query:
         return urlunsplit(parsed)
@@ -138,7 +139,7 @@ def test_what_was_hidden_stays_hidden(url: str) -> None:
     if found.hidden:
         assert found.value == former
     else:
-        assert found.value == url
+        assert found.value == url.partition("#")[0]
 
 
 @given(name=st.sampled_from(_NAMES).flatmap(_spelled), before=st.sampled_from(["", "a=1&", "a=%20&&", "token=x&"]))

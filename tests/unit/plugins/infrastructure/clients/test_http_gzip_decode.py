@@ -104,7 +104,7 @@ def test_no_content_preserves_representation_length_during_replay(method: str, s
 
 @pytest.mark.parametrize("filtered", ["url", "header", "coding"])
 def test_decoding_never_enables_replay_of_filtered_evidence(filtered: str) -> None:
-    url = "https://example.test/" + ("#private" if filtered == "url" else "")
+    url = f"https://{'private@' if filtered == 'url' else ''}example.test/"
     headers = [(b"content-encoding", b"gzip")]
     if filtered == "header":
         headers.append((b"set-cookie", b"session=private"))

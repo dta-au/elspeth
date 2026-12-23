@@ -12,7 +12,7 @@ import json as json_module
 import math
 import re
 import zlib
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -86,7 +86,9 @@ from elspeth.plugins.infrastructure.clients.deadline import (
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     NOT_RETAINED_NON_ASCII_HEADER_VALUE,
     assess_links,
+    audited_header_url,
     audited_url,
+    is_url_header,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     filter_response_headers as _filter_response_headers,
@@ -220,9 +222,9 @@ def _replayed_redirect_target(response: httpx.Response, logical_url: str) -> str
 
 
 def _is_same_address(recorded_url: str, url: str) -> bool:
-    """Whether a retained address is this one, whichever of both HTTPX has normalized."""
+    """Whether a retained address is this one, whichever of both HTTPX has normalized. It has no fragment."""
     try:
-        return httpx.URL(recorded_url) == httpx.URL(url)
+        return httpx.URL(recorded_url) == httpx.URL(audited_url(url).value)
     except httpx.InvalidURL as exc:
         raise AuditIntegrityError("Invalid retained request address") from exc
 
@@ -948,8 +950,19 @@ class AuditedHTTPClient(AuditedClientBase):
             and not assess_links(headers["link"], response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC).exact
         ):
             return False
-        fields = dict(headers)
-        return self._filter_response_headers(fields, response=response) == fields
+        fields = self._without_fragments(dict(headers).items())
+        return self._filter_response_headers(dict(fields), response=response) == dict(fields)
+
+    def _without_fragments(self, headers: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+        """The headers with each URL reference as the audit record holds it, if that hides nothing."""
+        found: list[tuple[str, str]] = []
+        for name, value in headers:
+            if is_url_header(name):
+                audited = audited_header_url(value, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
+                found.append((name, value if audited.hidden else audited.value))
+            else:
+                found.append((name, value))
+        return tuple(found)
 
     def _filter_response_headers(self, headers: dict[str, str], *, response: httpx.Response | None = None) -> dict[str, str]:
         # h11 admits only ASCII token names, including for headers we exclude.
@@ -1251,7 +1264,11 @@ class AuditedHTTPClient(AuditedClientBase):
             recorded_url = transport["request_url"]
         except KeyError as exc:
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} lacks required transport fields") from exc
-        if type(encoded_body) is not str or type(recorded_url) is not str or (expected_url is not None and recorded_url != expected_url):
+        if (
+            type(encoded_body) is not str
+            or type(recorded_url) is not str
+            or (expected_url is not None and recorded_url != audited_url(expected_url).value)
+        ):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has incomplete or divergent transport")
         if type(header_pairs) not in (tuple, list):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} lacks ordered headers")
@@ -1864,17 +1881,17 @@ class AuditedHTTPClient(AuditedClientBase):
             # reconstructed exactly for replay without that URL.
             return None
         try:
-            if audited_url(request_url).hidden:
-                return None
-            if logical_url is not None and audited_url(logical_url).hidden:
+            request_address = audited_url(request_url)
+            logical_address = audited_url(logical_url) if logical_url is not None else None
+            if request_address.hidden or (logical_address is not None and logical_address.hidden):
                 return None
         except (ValueError, UnicodeError, contract_errors.FrameworkBugError):
             return None
         return HTTPResponseTransport(
             body_b64=base64.b64encode(response.content).decode("ascii"),
-            headers=tuple(response.headers.multi_items()),
-            request_url=request_url,
-            logical_url=logical_url,
+            headers=self._without_fragments(response.headers.multi_items()),
+            request_url=request_address.value,
+            logical_url=None if logical_address is None else logical_address.value,
             redirect_hops=redirect_hops,
         )
 

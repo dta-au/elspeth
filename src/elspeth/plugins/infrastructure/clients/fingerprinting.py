@@ -356,16 +356,26 @@ def filter_response_headers(
             result[key] = safe_link_header_for_audit(value, response=response, honor_development_mode=honor_development_mode)
             continue
         if key.lower() in _URL_BEARING_RESPONSE_HEADERS:
-            try:
-                result[key] = fingerprint_url(value, honor_development_mode=honor_development_mode)
-            except (ValueError, UnicodeError, FrameworkBugError):
-                # A remote response cannot force raw URL material into audit
-                # evidence or mask the transport outcome when fingerprinting
-                # configuration/parsing is unavailable.
-                result[key] = "<redacted-http-url>"
+            result[key] = audited_header_url(value, honor_development_mode=honor_development_mode).value
             continue
         result[key] = value
     return result
+
+
+def is_url_header(name: str) -> bool:
+    """Whether the value of this response header is one URL reference."""
+    return name.lower() in _URL_BEARING_RESPONSE_HEADERS
+
+
+def audited_header_url(value: str, *, honor_development_mode: bool) -> AuditedURL:
+    """The URL reference of a response header for the audit record."""
+    try:
+        return audited_url(value, honor_development_mode=honor_development_mode)
+    except (ValueError, UnicodeError, FrameworkBugError):
+        # A remote response cannot force raw URL material into audit
+        # evidence or mask the transport outcome when fingerprinting
+        # configuration/parsing is unavailable.
+        return AuditedURL("<redacted-http-url>", True)
 
 
 def is_sensitive_query_param(param_name: str) -> bool:
@@ -435,8 +445,9 @@ def fingerprint_params(
 class AuditedURL:
     """A URL in the form that the audit record may hold.
 
-    With nothing hidden, ``value`` is the given URL byte for byte. Otherwise a
-    part of it was removed or replaced, and it does not lead to the resource.
+    With nothing hidden, ``value`` is the given URL byte for byte, without its
+    fragment, which no request contains. Otherwise a part of it was removed or
+    replaced, and it does not lead to the resource.
     """
 
     value: str
@@ -456,8 +467,10 @@ def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
     handling the query string.
 
     ``hidden`` is set where a part is removed or replaced. Query names are
-    compared after decoding, so their spelling makes no difference.
+    compared after decoding, so their spelling makes no difference. A fragment
+    is always left out. It is not a part of the request, so it does not count.
     """
+    url = url.partition("#")[0]
     parsed = urlsplit(url)
     # A control or format character must not reach a page or a log line. The
     # URL is then written anew, which removes or escapes it.
@@ -467,9 +480,9 @@ def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
     # authority delimiter, so removing the prefix is both bounded and preserves
     # the original host/port spelling (including bracketed IPv6 literals).
     _userinfo, at_sign, safe_netloc = parsed.netloc.rpartition("@")
-    if at_sign or parsed.fragment:
+    if at_sign:
         hidden = True
-    parsed = parsed._replace(netloc=safe_netloc, fragment="")
+    parsed = parsed._replace(netloc=safe_netloc)
     if not parsed.query:
         return AuditedURL(urlunsplit(parsed) if hidden else url, hidden)
     if len(parsed.query) > MAX_AUDIT_QUERY_CHARS:
