@@ -718,6 +718,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   died between a gate's decision and the hand-over of the row, also when the
   resumed run takes the row another way. Every resume of such a run used to
   refuse.
+- The reason why an output refused a row is recorded before the row is written to
+  the `on_write_failure` output. A run that is cut after that write no longer
+  completes without the reason.
 - `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
   a SQLite audit database it was off by the machine's own offset from UTC.
 - A resumed run replaces the earlier file of a `mode: write` output also when
@@ -1057,6 +1060,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts
   above every attempt recorded for the row, so the highest attempt at such a step is the one that stands. A row that
   was never interrupted keeps its numbers and costs no further read.
+
+### Known limits
+
+- If a run is cut after an output has finished a write and before the rows it
+  refused are recorded, the resumed run records the hash of each reason instead
+  of its text.
 
 ### Dependencies
 

@@ -113,6 +113,11 @@ _REVIEWED = {
     # The Landscape facade itself calls the same contract decoder for restored and newly recorded text.
     "core/landscape/data_flow/serialization.py:restore_recorded_reason": (f"{_RECORDED}.read_transform_verdict(text)",),
     "core/landscape/data_flow/serialization.py:recorded_text": (f"{_RECORDED}.read_transform_verdict(text)",),
+    "engine/executors/sink.py:SinkExecutor._close_refusing_states": (
+        "current.error_json",
+        "current.error_json",
+        "read_node_error(current.error_json)",
+    ),
     "engine/orchestrator/source_replay.py:_require_recorded_refusal": (
         "state.error_json",
         "state.error_json",
