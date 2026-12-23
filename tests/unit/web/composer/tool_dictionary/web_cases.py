@@ -181,8 +181,10 @@ class WebStep:
         assert stored.tool_name == inv.tool_name and stored.tool_call_id == inv.tool_call_id
         assert stored.status == inv.status.value
         assert stored.arguments.disposition == stored.result.disposition == "retained"
-        if inv.strict_sent and (inv.tool_name == "set_metadata" or (inv.tool_name == "get_expression_grammar" and inv.wire_conformant)):
-            # Strict padding and the no-argument marker are decoded before P4 compares
+        assert authoring.raw_arguments is not None and authoring.arguments_canonical is not None
+        sent = json.loads(authoring.raw_arguments)
+        if type(sent) is dict and sent != json.loads(authoring.arguments_canonical):
+            # Null for a field left alone and the no-argument marker are decoded before P4 compares
             # wire to semantic bytes. P4 explicitly omits that wire text today.
             assert stored.wire_arguments.disposition == "unavailable"
             assert stored.wire_arguments.reasons == ("semantic_mismatch",)
@@ -197,6 +199,9 @@ class WebStep:
                 "_redaction_status": "invalid_tool_arguments",
                 "error_class": "ToolArgumentError",
             }
+        elif inv.error_category is ToolArgumentErrorCategory.WIRE_NOT_OBJECT:
+            # The record of a call always holds an object. The private copy keeps what was sent.
+            assert json.loads(inv.arguments_canonical) == {"_decoded_non_object": sent}
         else:
             assert (stored.arguments.content, stored.arguments.retained_sha256) == (inv.arguments_canonical, inv.arguments_hash)
         assert (stored.result.content, stored.result.retained_sha256) == (inv.result_canonical, inv.result_hash)
@@ -462,7 +467,7 @@ def assert_web_meaning(run: WebExecution) -> None:
         assert inv.private_authoring is not None and inv.private_authoring.raw_arguments == json.dumps(_arguments(name, expected, strict))
         assert step.stored.arguments.content is not None
         if expected == "array":
-            assert json.loads(step.stored.arguments.content) == {"_decoded_non_object": []}
+            assert json.loads(step.stored.arguments.content) == []
         else:
             semantic = _MARKERS[expected] if expected in _MARKERS else json.loads(_INPUTS[name, expected])
             assert json.loads(step.stored.arguments.content) == semantic
