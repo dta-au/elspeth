@@ -705,6 +705,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An interrupted run continues by itself when a credential or the fingerprint
   key was missing on the next server and is back. Until then the run waits, the
   server log says so once, and its user can cancel it.
+- An LLM call that waits for the rate limiter is no longer sent after its
+  worker stopped waiting for the row, for example because another worker took
+  the row over. The run also ends without waiting for the limiter then.
 - A gate after a coalesce can send merged rows on to a step. Such a pipeline
   passed validation, but its run failed at the first merged row; only routes to
   an output worked.
