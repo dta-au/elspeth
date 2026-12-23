@@ -25,7 +25,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_POINTS, fenced_leader_transaction
-from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_start_admissions_table
+from elspeth.core.landscape.schema import run_coordination_events_table, run_start_admissions_table
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
 from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED, run_sync_in_worker
@@ -191,12 +191,9 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
                 admission_state = conn.execute(
                     select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
                 ).scalar_one_or_none()
-                seat = conn.execute(
-                    select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == run_id)
-                ).scalar_one_or_none()
-            if needs_leadership and seat is None:
-                # Every run is written with its seat. Found here, before any step that would take it.
-                raise AuditIntegrityError("Landscape run has no coordination seat")
+            if needs_leadership:
+                # Found here, before any step that would take the seat.
+                repositories.run_coordination.require_seat(run_id=run_id)
             accounting = None if run.status == RunStatus.RUNNING else load_run_accounting_from_db(db, landscape_run_id=run_id)
         return RecoveryObservation(
             run.status,
