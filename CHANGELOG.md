@@ -705,6 +705,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An interrupted run continues by itself when a credential or the fingerprint
   key was missing on the next server and is back. Until then the run waits, the
   server log says so once, and its user can cancel it.
+- A pipeline with a step behind an inner join runs also when the inner branches
+  have no step of their own. It passed validation, but its run did not start.
 - A run that stopped after an aggregation's result was saved and before its rows
   went on can be resumed when the aggregation is behind a coalesce. The resume
   failed because the rows still named the coalesce that they had left.
