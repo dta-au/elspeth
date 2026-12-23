@@ -279,3 +279,52 @@ def test_one_part_of_the_interrupted_report_that_cannot_be_read_does_not_take_th
     else:
         assert event["rows_waiting_for_resume"] == 0
         assert event["rows_not_completed_error"]["error_type"] == "RuntimeError"
+
+
+@pytest.mark.parametrize(
+    ("lifecycle_state", "the_count_line", "the_next_line"),
+    [
+        pytest.param("exhausted", "Rows in work, waiting for resume: 1", "Resume with: elspeth resume", id="a_run_that_can_be_resumed"),
+        pytest.param(
+            "interrupted", "Rows in work when the run stopped: 1", "This run cannot be resumed:", id="a_run_that_cannot_be_resumed"
+        ),
+    ],
+)
+def test_the_report_says_rows_wait_for_a_resume_only_when_the_run_can_be_resumed(
+    db: LandscapeDB,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    lifecycle_state: str,
+    the_count_line: str,
+    the_next_line: str,
+) -> None:
+    from elspeth.core.landscape.scheduler import SchedulerReadModel
+
+    run_id = f"run-report-{lifecycle_state}"
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, run_id, lifecycle_state=lifecycle_state)
+    _create_checkpoint(db, run_id)
+    monkeypatch.setattr(SchedulerReadModel, "count_work_awaiting_resume", lambda _self, *, run_id: (1, 1))
+
+    _emit_interrupted(db, GracefulShutdownError(rows_processed=3, run_id=run_id), "console", command="Pipeline")
+
+    lines = capsys.readouterr().out.splitlines()
+    (count_at,) = [index for index, line in enumerate(lines) if line.startswith("Rows in work")]
+    assert lines[count_at] == the_count_line
+    assert lines[count_at + 1].startswith(the_next_line)
+    assert ("waiting for resume" in lines[count_at]) == (lifecycle_state == "exhausted")
+
+
+def test_the_machine_report_keeps_its_count_of_rows_in_work_whatever_the_resume_check_says(
+    db: LandscapeDB, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from elspeth.core.landscape.scheduler import SchedulerReadModel
+
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, "run-report-machine", lifecycle_state="interrupted")
+    _create_checkpoint(db, "run-report-machine")
+    monkeypatch.setattr(SchedulerReadModel, "count_work_awaiting_resume", lambda _self, *, run_id: (1, 1))
+
+    _emit_interrupted(db, GracefulShutdownError(rows_processed=3, run_id="run-report-machine"), "json", command="Pipeline")
+
+    assert json.loads(capsys.readouterr().out)["rows_waiting_for_resume"] == 1

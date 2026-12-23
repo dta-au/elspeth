@@ -664,8 +664,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   the status `interrupted`, as before. The row that was in work used to fail
   as cancelled; it is now kept undecided, and `elspeth resume` runs it through
   its steps again, so a step that had already finished for that row is called
-  once more. The report counts these rows as `Rows in work, waiting for
-  resume` and prints the resume command. A second signal still ends the
+  once more. When the run can be resumed, the report counts these rows as
+  `Rows in work, waiting for resume` and prints the resume command. That is
+  the case when every source had been read to its end, or holds a snapshot
+  (`snapshot_for_resume: true`); a run that stopped in the middle of a source
+  without one cannot be resumed, and the report then says how many rows were
+  in work and why a fresh run is needed. A second signal still ends the
   process at once. A follower started with `elspeth join` leaves its row to
   the run, as before. A cancel in the Web interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery

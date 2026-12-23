@@ -2188,7 +2188,7 @@ def _emit_interrupted(
         rows_waiting = None
     _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
     if output_format == "console":
-        _emit_interrupted_resume_guidance(db, exc.run_id)
+        _emit_interrupted_resume_guidance(db, exc.run_id, rows_in_work=rows_waiting)
 
 
 def _emit_interrupted_from_url(
@@ -2218,7 +2218,11 @@ def _write_interrupted(
     command: Literal["Pipeline", "Resume"],
     rows_waiting: int | None = None,
 ) -> None:
-    """Write the report. ``rows_waiting`` is None when the count could not be read: its line is then left out."""
+    """Write the report. ``rows_waiting`` is None when the count could not be read: it is then left out.
+
+    The console's line for that count belongs to the resume guidance, which
+    knows whether the rows wait for a resume or the run cannot be resumed.
+    """
     unreadable = "The failure report could not be read from the audit database."
     if output_format == "json":
         import json
@@ -2243,8 +2247,6 @@ def _write_interrupted(
         )
         return
     typer.echo(f"\n{command} interrupted after {exc.rows_processed} rows.")
-    if rows_waiting is not None:
-        typer.echo(f"Rows in work, waiting for resume: {rows_waiting}")
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
@@ -3603,8 +3605,8 @@ def _build_resume_graph(
     return graph
 
 
-def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
-    """Suggest ``elspeth resume`` after an interrupt only when it can succeed.
+def _interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> tuple[bool, str]:
+    """Whether ``elspeth resume`` can succeed after an interrupt, and the line that says so.
 
     elspeth-1f5b83cd28 (observation elspeth-obs-d8958eb450): a graceful
     shutdown that lands mid-source records an incomplete source lifecycle,
@@ -3634,30 +3636,36 @@ def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
         gate = check_source_lifecycle_resumable(db, run_id)
         _status, check = check_run_status_resumable(db, run_id)
         if not check.can_resume:
-            typer.echo(f"This run cannot be resumed: {check.reason}")
-            return
+            return False, f"This run cannot be resumed: {check.reason}"
         version_check = check_run_canonical_version_resumable(db, run_id)
         if not version_check.can_resume:
-            typer.echo(f"This run cannot be resumed: {version_check.reason}")
-            return
+            return False, f"This run cannot be resumed: {version_check.reason}"
         engine_check = check_run_engine_version_resumable(db, run_id)
         if not engine_check.can_resume:
-            typer.echo(f"This run cannot be resumed: {engine_check.reason}")
-            return
+            return False, f"This run cannot be resumed: {engine_check.reason}"
         if not gate.check.can_resume:
-            typer.echo(f"This run cannot be resumed: {gate.check.reason}")
-            return
+            return False, f"This run cannot be resumed: {gate.check.reason}"
         if CheckpointManager(db).get_latest_checkpoint(run_id) is None:
-            typer.echo("This run cannot be resumed: no resume baseline exists (checkpointing was disabled). Start a fresh run.")
-            return
+            return False, "This run cannot be resumed: no resume baseline exists (checkpointing was disabled). Start a fresh run."
         work_check = check_recorded_work_resumable(run_id, gate.lifecycle_by_source)
         if not work_check.can_resume:
-            typer.echo(f"This run cannot be resumed: {work_check.reason}")
-            return
+            return False, f"This run cannot be resumed: {work_check.reason}"
     except Exception as exc:  # guidance must not mask the interrupted exit (see docstring)
-        typer.echo(f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}")
-        return
-    typer.echo(f"Resume with: elspeth resume {run_id} --execute")
+        return False, f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}"
+    return True, f"Resume with: elspeth resume {run_id} --execute"
+
+
+def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, rows_in_work: int | None = None) -> None:
+    """Print the resume guidance, and above it how many rows were in work when a count is given.
+
+    The rows wait for a resume only when the run can be resumed; the line
+    does not promise one that the next line refuses.
+    """
+    can_resume, guidance = _interrupted_resume_guidance(db, run_id)
+    if rows_in_work is not None:
+        waiting = "Rows in work, waiting for resume" if can_resume else "Rows in work when the run stopped"
+        typer.echo(f"{waiting}: {rows_in_work}")
+    typer.echo(guidance)
 
 
 def _leaderless_abandon_hint(db: LandscapeDB, run_id: str) -> str | None:
