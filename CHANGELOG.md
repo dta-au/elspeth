@@ -186,8 +186,7 @@ or an image.
   plugin with `get_plugin_schema` or `get_plugin_assistance`. Custom plugins
   must supply `ComposerHint` objects for static and post-call hints and
   declare the tools each hint requires. Model and MCP clients continue to
-  receive applicable hints as text. A custom sink's `configure_for_resume()`
-  must keep the configured write mode and collision policy.
+  receive applicable hints as text.
 - **Update in-process Composer callers.** Pass `UserMessage`,
   `AssistantMessage` or `SystemMessage` records from
   `elspeth.contracts.composer_messages` for conversation history. The
