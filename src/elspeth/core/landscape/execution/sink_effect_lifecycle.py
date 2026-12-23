@@ -15,6 +15,7 @@ from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, decode_call_e
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effect_timing import MemberCallTiming, are_error_answers
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
@@ -42,6 +43,7 @@ from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     decode_sink_effect_returned_result,
     encode_sink_effect_returned_result,
 )
+from elspeth.core.landscape.execution.sink_effect_chain import published_before
 from elspeth.core.landscape.execution.sink_effect_identity import EMPTY_TARGET_JSON
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, record_issued_deadline
 from elspeth.core.landscape.model_loaders import SinkEffectAttemptLoader, SinkEffectLoader
@@ -446,6 +448,9 @@ class SinkEffectLifecycle:
     def reopen_plan(self, effect_id: str, *, lease: SinkEffectLease, coordination_token: CoordinationToken) -> SinkEffect:
         """Return an unpublished first write of a chain to RESERVED, so that it is inspected and planned again.
 
+        It is the first while no earlier effect published: refused rows leave
+        the target as it was.
+
         The attempts stay: the inspection the old plan was built on and the
         reconciliation that found another target than that one. The caller
         keeps its lease and claims the preparation under the next generation.
@@ -461,7 +466,10 @@ class SinkEffectLifecycle:
             verb="reopen_plan",
         ) as conn:
             row = self._lock_effect(conn, effect_id, include_stream=True, coordination_token=coordination_token)
-            if row.input_kind != SinkEffectInputKind.PIPELINE_MEMBERS.value or row.predecessor_effect_id is not None:
+            if (
+                row.input_kind != SinkEffectInputKind.PIPELINE_MEMBERS.value
+                or published_before(conn, effect_id=effect_id, predecessor_effect_id=row.predecessor_effect_id) is not None
+            ):
                 raise LandscapeRecordError("only the first pipeline write of a chain can be planned again")
             if row.state != SinkEffectState.IN_FLIGHT.value or row.lease_owner != lease.owner or int(row.generation) != lease.generation:
                 raise LandscapeRecordError("sink effect plan reopening requires the owning execution lease")
@@ -729,6 +737,13 @@ class SinkEffectLifecycle:
             database_now = read_landscape_decision_time(conn)
         remaining = (_utc(deadline) - database_now).total_seconds()
         return None if remaining < 0.0 else remaining
+
+    def published_before(self, effect_id: str, *, predecessor_effect_id: str | None) -> ArtifactDescriptor | None:
+        """Return what the latest earlier effect that published left at the target; None if none of them did."""
+        if predecessor_effect_id is None:
+            return None
+        with self._db.read_only_connection() as conn:
+            return published_before(conn, effect_id=effect_id, predecessor_effect_id=predecessor_effect_id)
 
     def begin_attempt(self, request: SinkEffectAttemptRequest, *, coordination_token: CoordinationToken) -> SinkEffectAttempt:
         if type(request) is not SinkEffectAttemptRequest:

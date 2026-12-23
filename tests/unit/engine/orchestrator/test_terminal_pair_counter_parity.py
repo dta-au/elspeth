@@ -27,6 +27,8 @@ from elspeth.contracts.audit import TokenOutcome
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.results import FailureInfo
+from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
+from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.orchestrator.counter_classification import (
     TERMINAL_PAIR_COUNTER_EFFECTS,
     TerminalPairCounterEffect,
@@ -115,6 +117,9 @@ class _FakeRunStatusProjection:
 
     def count_failed_collector_groups(self, run_id: str) -> int:
         return 0
+
+    def count_refused_rejected_rows(self, run_id: str) -> RefusedRejectedRows:
+        return RefusedRejectedRows(on_fallback=0, discarded=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,9 +287,14 @@ class TestReconcileMatchesTable:
             outcome=pair[0], path=pair[1], error_hash=error_hash, join_group_id=("join-1" if pair[1] is TerminalPath.COALESCED else None)
         )
 
-        reconcile_sink_write_diversions(counters, sink_name=_SINK, pending_outcome=pending, diversion_count=3)
+        # Where a row its source rejected went changes nothing about that end; a discard brings its own failure.
+        kept = pair == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+        diversions = DiversionCounts(discard_mode=1, failsink_mode=2)
 
-        _assert_governed_fields_match(counters, ExecutionCounters(), context=f"reconcile {pair!r}")
+        reconcile_sink_write_diversions(counters, sink_name=_SINK, pending_outcome=pending, diversions=diversions)
+
+        expected = ExecutionCounters(rows_failed=2, rows_quarantined=3) if kept else ExecutionCounters()
+        _assert_governed_fields_match(counters, expected, context=f"reconcile {pair!r}")
 
     @pytest.mark.parametrize(
         "pair", [p for p in _ALL_TABLE_PAIRS if not TERMINAL_PAIR_COUNTER_EFFECTS[p].sink_reconcilable and p[0] is not None], ids=str
@@ -295,7 +305,9 @@ class TestReconcileMatchesTable:
             outcome=pair[0], path=pair[1], error_hash=error_hash, join_group_id=("join-1" if pair[1] is TerminalPath.COALESCED else None)
         )
         with pytest.raises(OrchestrationInvariantError, match="Unexpected sink-bound pending pair"):
-            reconcile_sink_write_diversions(ExecutionCounters(), sink_name=_SINK, pending_outcome=pending, diversion_count=1)
+            reconcile_sink_write_diversions(
+                ExecutionCounters(), sink_name=_SINK, pending_outcome=pending, diversions=DiversionCounts(discard_mode=1)
+            )
 
     @pytest.mark.parametrize("pair", _RECONCILABLE_PAIRS, ids=str)
     def test_underflow_fails_closed(self, pair: tuple[TerminalOutcome | None, TerminalPath]) -> None:
@@ -304,4 +316,6 @@ class TestReconcileMatchesTable:
             outcome=pair[0], path=pair[1], error_hash=error_hash, join_group_id=("join-1" if pair[1] is TerminalPath.COALESCED else None)
         )
         with pytest.raises(OrchestrationInvariantError, match="Cannot subtract"):
-            reconcile_sink_write_diversions(ExecutionCounters(), sink_name=_SINK, pending_outcome=pending, diversion_count=1)
+            reconcile_sink_write_diversions(
+                ExecutionCounters(), sink_name=_SINK, pending_outcome=pending, diversions=DiversionCounts(discard_mode=1)
+            )

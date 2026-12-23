@@ -1114,6 +1114,13 @@ class SchedulerDrainCoordinator:
         ``UNIQUE(token_id, step_index, attempt)``, raises Tier-1 and strands the
         token with no outcome.
 
+        **A later claim of the token starts above everything it recorded.**
+        The same holds for the first claim of a later work item of that token
+        (``claimed.earlier_claim_lost``): a claim that did not finish may have
+        taken another route and written at the steps this item runs, and the
+        token reaches them again behind a hold. Whoever reads the highest
+        attempt at a step as the last claim's relies on this order.
+
         **Token scope, not step scope.** One claim runs the token through
         every node up to its next hand-off, and the lost claim may have written
         at several of them. A single base for the whole re-drive is collision
@@ -1129,9 +1136,10 @@ class SchedulerDrainCoordinator:
         ``resume_attempt_offset = recorded max + 1``, so the recorded maximum
         is compared against the TOTAL base and only the shortfall is added
         here; a token restored with nothing written since keeps the plain
-        rotation offset. A first claim (``claimed.attempt == 1``) has nothing to
-        rise above: the token's attempts at earlier nodes (the source's
-        attempt 0 among them) are at other steps.
+        rotation offset. A first claim (``claimed.attempt == 1``) of a token
+        none of whose work items was claimed twice has nothing to rise above:
+        the token's attempts at earlier nodes (the source's attempt 0 among
+        them) are at other steps. It reads nothing.
 
         Reclaim provenance needs no resume checkpoint: the rotation is
         already recorded by the ``recover_expired_lease`` scheduler event, or
@@ -1139,7 +1147,7 @@ class SchedulerDrainCoordinator:
         token has no outcome (a claim that died on an exception) to READY.
         """
         rotation_offset = max(claimed.attempt - 1, 0)
-        if claimed.attempt <= 1:
+        if claimed.attempt <= 1 and not claimed.earlier_claim_lost:
             return rotation_offset
         recorded = self._barrier_restore_reads.get_max_node_state_attempts(self._run_id, [claimed.token_id])
         if claimed.token_id not in recorded:

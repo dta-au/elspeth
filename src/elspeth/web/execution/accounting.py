@@ -14,6 +14,7 @@ from elspeth.contracts.audit import _TERMINAL_PAIR_FIELD_CONSTRAINTS, DISCARD_SI
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, _NON_TERMINAL_PATHS, TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.rejected_rows import refused_rejected_rows
 from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
@@ -410,6 +411,22 @@ def load_run_accounting_map_from_db(
                 path in (TerminalPath.SINK_DISCARDED.value, TerminalPath.GATE_ERROR_DISCARDED.value) or sink_name == DISCARD_SINK_NAME
             ):
                 discarded[run_id] += value
+
+        # The stored outcome of a row that its output refused does not say that
+        # its source had rejected it; the run totals count such a row as failed
+        # and quarantined, from this same query. A discarded one is failed and
+        # discarded already: ``quarantined`` and ``discarded`` are two subsets of
+        # the failed tokens that can hold the same row, so they are never added.
+        refused = refused_rejected_rows(present_run_ids).subquery("refused_rejected_rows")
+        refused_stmt = select(refused.c.run_id, refused.c.outcome, func.count().label("count")).group_by(
+            refused.c.run_id, refused.c.outcome
+        )
+        for run_id_value, outcome, count in conn.execute(refused_stmt):
+            run_id, value = str(run_id_value), int(count)
+            quarantined[run_id] += value
+            if outcome == TerminalOutcome.TRANSIENT.value:
+                structural_tokens[run_id] -= value
+                failed_tokens[run_id] += value
 
         # Per-token decision census, grouped over token_outcomes ALONE. The
         # admitted set is completed rows plus ADR-038 (NULL, ABANDONED) rows;

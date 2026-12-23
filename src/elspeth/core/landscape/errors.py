@@ -34,6 +34,10 @@ class SinkEffectLeaseLiveError(LandscapeRecordError):
     """
 
 
+class SinkEffectPredecessorOpenError(LandscapeRecordError):
+    """What a sink effect builds on is not known yet, because an earlier effect of its output is not finalized."""
+
+
 @tier_1_error(
     reason="ADR-010: narrow recorder failure marker for update targets missing their required audit row",
     caller_module=__name__,

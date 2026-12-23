@@ -59,7 +59,6 @@ from elspeth.contracts.sink_effects import (
     SinkEffectFinalizeRequest,
     SinkEffectInputKind,
     SinkEffectInspection,
-    SinkEffectInspectionMode,
     SinkEffectInspectionRequest,
     SinkEffectLease,
     SinkEffectMember,
@@ -75,13 +74,14 @@ from elspeth.contracts.sink_effects import (
     SinkEffectState,
 )
 from elspeth.core.clock import Clock
-from elspeth.core.landscape.errors import LandscapeRecordError, SinkEffectLeaseLiveError
+from elspeth.core.landscape.errors import LandscapeRecordError, SinkEffectLeaseLiveError, SinkEffectPredecessorOpenError
 from elspeth.core.landscape.execution.result_payloads import hold_sink_member
 from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     SinkEffectReturnedResult,
     decode_sink_effect_returned_result,
     encode_sink_effect_returned_result,
 )
+from elspeth.core.landscape.execution.sink_effect_chain import decode_sink_effect_plan
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_membership_hash
 from elspeth.core.landscape.execution.sink_effect_lifecycle import error_answers
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
@@ -924,8 +924,8 @@ class SinkEffectCoordinator:
     ) -> bool:
         if (
             type(request.effect_input) is not SinkEffectPipelineMembersInput
-            or effect.predecessor_effect_id is not None
             or not isinstance(sink, ReplanningSinkEffectCapability)
+            or self._predecessor_descriptor(effect) is not None
         ):
             return False
         commit_hash = self._commit_request_hash(plan)
@@ -1726,45 +1726,7 @@ class SinkEffectCoordinator:
 
     @staticmethod
     def _load_plan(effect: SinkEffect) -> SinkEffectPlan:
-        if effect.plan_json is None:
-            raise LandscapeRecordError("prepared sink effect is missing its durable plan")
-        try:
-            payload = canonical_json_loads(effect.plan_json)
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise LandscapeRecordError("prepared sink effect has invalid durable plan JSON") from exc
-        if type(payload) is not dict:
-            raise LandscapeRecordError("prepared sink effect durable plan must be an object")
-        try:
-            descriptor_payload = payload["expected_descriptor"]
-            descriptor: ArtifactDescriptor | None
-            if descriptor_payload is None:
-                descriptor = None
-            elif type(descriptor_payload) is dict:
-                descriptor = ArtifactDescriptor(
-                    artifact_type=descriptor_payload["artifact_type"],
-                    path_or_uri=descriptor_payload["path_or_uri"],
-                    content_hash=descriptor_payload["content_hash"],
-                    size_bytes=descriptor_payload["size_bytes"],
-                    metadata=descriptor_payload["metadata"],
-                )
-            else:
-                raise LandscapeRecordError("prepared sink effect durable descriptor is invalid")
-            return SinkEffectPlan(
-                effect_id=payload["effect_id"],
-                protocol_version=payload["protocol_version"],
-                input_kind=SinkEffectInputKind(payload["input_kind"]),
-                descriptor_mode=SinkEffectDescriptorMode(payload["descriptor_mode"]),
-                inspection_mode=SinkEffectInspectionMode(payload["inspection_mode"]),
-                target=payload["target"],
-                plan_hash=payload["plan_hash"],
-                payload_hash=payload["payload_hash"],
-                expected_descriptor=descriptor,
-                safe_evidence=payload["safe_evidence"],
-            )
-        except LandscapeRecordError:
-            raise
-        except (KeyError, TypeError, ValueError) as exc:
-            raise LandscapeRecordError("prepared sink effect durable plan is incomplete or divergent") from exc
+        return decode_sink_effect_plan(effect.plan_json)
 
     @staticmethod
     def _require_plan_members(plan: SinkEffectPlan, member_count: int) -> None:
@@ -2242,57 +2204,11 @@ class SinkEffectCoordinator:
             raise SinkEffectPredecessorPending(f"sink effect {effect.effect_id} is waiting for predecessor {effect.predecessor_effect_id}")
 
     def _predecessor_descriptor(self, effect: SinkEffect) -> ArtifactDescriptor | None:
-        if effect.predecessor_effect_id is None:
-            return None
-        artifacts_by_effect = {
-            item.sink_effect_id: item
-            for item in self._factory.execution.get_artifacts(effect.run_id, sink_node_id=effect.sink_node_id)
-            if item.sink_effect_id is not None
-        }
-        predecessor_id: str | None = effect.predecessor_effect_id
-        seen = {effect.effect_id}
-        while predecessor_id is not None:
-            if predecessor_id in seen:
-                raise LandscapeRecordError("sink effect predecessor chain is cyclic")
-            seen.add(predecessor_id)
-            predecessor = self._effects.get_effect(predecessor_id)
-            if predecessor is None:
-                raise LandscapeRecordError("sink effect predecessor disappeared")
-            if predecessor.state is not SinkEffectState.FINALIZED:
-                raise SinkEffectPredecessorPending(f"sink effect {effect.effect_id} is waiting for predecessor {predecessor.effect_id}")
-            if predecessor.effect_id not in artifacts_by_effect:
-                raise LandscapeRecordError("finalized sink effect predecessor is missing its artifact")
-            artifact = artifacts_by_effect[predecessor.effect_id]
-            if not artifact.publication_performed:
-                plan = self._load_plan(predecessor)
-                # A finalized no-publication predecessor's plan carries
-                # publication_kind by contract (SinkEffectPlan.__post_init__
-                # rejects NO_PUBLICATION evidence without it, and
-                # _finalize_no_publication refused to finalize without it) —
-                # absence here is audit corruption, not "not reaffirmed".
-                try:
-                    publication_kind = plan.safe_evidence["publication_kind"]
-                except KeyError as exc:
-                    raise LandscapeRecordError("finalized no-publication sink effect predecessor is missing publication evidence") from exc
-                if publication_kind != "reaffirmed":
-                    # A virtual or inherited predecessor did not establish new
-                    # remote identity: walk back to the most recent real
-                    # publication in the stream (elspeth-fac5260c6a).
-                    predecessor_id = predecessor.predecessor_effect_id
-                    continue
-                # Reaffirmation performed no write, but its durable plan proved
-                # that these exact descriptor bytes already occupied the
-                # target. Preserve that verified descriptor as successor
-                # lineage; inspection will still fence against later tampering.
-            if artifact.artifact_type not in {"file", "database", "webhook"}:
-                raise LandscapeRecordError("finalized sink effect predecessor has an invalid artifact type")
-            return ArtifactDescriptor(
-                artifact_type=cast(Literal["file", "database", "webhook"], artifact.artifact_type),
-                path_or_uri=artifact.path_or_uri,
-                content_hash=artifact.content_hash,
-                size_bytes=artifact.size_bytes,
-            )
-        return None
+        """What an earlier effect of this output published last, or None if none of them did."""
+        try:
+            return self._effects.published_before(effect.effect_id, predecessor_effect_id=effect.predecessor_effect_id)
+        except SinkEffectPredecessorOpenError as exc:
+            raise SinkEffectPredecessorPending(str(exc)) from exc
 
     def _load_finalized(self, effect_id: str) -> SinkEffectFinalizationResult:
         effect = self._require_effect(effect_id)

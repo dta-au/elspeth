@@ -196,7 +196,10 @@ result:
 
 Rows a source drops via a configured `on_validation_failure: discard` never
 enter the pipeline: the validation error is still recorded in the audit
-trail, but the run exits `0` when every ingested row succeeds. A transform's
+trail, but the run exits `0` when every ingested row succeeds. The web shows
+such rows as rejected by the source. A rejected row that the source sends to an
+output did enter the run: it counts as failed and quarantined wherever it ends,
+also when that output refuses it and it is discarded there. A transform's
 `on_error: discard` is different — the dropped row is recorded as a
 quarantined outcome, so the run reports completed-with-failures (exit `1`).
 

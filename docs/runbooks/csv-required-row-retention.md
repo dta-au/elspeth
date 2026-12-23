@@ -135,12 +135,13 @@ false and routed this row to retained.” Its outcome remains
 `success/gate_routed`, and its error reference remains empty. This explanation
 does not claim which particular field failed or supply a business diagnosis.
 
-The gate mode requires one exact durable sink handoff and one unique completed
-gate decision whose unchanged row, run-scoped configuration, MOVE edge,
+The gate mode requires one exact durable sink handoff and one completed gate
+decision whose unchanged row, run-scoped configuration, MOVE edge,
 Boolean result and retained routing-reason payload agree. It never re-evaluates
 the predicate or guesses from the sink name or scheduler cursor. Missing,
-contradictory or multiple selecting decisions stop preparation, including
-ambiguous retry histories. String-valued routes and configured names that
+contradictory or ambiguous selecting decisions stop preparation. If a process
+died after the gate had decided and before the row was handed over, the resumed
+run asks the gate again, and the decision of the last attempt counts. String-valued routes and configured names that
 cannot safely be disclosed are unsupported. Full evidence remains bound even
 though the displayed explanation omits the predicate and row values.
 

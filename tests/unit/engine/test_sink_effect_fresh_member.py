@@ -8,6 +8,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import httpx
@@ -70,15 +71,28 @@ def setup() -> Iterator[RecorderSetup]:
         yield make_recorder_with_run(db=db)
 
 
-def _request(setup: RecorderSetup, sink_name: str, row: dict[str, object]) -> SinkEffectExecutionRequest:
+def _request(
+    setup: RecorderSetup,
+    sink_name: str,
+    row: dict[str, object],
+    *,
+    replacing_target: bool = False,
+    after: SinkEffectExecutionRequest | None = None,
+) -> SinkEffectExecutionRequest:
+    """The write of one row, for the first row of a new output or for the next row of the output of ``after``."""
     factory = setup.factory
-    sink_id = register_test_node(factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink_name)
+    index = 0 if after is None else cast(SinkEffectPipelineMembersInput, after.effect_input).members[0].ingest_sequence + 1
+    sink_id = (
+        after.reservation.sink_node_id
+        if after is not None
+        else register_test_node(factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink_name)
+    )
     _, token = factory.data_flow.create_row_with_token(
         source_node_id=setup.source_node_id,
-        row_index=0,
+        row_index=index,
         data=row,
-        source_row_index=0,
-        ingest_sequence=0,
+        source_row_index=index,
+        ingest_sequence=index,
         coordination_token=setup.coordination_token,
     )
     factory.execution.begin_node_state(
@@ -90,7 +104,7 @@ def _request(setup: RecorderSetup, sink_name: str, row: dict[str, object]) -> Si
     )
     members = resolve_sink_effect_members(factory, (SinkEffectMemberCandidate(token_id=token.token_id, row=row),))
     return SinkEffectExecutionRequest(
-        reservation=_pipeline_request(setup.run_id, sink_id, members),
+        reservation=_pipeline_request(setup.run_id, sink_id, members, replacing_target=replacing_target),
         effect_input=SinkEffectPipelineMembersInput(members, members, 1),
         finalization_members=(
             SinkEffectFinalizationMember(

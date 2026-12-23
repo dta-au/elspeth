@@ -745,13 +745,24 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   A row rejected by its source that does not fit the schema of its output goes
   to the `on_write_failure` output of that output, or is discarded. Such rows no
   longer end the run.
+- A row rejected by its source counts as failed and quarantined also when its
+  output refuses it, and the `on_write_failure` output takes it or it is
+  discarded. A run with rows of the first kind ends `completed_with_failures`
+  with exit code 1; it used to end `completed` with exit code 0. A run in which
+  every row was rejected and then discarded ends the same way; it used to end
+  `failed` with exit code 2. A discarded row stays in the count of discarded
+  rows as well. The web run status and the MCP diagnosis count these rows alike.
 - A run that was cut while it recorded discarded rows can be resumed.
+- A CSV output with `include_disposition_reason` is written also when the process
+  died between a gate's decision and the hand-over of the row. Every resume of
+  such a run used to refuse.
 - `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
   a SQLite audit database it was off by the machine's own offset from UTC.
 - A resumed run replaces the earlier file of a `mode: write` output also when
   that file was changed, removed or put back after the run was cut. It no longer
   refuses, and it no longer reports rows as written when an earlier file with
-  the same content was removed.
+  the same content was removed. This also holds when the output had refused
+  rows that the source rejected before that write.
 - An output that could not be reached no longer blocks a run for good. A
   database, Dataverse, local file or audit bundle output that gives no answer
   when ELSPETH checks what it already holds ends the command with exit code 1
@@ -1079,6 +1090,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
   run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
   `elapsed_time`, `body_size` or `output_size`.
+- A continued run finishes a row that takes another route than it took before the interruption and reaches, behind a
+  batch, a step it had already begun. Such a run ended with a database integrity error, and in the Web it stayed
+  failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts
+  above every attempt recorded for the row, so the highest attempt at such a step is the one that stands. A row that
+  was never interrupted keeps its numbers and costs no further read.
 
 ### Dependencies
 
