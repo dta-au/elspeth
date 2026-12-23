@@ -2284,3 +2284,36 @@ class TestAHostsStopWithoutARetryManager:
         assert result.reason is not None
         assert result.reason["reason"] == "cancelled_after_partial_work"
         assert error_sink == "discard"
+
+
+class TestAHostsStopWithARetryManager:
+    """The retry arm asks for the cause of the stop itself, before it records anything at the step."""
+
+    def test_a_claim_in_work_that_meets_the_stop_before_its_next_node_leaves_no_record_there(self) -> None:
+        from elspeth.contracts.config import RuntimeRetryConfig
+
+        _, factory = _make_factory()
+        retry_manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0, exponential_base=2.0))
+        processor = _make_processor(factory, retry_manager=retry_manager, stop_cause=lambda: StopCause.HOST)
+        ctx = make_context()
+        stop = threading.Event()
+        ctx.shutdown_event = stop
+
+        def the_stop_arrives_and_the_step_is_not_admitted(**_arguments: Any) -> Any:
+            stop.set()
+            raise WorkAdmissionRefused("not admitted")
+
+        with (
+            patch.object(processor._transform_executor, "execute_transform", side_effect=the_stop_arrives_and_the_step_is_not_admitted),
+            patch.object(processor, "_record_pre_attempt_shutdown_state") as recorded,
+            pytest.raises(StartedWorkHandedBack),
+        ):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        recorded.assert_not_called()
