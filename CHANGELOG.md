@@ -542,6 +542,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
+- An output that receives rows directly and as the `on_write_failure` output of
+  another now holds all of them in one file, in every mode. A CSV output adds
+  the columns of the diverted rows at the right.
+- A resumed run finishes the output writes that were left open before it writes
+  new rows to the same output. It no longer waits for its own open write and
+  then fails.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

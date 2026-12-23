@@ -59,6 +59,9 @@ RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
 Effects targeting a replacing or append stream have a predecessor chain. A
 new effect is a **blocked successor** until its predecessor is `FINALIZED`;
 this prevents a later generation from overtaking uncertain earlier work.
+An output has one such chain in a run, also when it receives rows directly and
+as another output's fallback. A resumed run first finishes the writes that were
+left open and then writes its new rows.
 
 Inspection and reconciliation answer different questions. `inspect_effect`
 runs before a plan exists and describes the current target so preparation can
