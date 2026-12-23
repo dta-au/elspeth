@@ -414,8 +414,9 @@ def _stored_value_is_undecodable(error: Exception) -> BaseException | None:
 def _lease_row_read(session_id: str) -> Iterator[None]:
     """Around the read of one session's lease row: a stored value that cannot be decoded is that record's damage, and is typed here.
 
-    Nothing but that one read goes inside: a statement that gets no answer
-    and an error of this process's own code keep their way.
+    Nothing but that one read and the look at what it returned goes inside: a
+    statement that gets no answer and an error of this process's own code
+    keep their way.
     """
     try:
         yield
@@ -425,6 +426,27 @@ def _lease_row_read(session_id: str) -> Iterator[None]:
             raise
         _report_damaged_record(session_id, type(damage).__name__)
         raise SessionOperationRecordDamagedError(session_id=session_id, error_type=type(damage).__name__) from error
+
+
+def _lease_row_as_written(row: Row[Any] | None) -> Row[Any] | None:
+    """The row as it was read, where each of its values is of the type this release writes.
+
+    A store can hand back a value of another type without an error (SQLite
+    keeps what it is given). Such a value would fail at its first use, as an
+    error of this process's own code. It is the record's damage, and is
+    refused inside the read. Nothing is converted and nothing is guessed.
+    """
+    if row is None:
+        return None
+    texts = (row.session_id, row.operation_id, row.lease_token, row.operation_kind, row.owner_instance_id)
+    times = (row.lease_expires_at,) if row.released_at is None else (row.lease_expires_at, row.released_at)
+    if (
+        any(type(text) is not str for text in texts)
+        or type(row.operation_epoch) is not int
+        or any(type(at) is not datetime for at in times)
+    ):
+        raise TypeError("a stored value of the lease record is of another type than this release writes")
+    return row
 
 
 # Damaged lease records this process has reported, by session and cause. The oldest is forgotten first.
@@ -5365,9 +5387,11 @@ class _SessionOperationAuthorityRepository:
 
     def _select_fence(self, conn: Connection, *, session_id: str) -> Row[Any] | None:
         with _lease_row_read(session_id):
-            return conn.execute(
-                select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
-            ).one_or_none()
+            return _lease_row_as_written(
+                conn.execute(
+                    select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
+                ).one_or_none()
+            )
 
     def _expired_owner_allows_takeover(
         self,
@@ -6852,9 +6876,13 @@ class PostgresSessionOperationRepository(_SessionOperationAuthorityRepository):
 
     def _select_fence(self, conn: Connection, *, session_id: str) -> Row[Any] | None:
         with _lease_row_read(session_id):
-            return conn.execute(
-                select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id).with_for_update()
-            ).one_or_none()
+            return _lease_row_as_written(
+                conn.execute(
+                    select(session_operation_fences_table)
+                    .where(session_operation_fences_table.c.session_id == session_id)
+                    .with_for_update()
+                ).one_or_none()
+            )
 
     def _expired_owner_allows_takeover(
         self,

@@ -16,7 +16,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Connection, Engine, event, insert, select, update
+from sqlalchemy import Connection, DateTime, Engine, event, insert, literal, null, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from structlog.testing import capture_logs
 from tests.helpers.session_fences import seed_session_operation_fence
@@ -25,7 +25,12 @@ from tests.unit.web.conftest import _make_session
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape.database import sqlite_result_code
-from elspeth.web.coordination.repository import OperationIdentity, SessionOperationConflictError, SessionOperationRecordDamagedError
+from elspeth.web.coordination.repository import (
+    OperationIdentity,
+    SessionOperationConflictError,
+    SessionOperationRecordDamagedError,
+    _lease_row_as_written,
+)
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.models import composition_states_table, runs_table, session_operation_fences_table
 
@@ -277,8 +282,14 @@ DAMAGED_DEADLINES = {
     "a number": ("lease_expires_at = 5", "TypeError"),
     "a text that is no UTF-8": ("lease_expires_at = CAST(X'ff' AS TEXT)", "OperationalError"),
 }
-# A row of this server that ran out and cannot be read: the step meets these.
-DAMAGED_ENDED_ROWS = {**DAMAGED_DEADLINES, "a token that is no UTF-8": ("lease_token = CAST(X'fd' AS TEXT)", "OperationalError")}
+# A row of this server that ran out and cannot be read: the step meets these. The last two are read without an error of the
+# store, and are of another type than this release writes.
+DAMAGED_ENDED_ROWS = {
+    **DAMAGED_DEADLINES,
+    "a token that is no UTF-8": ("lease_token = CAST(X'fd' AS TEXT)", "OperationalError"),
+    "an epoch that is a text": ("operation_epoch = 'seven'", "TypeError"),
+    "a token that is no text": ("lease_token = X'fd'", "TypeError"),
+}
 DAMAGED_RECORDS = {**DAMAGED_ENDED_ROWS, "an owner that is no UTF-8": ("owner_instance_id = CAST(X'fe' AS TEXT)", "OperationalError")}
 
 
@@ -508,6 +519,75 @@ def test_a_lease_row_that_cannot_be_read_is_one_owned_error_for_every_operation_
     assert logs[0]["operator_action"] and "operation_id" not in logs[0]
     assert _as_stored(engine, session_id) == stored
     authority.release(acquire(SessionOperationKind.EXECUTE, other))
+
+
+def test_a_sound_lease_row_is_read_as_it_is_while_held_and_after_its_release(engine: Engine, authority: Any) -> None:
+    """Each value of an honest row is of the type this release writes: the read refuses nothing and says nothing."""
+    session_id = _session(engine)
+    with capture_logs() as logs:
+        context = authority.acquire(
+            session_id=UUID(session_id), operation_kind=SessionOperationKind.EXECUTE, owner_instance_id=_SERVER, lease_seconds=30
+        )
+        for held in (True, False):
+            with engine.begin() as connection:
+                read = authority._select_fence(connection, session_id=session_id)
+            assert dict(read._mapping) == _row(engine, session_id)
+            assert (read.released_at is None) is held
+            if held:
+                authority.release(context)
+    assert logs == []
+
+
+def _a_row_as_read(engine: Engine, **other: Any) -> Any:
+    """A row with the lease table's columns, each value as this release writes it unless ``other`` names another."""
+    written: dict[str, Any] = {
+        "session_id": str(uuid4()),
+        "operation_id": str(uuid4()),
+        "lease_token": "token",
+        "operation_kind": SessionOperationKind.EXECUTE.value,
+        "owner_instance_id": _SERVER,
+        "operation_epoch": 7,
+        "lease_expires_at": datetime.now(UTC),
+        "released_at": None,
+    }
+    values = {**written, **other}
+    columns = [
+        literal(value, type_=DateTime(timezone=True) if type(value) is datetime else None).label(name)
+        if value is not None
+        else null().label(name)
+        for name, value in values.items()
+    ]
+    with engine.connect() as connection:
+        return connection.execute(select(*columns)).one()
+
+
+@pytest.mark.parametrize(
+    ("column", "stored"),
+    [
+        ("session_id", 5),
+        ("operation_id", b"no text"),
+        ("lease_token", 5),
+        ("operation_kind", 5),
+        ("owner_instance_id", b"no text"),
+        ("operation_epoch", "7"),
+        ("operation_epoch", 1.5),
+        ("lease_expires_at", "2026-12-24 09:00:00.000000"),
+        ("released_at", "2026-12-24 09:00:00.000000"),
+    ],
+)
+def test_the_read_refuses_each_value_of_another_type_than_this_release_writes(engine: Engine, column: str, stored: Any) -> None:
+    """Nothing is converted: a text that would do as a number or as a time is as much another type as any other value."""
+    row = _a_row_as_read(engine, **{column: stored})
+    assert type(row._mapping[column]) is type(stored)
+    with pytest.raises(TypeError, match="another type than this release writes"):
+        _lease_row_as_written(row)
+
+
+def test_the_read_hands_on_a_row_whose_values_are_as_written(engine: Engine) -> None:
+    for released_at in (None, datetime.now(UTC)):
+        row = _a_row_as_read(engine, released_at=released_at)
+        assert _lease_row_as_written(row) is row
+    assert _lease_row_as_written(None) is None
 
 
 def test_an_error_of_this_process_beside_the_read_of_the_row_is_not_typed_as_damage(
