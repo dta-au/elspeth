@@ -245,7 +245,9 @@ def _case_id(fmt: str, mode: str, collision_policy: str | None, cut: _Cut, earli
 # its first write with and without an earlier file; every cut is run in the
 # default mode over an earlier file; and each policy is cut once after its own
 # first write, where the file at the path is this run's and must not be
-# treated as an earlier run's.
+# treated as an earlier run's. Each format has its own sink, so each is also
+# cut after its first write to a path of its own choice, which the resumed run
+# must continue.
 _CORE_CASES = frozenset(
     {
         *(("csv", mode, policy, _NOTHING_PUBLISHED.name, earlier) for mode, policy in _MODES for earlier in (True, False)),
@@ -258,6 +260,8 @@ _CORE_CASES = frozenset(
         ("csv", "append", "append_or_create", _ONE_FINALIZED.name, True),
         ("text", "write", None, _NOTHING_PUBLISHED.name, True),
         ("jsonl", "write", None, _NOTHING_PUBLISHED.name, True),
+        ("text", "write", "auto_increment", _ONE_FINALIZED.name, True),
+        ("jsonl", "write", "auto_increment", _ONE_FINALIZED.name, True),
     }
 )
 
