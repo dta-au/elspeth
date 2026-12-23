@@ -497,6 +497,10 @@ def prepare_local_effect(
     existing_storage_bytes = local_file_storage_bytes(target)
     _admit_local_file_storage(target, size_bytes=existing_storage_bytes)
     staging = _staging_path(target, effect_id)
+    # An earlier plan of this effect may have been made for another target.
+    for leftover in target.parent.glob(f".*.elspeth-{effect_id}.stage"):
+        if leftover != staging:
+            leftover.unlink(missing_ok=True)
     lock = _lock_path(target)
     descriptor_fd: int | None = None
     building: Path | None = None
@@ -782,8 +786,12 @@ def commit_local_effect(
     )
 
 
-def reconcile_local_effect(plan: SinkEffectPlan) -> SinkEffectReconcileResult:
-    """Classify target state using the closed NOT_APPLIED/APPLIED/UNKNOWN set."""
+def reconcile_local_effect(plan: SinkEffectPlan, *, replaces_target: bool = False) -> SinkEffectReconcileResult:
+    """Classify target state using the closed NOT_APPLIED/APPLIED/UNKNOWN set.
+
+    With ``replaces_target`` a first write that finds its exact bytes at the
+    target is applied, also when they were copied to another file since.
+    """
     try:
         evidence, target, staging, _lock, expected = _parse_plan(plan)
         current = _snapshot(target)
@@ -791,17 +799,20 @@ def reconcile_local_effect(plan: SinkEffectPlan) -> SinkEffectReconcileResult:
     except (LocalFileEffectError, OSError) as exc:
         return SinkEffectReconcileResult.unknown(evidence={"reason": type(exc).__name__})
 
+    any_file_with_its_bytes = (
+        replaces_target and plan.input_kind is SinkEffectInputKind.PIPELINE_MEMBERS and not evidence.predecessor_declared
+    )
     applied = _matches(
         current,
         exists=True,
         content_hash=evidence.staged_hash,
         size=evidence.staged_size,
-        file_id=evidence.staged_file_id,
+        file_id=current.file_id if any_file_with_its_bytes else evidence.staged_file_id,
     )
     if applied and not candidate.exists:
         return SinkEffectReconcileResult.applied(
             expected,
-            evidence={"file_id": evidence.staged_file_id, "publication": "atomic_replace"},
+            evidence={"file_id": current.file_id, "publication": "atomic_replace"},
         )
 
     candidate_exact = _matches(
@@ -820,7 +831,48 @@ def reconcile_local_effect(plan: SinkEffectPlan) -> SinkEffectReconcileResult:
     )
     if candidate_exact and predecessor_exact:
         return SinkEffectReconcileResult.not_applied(evidence={"staging": "exact", "target": "predecessor"})
-    return SinkEffectReconcileResult.unknown(evidence={"staging": "divergent", "target": "ambiguous"})
+    return SinkEffectReconcileResult.unknown(
+        evidence={
+            "staging": "exact" if candidate_exact else "divergent",
+            "target": "predecessor" if predecessor_exact else "ambiguous",
+            "target_found": _snapshot_mapping(current),
+            "target_planned_for": _snapshot_mapping(
+                _FileSnapshot(
+                    evidence.predecessor_exists, evidence.predecessor_hash, evidence.predecessor_size, evidence.predecessor_file_id
+                )
+            ),
+        }
+    )
+
+
+def local_effect_needs_new_plan(plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+    """Say whether a write that replaces its target must look at the changed target again.
+
+    The staged file leaves its place only when it is swapped in. So a plan
+    whose commit was begun was not published while its staged file is there;
+    without the staged file the target may be this run's own, changed since.
+    """
+    try:
+        evidence, target, staging, _lock, _expected = _parse_plan(plan)
+        current = _snapshot(target)
+        candidate = _snapshot(staging)
+    except (LocalFileEffectError, OSError):
+        return False
+    if evidence.predecessor_declared:
+        return False
+    if plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION:
+        # "inherited" claims that the target already holds the bytes to be written.
+        return evidence.publication_kind == "inherited" and (current.content_hash, current.size_bytes) != (
+            evidence.staged_hash,
+            evidence.staged_size,
+        )
+    return not commit_started or _matches(
+        candidate,
+        exists=True,
+        content_hash=evidence.staged_hash,
+        size=evidence.staged_size,
+        file_id=evidence.staged_file_id,
+    )
 
 
 def continuation_emission(

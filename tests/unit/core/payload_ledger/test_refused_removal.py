@@ -124,9 +124,24 @@ def test_a_reserved_orphan_can_be_written_by_a_run(ledger_db: LandscapeDB, tmp_p
     with _killed(effects.PayloadIssuer, "issue"):
         _reconcile(ledger_db, binding, (key,))
     assert _refused(ledger_db, binding) == _CLEAR
-    assert _states(ledger_db) == ({"WITHDRAWN"}, {"RELEASED"}, {"DELETED"})
+    # The file exists, so its digest does not say DELETED.
+    assert _states(ledger_db) == ({"WITHDRAWN"}, {"RELEASED"}, {"ACTIVE"})
     assert _file(binding, key).read_bytes() == b"content"
     _write(ledger_db, tmp_path, b"content")
+
+
+def test_a_file_without_a_record_is_given_back_again_without_being_verified(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    """Nothing relies on it, so a file that does not match its name must not hold its digest."""
+    binding = provision_payload_root(ledger_db, tmp_path / "payload")
+    key = _orphan(binding, b"content")
+    with _killed(effects.PayloadIssuer, "issue"):
+        _reconcile(ledger_db, binding, (key,))
+    assert _refused(ledger_db, binding) == _CLEAR
+    _tampered(_file(binding, key))
+    with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "blocked")):
+        assert _reconcile(ledger_db, binding, (key,)).dispositions[0].state == "FAILED"
+    assert _refused(ledger_db, binding) == _CLEAR
+    assert _states(ledger_db)[2] == {"ACTIVE"} and _file(binding, key).exists()
 
 
 def test_an_admitted_group_is_given_back_in_pages(ledger_db: LandscapeDB, tmp_path: Path) -> None:

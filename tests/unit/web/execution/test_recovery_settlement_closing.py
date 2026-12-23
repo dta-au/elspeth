@@ -48,13 +48,14 @@ from elspeth.web.execution.settlement import (
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table, runs_table, session_operation_fences_table, sessions_table
-from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
+from elspeth.web.sessions.protocol import DamagedRunRecordError, RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.execution.test_run_accounting_schemas import _fanout_accounting
@@ -113,6 +114,8 @@ def world_factory(tmp_path: Path) -> Iterator[Callable[..., Awaitable[_World]]]:
         session_id = _insert_session(engine)
         compose = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
         run_id = UUID(await _seed_active_run(engine, session_id, session_operation_context=compose, status=status, source=_SOURCE))
+        with engine.begin() as conn:
+            store_issued_permit(conn, str(run_id))
         if status == "running":
             # A started run's saga, as the worker leaves it.
             with engine.begin() as conn:
@@ -825,15 +828,24 @@ async def test_sessions_terminal_rows_take_base_route(
 
 
 @pytest.mark.asyncio
-async def test_sessions_landscape_contradiction_fails_closed_as_base(world_factory, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_sessions_landscape_contradiction_sets_the_run_aside_unchanged(world_factory, monkeypatch: pytest.MonkeyPatch) -> None:
     world = await world_factory(status="running", finalize_fails=False)
     world.set_row(status="failed", error="Run failed: sink unavailable", finished_at=datetime.now(UTC), landscape_run_id=str(world.run_id))
     _forbid(world, monkeypatch)
 
-    with pytest.raises(AuditIntegrityError, match="contradicts Landscape"):
-        await _recover_once(world, monkeypatch, RecoveryObservation(RunStatus.COMPLETED, False, _fanout_accounting()))
+    as_found = world.row()
+    set_aside = Mock(wraps=world.coordinator._set_aside)
+    monkeypatch.setattr(world.coordinator, "_set_aside", set_aside)
 
+    await _recover_once(world, monkeypatch, RecoveryObservation(RunStatus.COMPLETED, False, _fanout_accounting()))
+
+    ((damage,), _) = set_aside.call_args
+    assert set_aside.call_count == 1
+    assert (type(damage), damage.run_id, damage.error_type) == (DamagedRunRecordError, str(world.run_id), "AuditIntegrityError")
+    assert type(damage.__cause__) is AuditIntegrityError and "contradicts Landscape" in str(damage.__cause__)
+    world.execution.set_damaged_runs.assert_called_once_with({str(world.run_id): "AuditIntegrityError"})
     row = world.row()
+    assert row == as_found
     assert (row.status, row.saga_state) == ("failed", "running")
     world.blobs.finalize_run_output_blobs.assert_not_awaited()
 
@@ -1705,7 +1717,9 @@ async def test_a_refused_envelope_ends_a_running_run_or_leaves_it_to_wait(
     [
         ("session-in-use", []),
         ("pass-failed", []),
+        ("damaged", []),
         ("no-candidate-and-open", []),
+        ("no-candidate-and-damaged", []),
         ("no-candidate-and-ended", ["run_recovery_no_longer_deferred"]),
         ("no-candidate-and-gone", ["run_recovery_no_longer_deferred"]),
         ("looked-at", ["run_recovery_no_longer_deferred"]),
@@ -1718,24 +1732,31 @@ async def test_only_a_pass_that_decides_a_waiting_run_ends_its_logged_wait(
     from structlog.testing import capture_logs
 
     from elspeth.web.coordination.repository import SessionOperationConflictError
-    from elspeth.web.sessions.protocol import RunNotFoundError
+    from elspeth.web.sessions.protocol import DamagedRunRecordError
 
     world = await world_factory(status="running", finalize_fails=False)
     run = await world.sessions.get_run(world.run_id)
+    damage = DamagedRunRecordError(str(world.run_id), error_type="AuditIntegrityError")
     world.coordinator._logged_secret_away = {str(world.run_id)}
     world.execution.get_live_run_ids.return_value = frozenset()
     monkeypatch.setattr(
         world.sessions,
         "list_recoverable_run_records",
-        AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=() if case.startswith("no-candidate") else (run,)),
+        AsyncMock(
+            spec=SessionServiceImpl.list_recoverable_run_records,
+            return_value=() if case.startswith("no-candidate") else (damage,) if case == "damaged" else (run,),
+        ),
     )
-    if case == "no-candidate-and-gone":
-        monkeypatch.setattr(
-            world.sessions, "get_run", AsyncMock(spec=SessionServiceImpl.get_run, side_effect=RunNotFoundError(str(world.run_id)))
-        )
-    if case == "no-candidate-and-ended":
-        ended = AsyncMock(spec=SessionServiceImpl.get_run, return_value=replace(run, status="cancelled", finished_at=run.started_at))
-        monkeypatch.setattr(world.sessions, "get_run", ended)
+    read_again = {
+        "no-candidate-and-ended": replace(run, status="cancelled", finished_at=run.started_at),
+        "no-candidate-and-gone": None,
+        "no-candidate-and-damaged": damage,
+    }
+    monkeypatch.setattr(
+        world.sessions,
+        "read_recoverable_run_record",
+        AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, side_effect=[read_again.get(case, run)]),
+    )
     if case == "looked-at":
         monkeypatch.setattr(world.coordinator, "_recover_candidate", AsyncMock(spec=world.coordinator._recover_candidate))
     else:

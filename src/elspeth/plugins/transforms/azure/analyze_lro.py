@@ -351,6 +351,10 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         self._telemetry_emit = ctx.telemetry_emit
         self._limiter = ctx.rate_limit_registry.get_limiter(self.name) if ctx.rate_limit_registry is not None else None
 
+    @property
+    def longest_call_seconds(self) -> float:
+        return self._effective_batch_wait_timeout_seconds
+
     def connect_output(self, output: OutputPort, max_pending: int = 30) -> None:
         if self._batch_initialized:
             raise RuntimeError("connect_output() already called")
@@ -359,7 +363,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
             output=output,
             name=self.name,
             max_workers=max_pending,
-            batch_wait_timeout=self._effective_batch_wait_timeout_seconds,
+            batch_wait_timeout=self.longest_call_seconds,
         )
         self._batch_initialized = True
 

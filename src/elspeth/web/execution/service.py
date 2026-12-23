@@ -256,6 +256,7 @@ from elspeth.web.sessions.prompt_file_review import (
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     CompositionStateNotFoundError,
+    DamagedRunRecordError,
     IllegalRunTransitionError,
     RunAlreadyActiveError,
     RunNotFoundError,
@@ -1554,6 +1555,9 @@ class ExecutionServiceImpl:
         self._failed_submission_cleanup_started: set[ExecutionAcquisitionObligation] = set()
         self._shutdown_events: dict[str, threading.Event] = {}
         self._shutdown_events_lock = threading.Lock()
+        # Runs whose stored record recovery last found damaged, with the
+        # failure that showed it; replaced as a whole.
+        self._damaged_runs: Mapping[str, str] = {}
         self._lease_completion_futures: set[Future[None]] = set()
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
@@ -2241,6 +2245,14 @@ class ExecutionServiceImpl:
         A wait past ``_LOOP_BRIDGE_SLOW_SECONDS`` is counted once and continues.
         """
         return _run_on_loop(coro, self._loop, self._telemetry.execution_loop_bridge_slow_total)
+
+    def set_damaged_runs(self, damaged_runs: Mapping[str, str]) -> None:
+        """Take over from recovery which runs have a damaged stored record now, each with the error type that showed it."""
+        self._damaged_runs = damaged_runs
+
+    def get_damaged_run_ids(self) -> frozenset[str]:
+        """Return the runs whose stored record this process last found damaged."""
+        return frozenset(self._damaged_runs)
 
     def get_live_run_ids(self) -> frozenset[str]:
         """Return run IDs still owned by an executor thread.
@@ -3655,7 +3667,7 @@ class ExecutionServiceImpl:
             return None
         return require_ready_payload_root(db, self._settings.get_payload_store_path())
 
-    def _end_audit_record_left_running(self, db: LandscapeDB, run_id: str, *, may_start_again: bool) -> bool:
+    def _end_audit_record_left_running(self, db: LandscapeDB, run_id: str, failure: BaseException, *, may_start_again: bool) -> bool:
         """End the audit record of a failed run that nobody leads, before the session records the failure.
 
         The engine ends the record of a run that it leads. A restart that fails
@@ -3663,6 +3675,9 @@ class ExecutionServiceImpl:
         that record could not be ended and the run has not begun any effect, so
         it can start again; the caller then records no ending either.
         ``may_start_again`` stands while the audit store does not answer.
+
+        A failure that shows damage to the run's own record is raised again, and
+        so is damage met here: that run waits for its repair, without an ending.
         """
         from elspeth.contracts.enums import RunStatus
         from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
@@ -3675,6 +3690,8 @@ class ExecutionServiceImpl:
             may_start_again = observe_run(
                 self._settings.get_landscape_url(), run_id, create_tables=False, passphrase=self._settings.landscape_passphrase
             ).admission_prepared
+            if may_start_again and isinstance(failure, AuditIntegrityError):
+                raise failure
             abandon_leaderless_run(db, run_id, payload_binding=self.recovery_payload_binding(db, run_id), ending=RunStatus.FAILED)
         except (AbandonRefusedError, NonResumableRunError, WriteLockHeldError, SQLAlchemyError, OSError) as refused:
             slog.warning(
@@ -4057,7 +4074,13 @@ class ExecutionServiceImpl:
         accounting: RunAccounting | None = None,
         run_record: RunRecord | None = None,
     ) -> RunStatusResponse:
-        """Return current run status. AC #17: delegates to SessionService."""
+        """Return current run status. AC #17: delegates to SessionService.
+
+        Raises DamagedRunRecordError for a run recovery found damaged: its
+        stored status still says it is running, which nothing can vouch for.
+        """
+        if str(run_id) in self._damaged_runs:
+            raise DamagedRunRecordError(str(run_id), error_type=self._damaged_runs[str(run_id)])
         if run_record is not None:
             if run_record.id != run_id:
                 raise RuntimeError(f"Status snapshot run_id mismatch: expected {run_id}, got {run_record.id}")
@@ -5776,7 +5799,7 @@ class ExecutionServiceImpl:
             if durable_admission and landscape_db is not None and not exc_is_signal:
                 with _preserve_original_on_drain(exc, run_id=run_id, step="failure_audit_record"):
                     session_operation_lease.guard_external_effect()
-                    ended = self._end_audit_record_left_running(landscape_db, run_id, may_start_again=prepared_start)
+                    ended = self._end_audit_record_left_running(landscape_db, run_id, exc, may_start_again=prepared_start)
                 if not ended:
                     # Nothing is written for the run: the next pass looks at it again.
                     return None

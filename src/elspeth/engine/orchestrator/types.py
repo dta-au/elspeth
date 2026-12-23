@@ -111,6 +111,9 @@ class PipelineConfig:
     # never a bare constant (barrier-scopes spec §6.3). leader_drain iterates
     # the EOF barrier-flush fixpoint to exactly this bound.
     escalation_fixpoint_bound: int = 1_000
+    # settings.max_expand_group_width, for every worker of the run. None = no
+    # limit (direct constructions without settings).
+    max_expand_group_width: int | None = None
 
     def __post_init__(self) -> None:
         from elspeth.contracts.errors import OrchestrationInvariantError

@@ -844,7 +844,10 @@ def held_reservations_on(
 def _return_member(conn: Connection, reservation: Reservation, disposition_id: str, now: datetime) -> None:
     """Give one held member back in the state it was reserved from."""
     key, binding = reservation.member, reservation.epoch.binding
-    state = PayloadDigestState.ACTIVE if reservation.origin is PayloadReservationOrigin.ACTIVE else PayloadDigestState.DELETED
+    # DELETED records a removal, or an absence that was seen. Nothing was removed here, so only a digest that was
+    # DELETED before says it again. A file without a record keeps a row with no receipt, no protection and no
+    # acquisition, which a listing takes for no record (leftovers._unaccounted).
+    state = PayloadDigestState.DELETED if reservation.origin is PayloadReservationOrigin.DELETED else PayloadDigestState.ACTIVE
     _require_change(conn.execute(digests.update().where(_reserved_digest(reservation)).values(state=state, purge_epoch=None)).rowcount)
     _require_change(
         conn.execute(
@@ -899,7 +902,11 @@ def _return_unissued(conn: Connection, reservation: Reservation, close_id: str, 
 
 
 def _issued_before(work_id: str) -> Select[tuple[str]]:
-    """Members with content of their own which ever had a permit, in any epoch and state."""
+    """Members with content of their own which ever had a permit, in any epoch and state.
+
+    A file that no record names can stand as ACTIVE without a receipt after an earlier return. There is nothing
+    to verify it against, and nothing relies on it.
+    """
     p = and_(
         permits.c.work_id == reservations.c.work_id,
         permits.c.sha256 == reservations.c.sha256,
@@ -909,6 +916,7 @@ def _issued_before(work_id: str) -> Select[tuple[str]]:
         reservations.c.work_id == work_id,
         reservations.c.state == PayloadReservationState.HELD,
         reservations.c.origin == PayloadReservationOrigin.ACTIVE,
+        reservations.c.original_receipt.is_not(None),
         select(permits.c.issuance_id).where(p).exists(),
     )
 

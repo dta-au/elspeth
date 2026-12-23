@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from sqlalchemy import select, update
 from structlog.testing import capture_logs
 
 from elspeth.contracts import RunStatus
@@ -15,6 +16,7 @@ from elspeth.core.config import RateLimitSettings, TelemetrySettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
+from elspeth.core.landscape.schema import runs_table
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.web import operator_telemetry
@@ -166,6 +168,39 @@ async def test_a_restart_that_fails_ends_the_run_in_both_stores(tmp_path: Path, 
         shown = (await request(second, "GET", f"/api/runs/{run.id}")).json()
         audit = observe_run(second.state.settings.get_landscape_url(), str(run.id), create_tables=False)
     assert (shown["status"], audit.status, audit.live_leader) == ("failed", RunStatus.FAILED, False), shown
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_run_gets_no_ending_when_it_starts_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its audit header no longer fits its permit: it waits for the repair, and only its own session waits with it."""
+    run = await kill_before_the_first_effect(monkeypatch, tmp_path)
+    second = recovery_app(tmp_path)
+    url = second.state.settings.get_landscape_url()
+
+    def set_catalog(value: str) -> str:
+        with LandscapeDB.from_url(url, create_tables=False) as db, db.engine.begin() as conn:
+            before = conn.execute(select(runs_table.c.openrouter_catalog_sha256).where(runs_table.c.run_id == str(run.id))).scalar_one()
+            conn.execute(update(runs_table).where(runs_table.c.run_id == str(run.id)).values(openrouter_catalog_sha256=value))
+        return cast(str, before)
+
+    as_written = set_catalog("f" * 64)
+    with capture_logs() as logs:
+        async with second.router.lifespan_context(second):
+            async with asyncio.timeout(60):
+                while not any(entry["event"] == "pipeline_done_callback_exception" for entry in logs):
+                    await asyncio.sleep(0.05)
+            damaged = await second.state.session_service.get_run(run.id)
+            audit = observe_run(url, str(run.id), create_tables=False)
+            other = await request(second, "GET", "/api/sessions")
+    assert damaged.status not in SESSION_TERMINAL_RUN_STATUS_VALUES
+    assert (audit.status, audit.live_leader, audit.admission_prepared) == (RunStatus.RUNNING, False, True)
+    assert other.status_code == 200
+
+    set_catalog(as_written)
+    third = recovery_app(tmp_path)
+    async with third.router.lifespan_context(third):
+        await ended(third, run)
+        assert (await request(third, "GET", f"/api/runs/{run.id}")).json()["status"] == "completed"
 
 
 @pytest.mark.asyncio

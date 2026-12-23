@@ -1401,7 +1401,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a00b199d8f99f661"
+    source_file_hash: str | None = "sha256:c97f6a21503d6999"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -1975,7 +1975,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             output=output,
             name=self.name,
             max_workers=max_pending,
-            batch_wait_timeout=self._effective_batch_wait_timeout_seconds(),
+            batch_wait_timeout=self.longest_call_seconds,
         )
         self._batch_initialized = True
 
@@ -1989,7 +1989,8 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             return _BEDROCK_LITELLM_REQUEST_TIMEOUT_SECONDS
         raise RuntimeError(f"Unknown config type: {type(self._config).__name__}")
 
-    def _effective_batch_wait_timeout_seconds(self) -> float:
+    @property
+    def longest_call_seconds(self) -> float:
         """Engine wait that the plugin's structured retry_timeout result always beats.
 
         After the retry deadline each query gets at most one further provider

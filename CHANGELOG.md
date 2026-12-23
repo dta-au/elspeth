@@ -41,9 +41,10 @@ or an image.
   `landscape_commit_route`; update automation that expects an exact list of
   checks. A commit is durable on the primary only: after a failover to a
   standby, synchronous or not, recent commits can be missing. On PostgreSQL,
-  payload purge is refused while `synchronous_standby_names` is set. Finish a
-  pending purge before you set the names, because content it reserved refuses
-  the runs that write the same bytes. See
+  payload purge and `reconcile-payloads --delete` are refused while
+  `synchronous_standby_names` is set. Finish a pending purge before you set
+  the names: a run that writes content which it reserved waits for the purge,
+  and ends as failed when nothing finishes it. See
   [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
 - **Send the times of `PATCH /api/composer-preferences` with a zone.**
   `freeform_intro_dismissed_at` and `tutorial_completed_at` need `Z` or an
@@ -255,7 +256,8 @@ or an image.
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52 and epoch-53 stores from earlier 0.8.21 builds. Adding
+  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds,
+  because the output write chains changed within epoch 54. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -307,6 +309,14 @@ or an image.
   identity cannot be used. Restore matching components together from a
   verified backup. Old share links stop working at upgrade and library
   entries do not carry over.
+- **Plan space for payloads on shared network storage.** On Amazon EFS and
+  Azure Files neither `elspeth --managed purge` nor
+  `elspeth --managed reconcile-payloads` removes a payload file in 0.8.21.
+  Each stops with exit code 1 and the message `A managed store needs local
+  ext4, XFS or Btrfs storage`, and changes nothing. The payload folder there
+  keeps growing: plan space for it and watch its use. Removal on shared
+  network storage is planned for 0.8.22. Local ext4, XFS and Btrfs stores
+  are not affected.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**
 - **Finish or abandon interrupted runs before upgrading.** Resuming a run across
@@ -524,8 +534,65 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 | Planner | `TOOL_CALLS_EXHAUSTED` | `tool_calls_exhausted` |
 | Planner | `VALIDATION_FAILED` | `validation_failed` |
 
+### Added
+
+- `elspeth --managed reconcile-payloads --settings settings.yaml` reports
+  payload files and temporary files in an enrolled local payload folder that
+  no ledger record accounts for. Such files can remain when a run stops
+  unexpectedly, and purge does not find them. The command changes nothing
+  unless `--delete` is given; removal asks for confirmation unless `--yes`
+  is added. It leaves any file changed within `--min-age-hours` (default 24),
+  any file that a run still live in the store may have written, any file a
+  run has recorded and any name it does not recognise. It never removes a
+  file whose time falls outside every period in which a run recorded in the
+  database was executing; it counts and explains such files. When any
+  unrecorded file is newer than every run recorded in the database, which is
+  how a folder looks to an older copy of its database, `--delete` removes
+  nothing and exits 1 unless `--database-is-current` is also given, and
+  `--yes` does not imply it. Known limit: on a restored or copied database,
+  payloads recorded by the newer copy in about the first 380 seconds after
+  the copy was made cannot be told from leftovers, so do not use `--delete`
+  there until the newer copy is given up. The
+  database and the payload folder must come from the same backup moment:
+  after a point-in-time recovery of the database alone, files recorded since
+  that point look unrecorded. Known limit: on shared network storage (Amazon
+  EFS, Azure Files) neither the managed purge nor this command removes
+  payload files yet, so expired and unrecorded files stay there. This is
+  planned for the next release. A run that stores the bytes of a file under
+  removal waits for as long as the command works on it, and then stores them
+  again. If the command was killed before it finished the removal, the run
+  stops after about 30 seconds with an error that names the command to run
+  again. Then resume the run if it had finished
+  reading its source (as with `snapshot_for_resume: true`); otherwise start
+  it again. The
+  command finishes the one file it has begun before it returns, also after
+  contention or a commit it could not confirm, and otherwise names the file.
+  `purge` and `reconcile-payloads` treat a lost terminal (SIGHUP) as a
+  request to stop at a safe boundary. Removals
+  are recorded in the audit as purge removals are. See
+  [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
+
 ### Changed
 
+- A running pipeline registers each payload in the same transaction as the
+  row or record that refers to it. On the pinned linear workload a row costs
+  173 statements and 21 commits on SQLite and 127 and 21 on PostgreSQL; on
+  the fork workload it costs 609 and 68 on SQLite and 441 and 68 on
+  PostgreSQL. A row late in a long run costs what an early one does. A
+  payload that the ledger holds for other runs only, as in a second run over
+  the same data, takes one short transaction of its own when the run stores
+  it, so that a purge leaves it in place until its row is recorded. The
+  attempt of a payload is recorded once, already sealed, in the commit that
+  records its row, and a new digest is recorded as active with one decision
+  event. A write whose transaction does not commit leaves no ledger record.
+  If the process stops after it has written a payload file and before that
+  commit, the file can stay in the payload directory with no ledger record;
+  no record refers to it, and `elspeth --managed reconcile-payloads` lists
+  and removes such files. Writers that store the same new payload at the
+  same time share one digest record, also on a payload directory that
+  several hosts mount. Preflight staging, operation-scoped writes and the
+  adoption of a payload that another process registered keep the two-step
+  registration.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
@@ -617,6 +684,40 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
+- An output that receives rows directly and as the `on_write_failure` output of
+  another now holds all of them in one file, in every mode. A CSV output adds
+  the columns of the diverted rows at the right.
+- A resumed run finishes the output writes that were left open before it writes
+  new rows to the same output. It no longer waits for its own open write and
+  then fails.
+- A row that neither an output nor its `on_write_failure` output can write, or
+  that lacks a field the latter requires, is discarded and counted as failed.
+  A row rejected by its source that does not fit the schema of its output goes
+  to the `on_write_failure` output of that output, or is discarded. Such rows no
+  longer end the run.
+- A run that was cut while it recorded discarded rows can be resumed.
+- `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
+  a SQLite audit database it was off by the machine's own offset from UTC.
+- A resumed run replaces the earlier file of a `mode: write` output also when
+  that file was changed, removed or put back after the run was cut. It no longer
+  refuses, and it no longer reports rows as written when an earlier file with
+  the same content was removed.
+- A payload that a run stored and never recorded, as a retried call leaves
+  one, is registered when the run ends, so retention removes it with the
+  run's other payloads.
+- When a payload write meets another writer, the one-second limit on checking
+  the payload file again starts at the first repeat, so the time of the first
+  check does not count against it.
+- A run that stores content which `purge` or `reconcile-payloads` is removing
+  logs one warning and waits for as long as that command works, then stores
+  the content again. It stops only when nothing works on the removal any
+  more, and the error names the command to run again and says that
+  `elspeth resume` then continues the run.
+  The same holds when the command takes a file that no record names while a run is about to use it: the run records
+  such a file before it relies on it, and the command leaves a recorded file.
+- `purge` leaves content that a start gave up before its run began, or that a closed share held, while a run or
+  other holder is live that started before that, because it may have stored the same content and not recorded it
+  yet. The first purge after that run has ended removes it.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
@@ -650,8 +751,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   PostgreSQL, a new session) until the operation's 30-second budget (was 10)
   ends. A PostgreSQL server that refuses the new session while it restarts,
   a host that does not answer the connect in time and a host name that does
-  not resolve count as such a wait; a refused password, role or database
-  does not. A connect that may not fit in what is left of the budget is not
+  not resolve count as such a wait; a refusal that follows the password
+  exchange does not. A connect that may not fit in what is left of the budget is not
   started. A failure at the commit itself is decided by
   a confirmation read, as before, and is never repeated. Once a claim has
   committed, its seal or abort has 5 seconds of its own, so a claim that
@@ -687,9 +788,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   refuses new sessions, a connect that times out or a host name that does not
   resolve, now count as a busy heartbeat, as other lock waits did. A connect
   times out after the `connect_timeout` of the database URL; without one,
-  `psycopg` waits 130 seconds. The run's seat still lapses 80 seconds after its
-  last saved heartbeat, and a replaced worker is still refused every write. A
-  broken store or a refused credential still ends the run.
+  `psycopg` waits 130 seconds and `psycopg2` as long as the operating system
+  does. The run's seat still lapses 80 seconds after its last saved heartbeat,
+  and a replaced worker is still refused every write. A broken store still
+  ends the run. A refusal that follows the password exchange still ends the
+  run.
 - Three smaller changes to the heartbeat: a serialization failure, or a session
   that PostgreSQL ended for being idle in a transaction, now counts as busy; a
   statement cancelled by a user ends the run only in the first 5 seconds of the
@@ -829,6 +932,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
   row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
   recorded row error.
+- A run that other workers joined with `elspeth join` no longer fails when one of them takes a row on its way to a
+  coalesce or collector that writes straight to a sink.
+- Workers that join a run with `elspeth join` now apply `max_expand_group_width` as the first worker does.
 - The application and gateway images include a native dependency index and
   bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
   the installed files, references visible in the binaries and additional

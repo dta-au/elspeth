@@ -42,6 +42,7 @@ from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     decode_sink_effect_returned_result,
     encode_sink_effect_returned_result,
 )
+from elspeth.core.landscape.execution.sink_effect_identity import EMPTY_TARGET_JSON
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, record_issued_deadline
 from elspeth.core.landscape.model_loaders import SinkEffectAttemptLoader, SinkEffectLoader
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
@@ -307,7 +308,11 @@ class SinkEffectLifecycle:
                         sink_effect_attempts_table.c.action == SinkEffectAttemptAction.INSPECT.value,
                         sink_effect_attempts_table.c.state == SinkEffectAttemptState.RETURNED.value,
                     )
-                    .order_by(sink_effect_attempts_table.c.completed_at.desc(), sink_effect_attempts_table.c.attempt_id.desc())
+                    .order_by(
+                        sink_effect_attempts_table.c.generation.desc(),
+                        sink_effect_attempts_table.c.completed_at.desc(),
+                        sink_effect_attempts_table.c.attempt_id.desc(),
+                    )
                     .limit(1)
                 ).fetchone()
                 if attempt is None:
@@ -390,6 +395,72 @@ class SinkEffectLifecycle:
             if winner is None:  # pragma: no cover - same transaction
                 raise LandscapeRecordError("prepared sink effect disappeared")
             return self._effect_loader.load(winner)
+
+    def reopen_plan(self, effect_id: str, *, lease: SinkEffectLease, coordination_token: CoordinationToken) -> SinkEffect:
+        """Return an unpublished first write of a chain to RESERVED, so that it is inspected and planned again.
+
+        The attempts stay: the inspection the old plan was built on and the
+        reconciliation that found another target than that one. The caller
+        keeps its lease and claims the preparation under the next generation.
+        """
+        if type(lease) is not SinkEffectLease:
+            raise TypeError("lease must be exact SinkEffectLease")
+        if lease.effect_id != effect_id:
+            raise ValueError("lease effect_id does not match the requested effect")
+        with fenced_leader_transaction(
+            self._db.engine,
+            token=coordination_token,
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            verb="reopen_plan",
+        ) as conn:
+            row = self._lock_effect(conn, effect_id, include_stream=True, coordination_token=coordination_token)
+            if row.input_kind != SinkEffectInputKind.PIPELINE_MEMBERS.value or row.predecessor_effect_id is not None:
+                raise LandscapeRecordError("only the first pipeline write of a chain can be planned again")
+            if row.state != SinkEffectState.IN_FLIGHT.value or row.lease_owner != lease.owner or int(row.generation) != lease.generation:
+                raise LandscapeRecordError("sink effect plan reopening requires the owning execution lease")
+            attempts = conn.execute(
+                select(
+                    sink_effect_attempts_table.c.state, sink_effect_attempts_table.c.action, sink_effect_attempts_table.c.generation
+                ).where(sink_effect_attempts_table.c.effect_id == effect_id)
+            ).fetchall()
+            if any(
+                attempt.state == SinkEffectAttemptState.INTENT.value
+                or (attempt.action, attempt.state) == (SinkEffectAttemptAction.COMMIT.value, SinkEffectAttemptState.RETURNED.value)
+                for attempt in attempts
+            ):
+                raise LandscapeRecordError("sink effect with an open or returned commit cannot be planned again")
+            if not any(
+                (attempt.action, attempt.state, attempt.generation)
+                == (SinkEffectAttemptAction.RECONCILE.value, SinkEffectAttemptState.RETURNED.value, lease.generation)
+                for attempt in attempts
+            ):
+                raise LandscapeRecordError("sink effect plan reopening requires a reconciliation under the same lease")
+            conn.execute(
+                sink_effects_table.update()
+                .where(sink_effects_table.c.effect_id == effect_id)
+                .values(
+                    state=SinkEffectState.RESERVED.value,
+                    target_json=EMPTY_TARGET_JSON,
+                    inspection_mode=None,
+                    inspection_attempt_id=None,
+                    plan_json=None,
+                    plan_hash=None,
+                    descriptor_mode=None,
+                    expected_descriptor_hash=None,
+                    precondition_hash=None,
+                    prepared_at=None,
+                    updated_at=now(),
+                )
+            )
+            conn.execute(
+                sink_effect_members_table.update()
+                .where(sink_effect_members_table.c.effect_id == effect_id)
+                .values(prepared_disposition=None, reason_hash=None, member_state=None)
+            )
+            reopened = conn.execute(select(sink_effects_table).where(sink_effects_table.c.effect_id == effect_id)).fetchone()
+            if reopened is None:  # pragma: no cover - same transaction
+                raise LandscapeRecordError("reopened sink effect disappeared")
+            return self._effect_loader.load(reopened)
 
     @staticmethod
     def _planned_member_partition(

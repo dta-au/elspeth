@@ -261,14 +261,13 @@ class ChildPublicationCases:
     ) -> None:
         drive = _prepare(ledger_db, tmp_path, path)
         staged = _supplied(ledger_db)
-        assert drive.digest in {digest for _, digest in staged}
         committed = drive.perform(drive.factory, drive.digest)
         _publication_ids(ledger_db, path, committed)
         supplied = _supplied(ledger_db)
-        if path == _Path.FORK:
-            assert staged == supplied
-        else:
-            assert staged < supplied
+        # The publication that records a payload is what registers it, so the dependency appears with the first commit.
+        assert drive.digest not in {digest for _, digest in staged}
+        assert drive.digest in {digest for _, digest in supplied}
+        assert staged < supplied
         before = _evidence(ledger_db)
         assert drive.perform(drive.factory, drive.digest) == committed
         assert _evidence(ledger_db) == before
@@ -283,7 +282,8 @@ class ChildPublicationCases:
             with pytest.raises(AuditIntegrityError, match="divergent"):
                 drive.perform(drive.resume(), drive.other)
         assert _evidence(ledger_db) == before
-        assert _supplied(ledger_db) == supplied
+        # The fork retry adopted the other payload before it was refused, which registers the bytes staged for it.
+        assert {digest for _, digest in _supplied(ledger_db) - supplied} == ({drive.other} if path == _Path.FORK else set())
 
     @pytest.mark.parametrize("path", list(_Path))
     def test_retry_refuses_to_rebuild_missing_second_declaration(self, ledger_db: LandscapeDB, tmp_path: Path, path: _Path) -> None:

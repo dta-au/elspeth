@@ -23,7 +23,7 @@ from elspeth.core.landscape.schema import payload_epochs_table as epochs
 from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import payload_reservations_table as reservations
 from elspeth.core.landscape.schema import payload_work_table as work
-from elspeth.core.payload_ledger import executor, issuance
+from elspeth.core.payload_ledger import executor, issuance, removals
 from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback
@@ -130,8 +130,13 @@ def test_closed_group_defers_only_unsettled_members_until_followup(
             return row.epoch_id
 
     original_epoch = read_hold()
-    with pytest.raises(PayloadProtectionError, match="frozen for retention"):
+    # The process that began the removal is this one, so the wait for it could not end here.
+    with (
+        patch.object(removals, "wait_for_removal", side_effect=PayloadProtectionError("waits for the removal")) as waits,
+        pytest.raises(PayloadProtectionError, match="waits for the removal"),
+    ):
         writer.acquire(content[held.sha256], deadline=monotonic() + 10)
+    waits.assert_called_once()
     with db.connection() as conn:
         assert conn.execute(select(attempts).where(attempts.c.holder_id == writer.authority.holder.holder_id)).first() is None
 

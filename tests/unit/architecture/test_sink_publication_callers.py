@@ -113,7 +113,7 @@ def _coordinator_callers(path: str, method: str) -> list[str]:
 def test_all_production_sink_effect_callers_use_shared_bounded_wait() -> None:
     assert _coordinator_callers("src/elspeth/engine/executors/sink.py", "execute_with_lease_wait") == [
         "_write_primary_effect",
-        "_handle_failsink_effect_diversions",
+        "_publish_fallback_effect",
     ]
     assert _coordinator_callers("src/elspeth/engine/orchestrator/audit_export_effects.py", "execute_with_lease_wait") == [
         "execute_audit_export_effect"

@@ -19,6 +19,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.execution.test_run_accounting_schemas import _fanout_accounting
@@ -110,6 +111,8 @@ async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
         )
     finally:
         observed.authority.release(compose)
+    with engine.begin() as connection:
+        store_issued_permit(connection, str(run_id))
     actual_sessions = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
     run = await actual_sessions.get_run(run_id)
     sessions = Mock(spec=SessionServiceImpl)
@@ -191,7 +194,8 @@ async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
     )
     with rebind_control as rebind, patch.object(observed.authority, "mutate", wraps=observed.authority.mutate) as mutate:
         await coordinator.recover()
-        assert len(mutate.call_args_list) == (1 if live_leader else 2)
+        # The lease proof, then the start permit's read and the rebind.
+        assert len(mutate.call_args_list) == (1 if live_leader else 3)
         guard_context, guard_callback = mutate.call_args_list[0].args
         assert guard_context.operation_kind is SessionOperationKind.EXECUTE
         assert guard_callback is _composer_liveness_proof
@@ -511,6 +515,8 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         )
     finally:
         observed.authority.release(compose)
+    with engine.begin() as connection:
+        store_issued_permit(connection, str(run_id))
     actual_sessions = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
     run = await actual_sessions.get_run(run_id)
     sessions = Mock(spec=SessionServiceImpl)

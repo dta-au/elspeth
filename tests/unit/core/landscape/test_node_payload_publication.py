@@ -286,9 +286,12 @@ class NodePublicationCases:
         ref = run.fresh().store(_BYTES)
         reason: TransformSuccessReason = {"action": "enriched", "metadata": {"fetch_payload_hash": ref}}
         query = select(payload_acquisitions_table.c.attempt_id).where(payload_acquisitions_table.c.sha256 == ref)
+        # The reference is staged once. Its attempt is registered only by a publication, so no row names it yet.
+        staging = run.store._ledger.staging
+        staged = staging.naming([ref])
         with run.store.db.read_only_connection() as conn:
             attempts = conn.execute(query).all()
-        assert len(attempts) == 1
+        assert (len(staged), attempts) == (1, [])
         with pytest.raises(ValueError):
             if immediate:
                 run.factory.execution.record_completed_node_state(
@@ -305,6 +308,7 @@ class NodePublicationCases:
                 )
         with run.store.db.read_only_connection() as conn:
             assert conn.execute(query).all() == attempts
+        assert staging.naming([ref]) == staged
         assert run.roles() == []
 
     def test_immediate_completion_publishes_the_actual_fetch_state(self, run: _Run) -> None:

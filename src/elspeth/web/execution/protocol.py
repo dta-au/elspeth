@@ -184,6 +184,10 @@ class ExecutionService(Protocol):
         """Return the per-session lock shared by execute and delete flows."""
         ...
 
+    def get_damaged_run_ids(self) -> frozenset[str]:
+        """Return the runs whose stored record this process last found damaged."""
+        ...
+
     def cleanup_session_lock(self, session_id: str) -> None:
         """Remove ephemeral per-session lock state after session deletion."""
         ...
@@ -195,7 +199,10 @@ class ExecutionService(Protocol):
         accounting: RunAccounting | None = None,
         run_record: RunRecord | None = None,
     ) -> RunStatusResponse:
-        """Return current run status from the Run database record."""
+        """Return current run status from the Run database record.
+
+        Raises DamagedRunRecordError for a run whose stored record is damaged.
+        """
         ...
 
     async def cancel(self, run_id: UUID, *, user: UserIdentity) -> None:

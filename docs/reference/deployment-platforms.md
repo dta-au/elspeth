@@ -31,6 +31,19 @@ There is no generated deployment-profile schema in this release. The tracked
 deployment artifacts are the Compose and portable systemd bundles, the AWS ECS
 Terraform package, the ACA Bicep bundle, and their acceptance controllers.
 
+### Payload removal on shared network storage
+
+In 0.8.21 the payload folder on Amazon EFS (AWS ECS) or Azure Files (Azure
+Container Apps) only grows. Neither `elspeth --managed purge` nor
+`elspeth --managed reconcile-payloads` removes a payload file from shared
+network storage: each stops with exit code 1 and the message `A managed
+store needs local ext4, XFS or Btrfs storage`, and changes nothing. Plan
+space for every payload the deployment will store and watch the use of the
+share. Removal on shared network storage is planned for 0.8.22. Profiles
+with local ext4, XFS or Btrfs payload storage can purge as the
+[maintenance runbook](../runbooks/database-maintenance.md#payload-retention)
+describes.
+
 ## Shared production contract
 
 - Pin an immutable, release-specific image or source revision. Never deploy
