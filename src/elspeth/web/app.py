@@ -505,7 +505,7 @@ async def _early_recovery_passes_until(due: float, coordinator: RunRecoveryCoord
         for run_id in retried:
             del retry_at[run_id]
         try:
-            undecided = await coordinator.recover()
+            undecided = await coordinator.recover(early=True)
         except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as failure:
             if not is_retryable_recovery_failure(failure):
                 raise
@@ -1277,7 +1277,11 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             audit_engine=share_grants.db.engine,
         )
         early_passes = EarlyRecoveryPasses()
-        execution_service.connect_run_recovery(early_passes=early_passes, audit_engine=share_grants.db.engine)
+        execution_service.connect_run_recovery(
+            early_passes=early_passes,
+            takeover_got_no_answer=recovery_coordinator.takeover_got_no_answer,
+            audit_engine=share_grants.db.engine,
+        )
         await recovery_coordinator.recover()
         await app.state.composer_async_worker.reap_once()
 

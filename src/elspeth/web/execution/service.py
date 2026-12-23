@@ -59,6 +59,7 @@ from elspeth.contracts.errors import (
     IncompleteSourceResumeError,
     RunMembershipLostError,
     RunWorkerEvictedError,
+    WriteLockHeldError,
 )
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
@@ -1567,6 +1568,7 @@ class ExecutionServiceImpl:
         # left run waits for the periodic pass, and an audit read that failed
         # is judged by the run's own audit engine.
         self._early_recovery_passes: EarlyRecoveryPasses | None = None
+        self._takeover_got_no_answer: Callable[[str], None] | None = None
         self._audit_engine: Engine | None = None
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
@@ -2238,14 +2240,19 @@ class ExecutionServiceImpl:
         self._openrouter_catalog_sha256 = sha256
         self._openrouter_catalog_source = cast(Literal["live", "bundled"], source)
 
-    def connect_run_recovery(self, *, early_passes: EarlyRecoveryPasses, audit_engine: Engine) -> None:
+    def connect_run_recovery(
+        self, *, early_passes: EarlyRecoveryPasses, takeover_got_no_answer: Callable[[str], None], audit_engine: Engine
+    ) -> None:
         """Connect the application's run recovery; called once, from the lifespan.
 
         ``early_passes`` takes requests for a recovery pass ahead of the
-        periodic one. ``audit_engine`` is an engine of the audit store that
+        periodic one. ``takeover_got_no_answer`` is told, on the event loop,
+        of a run whose worker found the audit store's write lock held when it
+        took the engine seat. ``audit_engine`` is an engine of the audit store that
         the process holds open: it names the driver for judging a failed read.
         """
         self._early_recovery_passes = early_passes
+        self._takeover_got_no_answer = takeover_got_no_answer
         self._audit_engine = audit_engine
 
     def _call_async(self, coro: Coroutine[Any, Any, T]) -> T:
@@ -5781,6 +5788,9 @@ class ExecutionServiceImpl:
                     # A failure before the engine waits for the periodic pass:
                     # asking at once would repeat the same setup at once.
                     self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
+                if isinstance(exc, WriteLockHeldError) and self._takeover_got_no_answer is not None:
+                    # Before the lease is released, so before a pass can take the run again.
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id)
                 if exc_is_signal or exc is diagnosed_failure:
                     raise
                 return None

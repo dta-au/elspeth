@@ -11,18 +11,25 @@ from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 import structlog
-from sqlalchemy import Engine, select
+from sqlalchemy import Connection, Engine, select
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AbandonRefusedError, AuditIntegrityError, WriteLockHeldError
+from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.checkpoint.recovery import NonResumableRunError, check_source_lifecycle_resumable
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_POINTS, fenced_leader_transaction
-from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_start_admissions_table
+from elspeth.core.landscape.schema import (
+    run_coordination_events_table,
+    run_coordination_table,
+    run_start_admissions_table,
+    scheduler_events_table,
+    token_outcomes_table,
+)
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
 from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED, run_sync_in_worker
@@ -78,22 +85,30 @@ class RecoveryObservation:
     admission_prepared: bool = False
     # The epoch of the run's newest leadership; None when none is recorded.
     leader_epoch: int | None = None
+    # Whether the run advanced during its last ``RESUME_LEADER_EPOCH_CEILING``
+    # leaderships. Asked only of a running run that has had that many.
+    advances: bool = True
 
 
-# A run is handed over for continuation only while its leader epoch is below
-# this. The epoch is a count of leaderships, not of continuations: the first
-# leader is 1 (2 after a prepared restart) and every later leadership of any
-# kind adds one, a continuation that is then refused included. Each
-# continuation by the Web is one leadership, so 20 allows about 18 of them.
-# An ordinary run sees a handful at most: one for each server restart, crash
-# or lost session lease while it is in flight. A run that reaches 20 is being
-# handed over again and again without ending, each time repeating the work
-# that was in flight; it is settled so its user can run it again.
+# A run is handed over for continuation while its leader epoch is below this,
+# and after that for as long as it advances. The epoch is a count of
+# leaderships, not of continuations: the first leader is 1 (2 after a prepared
+# restart) and every later leadership of any kind adds one, a continuation
+# that is then refused included. An ordinary run sees a handful at most: one
+# for each server restart, crash or lost session lease while it is in flight.
+# A run that had 20 leaderships in a row without advancing only repeats the
+# work that was in flight; it is settled so its user can run it again. A long
+# run that is interrupted often still gets further each time, and goes on.
 RESUME_LEADER_EPOCH_CEILING = 20
+
+# The states a work item reaches once and that repeating its in-flight work
+# does not reach again: held for a batch or join, waiting for its sink, done.
+_ADVANCED_WORK_STATES = (TokenWorkStatus.BLOCKED.value, TokenWorkStatus.PENDING_SINK.value, TokenWorkStatus.TERMINAL.value)
 
 # A continuation whose worker fails before it reaches the engine takes no
 # leadership, so the epoch does not move and the ceiling above never sees it.
-# This bounds those: hand-overs in a row at one leader epoch. Three, because
+# This bounds those: hand-overs in a row at one leader epoch, but not one that
+# found the audit store's write lock held at the takeover. Three, because
 # one retry outlives a short fault, a second covers a fault that spans a
 # periodic pass (300 s by default), and a setup that has failed three times
 # with nothing changed in the audit record will fail again. Counted in this
@@ -179,6 +194,57 @@ def interrupted_by_its_owner(landscape_url: str, run_id: str, *, create_tables: 
     return interruption_entry_point(landscape_url, run_id, create_tables=create_tables, passphrase=passphrase) in _OWNER_ENTRY_POINTS
 
 
+def _advanced_in_the_last_leaderships(conn: Connection, run_id: str, leaderships: int) -> bool:
+    """Whether the run advanced since the ``leaderships``-th newest time its engine seat was taken.
+
+    A run advances when a token gets its final outcome, or arrives for the
+    first time at a node's batch or join, at its sink, or at its end. Each
+    happens a limited number of times in a run, and repeated in-flight work
+    does not produce it again. A completed node is not an advance: a row that
+    stops its worker at the second step completes the first one every time.
+
+    The two times compared come from different processes, so an advance has to
+    be strictly later. A run with fewer leaderships on record has all of its
+    history within them.
+    """
+    taken = conn.execute(
+        select(run_coordination_events_table.c.recorded_at)
+        .where(run_coordination_events_table.c.run_id == run_id, run_coordination_events_table.c.event_type == "leader_acquire")
+        .order_by(run_coordination_events_table.c.seq.desc())
+        .offset(leaderships - 1)
+        .limit(1)
+    ).scalar_one_or_none()
+    if taken is None:
+        return True
+    ended = select(token_outcomes_table.c.outcome_id).where(
+        token_outcomes_table.c.run_id == run_id,
+        token_outcomes_table.c.completed == 1,
+        token_outcomes_table.c.recorded_at > taken,
+    )
+    if conn.execute(ended.limit(1)).first() is not None:
+        return True
+    arrival = scheduler_events_table.alias("arrival")
+    earlier = scheduler_events_table.alias("earlier")
+    arrived_before = (
+        select(earlier.c.seq)
+        .where(
+            earlier.c.run_id == arrival.c.run_id,
+            earlier.c.token_id == arrival.c.token_id,
+            earlier.c.to_status == arrival.c.to_status,
+            earlier.c.node_id.is_not_distinct_from(arrival.c.node_id),
+            earlier.c.seq < arrival.c.seq,
+        )
+        .exists()
+    )
+    first_arrival = select(arrival.c.seq).where(
+        arrival.c.run_id == run_id,
+        arrival.c.to_status.in_(_ADVANCED_WORK_STATES),
+        arrival.c.recorded_at > taken,
+        ~arrived_before,
+    )
+    return conn.execute(first_arrival.limit(1)).first() is not None
+
+
 def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> RecoveryObservation:
     with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db:
         repositories = RecorderFactory(db)
@@ -195,6 +261,12 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
             leader_epoch = conn.execute(
                 select(run_coordination_table.c.leader_epoch).where(run_coordination_table.c.run_id == run_id)
             ).scalar_one_or_none()
+            advances = (
+                run.status != RunStatus.RUNNING
+                or leader_epoch is None
+                or leader_epoch < RESUME_LEADER_EPOCH_CEILING
+                or _advanced_in_the_last_leaderships(conn, run_id, RESUME_LEADER_EPOCH_CEILING)
+            )
         admission_prepared = admission_state == "prepared"
         if run.status == RunStatus.RUNNING:
             return RecoveryObservation(
@@ -205,6 +277,7 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
                 sources_complete,
                 admission_prepared=admission_prepared,
                 leader_epoch=leader_epoch,
+                advances=advances,
             )
         if run.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
             return RecoveryObservation(
@@ -507,8 +580,11 @@ class RunRecoveryCoordinator:
         # moves the epoch; one whose worker fails before that does not, and
         # only this count sees it. Kept until the run has ended.
         self._handed_over: dict[str, tuple[int | None, int]] = {}
+        # Runs handed over for continuation since the last periodic pass
+        # began, by that pass or by an early one after it.
+        self._handed_over_since_periodic: set[str] = set()
 
-    async def recover(self) -> frozenset[str]:
+    async def recover(self, *, early: bool = False) -> frozenset[str]:
         """Visit every recoverable run, then re-raise one failure.
 
         One run's failure, an integrity failure included, must not stop the
@@ -521,6 +597,14 @@ class RunRecoveryCoordinator:
         event after the loop names the run whose failure is re-raised.
         Cancellation (a BaseException) still ends the pass at once.
 
+        An ``early`` pass, made between two periodic ones, hands a running run
+        over for continuation only when this process has not done so since the
+        last periodic pass began; the pass at start-up is a periodic one. A
+        run whose continuations keep failing therefore uses them up over
+        several periodic intervals, not at once. Everything else an early pass
+        does as any other: it settles a run whose audit record has ended,
+        carries out a cancel, and ends a run whose continuations are used up.
+
         A run that cannot be decided now (``RunRecoveryDeferred``) is not a
         failure of the pass: nothing lasting was recorded for it, the pass
         goes on, and the next pass looks at the run again.
@@ -528,6 +612,8 @@ class RunRecoveryCoordinator:
         Returns the runs this pass could not decide now: deferred, or with an
         engine seat that is still live.
         """
+        if not early:
+            self._handed_over_since_periodic.clear()
         candidates = await self._sessions.list_recoverable_run_records()
         self._undecided = set()
         await self._forget_handovers_of_ended_runs({str(candidate.id) for candidate in candidates})
@@ -536,7 +622,7 @@ class RunRecoveryCoordinator:
             if str(candidate.id) in self._execution.get_live_run_ids():
                 continue
             try:
-                await self._recover_candidate(candidate)
+                await self._recover_candidate(candidate, early=early)
             except RunRecoveryDeferred as deferred:
                 self._undecided.add(str(candidate.id))
                 slog.warning(
@@ -590,15 +676,26 @@ class RunRecoveryCoordinator:
     def _continuations_used_up(self, run_id: str, observation: RecoveryObservation) -> bool:
         """Whether a RUNNING run has been handed over for continuation as often as it may be.
 
-        The ceiling bounds the hand-overs that took the engine seat; the count
-        bounds those that did not.
+        The ceiling bounds the hand-overs that took the engine seat and
+        brought the run no further; the count bounds those that did not take it.
         """
-        if observation.leader_epoch is not None and observation.leader_epoch >= RESUME_LEADER_EPOCH_CEILING:
+        if not observation.advances:
             return True
         return self._handovers_at(run_id, observation.leader_epoch) >= HANDOVERS_AT_ONE_EPOCH_LIMIT
 
     def _count_handover(self, run_id: str, observation: RecoveryObservation) -> None:
         self._handed_over[run_id] = (observation.leader_epoch, self._handovers_at(run_id, observation.leader_epoch) + 1)
+        self._handed_over_since_periodic.add(run_id)
+
+    def takeover_got_no_answer(self, run_id: str) -> None:
+        """Take one hand-over out of the count: its worker found the audit store's write lock held when it took the engine seat.
+
+        That says nothing about the run, so a lock held for long never uses up
+        the run's continuations. Called on the event loop.
+        """
+        if run_id in self._handed_over:
+            at_epoch, count = self._handed_over[run_id]
+            self._handed_over[run_id] = (at_epoch, max(0, count - 1))
 
     async def _observe(self, run_id: str) -> RecoveryObservation:
         """Observe one run on its own connection; an audit store that gives no answer defers that run."""
@@ -1062,7 +1159,7 @@ class RunRecoveryCoordinator:
                 repositories.run_coordination.release_seat(token=token)
         return False
 
-    async def _recover_candidate(self, candidate: RunRecord) -> None:
+    async def _recover_candidate(self, candidate: RunRecord, *, early: bool = False) -> None:
         registry = self._execution.execution_lease_release_registry
         obligation = registry.admit(
             self._sessions.session_operation_authority,
@@ -1211,6 +1308,9 @@ class RunRecoveryCoordinator:
                     handovers_limit=HANDOVERS_AT_ONE_EPOCH_LIMIT,
                 )
                 await self._settle_recovery(run, observation, lease, CONTINUATIONS_USED_UP)
+                return
+            if early and observation.status == RunStatus.RUNNING and str(run.id) in self._handed_over_since_periodic:
+                slog.info("run_recovery_left_to_the_periodic_pass", run_id=str(run.id), leader_epoch=observation.leader_epoch)
                 return
             transferred = await self._reconcile_or_transfer(
                 run,

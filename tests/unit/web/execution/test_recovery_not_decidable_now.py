@@ -229,6 +229,7 @@ async def test_the_second_early_look_at_an_undecided_run_outlives_the_periodic_p
     # The periodic pass is due here; the time between it and the next one goes on where the last one stopped.
     await app_module._early_recovery_passes_until(loop.time() + 1.0, coordinator, early_passes)
     assert coordinator.recover.await_count == 2, "one more look, and only one"
+    assert all(call.kwargs == {"early": True} for call in coordinator.recover.await_args_list)
 
 
 async def _run_periodic_passes(

@@ -93,6 +93,22 @@ def _let_the_seat_lapse(run: _HeldRun) -> None:
     store.close()
 
 
+def _date_the_first_leadership(run: _HeldRun, *, seconds: int) -> None:
+    """Move the moment the first worker took the engine seat; the rows it processed keep theirs.
+
+    The audit store dates a row's progress in whole seconds, so in a run this
+    short the order of the two is not decided by the stored times alone.
+    """
+    with sqlite3.connect(_audit_path(run), timeout=30) as store:
+        moved = store.execute(
+            "UPDATE run_coordination_events SET recorded_at = strftime('%Y-%m-%d %H:%M:%f', recorded_at, ?) || '000' "
+            "WHERE run_id = ? AND event_type = 'leader_acquire' AND leader_epoch = 1",
+            (f"{seconds:+d} seconds", run.run_id),
+        )
+        assert moved.rowcount == 1
+    store.close()
+
+
 def _page_record(run: _HeldRun) -> dict[str, Any]:
     with run.session_engine.connect() as connection:
         row = connection.execute(
@@ -358,6 +374,44 @@ async def test_a_continuation_whose_setup_always_fails_is_settled_once_after_the
 
 @pytest.mark.integration
 @_bounded
+async def test_an_audit_store_held_for_more_passes_than_the_limit_does_not_use_up_a_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A held write lock still lets a pass read the run and hand it over; only the takeover finds the lock."""
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        await _leave_the_run_running(run)
+        await run.until(lambda: not _lease_is_held(run))
+        _let_the_seat_lapse(run)
+        execution = run.app.state.execution_service
+        # The passes are driven here; the application's own early pass is only asked for.
+        requests: list[str] = []
+        monkeypatch.setattr(execution._early_recovery_passes, "request", requests.append)
+        coordinator = _coordinator(run)
+        refused: list[str] = []
+
+        def refused_takeover(run_id: str) -> None:
+            refused.append(run_id)
+            coordinator.takeover_got_no_answer(run_id)
+
+        monkeypatch.setattr(execution, "_takeover_got_no_answer", refused_takeover)
+        passes = recovery.HANDOVERS_AT_ONE_EPOCH_LIMIT + 1
+        with _audit_store_held(run):
+            for made in range(1, passes + 1):
+                await coordinator.recover()
+                await run.until(lambda made=made: len(refused) == made)
+                await run.until(run.thread_has_left_the_run)
+                await run.until(lambda: not _lease_is_held(run))
+                assert (run.audit_status(), run.stored_status()) == ("running", "running")
+        await coordinator.recover()
+        await run.until(lambda: run.stored_terminal_events() != [])
+
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
+        assert refused == [run.run_id] * passes
+        assert sorted(_output_ids(run)) == ["1", "2", "3"]
+
+
+@pytest.mark.integration
+@_bounded
 async def test_a_continuation_whose_setup_fails_once_goes_on_and_completes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
         await _leave_the_run_running(run)
@@ -437,17 +491,14 @@ async def test_a_cancel_of_a_run_that_no_worker_holds_is_carried_out_without_wai
         assert len(requests) == asked, "a cancel of an ended run asks for no pass"
 
 
-@pytest.mark.integration
-@_bounded
-async def test_a_continuation_that_reaches_the_engine_and_never_ends_stops_at_the_ceiling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each attempt takes the seat and is cut off with no outcome recorded, so the epoch moves and the ceiling ends it."""
-    ceiling = 4
-    monkeypatch.setattr(recovery, "RESUME_LEADER_EPOCH_CEILING", ceiling)
+def _continuations_cut_off(run: _HeldRun, monkeypatch: pytest.MonkeyPatch, *, times: int | None) -> list[str]:
+    """Continuations that take the engine seat and end with no outcome recorded; after ``times`` of them the real one."""
     resumed: list[str] = []
+    real_resume = service_module.Orchestrator.resume
 
-    def resume_cut_off_after_the_takeover(orchestrator: Any, resume_point: Any, *_args: Any, **_kwargs: Any) -> Any:
+    def resume(orchestrator: Any, resume_point: Any, *args: Any, **kwargs: Any) -> Any:
+        if times is not None and len(resumed) >= times:
+            return real_resume(orchestrator, resume_point, *args, **kwargs)
         run_id = resume_point.checkpoint.run_id
         coordination = RecorderFactory(orchestrator._db).run_coordination
         token = coordination.acquire_run_leadership(
@@ -461,11 +512,26 @@ async def test_a_continuation_that_reaches_the_engine_and_never_ends_stops_at_th
         resumed.append(run_id)
         raise RuntimeError("cut off before any outcome was recorded")
 
+    monkeypatch.setattr(service_module.Orchestrator, "resume", resume)
+    return resumed
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("advances", [False, True], ids=["repeats the same work", "got one row further"])
+@_bounded
+async def test_only_a_run_that_does_not_advance_ends_at_the_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, advances: bool
+) -> None:
+    """Each of these continuations takes the seat, so the epoch reaches the ceiling either way."""
+    ceiling = 4
+    monkeypatch.setattr(recovery, "RESUME_LEADER_EPOCH_CEILING", ceiling)
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
         await _leave_the_run_running(run)
         await run.until(lambda: not _lease_is_held(run))
         _let_the_seat_lapse(run)
-        monkeypatch.setattr(service_module.Orchestrator, "resume", resume_cut_off_after_the_takeover)
+        # The rows the first worker processed are the run's only advance: inside the last four leaderships, or before them.
+        _date_the_first_leadership(run, seconds=-60 if advances else 60)
+        resumed = _continuations_cut_off(run, monkeypatch, times=ceiling - 1 if advances else None)
         # The passes are driven here, so the application's own early pass is only asked for, not made.
         early = run.app.state.execution_service._early_recovery_passes
         requests: list[str] = []
@@ -476,11 +542,15 @@ async def test_a_continuation_that_reaches_the_engine_and_never_ends_stops_at_th
             await run.until(run.thread_has_left_the_run)
             await run.until(lambda: not _lease_is_held(run))
 
-        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("interrupted", "cancelled", ["cancelled"])
-        # The first leader is epoch 1; the continuations took 2, 3 and 4.
+        # The first leader is epoch 1; the continuations that were cut off took 2, 3 and 4.
         assert len(resumed) == ceiling - 1
         # Each of those workers had reached the engine, so each asked for an early pass.
         assert requests == [run.run_id] * len(resumed)
-        assert (await run.app.state.session_service.get_run(UUID(run.run_id))).error == (
-            "This run was continued several times but could not finish, so it was stopped; run it again."
-        )
+        error = (await run.app.state.session_service.get_run(UUID(run.run_id))).error
+        if advances:
+            assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
+            assert error is None
+            assert sorted(_output_ids(run)) == ["1", "2", "3"]
+        else:
+            assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("interrupted", "cancelled", ["cancelled"])
+            assert error == "This run was continued several times but could not finish, so it was stopped; run it again."
