@@ -20,7 +20,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     SurfaceCapability,
     eligibility_for,
 )
-from elspeth.web.composer.tool_dictionary.floor import assess_floor, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import SurfaceFacts, assess_floor, compile_floor
 from elspeth.web.composer.tool_dictionary.records import (
     SHARED_EXCEPTION,
     Binding,
@@ -40,6 +40,8 @@ from elspeth.web.composer.tool_dictionary.records import (
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     ClaimSelector,
     EntryDocument,
+    FindingBasis,
+    ImplementationBasis,
     ReviewedCase,
     ReviewedClaim,
     SharedDocument,
@@ -96,6 +98,16 @@ def _rule(tool: str, claim: ReviewedClaim) -> ClaimRule:
     return rule
 
 
+def _check_teaching(tool: str, claim: ReviewedClaim, facts: tuple[SurfaceFacts, ...]) -> None:
+    """A claim may quote the text that a model gets. Then every surface has to offer exactly those words."""
+    if not isinstance(claim.basis, ImplementationBasis) or claim.basis.teaching is None:
+        return
+    quoted = " ".join(claim.basis.teaching.split())
+    for fact in facts:
+        if not any(quoted in " ".join(text.split()) for text in fact.teaching):
+            raise ValueError(f"claim quotes a text that is not offered: {tool}/{claim.id}: {fact.surface.member.path.value}")
+
+
 def _framing(claim: ReviewedClaim, cell: ProofCell, run: Run) -> tuple[Binding, RequirementAssessment, WitnessAssessment | None]:
     """A call whose arguments are not an object: does the caller get an answer to this call?"""
     case = CaseRef(SHARED_EXCEPTION, run.ref.case_id)
@@ -149,6 +161,10 @@ def assess_tool(
     callable_surfaces = {cell.surface: cell.capability for cell in floor if cell.capability in _CALLS and cell.surface in by_surface}
     for claim in entry.claims:
         if not isinstance(claim, ReviewedClaim):
+            continue
+        _check_teaching(tool, claim, facts)
+        if isinstance(claim.basis, FindingBasis):
+            # Nothing says yet what is right, so that no run can prove it. The claim stays owed.
             continue
         rule, ref = _rule(tool, claim), ClaimRef(entry.namespace, claim.id)
         further = tuple(

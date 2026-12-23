@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 from pathlib import Path
 
@@ -68,11 +69,43 @@ class ClaimSelector(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class RulingBasis:
+    """The maintainer decided the rule. The text says what was decided, and no more."""
+
+    date: date
+    says: str
+
+
+@dataclass(frozen=True, slots=True)
+class ImplementationBasis:
+    """The implementation owner decides the rule. If a model is told the same, the sentence is quoted from its text."""
+
+    teaching: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class FindingBasis:
+    """Nothing settles the rule yet. Such a claim proves nothing."""
+
+    question: str
+
+
+@dataclass(frozen=True, slots=True)
+class SharedBasis:
+    """A shared claim is held to the base word for word, and names its review in one text."""
+
+    ruling: str
+
+
+type Basis = RulingBasis | ImplementationBasis | FindingBasis | SharedBasis
+
+
+@dataclass(frozen=True, slots=True)
 class ReviewedClaim:
     id: str
     kind: RequirementKind
     rule: str
-    ruling: str
+    basis: Basis
     implementation_owner: PythonOwnerRef
     assertion_id: str
     replaces: tuple[Replacement, ...]
@@ -254,6 +287,19 @@ def _exception(
     )
 
 
+def _basis(value: JsonValue) -> Basis:
+    """What a tool's claim rests on: exactly one of a ruling, its implementation owner, or an open question."""
+    row = _object(value, frozenset({"kind", "date", "says", "teaching", "question"}), frozenset({"kind"}))
+    kind, fields = _string(row["kind"]), row.keys() - {"kind"}
+    if kind == "ruling" and fields == {"date", "says"}:
+        return RulingBasis(date.fromisoformat(_string(row["date"])), _string(row["says"]))
+    if kind == "implementation" and fields <= {"teaching"}:
+        return ImplementationBasis(_string(row["teaching"]) if "teaching" in row else None)
+    if kind == "finding" and fields == {"question"}:
+        return FindingBasis(_string(row["question"]))
+    raise ValueError(f"claim basis has the wrong fields: {kind}: {sorted(fields)}")
+
+
 def parse_entry(path: Path) -> EntryDocument:
     return parse_entry_text(path.read_text(encoding="utf-8"), path.stem, source_root=path.parents[3])
 
@@ -284,8 +330,10 @@ def parse_entry_text(
     for value in _sequence(root["claims"]):
         row = _object(
             value,
-            frozenset({"id", "kind", "ruling", "rule", "implementation_owner", "assertion", "replaces", "cases", "exceptions", "applies"}),
-            frozenset({"id", "kind", "ruling"}),
+            frozenset(
+                {"id", "kind", "ruling", "basis", "rule", "implementation_owner", "assertion", "replaces", "cases", "exceptions", "applies"}
+            ),
+            frozenset({"id", "kind"}),
         )
         claim_id = _string(row["id"])
         kind = _string(row["kind"])
@@ -298,6 +346,9 @@ def parse_entry_text(
             raise ValueError(f"unknown claim kind: {kind}")
         if not {"rule", "implementation_owner", "assertion"} <= row.keys():
             raise ValueError("reviewed claim requires rule, owner and assertion")
+        source = "ruling" if namespace.value == "shared" else "basis"
+        if row.keys() & {"ruling", "basis"} != {source}:
+            raise ValueError(f"reviewed claim must name its {source} and nothing else as its source: {namespace.value}/{claim_id}")
         replacements = tuple(Replacement(_claim_ref(item)) for item in _sequence(row["replaces"])) if "replaces" in row else ()
         for replacement in replacements:
             if (replacement.old.namespace is SharedNamespace.SHARED) != (namespace.value == "shared"):
@@ -339,7 +390,7 @@ def parse_entry_text(
                 claim_id,
                 RequirementKind(kind),
                 _string(row["rule"]),
-                _string(row["ruling"]),
+                SharedBasis(_string(row["ruling"])) if source == "ruling" else _basis(row["basis"]),
                 _owner(row["implementation_owner"]),
                 _string(row["assertion"]),
                 replacements,

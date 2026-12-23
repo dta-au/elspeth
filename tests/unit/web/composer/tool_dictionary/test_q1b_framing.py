@@ -35,7 +35,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     Scenario,
     WitnessAssessment,
 )
-from elspeth.web.composer.tool_dictionary.yaml_contracts import ClaimSelector, parse_shared
+from elspeth.web.composer.tool_dictionary.yaml_contracts import ClaimSelector, SharedBasis, parse_shared
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
@@ -246,7 +246,7 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
     document = parse_shared(ENTRIES / "shared.yaml")
     (claim,) = document.claims
     assert claim.id == "framing.q1b_i" and claim.applies is ClaimSelector.WEB_PLANNER_FRAMING
-    assert claim.kind is RequirementKind.EVIDENCE and claim.ruling == "reviewed"
+    assert claim.kind is RequirementKind.EVIDENCE and claim.basis == SharedBasis("reviewed")
     assert claim.assertion_id == test_identifiable_framing.__name__
     assert resolve_owner(claim.implementation_owner, ROOT / "src") is pipeline_planner._plan_pipeline_inner
     snapshot = snapshot_live_registrars()

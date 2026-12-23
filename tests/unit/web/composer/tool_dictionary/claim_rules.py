@@ -131,6 +131,13 @@ def argument_refusal(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         return None
     shown = None
     for step in run.steps:
+        if step.unread and run.surface.member.path is EntryPath.WEB:
+            # The planner discards such a call, which the shared framing claim holds. An MCP client is answered by the
+            # protocol library. The Web answers it itself, and owes it the body that every argument refusal has.
+            answer = step.answer()
+            assert "success" in answer and answer["success"] is False, "the refusal does not say that the call failed"
+            assert "error_code" in answer and answer["error_code"] == step.actual["code"], "the refusal names no stable code"
+            assert answer["error"].strip()
         if not step.refused_arguments:
             continue
         assert step.admitted is None

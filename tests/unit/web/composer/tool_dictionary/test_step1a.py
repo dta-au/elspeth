@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import replace
+from datetime import date
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -26,11 +27,16 @@ from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, Schem
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     Backlog,
     BacklogMember,
+    Basis,
     EntryDocument,
+    FindingBasis,
+    ImplementationBasis,
     InventoryClaim,
     ReviewedClaim,
+    RulingBasis,
     parse_backlog,
     parse_entry,
+    parse_entry_text,
     parse_shared,
 )
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
@@ -389,7 +395,7 @@ def test_f23_flat_input_defaults_to_semantic_input(tmp_path: Path) -> None:
     path = tmp_path / "sample.yaml"
     path.write_text(
         "schema_version: 1\nnamespace: sample\nclaims:\n"
-        "  - id: effects.empty_patch\n    kind: effects\n    ruling: reviewed\n    rule: Preserve equal content.\n"
+        "  - id: effects.empty_patch\n    kind: effects\n    basis: {kind: implementation}\n    rule: Preserve equal content.\n"
         "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
         "    assertion: metadata_empty_patch\n    cases:\n"
         "      - id: empty_patch\n        recipe: metadata.saved_description.v1\n"
@@ -406,7 +412,7 @@ def test_f13_exception_without_captured_witness_refused(tmp_path: Path) -> None:
     path = tmp_path / "sample.yaml"
     path.write_text(
         "schema_version: 1\nnamespace: sample\nclaims:\n"
-        "  - id: effects.empty_patch\n    kind: effects\n    ruling: reviewed\n    rule: Preserve equal content.\n"
+        "  - id: effects.empty_patch\n    kind: effects\n    basis: {kind: implementation}\n    rule: Preserve equal content.\n"
         "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
         "    assertion: metadata_empty_patch\n    cases: []\n"
         "    exceptions:\n      - id: observed_mismatch\n        witness_case: empty_patch\n"
@@ -416,3 +422,37 @@ def test_f13_exception_without_captured_witness_refused(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="exception witness observation missing"):
         parse_entry(path)
+
+
+@pytest.mark.parametrize(
+    ("source", "basis"),
+    [
+        (
+            "basis: {kind: ruling, date: '2026-12-06', says: One contract on every path.}",
+            RulingBasis(date(2026, 12, 6), "One contract on every path."),
+        ),
+        ("basis: {kind: implementation}", ImplementationBasis(None)),
+        ("basis: {kind: implementation, teaching: Returns the reference.}", ImplementationBasis("Returns the reference.")),
+        ("basis: {kind: finding, question: 'Which path is right?'}", FindingBasis("Which path is right?")),
+        ("ruling: reviewed", None),
+        ("ruling: reviewed\n    basis: {kind: implementation}", None),
+        ("basis: {kind: ruling, says: One contract on every path.}", None),
+        ("basis: {kind: ruling, date: last week, says: One contract on every path.}", None),
+        ("basis: {kind: ruling, date: '2026-12-06', says: One contract., teaching: Returns the reference.}", None),
+        ("basis: {kind: implementation, date: '2026-12-06'}", None),
+        ("basis: {kind: finding}", None),
+        ("basis: {kind: custom}", None),
+    ],
+)
+def test_a_tool_claim_names_exactly_one_source(source: str, basis: Basis | None) -> None:
+    text = (
+        f"schema_version: 1\nnamespace: sample\nclaims:\n  - id: effects.empty_patch\n    kind: effects\n    {source}\n"
+        "    rule: Preserve equal content.\n    assertion: metadata_empty_patch\n    implementation_owner:\n"
+        "      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
+    )
+    if basis is None:
+        with pytest.raises(ValueError):
+            parse_entry_text(text, "sample")
+        return
+    (claim,) = parse_entry_text(text, "sample").claims
+    assert isinstance(claim, ReviewedClaim) and claim.basis == basis

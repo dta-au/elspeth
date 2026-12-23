@@ -12,21 +12,33 @@ from typing import Any
 import pytest
 
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot, inventory_records
-from elspeth.web.composer.tool_dictionary.eligibility import EntryPath
-from elspeth.web.composer.tool_dictionary.floor import Presence
+from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, eligibility_for
+from elspeth.web.composer.tool_dictionary.floor import Presence, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
-from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryRecord, ProofCell, RequirementKind, Scenario
+from elspeth.web.composer.tool_dictionary.records import (
+    ClaimRef,
+    FloorAssessment,
+    InventoryRecord,
+    ProofCell,
+    RequirementKind,
+    Scenario,
+    evaluate_inventory,
+)
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     CaseInputs,
     EntryDocument,
+    FindingBasis,
+    ImplementationBasis,
     ObservationBinding,
     ReviewedCase,
     ReviewedClaim,
     parse_shared,
 )
+from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from tests.unit.web.composer.tool_dictionary import carried_envelope, facts
 from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
+from tests.unit.web.composer.tool_dictionary.claim_rules import Ground
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, decode_runs
 from tests.unit.web.composer.tool_dictionary.observations import case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
@@ -57,7 +69,7 @@ def _claim(assertion: str, cases: tuple[str, ...], runs: tuple[Run, ...]) -> Rev
         named = tuple(ObservationBinding(case, run.ref.variant_id) for run in runs if run.ref.case_id == case)
         rows.append(ReviewedCase(case, "observe_case", assertion, CaseInputs(text, text, text), named))
     kind = RULES[assertion].kind
-    return ReviewedClaim(f"{kind.value}.{assertion}", kind, "rule", "ruling", _OWNER, assertion, (), tuple(rows), ())
+    return ReviewedClaim(f"{kind.value}.{assertion}", kind, "rule", ImplementationBasis(None), _OWNER, assertion, (), tuple(rows), ())
 
 
 def _entry(runs: tuple[Run, ...], claims: dict[str, tuple[str, ...]] | None = None) -> EntryDocument:
@@ -256,3 +268,70 @@ async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_
         _assess(live, _altered(discarded, "array", "planner.none", answer), entry)
     with pytest.raises(ValueError, match="unexplained change"):
         _assess(live, _altered(discarded, "array", "planner.none", lambda step: step["actual"].update(code="other")), entry)
+
+
+def test_an_open_question_proves_nothing_and_stays_owed(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
+    entry = _entry(runs)
+    settled = _claim("reads_only", ("read", "extra"), runs)
+    question = replace(settled, id="effects.open", basis=FindingBasis("Which path is right?"))
+    alone = replace(entry, claims=tuple(question if claim.id == settled.id else claim for claim in entry.claims))
+    assert {cell.kind for cell in _owed(_assess(live, runs, alone))} == {RequirementKind.EFFECTS}
+    # Another claim meets the same obligations. The question is still open, so that the tool is not verified.
+    beside = replace(entry, claims=(*entry.claims, question))
+    result = _assess(live, runs, beside)
+    assert not _owed(result)
+    assert ClaimRef(_TOOL, "effects.open") in evaluate_inventory(_record(live, beside), result).outstanding
+
+
+def test_a_quoted_text_has_to_be_offered_on_every_path(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
+    entry = _entry(runs, {"reads_only": ("read",)})
+    (claim,) = entry.claims
+    assert isinstance(claim, ReviewedClaim)
+    (offered,) = (tool.description for tool in _REGISTERED_TOOLS if tool.name == _TOOL.value)
+    for text, refused in ((offered, False), (offered + " It also saves it.", True)):
+        quoted = replace(entry, claims=(replace(claim, basis=ImplementationBasis(text)),))
+        if refused:
+            with pytest.raises(ValueError, match="quotes a text that is not offered"):
+                _assess(live, runs, quoted)
+        else:
+            _assess(live, runs, quoted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "fault"),
+    [
+        ({"success": False, "error_code": "wire_not_object", "error": "Send one object."}, None),
+        ({"error": "Send one object."}, "does not say that the call failed"),
+        ({"success": False, "error": "Send one object."}, "names no stable code"),
+        ({"success": False, "error_code": "schema_validation", "error": "Send one object."}, "names no stable code"),
+    ],
+    ids=["complete", "bare", "no-code", "other-code"],
+)
+async def test_the_web_owes_an_unread_call_the_same_refusal_body(
+    live: RegistrarSnapshot, tmp_path: Path, answer: dict[str, Any], fault: str | None
+) -> None:
+    observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "array"))
+    discarded = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")
+
+    def answered(step: dict[str, Any]) -> None:
+        step["actual"].update(boundary="web", code="wire_not_object")
+        block = {"role": "tool", "call_id": step["call_id"], "text": json.dumps(answer)}
+        step["wire"] = {"availability": "present", "blocks": [block], "sdk_is_error": None}
+
+    (planner,) = (run for run in _altered(discarded, "array", "planner.none", answered) if run.ref.variant_id == "planner.none")
+    record = _record(live, _entry(discarded, {}))
+    fact = next(
+        fact
+        for fact in facts.surface_facts(live, record)
+        if fact.surface.member.path is EntryPath.WEB and fact.surface.member.dialect is planner.surface.member.dialect
+    )
+    web = replace(planner, surface=fact.surface)
+    floor = compile_floor(record, eligibility_for(live, _TOOL.value), facts.surface_facts(live, record))
+    cell = next(cell for cell in floor if cell.surface == fact.surface and cell.kind is RequirementKind.REFUSAL)
+    check, ground = RULES["argument_refusal"].check, Ground(live, _TOOL.value, fact)
+    if fault is None:
+        check(web, cell, ground)
+    else:
+        with pytest.raises(AssertionError, match=fault):
+            check(web, cell, ground)

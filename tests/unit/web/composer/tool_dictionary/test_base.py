@@ -16,6 +16,7 @@ from elspeth.web.composer.tool_dictionary.owners import REGISTRAR_OWNERS, Python
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, FloorAssessment, InventoryVerdict, RequirementKind, evaluate_inventory
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     EntryDocument,
+    ImplementationBasis,
     InventoryClaim,
     Replacement,
     ReviewedClaim,
@@ -31,7 +32,7 @@ _BACKLOG = b"schema_version: 1\noutstanding:\n  - tool: set_metadata\n    claim:
 _REPLACED_BACKLOG = _BACKLOG.replace(b"qualification.complete", b"effects.empty_patch")
 _REPLACED_ENTRY = (
     "schema_version: 1\nnamespace: set_metadata\nclaims:\n"
-    "  - id: effects.empty_patch\n    kind: effects\n    ruling: reviewed\n"
+    "  - id: effects.empty_patch\n    kind: effects\n    basis: {kind: implementation}\n"
     "    rule: Preserve equal content.\n"
     "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n"
     "      qualname: get_tool_definitions\n"
@@ -255,7 +256,7 @@ def test_g4_reviewed_replacement_retains_old_base_identity(tmp_path: Path) -> No
         "effects.empty_patch",
         RequirementKind.EFFECTS,
         "Preserve equal content.",
-        "reviewed",
+        ImplementationBasis(None),
         PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
         "metadata_empty_patch",
         (Replacement(ClaimRef(ToolId("set_metadata"), "qualification.complete")),),
@@ -287,7 +288,7 @@ def test_g4_modified_carried_replacement_refused(tmp_path: Path) -> None:
 def test_g4_second_relation_to_carried_old_refused(tmp_path: Path, new_first: bool, addition_note: bool) -> None:
     repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=_REPLACED_ENTRY)
     new_claim = (
-        "  - id: effects.new\n    kind: effects\n    ruling: reviewed\n"
+        "  - id: effects.new\n    kind: effects\n    basis: {kind: implementation}\n"
         "    rule: New effect.\n    implementation_owner:\n"
         "      module: elspeth.web.composer.tools._dispatch\n"
         "      qualname: get_tool_definitions\n"
@@ -328,7 +329,7 @@ _INVENTORY_ROW = "  - id: qualification.complete\n    kind: inventory\n    rulin
 
 def _reviewed_row(claim_id: str, *olds: str) -> str:
     row = (
-        f"  - id: {claim_id}\n    kind: effects\n    ruling: reviewed\n    rule: Reviewed {claim_id}.\n"
+        f"  - id: {claim_id}\n    kind: effects\n    basis: {{kind: implementation}}\n    rule: Reviewed {claim_id}.\n"
         "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n"
         "      qualname: get_tool_definitions\n"
         f"    assertion: metadata_{claim_id.replace('.', '_')}\n"
@@ -858,7 +859,7 @@ def test_g4_cross_tool_replacement_reads_old_entry_witness_from_base(tmp_path: P
     # site); its exception witness must go through the same merge-base reader and decoder.
     old_entry = (
         "schema_version: 1\nnamespace: list_sources\nclaims:\n"
-        "  - id: effects.old_other\n    kind: effects\n    ruling: reviewed\n    rule: Old other.\n"
+        "  - id: effects.old_other\n    kind: effects\n    basis: {kind: implementation}\n    rule: Old other.\n"
         "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
         "    assertion: old_other\n    cases: []\n"
         "    exceptions:\n      - id: observed_mismatch\n        witness_case: empty_patch\n"
@@ -913,7 +914,7 @@ def test_g4_replacement_requires_old_base_identity(tmp_path: Path) -> None:
         "effects.empty_patch",
         RequirementKind.EFFECTS,
         "Preserve equal content.",
-        "reviewed",
+        ImplementationBasis(None),
         PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
         "metadata_empty_patch",
         (Replacement(ClaimRef(ToolId("set_metadata"), "qualification.missing")),),
