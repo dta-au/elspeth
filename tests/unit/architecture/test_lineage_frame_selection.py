@@ -372,7 +372,7 @@ _CURSOR_EXCEPTIONS: dict[tuple[str, str], str] = {
     (
         "engine/processor.py",
         "RowProcessor._complete_committed_aggregation_residual",
-    ): "Rebuilds the work items of a committed aggregation flush with the cursor that flush recorded.",
+    ): "Rebuilds the work items of a committed aggregation flush with that flush's cursor; an aggregation is refused inside every bound region.",
     (
         "engine/processor.py",
         "RowProcessor.released_row_union_items",

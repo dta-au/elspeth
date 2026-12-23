@@ -685,6 +685,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A run that stopped after an aggregation's result was saved and before its rows
+  went on can be resumed when the aggregation is behind a coalesce. The resume
+  failed because the rows still named the coalesce that they had left.
 - An LLM call that waits for the rate limiter is no longer sent after its
   worker stopped waiting for the row, for example because another worker took
   the row over. The run also ends without waiting for the limiter then.
