@@ -19,7 +19,12 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.landscape import unanswered
 from elspeth.core.landscape.database import SQLiteBeginBusy
-from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
+from elspeth.core.landscape.errors import (
+    LandscapePostCommitError,
+    LandscapeRecordError,
+    LandscapeRecordNotFoundError,
+    SinkEffectLeaseLiveError,
+)
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.core.landscape.source_lifecycle import incomplete_sources
 from elspeth.core.landscape.unanswered import store_unanswered_reason, watch_engine_errors
@@ -165,6 +170,49 @@ def test_a_finding_inside_a_group_is_still_a_finding(tmp_path: Path) -> None:
         assert store_unanswered_reason(_while_handling(group, _failed_statement(engine, "busy", tmp_path))) is None
     harmless = ExceptionGroup("together", [plugin_error, _wrapped(PayloadContentionError("the lock was not obtained"))])
     assert store_unanswered_reason(_while_handling(harmless, _failed_statement(engine, "busy", tmp_path))) == "lock"
+
+
+def test_a_group_is_no_answer_only_when_every_member_is(tmp_path: Path) -> None:
+    engine = _engine(tmp_path, "audit.db")
+    watch_engine_errors(engine)
+    held = _failed_statement(engine, "busy", tmp_path)
+    ledger = _wrapped(PayloadDeadlineError("the step used up its time"))
+
+    both = BaseExceptionGroup("together", [held, ledger])
+    assert store_unanswered_reason(both) == "lock"
+    assert store_unanswered_reason(ExceptionGroup("outer", [ExceptionGroup("inner", [ledger]), held])) == "deadline"
+    for wrapper in (AuditIntegrityError, LandscapeRecordError):
+        assert store_unanswered_reason(_wrapped(both, wrapper)) == "lock"
+
+    for answer in (_failed_statement(engine, "full", tmp_path), RuntimeError("a plugin failed"), AuditIntegrityError("a finding")):
+        mixed = ExceptionGroup("together", [held, answer])
+        assert store_unanswered_reason(mixed) is None
+        assert store_unanswered_reason(_wrapped(mixed)) is None
+
+
+def test_a_group_that_leads_back_to_itself_is_judged_once(tmp_path: Path) -> None:
+    """An error may be raised from a group that it is a member of."""
+    first = AuditIntegrityError("the failure could not be recorded")
+    group = ExceptionGroup("together", [first, PayloadContentionError("the lock was not obtained")])
+    first.__cause__ = group
+
+    assert store_unanswered_reason(first) is None
+    assert store_unanswered_reason(group) is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        SinkEffectLeaseLiveError("another worker owns this effect"),
+        LandscapeRecordNotFoundError("the row is not there"),
+    ],
+)
+def test_a_record_error_with_a_meaning_of_its_own_is_an_answer(tmp_path: Path, answer: LandscapeRecordError) -> None:
+    engine = _engine(tmp_path, "audit.db")
+    watch_engine_errors(engine)
+    answer.__cause__ = _failed_statement(engine, "busy", tmp_path)
+
+    assert store_unanswered_reason(answer) is None
 
 
 @pytest.mark.parametrize("kind", ["full", "corrupt"])

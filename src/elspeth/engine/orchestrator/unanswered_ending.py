@@ -55,10 +55,10 @@ def leaves_run_for_successor[SourceKey](
     if heartbeat_failure is not None and store_unanswered_reason(heartbeat_failure) is None:
         return False
     # The audit database is the thing that failed, so it cannot hold this. A
-    # pool that had no free connection does not say whose it was, so the text
-    # names no database.
+    # pool that had no free connection does not say whose it was, and a payload
+    # step also waits for the payload folder, so the text names neither.
     logger.warning(
-        "A database gave no answer (%s) to run %r; the run is left RUNNING for a successor and nothing is recorded as failed",
+        "Storage gave no answer (%s) to run %r; the run is left RUNNING for a successor and nothing is recorded as failed",
         reason,
         run_id,
     )

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from threading import Event
+from threading import Event, Lock
 
 from elspeth.contracts.errors import OrchestrationInvariantError
 
@@ -121,22 +121,31 @@ class CallerLatch:
     apart. Only identity can.
 
     A refusal is final: it is raised again and the caller is not asked again.
+    The check raises only when the caller's authority is gone or cannot be
+    shown, so every ``Exception`` it raises is one. An interrupt that arrives
+    while the check runs is not the caller's answer and is not kept.
+
+    Several threads may ask. The first refusal is the one that all of them
+    raise, so each can recognise it.
     """
 
-    __slots__ = ("_check", "_refusal")
+    __slots__ = ("_check", "_lock", "_refusal")
 
     def __init__(self, check: Callable[[], None]) -> None:
         self._check = check
-        self._refusal: BaseException | None = None
+        self._lock = Lock()
+        self._refusal: Exception | None = None
 
     def __call__(self) -> None:
-        if self._refusal is not None:
-            raise self._refusal
-        try:
-            self._check()
-        except BaseException as exc:
-            self._refusal = exc
-            raise
+        if self._refusal is None:
+            try:
+                self._check()
+                return
+            except Exception as exc:
+                with self._lock:
+                    if self._refusal is None:
+                        self._refusal = exc
+        raise self._refusal
 
     def raised(self, error: BaseException) -> bool:
         """Whether ``error`` is the caller's refusal itself."""

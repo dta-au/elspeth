@@ -79,6 +79,23 @@ def test_a_caller_latch_knows_its_own_refusal_and_keeps_it() -> None:
     assert caller_latch(None) is None
 
 
+def test_an_interrupt_during_the_check_is_not_kept_as_the_callers_refusal() -> None:
+    answers: list[BaseException | None] = [KeyboardInterrupt(), None]
+
+    def check() -> None:
+        answer = answers.pop(0)
+        if answer is not None:
+            raise answer
+
+    latch = CallerLatch(check)
+    with pytest.raises(KeyboardInterrupt) as interrupt:
+        latch()
+
+    assert not latch.raised(interrupt.value)
+    latch()
+    assert answers == []
+
+
 def test_shutdown_signal_reads_absent_clear_and_set() -> None:
     event = Event()
     assert shutdown_requested(None) is False

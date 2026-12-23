@@ -256,6 +256,34 @@ class TestRetryManager:
         assert raised.value is refusal
         assert calls == [1]
 
+    def test_two_workers_that_are_refused_at_once_both_leave_with_the_callers_refusal(self) -> None:
+        """Each check fails with an error object of its own. Neither is counted, and both workers report the same one."""
+        both_ask = threading.Barrier(2, timeout=30)
+
+        def refuse() -> None:
+            both_ask.wait()
+            raise TimeoutError("lease")
+
+        latch = CallerLatch(refuse)
+        manager = RetryManager(RuntimeRetryConfig.no_retry())
+        left_with: list[BaseException] = []
+
+        def work() -> None:
+            try:
+                manager.execute_with_retry(latch, is_retryable=lambda _error: True, check_coordination_latch=latch)
+            except Exception as exc:
+                left_with.append(exc)
+
+        workers = [threading.Thread(target=work) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+
+        assert [type(error) for error in left_with] == [TimeoutError, TimeoutError]
+        assert left_with[0] is left_with[1]
+        assert latch.raised(left_with[0])
+
     def test_shutdown_before_backoff_does_not_emit_retry_callback(self) -> None:
         """Cancellation at the backoff boundary must not audit a retry that cannot start."""
         manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=30.0, max_delay=30.0, jitter=0.0, exponential_base=2.0))

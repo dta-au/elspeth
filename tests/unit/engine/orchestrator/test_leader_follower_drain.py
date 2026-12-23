@@ -29,6 +29,10 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.errors import RunWorkerEvictedError
 from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
 
+# Every scripted wait here ends after a few rounds. Both loops ask for peer leases in
+# every round, so a loop that lost its way out fails its test and does not run on.
+_MOST_QUESTIONS = 100
+
 
 class _FakeProcessor:
     """State-driven fake of the narrow processor surface the drain polls."""
@@ -40,11 +44,14 @@ class _FakeProcessor:
         self.owners = ["peer-a"]
         self.reap_count = 0
         self.on_reap: Callable[[_FakeProcessor], None] | None = None
+        self.questions = 0
 
     def peer_lease_wait_budget_seconds(self) -> float:
         return self.wait_budget
 
     def has_peer_active_leases(self) -> bool:
+        self.questions += 1
+        assert self.questions <= _MOST_QUESTIONS, "the loop has no way out"
         return self.peer_active
 
     def has_scheduled_work(self) -> bool:

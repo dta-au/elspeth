@@ -27,7 +27,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.core.landscape.database import SQLiteBeginBusy
-from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, transient_reason
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 
@@ -107,6 +107,27 @@ def store_unanswered_reason(exc: BaseException) -> UnansweredReason | None:
 
 
 def _reason(exc: BaseException) -> UnansweredReason | None:
+    """Judge an error, or a group of errors that ended the work together.
+
+    A group is named, by its first member, when each member is: the database
+    gave no answer to several askers at once. One member that is an answer or
+    a finding makes the whole group an answer.
+    """
+    if not isinstance(exc, BaseExceptionGroup):
+        return _single_reason(exc)
+    reasons = [_single_reason(member, in_group=True) for member in _members(exc)]
+    return None if None in reasons else reasons[0]
+
+
+def _members(group: BaseExceptionGroup) -> Iterator[BaseException]:
+    for member in group.exceptions:
+        if isinstance(member, BaseExceptionGroup):
+            yield from _members(member)
+        else:
+            yield member
+
+
+def _single_reason(exc: BaseException, *, in_group: bool = False) -> UnansweredReason | None:
     """Judge one error by its owned class. At most two wrappers are opened, each once and in this order:
 
     - an ``AuditIntegrityError``. While the database is still away the engine
@@ -118,13 +139,23 @@ def _reason(exc: BaseException) -> UnansweredReason | None:
       written before the database went away. A process that dies at that point
       leaves the same record, and a successor continues from it.
 
-    Both are judged by their direct cause.
+    Both are judged by their direct cause. A group may be that cause, but not
+    below a member of another group: a cause can lead back to its own group.
     """
     if type(exc) is contract_errors.AuditIntegrityError:
         wrapped = exc.__cause__
-        return None if wrapped is None or type(wrapped) is contract_errors.AuditIntegrityError else _reason(wrapped)
-    if isinstance(exc, LandscapeRecordError):
-        return None if exc.__cause__ is None else _unwrapped_reason(exc.__cause__)
+        if wrapped is None or type(wrapped) is contract_errors.AuditIntegrityError:
+            return None
+        if isinstance(wrapped, BaseExceptionGroup):
+            return None if in_group else _reason(wrapped)
+        return _single_reason(wrapped, in_group=in_group)
+    # Exact classes here too: another worker that owns an effect, or a row that
+    # is not there, is an answer whatever it was raised from.
+    if type(exc) in (LandscapeRecordError, LandscapePostCommitError):
+        wrapped = exc.__cause__
+        if isinstance(wrapped, BaseExceptionGroup):
+            return None if in_group else _reason(wrapped)
+        return None if wrapped is None else _unwrapped_reason(wrapped)
     return _unwrapped_reason(exc)
 
 

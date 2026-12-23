@@ -22,10 +22,10 @@ from time import monotonic
 from typing import Any
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import Connection, delete, event, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
-from elspeth.contracts import CallStatus, CallType, PipelineRow, RunStatus
+from elspeth.contracts import BatchStatus, CallStatus, CallType, Determinism, PipelineRow, RunStatus
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, LeaderInfo, StoreUnansweredPolicy
@@ -39,10 +39,19 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
+from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import RunSourceLifecycleState, token_work_items_table
+from elspeth.core.landscape.schema import (
+    RunSourceLifecycleState,
+    aggregation_result_members_table,
+    aggregation_result_outputs_table,
+    aggregation_results_table,
+    batches_table,
+    token_work_items_table,
+)
+from elspeth.core.landscape.unanswered import store_unanswered_reason
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -52,6 +61,7 @@ from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
 from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceLifecycleRecorder
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.transforms.batch_stats import BatchStats
 from tests.e2e.recovery.harness import (
     _DEFAULT_LEASE_SECONDS,
     _SOURCE_ROWS,
@@ -67,6 +77,7 @@ from tests.e2e.recovery.harness import (
 from tests.fixtures.landscape import expire_leader_seat, expire_worker
 from tests.fixtures.landscape_outage import HeldWriteLock, SqliteFault, StatementFault, real_sqlite_error
 from tests.fixtures.plugins import CollectSink
+from tests.integration.pipeline import test_barrier_hold_payload as barrier
 
 _PENDING_ROW = {"id": 3, "value": 30}
 # A failed statement reaches the caller as the driver's error or, from a
@@ -406,6 +417,85 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
     _complete_and_check_output(crashed)
 
 
+@pytest.mark.parametrize("statements", [1, 10_000])
+def test_an_outage_right_after_a_batch_result_was_committed_does_not_run_the_batch_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statements: int
+) -> None:
+    """The result is on record, only its check met the outage. The successor goes on from the recorded result."""
+    monkeypatch.setattr(BatchStats, "determinism", Determinism.NON_DETERMINISTIC)
+    batches: list[int] = []
+    process = BatchStats.process
+
+    def count(self: BatchStats, rows: list[PipelineRow], ctx: Any) -> TransformResult:
+        batches.append(len(rows))
+        return process(self, rows, ctx)
+
+    monkeypatch.setattr(BatchStats, "process", count)
+    body, documents, _prefix = barrier._ARMS["aggregation"]
+    first = barrier.build_pipeline(tmp_path, body, documents)
+    fault = StatementFault(first["db"].engine, real_sqlite_error("busy", tmp_path / "faults"))
+    _answers_again_before_the_end(monkeypatch, fault)
+
+    def go_away_with_the_result(conn: Connection) -> None:
+        completed = select(batches_table.c.batch_id).where(batches_table.c.status == BatchStatus.COMPLETED.value)
+        if not fault.raised and conn.execute(completed).first() is not None:
+            fault.arm(statements)
+
+    event.listen(first["db"].engine, "commit", go_away_with_the_result)
+
+    with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)) as ended:
+        first["orchestrator"].run(
+            first["config"], graph=first["graph"], settings=first["settings"], payload_store=first["payload_store"], store_unanswered=_LEAVE
+        )
+
+    assert fault.raised >= 1, ended.value
+    (run,) = RecorderFactory(first["db"]).run_lifecycle.list_runs()
+    assert run.status is RunStatus.RUNNING, repr(ended.value)
+    assert not first["output_path"].exists()
+    assert batches == [len(documents)]
+    url = first["db"].connection_string
+    first["db"].close()
+
+    with LandscapeDB.from_url(url, create_tables=False) as db:
+        successor = barrier.build_pipeline(tmp_path, body, documents, db=db)
+        assert barrier.resume_pipeline(successor).status is RunStatus.COMPLETED
+        assert _duplicate_terminal_outcome_tokens(db, run.run_id) == []
+    assert batches == [len(documents)]
+    assert len(successor["output_path"].read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("receipt", ["differs", "is_missing"])
+def test_a_batch_result_that_reads_back_wrong_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt: str) -> None:
+    """The database answered, and its answer is not the result that was written. That is a finding, not an outage."""
+    monkeypatch.setattr(BatchStats, "determinism", Determinism.NON_DETERMINISTIC)
+    body, documents, _prefix = barrier._ARMS["aggregation"]
+    env = barrier.build_pipeline(tmp_path, body, documents)
+    damaged: list[str] = []
+
+    def damage_the_receipt(conn: Connection) -> None:
+        if damaged or (batch_id := conn.execute(select(aggregation_results_table.c.batch_id)).scalar()) is None:
+            return
+        damaged.append(batch_id)
+        if receipt == "differs":
+            conn.execute(update(aggregation_results_table).values(output_hash="0" * 64))
+            return
+        for table in (aggregation_result_members_table, aggregation_result_outputs_table, aggregation_results_table):
+            conn.execute(delete(table))
+
+    event.listen(env["db"].engine, "commit", damage_the_receipt)
+
+    with pytest.raises(LandscapePostCommitError) as ended:
+        env["orchestrator"].run(
+            env["config"], graph=env["graph"], settings=env["settings"], payload_store=env["payload_store"], store_unanswered=_LEAVE
+        )
+
+    assert len(damaged) == 1
+    assert type(ended.value.__cause__) is AuditIntegrityError
+    (run,) = RecorderFactory(env["db"]).run_lifecycle.list_runs()
+    assert run.status is RunStatus.FAILED
+    assert not env["output_path"].exists()
+
+
 def test_a_finding_that_could_not_be_recorded_during_an_outage_still_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The outage hides nothing: the error that was being handled when it began was about the audit record itself."""
     crashed = _crashed_with_one_pending_row(tmp_path)
@@ -543,6 +633,70 @@ def test_a_blip_after_a_fresh_run_has_read_its_input_leaves_the_run_for_a_succes
         assert successor.sink.results == _SOURCE_ROWS
     assert _status(left) is RunStatus.COMPLETED
     assert _duplicate_terminal_outcome_tokens(left.db, left.run_id) == []
+
+
+def test_a_blip_while_a_successful_operation_is_closed_leaves_the_run_for_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB
+) -> None:
+    """The source was read to its end. Only the closing of that operation met the outage."""
+    fresh = FreshRun.on(audit_db, tmp_path)
+    fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    complete = ExecutionRepository.complete_operation
+
+    def complete_operation(self: ExecutionRepository, **arguments: Any) -> None:
+        if arguments["status"] == "completed" and not fault.raised:
+            fault.arm()
+        complete(self, **arguments)
+
+    monkeypatch.setattr(ExecutionRepository, "complete_operation", complete_operation)
+
+    with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)) as ended:
+        fresh.start(store_unanswered=_LEAVE)
+
+    assert fault.raised == 1, ended.value
+    left = fresh.recorded()
+    assert _status(left) is RunStatus.RUNNING, repr(ended.value)
+    assert _seat_holder(left) is None
+
+    with _successor(left) as successor:
+        assert successor.resume() is RunStatus.COMPLETED
+        assert fresh.sink.results + successor.sink.results == _SOURCE_ROWS
+    assert _duplicate_terminal_outcome_tokens(left.db, left.run_id) == []
+
+
+@pytest.mark.parametrize(
+    ("first_error", "status"),
+    [
+        (AuditIntegrityError("a stored row does not match its hash"), RunStatus.FAILED),
+        (RuntimeError("the source broke off"), RunStatus.RUNNING),
+    ],
+    ids=["a_finding", "an_ordinary_error"],
+)
+def test_an_outage_while_a_failed_operation_is_closed_hides_no_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB, first_error: Exception, status: RunStatus
+) -> None:
+    """The record error leaves the operation, and what the operation failed with is still seen behind it.
+
+    An ordinary error is not on record. The run is as a process that died at that point would leave it.
+    """
+    fresh = FreshRun.on(audit_db, tmp_path)
+    fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    _answers_again_before_the_end(monkeypatch, fault)
+
+    def fail_as_the_database_goes_away() -> None:
+        fault.arm(10_000)
+        raise first_error
+
+    around_the_end_of_input(monkeypatch, after=fail_as_the_database_goes_away)
+
+    with pytest.raises(LandscapeRecordError) as ended:
+        fresh.start(store_unanswered=_LEAVE)
+
+    assert fault.raised >= 1
+    assert ended.value.__cause__ is not first_error
+    assert (store_unanswered_reason(ended.value) is None) is (status is RunStatus.FAILED)
+    assert _status(fresh.recorded()) is status, repr(ended.value)
+    assert _seat_holder(fresh.recorded()) is None
 
 
 def test_a_fresh_run_records_the_same_blip_as_failed_by_default(
