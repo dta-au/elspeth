@@ -21599,7 +21599,12 @@ def test_finalization_refuses_coordination_graph_mutants(finalization_source_uni
         ("from elspeth.contracts.payload_admission import", "from foreign import"),
         ("from elspeth.contracts.payload_identity import", "from foreign import"),
         ("rate_limit_policy_json=run.rate_limit_policy_json", "rate_limit_policy_json=other_policy"),
-        ("if row.rate_limit_policy_json != rate_limit_policy_json:", "if False:"),
+        ("if row.config_hash != config_hash:", "if False:"),
+        ("if not rate_limits.can_resume:", "if False:"),
+        (
+            "check_stored_rate_limit_policy(row.rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))",
+            "check_stored_rate_limit_policy(rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))",
+        ),
         (
             "from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy",
             "from foreign.policy import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy",
