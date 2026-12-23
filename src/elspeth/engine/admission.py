@@ -112,6 +112,33 @@ def shutdown_requested(shutdown_event: Event | None) -> bool:
     )
 
 
+def confirm_user_stop(check_coordination_latch: Callable[[], None] | None) -> None:
+    """With a stop in hand, ask the caller's latch before the stop is acted on.
+
+    A caller that has lost its authority over the run raises the same signal
+    as a user's stop, to make this worker stop. That is not a user's stop,
+    and nothing may be decided for a row or for the run in its name. The
+    latch raises when the caller's authority is gone, and that error leaves
+    the run RUNNING for whoever holds it now. A stop that the latch lets
+    through is a user's stop.
+    """
+    if check_coordination_latch is not None:
+        check_coordination_latch()
+
+
+def user_stop_requested(shutdown_event: Event | None, *, check_coordination_latch: Callable[[], None] | None) -> bool:
+    """Read the stop signal, and count it as a user's stop only after the caller's latch.
+
+    The latch is asked only when the signal is set (``confirm_user_stop``).
+    With no stop in hand there is nothing to tell apart, and a latch can cost
+    a write to the caller's own store.
+    """
+    if not shutdown_requested(shutdown_event):
+        return False
+    confirm_user_stop(check_coordination_latch)
+    return True
+
+
 def admit_work(shutdown_event: Event | None, *, check_coordination_latch: Callable[[], None] | None = None) -> AdmissionPermit | None:
     """Check authority before shutdown and admit one operation if still running.
 

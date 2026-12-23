@@ -188,6 +188,40 @@ class TestRetryManager:
         assert call_count == 1
         assert caught.value.__cause__ is failure
 
+    @pytest.mark.parametrize("lost", ["before_the_first_attempt", "in_an_attempt", "in_the_backoff_wait"])
+    def test_a_lost_authority_leaves_the_retry_as_itself(self, lost: str) -> None:
+        """The same signal stops the retrying; the caller's own refusal says that it was not a user's stop."""
+        manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=30.0, max_delay=30.0, jitter=0.0, exponential_base=2.0))
+        shutdown_event = threading.Event()
+        calls: list[int] = []
+
+        class LeaseLost(Exception):
+            pass
+
+        def refuse() -> None:
+            raise LeaseLost
+
+        def fails_once() -> None:
+            calls.append(1)
+            if lost == "in_an_attempt":
+                shutdown_event.set()
+            else:
+                threading.Timer(0.05, shutdown_event.set).start()
+            raise ValueError("transient provider failure")
+
+        if lost == "before_the_first_attempt":
+            shutdown_event.set()
+        with pytest.raises(LeaseLost):
+            manager.execute_with_retry(
+                fails_once,
+                # A refusal is never an outcome of the operation, so the retry rule must not see it.
+                is_retryable=lambda _error: True,
+                shutdown_event=shutdown_event,
+                check_coordination_latch=refuse,
+            )
+
+        assert len(calls) == (0 if lost == "before_the_first_attempt" else 1)
+
     def test_shutdown_before_backoff_does_not_emit_retry_callback(self) -> None:
         """Cancellation at the backoff boundary must not audit a retry that cannot start."""
         manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=30.0, max_delay=30.0, jitter=0.0, exponential_base=2.0))

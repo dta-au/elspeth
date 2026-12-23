@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from elspeth.contracts.errors import OrchestrationInvariantError
-from elspeth.engine.admission import admit_work, advance_source, shutdown_requested
+from elspeth.engine.admission import admit_work, advance_source, shutdown_requested, user_stop_requested
 
 
 def test_permit_admits_only_one_source_advance() -> None:
@@ -34,6 +34,25 @@ def test_authority_refusal_precedes_shutdown() -> None:
 
     with pytest.raises(OrchestrationInvariantError, match="authority refused"):
         admit_work(event, check_coordination_latch=refuse)
+
+
+def test_a_stop_is_the_users_only_after_the_callers_authority_was_asked() -> None:
+    event = Event()
+    asked: list[bool] = []
+
+    def refuse() -> None:
+        raise OrchestrationInvariantError("authority refused")
+
+    # No stop in hand: there is nothing to tell apart, and the caller is not asked.
+    assert user_stop_requested(event, check_coordination_latch=refuse) is False
+    assert user_stop_requested(None, check_coordination_latch=refuse) is False
+
+    event.set()
+    assert user_stop_requested(event, check_coordination_latch=lambda: asked.append(True)) is True
+    assert asked == [True]
+    assert user_stop_requested(event, check_coordination_latch=None) is True
+    with pytest.raises(OrchestrationInvariantError, match="authority refused"):
+        user_stop_requested(event, check_coordination_latch=refuse)
 
 
 def test_shutdown_signal_reads_absent_clear_and_set() -> None:

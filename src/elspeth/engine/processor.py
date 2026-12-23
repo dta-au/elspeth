@@ -181,7 +181,7 @@ from elspeth.core.landscape.scheduler_repository import (
 )
 from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from elspeth.engine.admission import OwedWork, WorkAdmissionRefused, WorkPrevented, shutdown_requested
+from elspeth.engine.admission import OwedWork, WorkAdmissionRefused, WorkPrevented, confirm_user_stop, shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
     AggregationExecutor,
@@ -466,6 +466,7 @@ class RowProcessor:
         follower_barrier_node_ids: frozenset[NodeID] | None = None,
         mode: ProcessorMode = ProcessorMode.LEADER,
         max_expand_group_width: int | None = None,
+        check_coordination_latch: Callable[[], None] | None = None,
     ) -> None:
         """Initialize processor.
 
@@ -596,6 +597,9 @@ class RowProcessor:
         self._source_plugin: SourceProtocol | None = source_plugin
         self._node_to_next: Mapping[NodeID, NodeID | None] = traversal.node_to_next
         self._retry_manager = retry_manager
+        # The caller's authority check. A stop that would decide a row is a
+        # user's stop only once this has let it through (confirm_user_stop).
+        self._check_coordination_latch = check_coordination_latch
         self._coalesce_executor = coalesce_executor
         self._coalesce_node_ids: dict[CoalesceName, NodeID] = dict(traversal.coalesce_node_map)
         # Explicit allowlist from the traversal context (elspeth-c522931bd1):
@@ -697,6 +701,7 @@ class RowProcessor:
             before_terminal_audit=self._heartbeat_active_claim,
             declared_input_proof=traversal.declared_input_proof,
             member_loss_specs=self.member_loss_specs,
+            check_coordination_latch=check_coordination_latch,
         )
         self._gate_executor = GateExecutor(
             execution,
@@ -2469,6 +2474,9 @@ class RowProcessor:
                     attempt=attempt_offset,
                 )
             except InterruptedError as e:
+                # About to become this row's error. A lost authority is never
+                # a row error, wherever inside the transform the stop was seen.
+                confirm_user_stop(self._check_coordination_latch)
                 state_id = stamped_node_state_id(e)
                 if isinstance(e, WorkAdmissionRefused) and state_id is None:
                     if allow_unstarted_shutdown:
@@ -2568,8 +2576,11 @@ class RowProcessor:
                 operation=execute_attempt,
                 is_retryable=is_retryable,
                 shutdown_event=ctx.shutdown_event,
+                check_coordination_latch=self._check_coordination_latch,
             )
         except InterruptedError as e:
+            # As in the single-attempt path: never a row error for a lost authority.
+            confirm_user_stop(self._check_coordination_latch)
             if (
                 allow_unstarted_shutdown
                 and isinstance(e, WorkAdmissionRefused)

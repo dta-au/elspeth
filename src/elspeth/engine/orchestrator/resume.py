@@ -94,7 +94,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
-from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
+from elspeth.engine.admission import record_work_prevented, user_stop_requested, work_was_prevented
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.executors.sink import validate_original_header_target
@@ -253,6 +253,7 @@ def run_resume_processing_loop(
     *,
     shutdown_event: threading.Event | None = None,
     flush_end_of_input: bool = True,
+    check_coordination_latch: Callable[[], None] | None = None,
 ) -> bool:
     """Re-drive a resumed run's durable scheduler work, then flush barriers at end of input.
 
@@ -287,7 +288,7 @@ def run_resume_processing_loop(
     # A stop already requested is honoured before any sweep or end-of-input
     # flush, so restored barrier state stays pending for the next checkpoint
     # instead of being failed or flushed to sinks.
-    stop_at_entry = shutdown_requested(shutdown_event)
+    stop_at_entry = user_stop_requested(shutdown_event, check_coordination_latch=check_coordination_latch)
 
     # elspeth-0bffbd1af1 / elspeth-321f335ff2: restored pending groups carry
     # backdated arrival anchors, so a group whose timeout expired during
@@ -304,7 +305,11 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
         )
 
-    if not stop_at_entry and not shutdown_requested(shutdown_event) and row_union_executor is not None:
+    if (
+        not stop_at_entry
+        and not user_stop_requested(shutdown_event, check_coordination_latch=check_coordination_latch)
+        and row_union_executor is not None
+    ):
         handle_row_union_timeouts(
             row_union_executor=row_union_executor,
             processor=processor,
@@ -329,7 +334,7 @@ def run_resume_processing_loop(
     # recorded rows it left waiting, and barrier state the skipped sweeps and
     # end-of-input flush would have resolved is read here. A stop that
     # prevented nothing does not interrupt.
-    if shutdown_requested(shutdown_event) and processor.owed_barrier_work().any:
+    if user_stop_requested(shutdown_event, check_coordination_latch=check_coordination_latch) and processor.owed_barrier_work().any:
         record_work_prevented(processor.work_prevented)
     interrupted_by_shutdown = work_was_prevented(processor.work_prevented)
     if not interrupted_by_shutdown and flush_end_of_input:
@@ -346,6 +351,7 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
             coalesce_executor=coalesce_executor,
             coalesce_node_map=coalesce_node_map,
+            check_coordination_latch=check_coordination_latch,
         )
 
         if work_was_prevented(processor.work_prevented):
@@ -1443,6 +1449,7 @@ class ResumeCoordinator:
                 barrier_restore=barrier_restore,
                 shutdown_event=shutdown_event,
                 coordination_token=coordination_token,
+                check_coordination_latch=check_coordination_latch,
             )
 
             loop_ctx = LoopContext(
@@ -1498,12 +1505,13 @@ class ResumeCoordinator:
                         loop_ctx,
                         shutdown_event=shutdown_event,
                         flush_end_of_input=False,
+                        check_coordination_latch=check_coordination_latch,
                     )
                     snapshot_aggregations = dict(run_ctx.agg_transform_lookup)
                     snapshot_coalesce_nodes = dict(run_ctx.coalesce_node_map)
                 quarantine_router = QuarantineRouter(ceremony=self._ceremony)
                 for source_name, source_id, row_index, source_row in source_snapshot_rows:
-                    if shutdown_requested(shutdown_event):
+                    if user_stop_requested(shutdown_event, check_coordination_latch=check_coordination_latch):
                         # This snapshot row and any after it are not ingested.
                         record_work_prevented(run_ctx.processor.work_prevented)
                         break
@@ -1534,6 +1542,7 @@ class ResumeCoordinator:
                             ctx=run_ctx.ctx,
                             pending_tokens=loop_ctx.pending_tokens,
                             agg_transform_lookup=snapshot_aggregations,
+                            check_coordination_latch=check_coordination_latch,
                         )
                         loop_ctx.counters.accumulate_flush_result(timeout_result)
                         results = run_ctx.processor.process_row(
@@ -1557,6 +1566,7 @@ class ResumeCoordinator:
                             ctx=run_ctx.ctx,
                             pending_tokens=loop_ctx.pending_tokens,
                             agg_transform_lookup=snapshot_aggregations,
+                            check_coordination_latch=check_coordination_latch,
                         )
                         loop_ctx.counters.accumulate_flush_result(timeout_result)
                     if run_ctx.coalesce_executor is not None:
@@ -1578,6 +1588,7 @@ class ResumeCoordinator:
                 interrupted = run_resume_processing_loop(
                     loop_ctx,
                     shutdown_event=shutdown_event,
+                    check_coordination_latch=check_coordination_latch,
                 )
 
                 # 4. Flush + write sinks with checkpoint advancement

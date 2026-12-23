@@ -42,6 +42,8 @@ from elspeth.engine.retry import RetryManager
 from elspeth.engine.scheduler_drain import ProcessorMode
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from elspeth.contracts import RouteDestination
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
@@ -103,6 +105,7 @@ class ProcessorFactory:
         payload_store: PayloadStore,
         barrier_restore: BarrierJournalRestoreContext | None = None,
         coordination_token: CoordinationToken | None = None,
+        check_coordination_latch: Callable[[], None] | None = None,
     ) -> tuple[RowProcessor, dict[CoalesceName, NodeID], CoalesceExecutor | None]:
         """Build a leader-mode RowProcessor with all supporting infrastructure.
 
@@ -134,6 +137,7 @@ class ProcessorFactory:
             coalesce_completed_keys_limit=self._coalesce_completed_keys_limit,
             barrier_restore=barrier_restore,
             coordination_token=coordination_token,
+            check_coordination_latch=check_coordination_latch,
         )
 
 
@@ -165,6 +169,7 @@ def build_row_processor(
     coordination_token: CoordinationToken | None = None,
     member_token: WorkerMembershipToken | None = None,
     follower_retry_config: RuntimeRetryConfig | None = None,
+    check_coordination_latch: Callable[[], None] | None = None,
 ) -> tuple[RowProcessor, dict[CoalesceName, NodeID], CoalesceExecutor | None]:
     """Build a RowProcessor with all supporting infrastructure.
 
@@ -506,6 +511,7 @@ def build_row_processor(
         scheduler_heartbeat_seconds=scheduler_heartbeat_seconds,
         coordination_token=coordination_token,
         member_token=member_token,
+        check_coordination_latch=check_coordination_latch,
         # §C.2 path 1 (slice 4): leader housekeeping sweep — evict dead
         # non-leader members then reap their expired item leases. None for a
         # follower or tokenless direct construction; absence never selects

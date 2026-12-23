@@ -52,8 +52,10 @@ from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegi
 from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
+from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts, flush_remaining_aggregation_buffers
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
 from elspeth.engine.orchestrator.core import Orchestrator
+from elspeth.engine.orchestrator.leader_drain import run_end_of_input_barrier_flush
 from elspeth.engine.orchestrator.resume import _ResumeAuditSnapshot, run_resume_processing_loop, setup_resume_context
 from elspeth.engine.orchestrator.run_state import LoopContext, LoopResult, ResumeState, _RunFailedWithPartialResultError
 from elspeth.engine.orchestrator.types import ExecutionCounters
@@ -971,6 +973,61 @@ class TestResumeFinalizesAsFailed:
         interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, flush_end_of_input=False)
 
         assert interrupted is False
+        assert work_was_prevented(processor.work_prevented) is False
+
+    @pytest.mark.parametrize("loop", ["resume", "end_of_input", "aggregation_timeouts", "aggregation_end_of_input"])
+    def test_a_lost_authority_leaves_the_loop_and_no_prevented_work_is_recorded(self, loop: str) -> None:
+        """The stop is set because the caller lost the run. Its refusal leaves the loop, and nothing says that a user stopped it."""
+
+        class LeaseLost(Exception):
+            pass
+
+        def refuse() -> None:
+            raise LeaseLost
+
+        processor = _mock_processor()
+        processor.has_scheduled_work.return_value = False
+        processor.owed_barrier_work.return_value = _owed(blocked_holds=1)
+        event = threading.Event()
+        event.set()
+        ctx = _registered_context(f"run-lost-{loop}")
+        ctx.shutdown_event = event
+        config = PipelineConfig(
+            sources={"primary": _specced_source()},
+            transforms=(),
+            sinks={"default": _specced_sink()},
+            aggregation_settings={"agg-node": MagicMock(spec=AggregationSettings)},
+        )
+        pending: dict[str, list[Any]] = {"default": []}
+
+        with pytest.raises(LeaseLost):
+            if loop == "resume":
+                loop_ctx = LoopContext(
+                    counters=ExecutionCounters(),
+                    pending_tokens=pending,
+                    processor=processor,
+                    ctx=ctx,
+                    config=config,
+                    agg_transform_lookup={},
+                    coalesce_executor=None,
+                    coalesce_node_map={},
+                )
+                run_resume_processing_loop(loop_ctx, shutdown_event=event, check_coordination_latch=refuse)
+            elif loop == "end_of_input":
+                run_end_of_input_barrier_flush(
+                    config=config,
+                    processor=processor,
+                    ctx=ctx,
+                    counters=ExecutionCounters(),
+                    pending_tokens=pending,
+                    coalesce_executor=None,
+                    coalesce_node_map={},
+                    check_coordination_latch=refuse,
+                )
+            else:
+                check = check_aggregation_timeouts if loop == "aggregation_timeouts" else flush_remaining_aggregation_buffers
+                check(config=config, processor=processor, ctx=ctx, pending_tokens=pending, check_coordination_latch=refuse)
+
         assert work_was_prevented(processor.work_prevented) is False
 
     @pytest.mark.parametrize("flush_end_of_input", [True, False])

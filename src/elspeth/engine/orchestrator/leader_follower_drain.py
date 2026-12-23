@@ -108,15 +108,16 @@ class LeaderFollowerDrain:
         if self._peer_wait_deadline is None:
             self._peer_wait_deadline = self._monotonic() + peer_wait_seconds
         while self._processor.has_peer_active_leases():
+            # Authority first. A caller that lost its authority raises the
+            # same signal as a user's stop, so the latch is asked before the
+            # signal is read: its error leaves the run RUNNING, and only a
+            # stop it lets through takes the graceful-shutdown path.
+            if self._check_coordination_latch is not None:
+                self._check_coordination_latch()
             # SIGINT during the wait: surface the graceful-shutdown path
             # rather than spinning.
             if self._shutdown_event is not None and self._shutdown_event.is_set():
                 raise self._make_shutdown_error()
-            # Epoch deposition during the wait: check_and_raise surfaces
-            # RunWorkerEvictedError so the deposed leader runs its INTERRUPTED
-            # ceremony instead of spinning.
-            if self._check_coordination_latch is not None:
-                self._check_coordination_latch()
             # Actively reap a dead peer's expired lease (recovers it to READY
             # within the liveness window).
             self._processor.reap_expired_peer_leases()
@@ -147,10 +148,11 @@ class LeaderFollowerDrain:
         """
         drain_deadline = self._monotonic() + (3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
         while self._processor.has_peer_active_leases() or self._processor.has_scheduled_work():
-            if self._shutdown_event is not None and self._shutdown_event.is_set():
-                raise self._make_shutdown_error()
+            # Authority first, as in wait_for_peer_leases.
             if self._check_coordination_latch is not None:
                 self._check_coordination_latch()
+            if self._shutdown_event is not None and self._shutdown_event.is_set():
+                raise self._make_shutdown_error()
 
             if self._processor.has_scheduled_work() and drain_and_flush():
                 # Made progress this iteration; re-check immediately.

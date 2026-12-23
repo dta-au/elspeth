@@ -123,6 +123,7 @@ class RunContextFactory:
         admitted_run: AdmittedRun | None = None,
         barrier_restore: BarrierJournalRestoreContext | None = None,
         coordination_token: CoordinationToken | None = None,
+        check_coordination_latch: Callable[[], None] | None = None,
     ) -> RunContext:
         """Initialize run context: assign node IDs, create PluginContext, call on_start, build processor.
 
@@ -276,6 +277,7 @@ class RunContextFactory:
                 payload_store=payload_store,
                 barrier_restore=barrier_restore,
                 coordination_token=coordination_token,
+                check_coordination_latch=check_coordination_latch,
             )
         except BaseException as pending_exc:
             cleanup_plugins(

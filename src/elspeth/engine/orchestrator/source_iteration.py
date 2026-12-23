@@ -371,6 +371,7 @@ class SourceIterationDriver:
         active_source: SourceProtocol,
         audited_source: AuditedSource | None = None,
         coordination_token: CoordinationToken,
+        check_coordination_latch: Callable[[], None] | None = None,
     ) -> None:
         """Post-loop work after source iteration completes or is interrupted.
 
@@ -459,6 +460,7 @@ class SourceIterationDriver:
                 pending_tokens=pending_tokens,
                 coalesce_executor=coalesce_executor,
                 coalesce_node_map=coalesce_node_map,
+                check_coordination_latch=check_coordination_latch,
             )
 
     def load_source_with_events(
@@ -1067,6 +1069,7 @@ class SourceIterationDriver:
                         active_source=active_source,
                         audited_source=audited_source if ctx.run_mode is RunMode.REPLAY else None,
                         coordination_token=coordination_token,
+                        check_coordination_latch=check_coordination_latch,
                     )
                     if interrupted_by_shutdown and not materialized_source:
                         self._lifecycle_recorder.record_run_source_lifecycle(

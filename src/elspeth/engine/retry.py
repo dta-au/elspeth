@@ -39,7 +39,7 @@ from tenacity import (
 from elspeth.contracts.config import RuntimeRetryProtocol
 from elspeth.contracts.errors import MaxRetriesExceeded, RuntimePreflightFailedError
 from elspeth.contracts.generation import MalformedGenerationError
-from elspeth.engine.admission import WorkAdmissionRefused, admit_work
+from elspeth.engine.admission import WorkAdmissionRefused, admit_work, confirm_user_stop
 
 T = TypeVar("T")
 
@@ -75,6 +75,7 @@ class RetryManager:
         is_retryable: Callable[[BaseException], bool],
         on_retry: Callable[[int, BaseException], None] | None = None,
         shutdown_event: Event | None = None,
+        check_coordination_latch: Callable[[], None] | None = None,
     ) -> T:
         """Execute operation with retry logic.
 
@@ -89,6 +90,10 @@ class RetryManager:
             shutdown_event: Optional run-cancellation signal. When set before
                       an attempt or during retry backoff, retrying stops with
                       InterruptedError instead of sleeping out the delay.
+            check_coordination_latch: The caller's authority check. With a
+                      stop in hand it is asked before the stop ends the
+                      retrying; if the caller's authority is gone its error
+                      propagates, and it is never an attempt's outcome.
 
         Returns:
             Result of operation
@@ -102,6 +107,7 @@ class RetryManager:
 
         def raise_if_shutdown_requested(when: str) -> None:
             if admit_work(shutdown_event) is None:
+                confirm_user_stop(check_coordination_latch)
                 raise RetryShutdownRequestedError(f"shutdown requested {when}") from last_error
 
         def interruptible_sleep(seconds: float) -> None:
@@ -111,6 +117,7 @@ class RetryManager:
                 time.sleep(seconds)
                 return
             if shutdown_event.wait(timeout=seconds):
+                confirm_user_stop(check_coordination_latch)
                 raise RetryShutdownRequestedError("shutdown requested during retry wait") from last_error
 
         # Use tenacity's before_sleep hook to invoke on_retry callback.
@@ -156,10 +163,13 @@ class RetryManager:
                 reraise=False,  # We catch RetryError and convert to MaxRetriesExceeded
                 before_sleep=before_sleep_handler if on_retry else None,
             ):
+                # Asked outside the attempt. A stop, or a caller that lost its
+                # authority, is not an outcome of the operation: the retry rule
+                # must never see it, count it or exhaust on it.
+                raise_if_shutdown_requested("before retry attempt")
                 with attempt_state:
                     attempt = attempt_state.retry_state.attempt_number
                     try:
-                        raise_if_shutdown_requested("before retry attempt")
                         return operation()
                     except Exception as e:
                         last_error = e

@@ -37,7 +37,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.events import PhaseCompleted, PipelinePhase
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import RetrySettings
-from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
+from elspeth.engine.admission import record_work_prevented, user_stop_requested, work_was_prevented
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import flush_remaining_aggregation_buffers
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -212,6 +212,7 @@ class LeaderDrainCoordinator:
             admitted_run=admitted_run,
             shutdown_event=shutdown_event,
             coordination_token=coordination_token,
+            check_coordination_latch=check_coordination_latch,
         )
         preflight_retry_manager = RetryManager(
             RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings())
@@ -493,6 +494,7 @@ def run_end_of_input_barrier_flush(
     pending_tokens: PendingTokenMap,
     coalesce_executor: CoalesceExecutor | None,
     coalesce_node_map: Mapping[CoalesceName, NodeID],
+    check_coordination_latch: Callable[[], None] | None = None,
 ) -> None:
     """End-of-input barrier resolution per ADR-030 §D steps 2-3 (slice 3).
 
@@ -525,7 +527,7 @@ def run_end_of_input_barrier_flush(
     )
     if not has_barriers and peer_drain is None:
         return
-    if shutdown_requested(ctx.shutdown_event):
+    if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
         _record_cut_end_of_input_pass(processor)
         return
 
@@ -555,7 +557,7 @@ def run_end_of_input_barrier_flush(
     flush_iteration_bound = config.escalation_fixpoint_bound
     coalesce_nodes = dict(coalesce_node_map)
     for _ in range(flush_iteration_bound):
-        if shutdown_requested(ctx.shutdown_event):
+        if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
             _record_cut_end_of_input_pass(processor)
             return
         if drain_ran():
@@ -578,7 +580,7 @@ def run_end_of_input_barrier_flush(
         # the END_OF_SOURCE trigger evaluation below.
         intake_results = processor.run_barrier_intake(ctx)
         accumulate_row_outcomes(intake_results, counters, pending_tokens)
-        if shutdown_requested(ctx.shutdown_event):
+        if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
             _record_cut_end_of_input_pass(processor)
             return
 
@@ -590,9 +592,10 @@ def run_end_of_input_barrier_flush(
                 processor=processor,
                 ctx=ctx,
                 pending_tokens=pending_tokens,
+                check_coordination_latch=check_coordination_latch,
             )
             counters.accumulate_flush_result(flush_result)
-            if shutdown_requested(ctx.shutdown_event):
+            if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
                 _record_cut_end_of_input_pass(processor)
                 return
             if drain_ran():
@@ -628,7 +631,7 @@ def run_end_of_input_barrier_flush(
                 counters=counters,
                 pending_tokens=pending_tokens,
             )
-            if shutdown_requested(ctx.shutdown_event):
+            if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
                 _record_cut_end_of_input_pass(processor)
                 return
 
@@ -641,7 +644,7 @@ def run_end_of_input_barrier_flush(
                 ctx=ctx,
                 counters=counters,
             )
-            if shutdown_requested(ctx.shutdown_event):
+            if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
                 _record_cut_end_of_input_pass(processor)
                 return
 
