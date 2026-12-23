@@ -81,7 +81,8 @@ class StoreCases:
             for sealed in (first, hit, adopted):
                 with ledger_db.connection() as conn:
                     assert matches_attempt_on(conn, store.binding, sealed)
-                assert sealed.members[0].byte_receipt == seen[0][1]
+                # The first install carries the digest as its receipt; later attempts keep it.
+                assert sealed.members[0].byte_receipt == _KEY
                 assert store.read_held(sealed, _KEY) == _DATA
                 assert store.read_held(sealed, _KEY, max_bytes=len(_DATA) - 1) is None
 
