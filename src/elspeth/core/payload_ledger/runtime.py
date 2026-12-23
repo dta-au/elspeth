@@ -82,9 +82,6 @@ from elspeth.core.payload_ledger.publication import (
 from elspeth.core.payload_ledger.publication import publish_page_on as _publish_page_on
 from elspeth.core.payload_ledger.store import LedgerStore
 
-# A peer can replace the same digest once per writer while a local file
-# is being verified. Charge each reopen against one absolute time budget.
-
 
 def _policy(db: LandscapeDB, policy: RunPayloadPolicy | None) -> RunPayloadPolicy:
     if not isinstance(db, LandscapeDB) or (policy is not None and not isinstance(policy, RunPayloadPolicy)):
