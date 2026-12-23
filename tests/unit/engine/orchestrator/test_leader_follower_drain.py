@@ -71,8 +71,10 @@ class _ShutdownSentinel(Exception):
 def _make(
     processor: _FakeProcessor,
     *,
-    monotonic: _FakeClock,
+    monotonic: Callable[[], float],
     sleeps: list[float],
+    sleep: Callable[[float], None] | None = None,
+    poll_interval: float = 0.5,
     shutdown_set: bool | None = None,
     latch: Callable[[], None] | None = None,
 ) -> LeaderFollowerDrain:
@@ -84,8 +86,8 @@ def _make(
         check_coordination_latch=latch,
         make_shutdown_error=lambda: _ShutdownSentinel(),  # type: ignore[arg-type, return-value]
         monotonic=monotonic,
-        sleep=lambda s: sleeps.append(s),
-        poll_interval=0.5,
+        sleep=sleep if sleep is not None else sleeps.append,
+        poll_interval=poll_interval,
     )
 
 
@@ -118,16 +120,7 @@ def _run_until(proc: _FakeProcessor, seconds: float, call: Callable[[LeaderFollo
         peer.peer_active = now < seconds
 
     proc.on_reap = finish
-    drain = LeaderFollowerDrain(
-        processor=proc,
-        run_id="run-x",
-        shutdown_event=None,
-        check_coordination_latch=None,
-        make_shutdown_error=lambda: _ShutdownSentinel(),  # type: ignore[arg-type, return-value]
-        monotonic=lambda: now,
-        sleep=sleep,
-        poll_interval=5.0,
-    )
+    drain = _make(proc, monotonic=lambda: now, sleeps=[], sleep=sleep, poll_interval=5.0)
     with capture_logs() as logs:
         call(drain)
     for entry in logs:
@@ -253,12 +246,32 @@ def test_drain_gives_unheld_work_its_full_bound_after_a_long_wait_for_a_peer() -
         now += pause
         proc.peer_active = now < 1_000.0
 
-    drain = _make(proc, monotonic=lambda: now, sleeps=[])  # type: ignore[arg-type]
-    drain._sleep = sleep
-    drain._poll_interval = 10.0
+    drain = _make(proc, monotonic=lambda: now, sleeps=[], sleep=sleep, poll_interval=10.0)
     drain.drain_pending_sink_work(lambda: False)
 
     assert now == 990.0 + 3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+
+
+def test_drain_bounds_standstill_and_not_the_length_of_the_work() -> None:
+    proc = _FakeProcessor(peer_active=False, scheduled=True)
+    now = 0.0
+    passes = 0
+
+    def sleep(pause: float) -> None:
+        nonlocal now
+        now += pause
+
+    def slow_write() -> bool:
+        nonlocal now, passes
+        passes += 1
+        if passes > 3:
+            return False
+        now += 1_000.0
+        return True
+
+    _make(proc, monotonic=lambda: now, sleeps=[], sleep=sleep, poll_interval=10.0).drain_pending_sink_work(slow_write)
+
+    assert now == 3_000.0 + 3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 
 
 def test_drain_raises_make_shutdown_error_on_shutdown() -> None:

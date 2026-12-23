@@ -139,10 +139,10 @@ class LeaderFollowerDrain:
         drained and flushed) so the loop re-checks immediately without sleeping.
         While a peer holds a claim the loop goes on without a limit. Work that
         no peer holds and this drain cannot finish is bounded by
-        ``3 x DEFAULT_RUN_LIVENESS_WINDOW_SECONDS``: then it warns and returns,
-        relying on complete_run's quiescence backstop (a residual PENDING_SINK
-        row fails the run loudly — the resumable exactly-once fail-direction —
-        never a silent lost row).
+        ``3 x DEFAULT_RUN_LIVENESS_WINDOW_SECONDS`` without progress: then it
+        warns and returns, relying on complete_run's quiescence backstop (a
+        residual PENDING_SINK row fails the run loudly — the resumable
+        exactly-once fail-direction — never a silent lost row).
         """
         started = self._monotonic()
         next_warning = started + PEER_WAIT_WARNING_SECONDS
@@ -155,7 +155,9 @@ class LeaderFollowerDrain:
                 self._check_coordination_latch()
 
             if self._processor.has_scheduled_work() and drain_and_flush():
-                # Made progress this iteration; re-check immediately.
+                # Made progress this iteration; re-check immediately. The bound
+                # measures standstill, not the length of the work.
+                drain_deadline = self._monotonic() + unheld_work_seconds
                 continue
 
             # No drainable work this pass but a peer still holds a lease that
