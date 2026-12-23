@@ -34,12 +34,12 @@ def _sink(path: str, policy: str, *, plugin: str = "json", on_write_failure: str
     return {"plugin": plugin, "on_write_failure": on_write_failure, "options": options}
 
 
-def _run(tmp_path: Path, sources: dict[str, Any], sinks: dict[str, Any]) -> tuple[int, str]:
+def _run(tmp_path: Path, sources: dict[str, Any], sinks: dict[str, Any], **landscape: Any) -> tuple[int, str]:
     settings = tmp_path / "settings.yaml"
     config = {
         "sources": sources,
         "sinks": sinks,
-        "landscape": {"url": f"sqlite:///{tmp_path / 'audit.db'}"},
+        "landscape": {"url": f"sqlite:///{tmp_path / 'audit.db'}", **landscape},
         "payload_store": {"base_path": str(tmp_path / "payloads")},
     }
     settings.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
@@ -145,3 +145,49 @@ def test_an_output_that_also_receives_refused_rows_is_one_output(tmp_path: Path,
     assert (out / "lines.txt").read_text(encoding="utf-8") == "t2\n"
     if policy == "append":
         assert len((out / "rows.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+
+
+_EXPORT = {
+    "enabled": True,
+    "sink": "trail",
+    "format": "json",
+    "compartment_id": "shared-path",
+    "signing_mode": "unsigned",
+    "signer_key_id": "UNSIGNED",
+    "total_record_limit": 10000,
+    "total_byte_limit": 10000000,
+    "chunk_limit": 100,
+    "per_chunk_record_limit": 1000,
+    "per_chunk_byte_limit": 1000000,
+    "spool_root": ".elspeth/audit-export-spool/shared-path",
+    "content_store": {
+        "content_store_id": "shared-path-v1",
+        "namespace": "shared-path",
+        "root": ".elspeth/audit-export-content-store/shared-path",
+        "policy_version": "v1",
+        "retention_days": 1,
+        "durability": "fsync",
+    },
+}
+
+
+@pytest.mark.parametrize("policy", [*_POLICIES, "own path"])
+@pytest.mark.parametrize("export_policy", ["write", "fail"])
+def test_the_audit_export_needs_its_own_path(
+    tmp_path: Path, out: Path, monkeypatch: pytest.MonkeyPatch, export_policy: str, policy: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    trail = _sink("out/../out/trail.json", export_policy)
+    trail["options"]["format"] = "json"
+    own = policy == "own path"
+    rows = _sink(str(out / ("rows.jsonl" if own else "trail.json")), "write" if own else policy)
+    sources = {"one": _source(tmp_path, "one", "1,t1\n2,t2\n", "rows")}
+    exit_code, output = _run(tmp_path, sources, {"trail": trail, "rows": rows}, export=_EXPORT)
+    if own:
+        assert exit_code == 0, output
+        assert len((out / "rows.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+        assert (out / "trail.json").stat().st_size > 0
+        return
+    assert exit_code == 1, output
+    assert "The audit export 'trail' and output 'rows' write to the same target: out/../out/trail.json." in output
+    assert list(out.iterdir()) == []

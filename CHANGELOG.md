@@ -30,7 +30,8 @@ or an image.
 - **Give each output its own path.** Settings in which two outputs write to one
   file or object are refused before the run starts. Local outputs may share a
   path if each uses `append_or_create` or `auto_increment`; appending needs one
-  format. The message names the outputs, the path and the choices.
+  format. The audit export always needs its own path. The message names the
+  outputs, the path and the choices.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except

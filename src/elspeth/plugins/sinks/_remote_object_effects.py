@@ -53,7 +53,7 @@ def target_template_identity(template_source: str) -> str:
     Every sink of a run renders its template from the same run id and
     timestamp, so equal parsed templates name one object. Nothing is rendered.
     """
-    return repr(create_sandboxed_environment().parse(template_source))
+    return repr(create_sandboxed_environment(value_free=True).parse(template_source))
 
 
 class RemoteObjectEffectError(RuntimeError):

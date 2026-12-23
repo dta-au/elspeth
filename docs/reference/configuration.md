@@ -1045,7 +1045,7 @@ file only if each uses `append_or_create` (all rows in one file) or
 for all of them. Any other choice would lose rows or fail during the run, so
 ELSPETH refuses the settings before the run starts. Relative paths, `..` and symbolic links are resolved
 for the comparison. Two `aws_s3` or `azure_blob` outputs always need different
-objects. One output can still receive rows from several steps and serve as the
+objects. The audit export always needs its own path. One output can still receive rows from several steps and serve as the
 `on_write_failure` destination of others.
 
 ### Available Sink Plugins
