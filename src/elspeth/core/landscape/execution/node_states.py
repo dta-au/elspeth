@@ -617,6 +617,71 @@ class NodeStateRepository:
             )
         return True
 
+    def validate_existing_source_rejected_node_state_on(
+        self,
+        conn: Connection,
+        *,
+        token_id: str,
+        source_node_id: str,
+        run_id: str,
+        expected_hash: str,
+        error_message: str,
+        decision_event_id: str,
+    ) -> None:
+        """Require the exact FAILED source witness of a row rejected at the source; reject everything else.
+
+        The rejection ingest writes the row, this state, its DIVERT event and
+        the parked sink handoff in one transaction, so a rejected row always
+        has this state. It is never synthesized: a missing one is a conflict.
+        ``error_message`` and ``decision_event_id`` come from the work item's
+        own record of the rejection.
+        """
+        states = conn.execute(
+            select(node_states_table).where(
+                node_states_table.c.token_id == token_id,
+                node_states_table.c.run_id == run_id,
+                or_(node_states_table.c.node_id == source_node_id, node_states_table.c.step_index == 0),
+            )
+        ).all()
+        if len(states) != 1:
+            raise AuditIntegrityError(
+                f"Source completion reconciliation for rejected token {token_id!r} found {len(states)} "
+                "step-0/source-node states; expected exactly one."
+            )
+        state = states[0]
+        self._node_state_loader.load(state)
+        values = state._mapping
+        expected = {
+            "node_id": source_node_id,
+            "step_index": 0,
+            "attempt": 0,
+            "status": NodeStateStatus.FAILED.value,
+            "input_hash": expected_hash,
+            "output_hash": None,
+            "duration_ms": 0.0,
+            "error_json": canonical_json(ExecutionError(exception=error_message, exception_type="ValidationError").to_dict()),
+            "context_before_json": None,
+            "context_after_json": None,
+            "success_reason_json": None,
+            "resume_checkpoint_id": None,
+        }
+        mismatches = {field: (values[field], value) for field, value in expected.items() if values[field] != value}
+        if values["started_at"] != values["completed_at"]:
+            mismatches["completed_at"] = (values["completed_at"], values["started_at"])
+        events = conn.execute(
+            select(routing_events_table.c.event_id, routing_events_table.c.mode).where(
+                routing_events_table.c.run_id == run_id,
+                routing_events_table.c.state_id == values["state_id"],
+            )
+        ).all()
+        recorded_events = sorted((str(event.event_id), str(event.mode)) for event in events)
+        if recorded_events != [(decision_event_id, RoutingMode.DIVERT.value)]:
+            mismatches["routing_events"] = (recorded_events, [(decision_event_id, RoutingMode.DIVERT.value)])
+        if mismatches:
+            raise AuditIntegrityError(
+                f"Source completion reconciliation for rejected token {token_id!r} found conflicting audit evidence: {mismatches!r}."
+            )
+
     def record_source_completions_on(
         self,
         conn: Connection,
