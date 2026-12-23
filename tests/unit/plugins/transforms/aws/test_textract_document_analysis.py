@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import cast
 
@@ -11,8 +12,10 @@ import pytest
 from tests.fixtures.factories import make_context
 
 from elspeth.contracts import AuditCharacteristic, CallType, Determinism, RunMode
+from elspeth.contracts.audit import NodeStateCompleted
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentity, textract_profiled_binding_fingerprint
 from elspeth.contracts.call_mode import CallModeSession, SourceCallParentIdentity
+from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.schema_contract import PipelineRow
@@ -842,6 +845,24 @@ def test_start_lookup_fingerprint_uses_source_run_parent_and_token() -> None:
                 source_state_id="source-state",
                 source_operation_id=None,
                 source_token_id="source-token",
+            )
+
+        def source_node_state(self, *, current_state_id: str) -> NodeStateCompleted:
+            assert current_state_id == "state-1"
+            now = datetime.now(UTC)
+            return NodeStateCompleted(
+                state_id="source-state",
+                token_id="source-token",
+                node_id="source-node",
+                step_index=1,
+                attempt=0,
+                claim_first_attempt=0,
+                status=NodeStateStatus.COMPLETED,
+                input_hash="a" * 64,
+                started_at=now,
+                output_hash="b" * 64,
+                completed_at=now,
+                duration_ms=0.0,
             )
 
     context = make_context(run_id="run-1")

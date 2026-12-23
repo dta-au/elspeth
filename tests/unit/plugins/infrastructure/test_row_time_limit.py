@@ -50,6 +50,7 @@ def _session(mode: RunMode, error: dict[str, Any] | None, *, further: bool = Fal
         "node_id": "node",
         "step_index": 1,
         "attempt": 0,
+        "claim_first_attempt": 0,
         "input_hash": "a" * 64,
         "started_at": _NOW,
         "completed_at": _NOW,
@@ -161,7 +162,11 @@ def _errors_to_retry() -> Iterator[type[BaseException]]:
 
 
 def test_each_error_to_retry_is_known_to_the_limit_or_ends_a_row_otherwise() -> None:
-    """A new error class belongs in ``_RETRIED_ERRORS`` if a plugin raises it, or an attempt stores it, at its limit."""
+    """A new error class belongs in ``_RETRIED_ERRORS`` if a plugin raises it, or an attempt stores it, at its limit.
+
+    This test has two limits. The reasons in ``_OTHER_ENDINGS`` were found by reading, and no test runs them.
+    A new subclass of ``_FAILED_CALLS`` is accepted without a question.
+    """
     found = {error for error in _errors_to_retry() if not issubclass(error, _FAILED_CALLS)}
     assert {error.__name__ for error in found - _OTHER_ENDINGS.keys()} == set(_RETRIED_ERRORS)
     assert found >= _OTHER_ENDINGS.keys()

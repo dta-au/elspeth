@@ -137,6 +137,7 @@ def test_body_failure_records_ownership(
         assert call.status is CallStatus.ERROR
         assert call.error_json is not None
         error = json.loads(call.error_json)
+        refused: dict[str, int] = {}
         if path == "policy":
             assert isinstance(raised.value, HTTPPolicyError) and raised.value.code == code
             assert raised.value.__cause__ is None and raised.value.__context__ is None
@@ -153,10 +154,13 @@ def test_body_failure_records_ownership(
             assert call.response_ref is not None
             truncated = json.loads(store.retrieve(call.response_ref))["body"]
             assert truncated["_reason"] == reason.value and truncated["_captured_body"] is False
+            refused = {"refused_body_size": truncated["_observed_body_size"]}
             row = raised.value.as_transform_reason()
             if reason is _SIZE:
                 assert row["reason"] == "body_too_large"
-                assert (row["body_size"], row["max_body_bytes"]) == ((65, 64) if case == "encoded-cap" else (101, 100))
+                size, limit = (65, 64) if case == "encoded-cap" else (101, 100)
+                assert (row["body_size"], row["max_body_bytes"]) == (size, limit)
+                refused = {"refused_body_size": size, "body_limit": limit}
             else:
                 assert row["reason"] == ("malformed_response" if isinstance(reason, MalformedResponseReason) else "api_error")
                 assert row["error_type"] == reason.value
@@ -174,6 +178,7 @@ def test_body_failure_records_ownership(
                 "reason": reason.value,
                 "message": code if path == "policy" else reason.value,
                 "status_code": 200,
+                **refused,
             }
 
 

@@ -11,9 +11,10 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from elspeth.contracts import TransformResult
+from elspeth.contracts import CallType, TransformResult
 from elspeth.contracts.errors import CapacityError, PluginRetryableError
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
 from elspeth.plugins.transforms.azure.document_intelligence import AzureDocumentIntelligence
 from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
@@ -102,13 +103,14 @@ def test_error_text_has_the_recorded_address(plugin_type: type[AzureContentSafet
 def test_analyze_error_text_has_the_recorded_address(network_retry_deadline: float | None) -> None:
     transform = AzureDocumentIntelligence.__new__(AzureDocumentIntelligence)
     transform._shutdown = Event()
+    limit = RowTimeLimit(lambda: 0.0, session=None, state_id="test-state-id", call_type=CallType.HTTP)
 
     def fail() -> None:
         raise httpx.ReadError("line b'x: https://u:canary-value@c.example/a'")
 
     with pytest.raises(PluginRetryableError) as error:
         transform._http_call_with_capacity_retry(
-            fail, deadline=1.0, elapsed=lambda: 0.0, error_type="submit", network_retry_deadline=network_retry_deadline
+            fail, deadline=1.0, limit=limit, error_type="submit", network_retry_deadline=network_retry_deadline
         )
     assert "https://c.example/a" in str(error.value) and "canary-value" not in str(error.value)
 
