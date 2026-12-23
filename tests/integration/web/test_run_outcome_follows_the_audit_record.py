@@ -32,10 +32,13 @@ from elspeth.core.landscape import database as landscape_database
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.web import app as app_module
+from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.execution import recovery
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
+from elspeth.web.execution.schemas import RunEvent
 from elspeth.web.sessions.models import runs_table
+from elspeth.web.sessions.protocol import RunEventRecord
 from tests.integration.web import test_execute_terminal_write_held as held
 from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _run_with_a_held_write
 
@@ -298,6 +301,34 @@ async def test_a_run_that_completed_before_its_worker_failed_is_shown_completed_
         outputs = await run.client.get(f"/api/runs/{run.run_id}/outputs", headers=run.headers)
         assert outputs.status_code == 200, outputs.text
         assert [Path(artifact["path_or_uri"]).name for artifact in outputs.json()["artifacts"]] == ["result.csv"]
+        assert sorted(_output_ids(run)) == ["1", "2", "3"]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_completed_run_whose_last_event_finds_no_free_worker_is_shown_completed_by_the_early_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """That event is written once, so the refusal ends the worker; the audit record already has the run's outcome."""
+    refused: list[str] = []
+    async with _run_with_a_held_write(tmp_path, monkeypatch, hold="progress event") as run:
+        execution = run.app.state.execution_service
+        append = execution._append_run_event
+
+        def append_that_finds_no_worker_once(run_id: str, run_event: RunEvent, **options: Any) -> RunEventRecord:
+            if run_event.event_type == "completed" and not refused:
+                refused.append(run_id)
+                raise AsyncWorkerAdmissionTimeoutError("async worker pool saturated")
+            return append(run_id, run_event, **options)
+
+        monkeypatch.setattr(execution, "_append_run_event", append_that_finds_no_worker_once)
+        requests = _early_requests(run, monkeypatch)
+        run.release.set()
+        await run.until(run.thread_has_left_the_run)
+        await run.until(lambda: run.stored_terminal_events() != [])
+
+        assert refused == requests == [run.run_id]
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
         assert sorted(_output_ids(run)) == ["1", "2", "3"]
 
 

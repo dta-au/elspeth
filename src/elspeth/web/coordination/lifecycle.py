@@ -160,6 +160,10 @@ async def _noop_archive_lifecycle_callback() -> None:
     return
 
 
+class SessionStoreWaitEnded(Exception):
+    """A running pipeline's worker stopped waiting for its session store and lets go of the run, which has not failed."""
+
+
 def leaves_the_lease_unproved(error: BaseException) -> bool:
     """Whether a failed sessions-store statement got no answer, so it proves neither that a lease is held nor that it is lost.
 
@@ -556,6 +560,7 @@ class SessionOperationLease:
         "_fork_authority",
         "_lease_extended_at",
         "_lease_seconds",
+        "_let_go_after",
         "_lost_event",
         "_owned_tasks",
         "_renew_interval_seconds",
@@ -608,6 +613,8 @@ class SessionOperationLease:
         self._stop_renewal = asyncio.Event()
         self._lost_event = asyncio.Event()
         self._renewal_error: BaseException | None = None
+        # The error after which a pipeline's worker stopped waiting for an answer.
+        self._let_go_after: Exception | None = None
         self._renewal_attempt: _RenewalAttemptObservation | None = None
         self._owned_tasks: set[asyncio.Task[Any]] = set()
         self._close_task: asyncio.Task[None] | None = None
@@ -1060,12 +1067,21 @@ class SessionOperationLease:
         are raised at once, and so is the error of a lease whose end is not
         known yet. A loss the renewal recorded meanwhile is the answer. When a
         whole lease length passes and the renewal still succeeds, the store
-        does answer, only not to this statement: its error is raised.
+        does answer, only not to this statement: ``SessionStoreWaitEnded`` is
+        raised.
+
+        A wait that ends without an answer, at either limit, lets go of the
+        run, and so does a write whose commit got no answer. From then on this
+        method refuses with ``SessionStoreWaitEnded``, also when the store is
+        back or the renewal moved the lease's end: what the store last said to
+        this worker is unknown, which is no reason to record the run as failed.
+        The recovery pass goes on with it.
 
         It sleeps, so it belongs to the pipeline's worker thread and its plugin
         threads, and it refuses to run on an event loop. ``statement`` must
         raise the store's own error only when a second try cannot repeat an
-        effect that counts.
+        effect that counts; it hands at most one call to the worker pool, since
+        a refused second one would say nothing about the first.
         """
         try:
             asyncio.get_running_loop()
@@ -1073,18 +1089,23 @@ class SessionOperationLease:
             pass
         else:
             raise contract_errors.FrameworkBugError("An unanswered session store must not be waited out on an event loop")
+        if self._let_go_after is not None:
+            raise SessionStoreWaitEnded from self._let_go_after
         refused_until: float | None = None
         while True:
             try:
                 return statement()
             except Exception as error:
                 if not leaves_the_lease_unproved(error):
+                    if error.__cause__ is not None and leaves_the_lease_unproved(error.__cause__):
+                        self._let_go_after = error
                     raise
                 self.raise_if_lost()
                 left = self.seconds_left()
                 if left is None:
                     raise
                 if left <= 0.0:
+                    self._let_go_after = error
                     raise SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED) from error
                 if refused_until is None:
                     refused_until = time.monotonic() + self._lease_seconds
@@ -1096,7 +1117,8 @@ class SessionOperationLease:
                         operator_action="none while the lease lasts; check the session store if this repeats",
                     )
                 elif time.monotonic() >= refused_until:
-                    raise
+                    self._let_go_after = error
+                    raise SessionStoreWaitEnded from error
                 time.sleep(min(_UNANSWERED_STATEMENT_PAUSE_SECONDS, left))
 
     async def wait_until_lost(self, *, cancellation_observations: list[asyncio.CancelledError] | None = None) -> BaseException:

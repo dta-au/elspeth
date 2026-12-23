@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pytest
 import structlog
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -25,7 +26,7 @@ from elspeth.web import async_workers
 from elspeth.web.async_workers import run_lease_upkeep_in_worker, run_sync_in_worker
 from elspeth.web.coordination import lifecycle
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -132,8 +133,20 @@ def _short_pause(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unanswered_statement_is_tried_again_and_its_result_returned(tmp_path: Path) -> None:
-    statement = _Statement(_UNANSWERED, _UNANSWERED)
+@pytest.mark.parametrize(
+    "unanswered",
+    [
+        _UNANSWERED,
+        InterfaceError("UPDATE session_operation_fences", {}, Exception("connection already closed")),
+        PoolTimeoutError("QueuePool limit reached"),
+        DisconnectionError("the connection found at checkout is dead"),
+        ProgrammingError("UPDATE session_operation_fences", {}, Exception("server went away"), connection_invalidated=True),
+        async_workers.AsyncWorkerAdmissionTimeoutError("async worker pool saturated"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_an_unanswered_statement_is_tried_again_and_its_result_returned(tmp_path: Path, unanswered: Exception) -> None:
+    statement = _Statement(unanswered, unanswered)
     async with _lease(tmp_path) as (lease, _path):
         with _lease_with(lease, seconds_left=lambda: 20.0):
             assert await _in_a_worker_thread(lambda: lease.until_answered(statement)) == "answered"
@@ -169,6 +182,7 @@ async def test_an_answer_is_raised_at_once(tmp_path: Path, answer: BaseException
     async with _lease(tmp_path) as (lease, _path):
         with _lease_with(lease, seconds_left=lambda: 20.0):
             raised = await _in_a_worker_thread(lambda: lease.until_answered(statement))
+            assert await _in_a_worker_thread(lease.guard_running_pipeline) is None
     assert raised is answer
     assert statement.calls == 1
 
@@ -223,7 +237,7 @@ async def test_a_missing_table_ends_the_wait_with_the_lease(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_a_statement_refused_for_a_whole_lease_length_while_the_renewal_succeeds_raises_the_stores_error(tmp_path: Path) -> None:
+async def test_a_statement_refused_for_a_whole_lease_length_while_the_renewal_succeeds_ends_the_wait(tmp_path: Path) -> None:
     """A full disk can refuse an insert and still take the renewal, so the lease never ends; the wait must."""
     full = OperationalError("INSERT INTO run_events", {}, sqlite3.OperationalError("database or disk is full"))
 
@@ -235,7 +249,7 @@ async def test_a_statement_refused_for_a_whole_lease_length_while_the_renewal_su
         started_at = time.monotonic()
         ended = await _in_a_worker_thread(lambda: lease.until_answered(refused))
         waited = time.monotonic() - started_at
-        assert ended is full
+        assert isinstance(ended, SessionStoreWaitEnded) and ended.__cause__ is full
         assert acquired is not None and lease._lease_extended_at is not None and lease._lease_extended_at > acquired
         lease.raise_if_lost()
     assert waited >= 3.0
@@ -314,3 +328,58 @@ async def test_a_renewal_that_finds_no_free_worker_is_made_once_a_worker_is_free
                     lease.raise_if_lost()
                     await asyncio.sleep(0.05)
         lease.guard_external_effect()
+
+
+def _commit_without_an_answer() -> AuditIntegrityError:
+    error = AuditIntegrityError("run provider admission commit outcome is uncertain")
+    error.__cause__ = _UNANSWERED
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["the lease's end", "a whole lease length", "a commit without an answer"])
+async def test_a_worker_that_stopped_waiting_never_passes_the_runs_check_again(tmp_path: Path, ending: str) -> None:
+    """The store is back and the lease is held when the engine asks before it records the error; the check still refuses."""
+    left = [0.0 if ending == "the lease's end" else 20.0]
+    async with _lease(tmp_path, lease_seconds=3) as (lease, _path):
+        with _lease_with(lease, seconds_left=lambda: left[0]):
+            statement = (
+                _Statement(_commit_without_an_answer()) if ending == "a commit without an answer" else _Statement(*[_UNANSWERED] * 10_000)
+            )
+            ended = await _in_a_worker_thread(lambda: lease.until_answered(statement))
+            assert isinstance(
+                ended,
+                {
+                    "the lease's end": SessionOperationFenceLost,
+                    "a whole lease length": SessionStoreWaitEnded,
+                    "a commit without an answer": AuditIntegrityError,
+                }[ending],
+            )
+            left[0] = 20.0
+            lease.guard_external_effect()
+            asked_again = _Statement()
+            assert isinstance(await _in_a_worker_thread(lease.guard_running_pipeline), SessionStoreWaitEnded)
+            assert isinstance(await _in_a_worker_thread(lambda: lease.until_answered(asked_again)), SessionStoreWaitEnded)
+            assert asked_again.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_refused_at_once_is_tried_again_before_the_next_ordinary_one(tmp_path: Path) -> None:
+    """The ordinary renewal comes every 10 s here; a store that is back is asked within about one."""
+    async with _lease(tmp_path, lease_seconds=30) as (lease, path):
+        acquired = lease._lease_extended_at
+        with sqlite3.connect(path, timeout=30) as store:
+            store.execute("PRAGMA legacy_alter_table = ON")
+            store.execute("ALTER TABLE session_operation_fences RENAME TO put_away")
+        with capture_logs() as logs:
+            while not any(entry["event"] == "session_operation.renewal_retrying" for entry in logs):
+                lease.raise_if_lost()
+                await asyncio.sleep(0.05)
+        with sqlite3.connect(path, timeout=30) as store:
+            store.execute("PRAGMA legacy_alter_table = ON")
+            store.execute("ALTER TABLE put_away RENAME TO session_operation_fences")
+        returned_at = time.monotonic()
+        while lease._lease_extended_at == acquired:
+            lease.raise_if_lost()
+            await asyncio.sleep(0.05)
+        assert lease._lease_extended_at is not None and lease._lease_extended_at - returned_at < 6.0

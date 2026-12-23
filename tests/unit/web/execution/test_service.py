@@ -31,7 +31,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from elspeth.contracts import CallType, NodeStateStatus, NodeType
 from elspeth.contracts.audit import TokenRef
@@ -8004,6 +8004,34 @@ def test_per_call_quota_admission_persists_pending_under_transferred_lease(
         session_operation_context=_execute_lease().context, run_id=run_uuid
     )
     service._call_async.assert_not_called()
+
+
+def test_per_call_writes_that_meet_an_unanswered_store_are_made_again(
+    service: ExecutionServiceImpl, mock_session_service: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lease check just before each write passes, so the write itself is the first to get no answer."""
+    monkeypatch.setattr(SessionOperationLease, "seconds_left", lambda _lease: 20.0)
+    unanswered = OperationalError("INSERT INTO quota_provider_attempts", {}, Exception("database is locked"))
+    attempt = ProviderAttempt(attempt_id="provider-attempt", started_at=datetime.now(UTC))
+    mock_session_service.begin_run_provider_attempt_sync.side_effect = [unanswered, attempt]
+    assert service._admit_run_llm_call(uuid4(), _execute_lease()) == attempt.attempt_id
+    assert mock_session_service.begin_run_provider_attempt_sync.call_count == 2
+
+    entry = TokenUsageEntry(
+        model="model",
+        prompt_tokens=3,
+        completion_tokens=2,
+        cached_prompt_tokens=None,
+        reasoning_tokens=None,
+        call_id="actual-call",
+        recorded_at=datetime.now(UTC),
+    )
+    mock_session_service.settle_run_provider_attempt_sync.side_effect = [unanswered, None]
+    with patch("elspeth.web.execution.service._run_token_usage_entries", return_value=(entry,)):
+        service._settle_run_llm_call(
+            uuid4(), _execute_lease(), attempt.attempt_id, "actual-call", landscape_db=make_landscape_db(), landscape_run_id="run"
+        )
+    assert mock_session_service.settle_run_provider_attempt_sync.call_count == 2
 
 
 def test_per_call_quota_refusal_propagates_before_dispatch(

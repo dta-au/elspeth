@@ -6169,8 +6169,9 @@ class ExecutionServiceImpl:
     def _check_run_may_go_on(self, run_id: str, session_operation_lease: SessionOperationLease) -> None:
         """The engine's coordination check: this process goes on, and this worker still owns the run.
 
-        The engine asks it before it records a stop, so a run that only its
-        process stops is never recorded as stopped by its user.
+        The engine asks it before it records a stop or a failure, so a run that
+        only its process stops is never recorded as stopped by its user, and
+        one whose worker stopped waiting for the session store never as failed.
         """
         self._refuse_if_left_to_the_next_process(run_id)
         session_operation_lease.guard_running_pipeline()
