@@ -33,6 +33,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from elspeth.web.execution.accounting import load_run_accounting_from_db
+from tests.fixtures.delivered_rows import assert_delivered_rows_are_in_the_files_once
 from tests.fixtures.landscape import expire_leader_seat, expire_sink_effect_lease
 
 runner = CliRunner()
@@ -190,6 +191,12 @@ def _assert_recorded(root: Path, names: tuple[str, ...]) -> None:
     assert (tokens.succeeded, tokens.structural, tokens.failed, tokens.pending) == (plain, accent, nowhere, 0)
     assert accounting.routing.discarded == nowhere
     assert accounting.integrity.closure == "closed"
+    held = {"out": _names(root / "out.csv", "ascii")}
+    if (root / "bad.json").exists():
+        held["bad"] = [row["name"] for row in json.loads((root / "bad.json").read_text(encoding="utf-8"))]
+    else:
+        held["bad"] = _names(root / "bad.csv", "latin-1")
+    assert_delivered_rows_are_in_the_files_once(root / "audit.db", row_names=names, held=held, undelivered=nowhere)
 
 
 @pytest.mark.parametrize("names", [_MIXED, _ALL_NOWHERE], ids=["among_good_rows", "all_rows"])
@@ -310,3 +317,103 @@ def test_a_run_cut_between_two_discards_can_be_resumed(tmp_path: Path) -> None:
     finally:
         db.close()
     assert sorted(paths) == ["default_flow"] * 2 + ["sink_discarded"] * 3
+
+
+def _settings_with_a_required_field(root: Path, *, fallback: str) -> Path:
+    """``bad`` requires ``more``; of the two rows that ``out`` refuses, only one has it."""
+    root.mkdir()
+    rows = [{"name": _PLAIN, "more": "x"}, {"name": _ACCENT, "more": "y"}, {"name": _NOWHERE}, {"name": _PLAIN + "2", "more": "z"}]
+    (root / "in.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    settings = root / "settings.yaml"
+    settings.write_text(
+        f"""
+sources:
+  rows:
+    plugin: json
+    on_success: out
+    options:
+      path: {root / "in.jsonl"}
+      format: jsonl
+      schema: {{mode: observed}}
+      on_validation_failure: discard
+      snapshot_for_resume: true
+sinks:
+  out:
+    plugin: csv
+    on_write_failure: bad
+    options: {{path: {root / "out.csv"}, encoding: ascii, schema: {{mode: observed}}}}
+  bad:
+    plugin: {fallback}
+    on_write_failure: discard
+    options: {{path: {root / f"bad.{fallback}"}, encoding: latin-1, schema: {{mode: flexible, fields: ["more: str"]}}}}
+landscape:
+  url: sqlite:///{root / "audit.db"}
+payload_store:
+  base_path: {root / "payloads"}
+"""
+    )
+    return settings
+
+
+@pytest.mark.parametrize(
+    ("fallback", "cut"),
+    [
+        ("csv", None),
+        ("json", None),
+        ("csv", ("after_finalize_before_response", 2)),
+        ("csv", ("before_discard_is_recorded", 1)),
+    ],
+    ids=["csv-uncut", "json-uncut", "csv-written", "csv-failed"],
+)
+def test_a_refused_row_without_a_field_the_fallback_requires_is_discarded_there(
+    tmp_path: Path, fallback: str, cut: tuple[str, int] | None
+) -> None:
+    root = tmp_path / "run"
+    settings = _settings_with_a_required_field(root, fallback=fallback)
+    if cut is None:
+        result = runner.invoke(app, ["run", "--settings", str(settings), "--execute"])
+    else:
+        run_id = _die(root, settings, point=cut[0], nth=cut[1])
+        result = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
+
+    assert _status(root) == "completed_with_failures", result.output
+    assert _names(root / "out.csv", "ascii") == [_PLAIN, _PLAIN + "2"]
+    held = root / f"bad.{fallback}"
+    names = _names(held, "latin-1") if fallback == "csv" else [row["name"] for row in json.loads(held.read_text(encoding="utf-8"))]
+    assert names == [_ACCENT]
+    _assert_recorded(root, (_PLAIN, _ACCENT, _NOWHERE, _PLAIN + "2"))
+    db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)
+    try:
+        with db.connection() as conn:
+            errors = [
+                json.loads(text)
+                for text in conn.execute(
+                    select(node_states_table.c.error_json).where(node_states_table.c.error_json.is_not(None))
+                ).scalars()
+            ]
+    finally:
+        db.close()
+    [discard] = [error for error in errors if error["type"] == "SinkDiscard"]
+    assert discard["context"]["exception_type"] == "SinkRequiredFieldsViolation"
+    assert discard["context"]["payload"]["missing"] == ["more"]
+
+
+def test_a_required_field_in_header_spelling_is_a_wrong_setting_and_no_missing_field(tmp_path: Path) -> None:
+    """The row carries ``more``, the setting asks for ``More``: discarding every such row would hide the mistake."""
+    root = tmp_path / "run"
+    settings = _settings_with_a_required_field(root, fallback="csv")
+    (root / "in.csv").write_text(f"name,More\n{_ACCENT},x\n", encoding="utf-8")
+    text = settings.read_text()
+    for old, new in (
+        ("plugin: json\n    on_success", "plugin: csv\n    on_success"),
+        (f"path: {root / 'in.jsonl'}\n      format: jsonl", f"path: {root / 'in.csv'}"),
+        ('"more: str"', '"More: str"'),
+    ):
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    settings.write_text(text)
+
+    result = runner.invoke(app, ["run", "--settings", str(settings), "--execute"])
+
+    assert _status(root) == "failed", result.output
+    assert "HeaderSpelledDeclarationViolation" in result.output

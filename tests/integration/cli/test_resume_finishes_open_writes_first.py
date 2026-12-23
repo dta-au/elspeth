@@ -31,6 +31,7 @@ from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import runs_table, sink_effects_table
 from elspeth.engine.executors import sink_effects
 from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam
+from tests.fixtures.delivered_rows import assert_delivered_rows_are_in_the_files_once
 from tests.fixtures.landscape import expire_leader_seat, expire_sink_effect_lease
 
 runner = CliRunner()
@@ -259,6 +260,7 @@ def test_an_open_fallback_write_is_finished_before_new_rows_of_that_output(
     aux = _effects(root, "aux")
     assert aux[0] == (open_effect, "finalized")
     assert [state for _effect, state in aux] == ["finalized"] * 3
+    _assert_delivered(root, _BEFORE_STOP + _AFTER_STOP)
 
 
 def test_an_open_fallback_write_is_finished_when_its_output_gets_no_more_rows(tmp_path: Path) -> None:
@@ -301,6 +303,18 @@ def test_the_new_leader_waits_for_the_dead_workers_lease_and_then_finishes_its_w
     assert resumed.exit_code == 0, resumed.output
     assert sorted(_names(root / "aux.csv")) == sorted(["direct0", "direct1", "caf\u00e9", "\u00fcber"])
     assert _effects(root, "aux")[0] == (open_effect, "finalized")
+
+
+def _assert_delivered(root: Path, rows: list[tuple[str, str]], fmt: str = "csv") -> None:
+    aux = root / f"aux.{fmt}"
+    if fmt == "csv":
+        held = _names(aux)
+    else:
+        text = aux.read_text(encoding="utf-8")
+        held = [row["name"] for row in (json.loads(text) if fmt == "json" else map(json.loads, text.splitlines()))]
+    assert_delivered_rows_are_in_the_files_once(
+        root / "audit.db", row_names=[name for _dest, name in rows], held={"aux": held, "out": _names(root / "out.csv")}
+    )
 
 
 def _outputs(root: Path) -> dict[str, str]:
@@ -358,6 +372,4 @@ def test_a_shared_output_is_the_same_after_a_cut_in_any_of_its_writes(
     assert resumed.exit_code == 0, resumed.output
     assert _outputs(root) == _outputs(uncut)
     assert set(_outputs(root)) == {f"aux.{fmt}", "out.csv"}
-    for name in ("direct0", "direct1", "caf\u00e9", "\u00fcber"):
-        # A JSON file may hold the letter or its escape.
-        assert sum(_outputs(root)[f"aux.{fmt}"].count(text) for text in {name, json.dumps(name)[1:-1]}) == 1
+    _assert_delivered(root, rows, fmt)

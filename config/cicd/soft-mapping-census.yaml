@@ -263,7 +263,7 @@ files:
   src/elspeth/engine/executors/batch_violation_outcomes.py:
     dict[str, object]: 1
   src/elspeth/engine/executors/sink.py:
-    dict[str, object]: 9
+    dict[str, object]: 8
   src/elspeth/engine/executors/sink_disposition_reason.py:
     Mapping[str, object]: 1
   src/elspeth/engine/executors/sink_effects.py:
@@ -1069,5 +1069,5 @@ totals:
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 889
-  dict[str, object]: 389
-  soft: 2335
+  dict[str, object]: 388
+  soft: 2334

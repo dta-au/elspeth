@@ -1036,8 +1036,8 @@ needs at the right of the header (its own fields, `__diversion_reason`,
 empty cells there, including those of an earlier file in `mode: append`.
 
 A failsink's own `on_write_failure` is always `discard`. A row that it cannot
-write either is dropped and counted as failed, the audit record holds the
-reason of both sinks, and the run goes on.
+write either, or that lacks a field its schema requires, is dropped and counted
+as failed. The audit record holds the reason of both sinks, and the run goes on.
 
 For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can make output-path collisions explicit:
 

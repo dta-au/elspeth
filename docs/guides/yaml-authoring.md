@@ -634,7 +634,8 @@ A row that an output refused goes to its failsink with its own fields and
 `__diversion_reason`, `__diverted_from` and `__diversion_timestamp`; a CSV
 failsink puts the columns it does not have yet at the right of its header and
 leaves them empty in all other records. A row that the failsink cannot write
-either is dropped with audit evidence, and the run goes on.
+either, or that lacks a field the failsink requires, is dropped with audit
+evidence, and the run goes on.
 `discard` retains audit evidence but writes no recovery copy to an error sink.
 Sink contract violations and uncertain external effects can stop or refuse the
 run; `on_write_failure` is not a blanket exception handler.

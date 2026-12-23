@@ -549,8 +549,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A resumed run finishes the output writes that were left open before it writes
   new rows to the same output. It no longer waits for its own open write and
   then fails.
-- A row that neither an output nor its `on_write_failure` output can write is
-  discarded and counted as failed. It no longer ends the run.
+- A row that neither an output nor its `on_write_failure` output can write, or
+  that lacks a field the latter requires, is discarded and counted as failed.
+  It no longer ends the run.
 - A run that was cut while it recorded discarded rows can be resumed.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.

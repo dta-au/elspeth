@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import io
+import itertools
 import json
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from typer.testing import CliRunner
 from elspeth.cli import app
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import runs_table, sink_effect_members_table, sink_effects_table
+from tests.fixtures.delivered_rows import assert_delivered_rows_are_in_the_files_once
 
 runner = CliRunner()
 
@@ -121,6 +123,11 @@ def test_an_output_used_as_target_and_fallback_holds_every_row_once(
         assert row["dest"] == ("aux" if row["name"] in _DIRECT else "out")
         assert (row.get("__diverted_from") or None) == (None if row["name"] in _DIRECT else "out")
     assert [row["name"] for row in _rows(tmp_path / "out.csv", "csv")] == list(_WRITTEN)
+    assert_delivered_rows_are_in_the_files_once(
+        tmp_path / "audit.db",
+        row_names=(*_DIRECT, *_WRITTEN, *_REFUSED),
+        held={"aux": [row["name"] for row in rows], "out": [row["name"] for row in _rows(tmp_path / "out.csv", "csv")]},
+    )
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False)
     try:
         with db.connection() as conn:
@@ -138,3 +145,60 @@ def test_an_output_used_as_target_and_fallback_holds_every_row_once(
     assert len({effect.stream_id for effect in effects}) == 1
     assert [effect.stream_sequence for effect in effects] == [0, 1]
     assert [effect.role for effect in effects] == (["primary", "failsink"] if order[0] == "aux" else ["failsink", "primary"])
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(("out", "aux", "out2"))), ids="-".join)
+@pytest.mark.parametrize(("fmt", "mode"), [("csv", "write"), ("csv", "append"), ("jsonl", "write"), ("jsonl", "append"), ("json", "write")])
+def test_a_fallback_shared_by_two_outputs_holds_every_row_once(tmp_path: Path, fmt: str, mode: str, order: tuple[str, ...]) -> None:
+    """``out`` and ``out2`` both name ``aux``, which the gate also uses directly, wherever the settings name it."""
+    rows = [("aux", "direct0"), ("out", "caf\u00e9"), ("out2", "\u00fcber"), ("out", "plain0"), ("out2", "plain1"), ("aux", "direct1")]
+    rows += [("out2", "se\u00f1or"), ("out", "na\u00efve")]
+    (tmp_path / "in.csv").write_text(
+        "id,dest,name\n" + "".join(f"{index},{dest},{name}\n" for index, (dest, name) in enumerate(rows)), encoding="utf-8"
+    )
+    aux = tmp_path / f"aux.{_SUFFIX[fmt]}"
+    options = f"path: {aux}, mode: {mode}, schema: {{mode: observed}}" + ("" if fmt == "csv" else f", format: {fmt}")
+    sinks = {
+        "aux": f"  aux:\n    plugin: {'csv' if fmt == 'csv' else 'json'}\n    on_write_failure: discard\n    options: {{{options}}}\n"
+    } | {
+        name: f"  {name}:\n    plugin: csv\n    on_write_failure: aux\n"
+        f"    options: {{path: {tmp_path / name}.csv, encoding: ascii, schema: {{mode: observed}}}}\n"
+        for name in ("out", "out2")
+    }
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(
+        f"""
+sources:
+  rows:
+    plugin: csv
+    on_success: first
+    options:
+      path: {tmp_path / "in.csv"}
+      schema: {{mode: fixed, fields: ["id: int", "dest: str", "name: str"]}}
+      on_validation_failure: discard
+gates:
+  - name: direct
+    input: first
+    condition: "row['dest'] == 'aux'"
+    routes: {{'true': aux, 'false': second}}
+  - name: split
+    input: second
+    condition: "row['dest'] == 'out'"
+    routes: {{'true': out, 'false': out2}}
+sinks:
+"""
+        + "".join(sinks[name] for name in order)
+        + f"""landscape:
+  url: sqlite:///{tmp_path / "audit.db"}
+payload_store:
+  base_path: {tmp_path / "payloads"}
+"""
+    )
+
+    result = runner.invoke(app, ["run", "--settings", str(settings), "--execute"])
+
+    assert result.exit_code == 0, result.output
+    held = {"aux": [row["name"] for row in _rows(aux, fmt)]}
+    held |= {name: [row["name"] for row in _rows(tmp_path / f"{name}.csv", "csv")] for name in ("out", "out2")}
+    assert (held["out"], held["out2"]) == (["plain0"], ["plain1"])
+    assert_delivered_rows_are_in_the_files_once(tmp_path / "audit.db", row_names=[name for _dest, name in rows], held=held)
