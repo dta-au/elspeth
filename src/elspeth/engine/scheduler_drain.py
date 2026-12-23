@@ -89,6 +89,8 @@ if TYPE_CHECKING:
 # forward passes every check. Only a loop that does not is ended.
 MAX_WORK_QUEUE_ITERATIONS = 100_000
 SCHEDULER_MAINTENANCE_INTERVAL = 64
+# While a recovery claims waiting sink rows: far below the lease of a claim, so a dead worker's row waits little longer than its lease.
+PENDING_SINK_SWEEP_SECONDS = 5.0
 logger = logging.getLogger(__name__)
 
 
@@ -1043,10 +1045,16 @@ class SchedulerDrainCoordinator:
         terminalization happens later via the sink-write callback
         (``mark_sink_bound_scheduler_terminal``).
 
-        ``recover_expired_leases`` is run on every iteration so that a prior
-        worker's expired sink-bound lease (recovered as PENDING_SINK by
-        scheduler_repository.recover_expired_leases) is picked up in the same
-        drain pass. Any number of stranded pending sinks is recovered. The
+        ``recover_expired_leases`` runs before the first claim, then at most
+        every ``PENDING_SINK_SWEEP_SECONDS``, and once more when no row is left
+        and one was claimed or repaired since the last sweep. So a prior worker's
+        sink-bound lease that expires up to the last of them is recovered as PENDING_SINK and
+        picked up in the same drain pass, whatever ends the run afterwards.
+        A sweep visits every expired lease of this worker, and in a pass longer
+        than a lease those are most of the rows it has claimed, so a sweep per
+        claim would cost the square of their number.
+        Every claim checks this worker's leadership itself.
+        Any number of stranded pending sinks is recovered. The
         progress guard ends the loop only if the number left does not go down,
         as when some other code path keeps recreating PENDING_SINK rows behind us.
 
@@ -1071,14 +1079,21 @@ class SchedulerDrainCoordinator:
             "Possible infinite loop in PENDING_SINK recovery.",
         )
         repair_due = True
+        next_sweep = self._clock.monotonic()
+        found_since_sweep = no_row_left = False
         while True:
             guard.next_iteration()
 
-            if self._scheduler.recover_expired_leases(
-                coordination_token=coordination_token,
-                stall_budget_seconds=self._item_stall_seconds,
-            ):
-                repair_due = True
+            if no_row_left or self._clock.monotonic() >= next_sweep:
+                if self._scheduler.recover_expired_leases(
+                    coordination_token=coordination_token,
+                    stall_budget_seconds=self._item_stall_seconds,
+                ):
+                    repair_due = True
+                elif no_row_left:
+                    return
+                next_sweep = self._clock.monotonic() + PENDING_SINK_SWEEP_SECONDS
+                found_since_sweep = no_row_left = False
             if repair_due:
                 repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
                     caller_owner=self._scheduler_lease_owner,
@@ -1087,6 +1102,7 @@ class SchedulerDrainCoordinator:
                     edge_ids=self._edge_ids,
                 )
                 if repaired:
+                    found_since_sweep = True
                     continue
                 repair_due = False
             pending_sink = self._scheduler.claim_pending_sink(
@@ -1097,7 +1113,11 @@ class SchedulerDrainCoordinator:
                 edge_ids=self._edge_ids,
             )
             if pending_sink is None:
-                return
+                if not found_since_sweep:
+                    return
+                no_row_left = True
+                continue
+            found_since_sweep = True
             results.append(self.row_result_from_pending_sink(pending_sink))
 
     def claim_attempt_offset(self, claimed: TokenWorkItem, token: TokenInfo) -> int:
@@ -1114,6 +1134,13 @@ class SchedulerDrainCoordinator:
         ``UNIQUE(token_id, step_index, attempt)``, raises Tier-1 and strands the
         token with no outcome.
 
+        **A later claim of the token starts above everything it recorded.**
+        The same holds for the first claim of a later work item of that token
+        (``claimed.earlier_claim_lost``): a claim that did not finish may have
+        taken another route and written at the steps this item runs, and the
+        token reaches them again behind a hold. Whoever reads the highest
+        attempt at a step as the last claim's relies on this order.
+
         **Token scope, not step scope.** One claim runs the token through
         every node up to its next hand-off, and the lost claim may have written
         at several of them. A single base for the whole re-drive is collision
@@ -1129,9 +1156,13 @@ class SchedulerDrainCoordinator:
         ``resume_attempt_offset = recorded max + 1``, so the recorded maximum
         is compared against the TOTAL base and only the shortfall is added
         here; a token restored with nothing written since keeps the plain
-        rotation offset. A first claim (``claimed.attempt == 1``) has nothing to
-        rise above: the token's attempts at earlier nodes (the source's
-        attempt 0 among them) are at other steps.
+        rotation offset. A first claim (``claimed.attempt == 1``) of a token
+        none of whose work items was claimed twice has nothing to rise above:
+        the token's attempts at earlier nodes (the source's attempt 0 among
+        them) are at other steps. It reads nothing.
+
+        Each node_state names the base of its claim (``claim_first_attempt``),
+        so a reader tells a row taken up again from a retried one.
 
         Reclaim provenance needs no resume checkpoint: the rotation is
         already recorded by the ``recover_expired_lease`` scheduler event, or
@@ -1139,7 +1170,7 @@ class SchedulerDrainCoordinator:
         token has no outcome (a claim that died on an exception) to READY.
         """
         rotation_offset = max(claimed.attempt - 1, 0)
-        if claimed.attempt <= 1:
+        if claimed.attempt <= 1 and not claimed.earlier_claim_lost:
             return rotation_offset
         recorded = self._barrier_restore_reads.get_max_node_state_attempts(self._run_id, [claimed.token_id])
         if claimed.token_id not in recorded:

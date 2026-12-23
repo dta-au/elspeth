@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.contracts import NodeType, TransformResult
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
@@ -465,7 +466,7 @@ class TestMultiQueryIntegration:
             )
             token = create_token_in_factory(factory, run_id, node_id, "retry-row", "retry-token", {"text": "identical"})
             result, _, _ = executor.execute_transform(
-                transform=transform, token=token, ctx=_claim_context(factory, run_id, node_id, token), attempt=0
+                transform=transform, token=token, ctx=_claim_context(factory, run_id, node_id, token), attempt=FIRST_NODE_ATTEMPT
             )
             assert result.status == "success"
             (state,) = factory.query.get_node_states_for_token(token.token_id)
@@ -535,7 +536,7 @@ class TestMultiQueryIntegration:
                     coordination_token=leader_coordination_token(factory, run_id),
                 )
             )
-            result, returned, error_sink = executor.execute_transform(transform=transform, token=token, ctx=ctx, attempt=0)
+            result, returned, error_sink = executor.execute_transform(transform=transform, token=token, ctx=ctx, attempt=FIRST_NODE_ATTEMPT)
             assert result.status == ("success" if succeeds else "error")
             assert token.row_data.to_dict() == {"text": "original"}
             prompts = {"extract": "original", "assess": "5"}
@@ -667,7 +668,7 @@ class TestMultiQueryIntegration:
                 transform=transform,
                 token=token,
                 ctx=_claim_context(factory, run_id, node_id, token),
-                attempt=0,
+                attempt=FIRST_NODE_ATTEMPT,
             )
 
             # Should succeed
@@ -784,7 +785,7 @@ class TestMultiQueryIntegration:
                     transform=transform,
                     token=token,
                     ctx=_claim_context(factory, run_id, node_id, token, ingest_sequence=i),
-                    attempt=0,
+                    attempt=FIRST_NODE_ATTEMPT,
                 )
                 results.append(result)
 

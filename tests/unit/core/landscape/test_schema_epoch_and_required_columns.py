@@ -68,7 +68,8 @@ def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 52 separates limiter wait from provider latency and records the run policy.
     # Epoch 53 adds the payload ledger and refuses stores with earlier digest guards.
     # Epoch 54 binds an error handoff to the decision that produced it.
-    assert SQLITE_SCHEMA_EPOCH == 54
+    # Epoch 55 lets the end of a payload pin and of a RUN reservation move later.
+    assert SQLITE_SCHEMA_EPOCH == 55
     assert ("runs", "rate_limit_policy_json") in set(_REQUIRED_COLUMNS)
     assert ("calls", "limiter_wait_ms") in set(_REQUIRED_COLUMNS)
     assert ("calls", "calls_limiter_wait_nonnegative") in set(_REQUIRED_CHECK_CONSTRAINTS)
@@ -96,18 +97,18 @@ def test_epoch_54_requires_pending_decision_shape() -> None:
             assert f"'{kind}'" in ddl
 
 
-def test_epoch_54_refuses_prior_landscape_without_restamping(tmp_path: Path) -> None:
+def test_epoch_55_refuses_prior_landscape_without_restamping(tmp_path: Path) -> None:
     url = f"sqlite:///{tmp_path / 'prior.db'}"
     with LandscapeDB.from_url(url) as db, db.engine.begin() as conn:
-        conn.execute(schema_identity_table.update().values(schema_epoch=53))
-        conn.exec_driver_sql("PRAGMA user_version = 53")
+        conn.execute(schema_identity_table.update().values(schema_epoch=54))
+        conn.exec_driver_sql("PRAGMA user_version = 54")
     with pytest.raises(SchemaCompatibilityError, match="epoch"):
         LandscapeDB.from_url(url).close()
     engine = create_engine(url)
     try:
         with engine.connect() as conn:
-            assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == 53
-            assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == 53
+            assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == 54
+            assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == 54
     finally:
         engine.dispose()
 

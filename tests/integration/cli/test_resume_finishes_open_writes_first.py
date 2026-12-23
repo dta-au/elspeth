@@ -209,11 +209,11 @@ def _stop_and_die(
     return run_id, effect_id
 
 
-def _effects(root: Path, output: str) -> list[tuple[str, str]]:
+def _effects(root: Path, output: str, *, status: str = "completed") -> list[tuple[str, str]]:
     db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)
     try:
         with db.connection() as conn:
-            assert conn.execute(select(runs_table.c.status)).scalars().all() == ["completed"]
+            assert conn.execute(select(runs_table.c.status)).scalars().all() == [status]
             return [
                 (row.effect_id, row.state)
                 for row in conn.execute(
@@ -311,7 +311,7 @@ def _assert_delivered(root: Path, rows: list[tuple[str, str]], fmt: str = "csv")
         held = _names(aux)
     else:
         text = aux.read_text(encoding="utf-8")
-        held = [row["name"] for row in (json.loads(text) if fmt == "json" else map(json.loads, text.splitlines()))]
+        held = [row["name"] for row in map(json.loads, text.splitlines())]
     assert_delivered_rows_are_in_the_files_once(
         root / "audit.db", row_names=[name for _dest, name in rows], held={"aux": held, "out": _names(root / "out.csv")}
     )
@@ -334,6 +334,7 @@ _MODES: tuple[tuple[str, str | None], ...] = (
 def _cut_cases() -> list[object]:
     # The last write is the second one to ``aux``: by then the file holds the
     # rows of the other role. These run by default, the full cross is slow.
+    # The command line does not resume a run that writes a JSON array.
     return [
         pytest.param(
             fmt,
@@ -345,9 +346,8 @@ def _cut_cases() -> list[object]:
             id=f"{fmt}-{mode}-{policy or 'unset'}-{order[0]}_first-write_{nth}-{seam.value}",
             marks=() if (fmt, seam, nth) == ("csv", _COMMITTED, 3) else (pytest.mark.slow,),
         )
-        for fmt in ("csv", "jsonl", "json")
+        for fmt in ("csv", "jsonl")
         for mode, policy in _MODES
-        if (fmt, mode) != ("json", "append")
         for order in (("aux", "out"), ("out", "aux"))
         for seam in (_PREPARED, _COMMITTED)
         for nth in (1, 2, 3)
@@ -373,3 +373,21 @@ def test_a_shared_output_is_the_same_after_a_cut_in_any_of_its_writes(
     assert _outputs(root) == _outputs(uncut)
     assert set(_outputs(root)) == {f"aux.{fmt}", "out.csv"}
     _assert_delivered(root, rows, fmt)
+
+
+def test_a_cut_run_with_a_json_array_output_is_refused_before_anything_is_written(tmp_path: Path) -> None:
+    """The command line resumes JSON Lines, not a JSON array. The refusal names the way out and leaves all as it was."""
+    root = tmp_path / "cut"
+    settings = _fallback_pipeline(root, _BEFORE_STOP + _AFTER_STOP, order=("aux", "out"), mode="write", fmt="json")
+    # Cut at the last write, so that both outputs hold rows already.
+    run_id, _open_effect = _stop_and_die(root, settings, stop_after=0, seam=_PREPARED, nth=3)
+    files, effects = _outputs(root), _effects(root, "aux", status="running")
+    assert set(files) == {"aux.json", "out.csv"}
+
+    refused = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
+
+    assert refused.exit_code == 1, refused.output
+    assert "Cannot resume with sink 'aux'" in refused.output
+    assert "Use a different sink type or start a new run" in refused.output
+    assert _outputs(root) == files
+    assert _effects(root, "aux", status="running") == effects

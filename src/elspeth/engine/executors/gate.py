@@ -20,6 +20,7 @@ from elspeth.contracts import (
     TokenInfo,
     error_edge_label,
 )
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.enums import (
     NodeStateStatus,
     RoutingMode,
@@ -297,7 +298,7 @@ class GateExecutor:
                 member_token=ctx.require_member_token(),
                 step_index=step,
                 input_data=input_dict,
-                attempt=token.resume_attempt_offset + attempt_offset,
+                attempt=NodeAttempt.begins_claim(token.resume_attempt_offset + attempt_offset),
                 resume_checkpoint_id=token.resume_checkpoint_id,
                 auto_fail_phase="gate_evaluation_routing",
             ) as guard,

@@ -3239,16 +3239,26 @@ class _ClockScanner(ast.NodeVisitor):
                 "query.add_columns(pending_sink_bundle_clause().label('_pending_sink_bundle_complete'))",
                 "conn.execute(query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1))",
             )
-            clauses = ("waiting_work_clause", "pending_sink_bundle_clause")
+            clauses = {
+                "waiting_work_clause": "elspeth.core.landscape.schema",
+                "pending_sink_bundle_clause": "elspeth.core.landscape.schema",
+            }
         elif key == ("src/elspeth/core/landscape/scheduler/payloads.py", "SchedulerPayloads.prepare_rotations"):
             shape = (
                 "select(token_work_items_table).where(items.run_id == run_id)",
                 "query.where(undecided_failed_work_clause())",
                 "query.where(items.status == TokenWorkStatus.LEASED.value, items.pending_sink_name.is_(None), "
-                "items.lease_owner.is_distinct_from(expired_peer_of), items.lease_expires_at < read_landscape_decision_time(conn))",
+                "items.lease_owner.is_distinct_from(expired_peer_of), "
+                "or_(items.lease_expires_at < read_landscape_decision_time(conn), "
+                "held_by_departed_clause(read_departed_holders(conn, run_id=run_id))))",
                 "conn.execute(query)",
             )
-            clauses = ("undecided_failed_work_clause",)
+            clauses = {
+                "undecided_failed_work_clause": "elspeth.core.landscape.schema",
+                "held_by_departed_clause": "elspeth.core.landscape.scheduler.ended_leases",
+                "read_departed_holders": "elspeth.core.landscape.scheduler.ended_leases",
+                "or_": "sqlalchemy",
+            }
         else:
             return False
         if len(self._binding_scopes[-1].get("query", [])) != 3 or ast.unparse(node) != shape[-1]:
@@ -3268,7 +3278,7 @@ class _ClockScanner(ast.NodeVisitor):
             "read_landscape_decision_time": "elspeth.core.landscape.database_clock.read_landscape_decision_time",
             "token_work_items_table": "elspeth.core.landscape.schema.token_work_items_table",
             "TokenWorkStatus": "elspeth.contracts.scheduler.TokenWorkStatus",
-            **{clause: f"elspeth.core.landscape.schema.{clause}" for clause in clauses},
+            **{clause: f"{module}.{clause}" for clause, module in clauses.items()},
         }
         return all(
             self._imports.get(name) == expected
@@ -8474,7 +8484,7 @@ def test_connection_context_provenance_rejects_dependency_mutations(mutation: st
             "SchedulerPayloads.prepare_rotations",
             "query = query.where(undecided_failed_work_clause())",
             "query = query.where(\n",
-            ("undecided_failed_work_clause",),
+            ("undecided_failed_work_clause", "held_by_departed_clause", "read_departed_holders", "or_"),
         ),
     ),
 )

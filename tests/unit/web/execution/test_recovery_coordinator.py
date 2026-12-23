@@ -1,11 +1,13 @@
 """Terminal handoff preserves engine truth and atomically commits its event."""
 
-from uuid import UUID
+import asyncio
+from uuid import UUID, uuid4
 
 import pytest
 import structlog
 from sqlalchemy import delete, select
 from sqlalchemy.pool import StaticPool
+from structlog.testing import capture_logs
 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
@@ -77,8 +79,7 @@ async def test_terminal_recovery_preserves_completed_and_emits_once(initial_stat
 async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
     monkeypatch, tmp_path, execution_fixture: ExecutionTestCustody, live_leader, dispatch_accepts, rebind_refused
 ):
-    import asyncio
-    from unittest.mock import AsyncMock, Mock, patch
+    from unittest.mock import ANY, AsyncMock, Mock, patch
     from uuid import uuid4
 
     from elspeth.web.blobs.service import BlobServiceImpl
@@ -155,7 +156,7 @@ async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
     assert tuple(original_binding) == (None, None, None)
     dispatch_bindings = []
 
-    async def observe_dispatch(dispatched_run, dispatched_lease, *, resume_existing):
+    async def observe_dispatch(dispatched_run, dispatched_lease, *, resume_existing, settle_envelope_refusal):
         assert dispatched_run is run and dispatched_lease is acquired[0]
         assert resume_existing is True
         with engine.connect() as connection:
@@ -226,14 +227,13 @@ async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
         assert tuple(rebound) == dispatch_bindings[0]
         assert rebound.owner_instance_id == "recoverer"
         assert rebound.owner_epoch == lease.context.fence.operation_epoch
-        recover_run.assert_awaited_once_with(run, lease, resume_existing=True)
+        recover_run.assert_awaited_once_with(run, lease, resume_existing=True, settle_envelope_refusal=ANY)
     assert lease.closed is (live_leader or rebind_refused or not dispatch_accepts)
 
 
 @pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.INTERRUPTED])
 def test_stale_reconciliation_leader_refuses_before_projection(tmp_path, monkeypatch, status):
     """A takeover after acquisition cannot project or finalize web outputs."""
-    import asyncio
     import json
     from functools import partial
     from unittest.mock import ANY, Mock, call
@@ -322,7 +322,6 @@ async def test_archived_terminal_session_does_not_block_other_recovery(
     tmp_path, monkeypatch, execution_fixture: ExecutionTestCustody, archive_after_discovery
 ):
     """Archive before discovery or in its acquisition race; another run progresses."""
-    import asyncio
     from unittest.mock import AsyncMock
 
     from elspeth.core.landscape.database import LandscapeDB
@@ -390,14 +389,12 @@ async def test_archived_terminal_session_does_not_block_other_recovery(
 
 
 @pytest.mark.asyncio
-async def test_recovery_acquisition_propagates_missing_fence_integrity_failure(
+async def test_recovery_acquisition_reports_a_missing_fence_as_that_runs_failure(
     tmp_path, monkeypatch, execution_fixture: ExecutionTestCustody
 ):
-    import asyncio
     from unittest.mock import AsyncMock
 
     from elspeth.web.blobs.service import BlobServiceImpl
-    from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
     from elspeth.web.execution.recovery import RunRecoveryCoordinator
     from elspeth.web.sessions.models import session_operation_fences_table
     from tests.unit.web.execution.test_session_operation_lease import _execution_service
@@ -407,7 +404,7 @@ async def test_recovery_acquisition_propagates_missing_fence_integrity_failure(
     sessions = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
     session_id = _insert_session(engine)
     compose = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
-    await _seed_active_run(
+    run_id = await _seed_active_run(
         engine,
         session_id,
         session_operation_context=compose,
@@ -432,9 +429,9 @@ async def test_recovery_acquisition_propagates_missing_fence_integrity_failure(
         sessions, execution, BlobServiceImpl(engine, tmp_path), landscape_url="sqlite://", create_tables=False
     )
     try:
-        with pytest.raises(SessionOperationFenceLost) as caught:
+        with capture_logs() as logs:
             await coordinator.recover()
-        assert caught.value.reason is FenceLossReason.MISSING
+        assert _recovery_events(logs) == [("run_recovery_candidate_failed", str(run_id), "SessionOperationFenceLost")]
         recover_run.assert_not_awaited()
     finally:
         engine.dispose()
@@ -446,6 +443,7 @@ async def test_recovery_acquisition_propagates_missing_fence_integrity_failure(
     [
         # Discriminators: a restore ahead of ``recover_run``'s checks changes ``order``.
         "admission-refused",
+        "refusal-error",
         "admitted-drift",
         "admitted-no-settlement",
         "restore-error",
@@ -468,12 +466,12 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     Trained-operator mode. Governance off: an admission refusal (such as a
     disabled owner) is settled before any restore; an admitted run's envelope
     refusal selects the drift settlement, or, when it selects none, is recorded
-    as recovery-required; a restore error propagates. Governance on: the
+    as recovery-required; an error at the restore or at the settling of a
+    refusal is logged once for the run, and its lease closes without it. Governance on: the
     refusal at the first restore site selects the drift settlement with no
     admission. A run interrupted mid-read settles with no restore and no
     admission.
     """
-    import asyncio
     from datetime import UTC, datetime
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
@@ -483,6 +481,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
     from elspeth.web.coordination.lifecycle import SessionOperationLease
     from elspeth.web.execution import recovery as recovery_module
+    from elspeth.web.execution import service as service_module
     from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
     from elspeth.web.execution.recovery import RunRecoveryCoordinator
     from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ
@@ -531,7 +530,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
 
     async def assess(run_uuid, *, session_operation_context, approval=None):
         order.append("admission")
-        state = StartPermitState.REFUSED if route == "admission-refused" else StartPermitState.START_PERMITTED
+        state = StartPermitState.REFUSED if route in {"admission-refused", "refusal-error"} else StartPermitState.START_PERMITTED
         return RunStartPermitRecord(
             run_id=str(run_uuid),
             state=state,
@@ -560,7 +559,13 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     # The refusal decision reads the same run record recovery selected.
     execution_sessions.get_run.return_value = run
     monkeypatch.setattr(execution, "_restore_admitted_run", AsyncMock(spec=execution._restore_admitted_run, side_effect=restore))
-    admission_refusal = AsyncMock(spec=execution._settle_admission_refusal)
+    # The real settling, on an audit store whose opening fails, or a double.
+    admission_refusal = AsyncMock(
+        spec=execution._settle_admission_refusal,
+        side_effect=execution._settle_admission_refusal if route == "refusal-error" else None,
+    )
+    if route == "refusal-error":
+        monkeypatch.setattr(service_module, "open_landscape_db", Mock(spec=service_module.open_landscape_db, side_effect=OSError("away")))
     monkeypatch.setattr(execution, "_settle_admission_refusal", admission_refusal)
     original_acquire = SessionOperationLease.acquire
     acquired = []
@@ -591,11 +596,12 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     settle = AsyncMock(spec=coordinator._settle_recovery)
     monkeypatch.setattr(coordinator, "_settle_recovery", settle)
     try:
-        if route == "restore-error":
-            with pytest.raises(OSError, match="package file unreadable"):
-                await coordinator.recover()
-        else:
+        with capture_logs() as logs:
             await coordinator.recover()
+        failed = [("run_recovery_candidate_failed", str(run.id), "OSError")]
+        assert [event for event in _recovery_events(logs) if event[0].endswith("failed")] == (
+            failed if route in {"restore-error", "refusal-error"} else []
+        )
 
         assert len(acquired) == 1
         lease = acquired[0]
@@ -605,7 +611,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         # dispatched worker. A drift settlement after an allowed assessment
         # therefore has no permit or charge of recovery's to release.
         execution_sessions.issue_run_start_permit.assert_not_awaited()
-        if route == "admission-refused":
+        if route in {"admission-refused", "refusal-error"}:
             assert order == ["admission"]
             admission_refusal.assert_awaited_once_with(run.id, lease)
         else:
@@ -637,6 +643,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
             settle.assert_not_awaited()
         expected_order = {
             "admission-refused": ["admission"],
+            "refusal-error": ["admission"],
             "admitted-drift": ["admission", "restore"],
             "admitted-no-settlement": ["admission", "restore"],
             "restore-error": ["admission", "restore"],
@@ -650,7 +657,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         engine.dispose()
 
 
-# --- Q19 (b): a recovery pass visits every candidate, then re-raises the first non-retryable failure (else the first) ---
+# --- A recovery pass visits every candidate; a failure at one of them is that run's alone ---
 
 
 class _Candidates:
@@ -662,10 +669,20 @@ class _Candidates:
     async def list_recoverable_run_records(self):
         return self._runs
 
+    async def read_recoverable_run_record(self, run_id):
+        raise AssertionError(f"every run is a candidate here, {run_id} too")
+
 
 class _LiveRuns:
     def __init__(self, live_ids=()):
         self._live = frozenset(live_ids)
+        self.left_open = frozenset()
+
+    def get_left_open_runs(self):
+        return self.left_open
+
+    def forget_left_open_runs(self, run_ids):
+        self.left_open -= run_ids
 
     def get_live_run_ids(self):
         return self._live
@@ -730,71 +747,157 @@ def test_retryable_recovery_failure_is_the_periodic_sweepers_classification(make
     assert is_retryable_recovery_failure(make_failure()) is retryable
 
 
+class _UnknownFailure(Exception):
+    """A failure that nothing in the product knows."""
+
+
+def _recovery_events(logs):
+    return [(entry["event"], entry["run_id"], entry["error_type"]) for entry in logs if entry["event"].startswith("run_recovery")]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "make_failure",
     [
+        pytest.param(lambda: _UnknownFailure("new"), id="unknown"),
         pytest.param(lambda: AuditIntegrityError("corrupt"), id="audit-integrity"),
-        pytest.param(lambda: RuntimeError("restore failed"), id="runtime"),
         pytest.param(_operational_error, id="operational"),
+        pytest.param(_refused_admission, id="refused-admission"),
+        pytest.param(lambda: ExceptionGroup("close", [RuntimeError("x"), _UnknownFailure("new")]), id="group"),
     ],
 )
-async def test_recovery_pass_visits_every_candidate_and_reraises_the_first_failure(monkeypatch, make_failure):
-    """The later failure is retryable, so the first failure is re-raised whatever its kind."""
-    runs = ["run-a", "run-b", "run-c", "run-d"]
-    first = make_failure()
-    later = _operational_error()
-    coordinator, visited = _loop_coordinator(monkeypatch, runs, {"run-a": first, "run-c": later})
+async def test_a_failure_at_one_run_is_logged_once_and_never_leaves_the_pass(monkeypatch, make_failure):
+    failure = make_failure()
+    failures = {"run-a": failure}
+    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], failures)
 
-    with pytest.raises(type(first)) as caught:
+    with capture_logs() as logs:
+        for _pass in range(7):
+            await coordinator.recover()
+        failures["run-a"] = KeyError("another cause")
+        await coordinator.recover()
+        await coordinator.recover()
+        failures.clear()
+        await coordinator.recover()
         await coordinator.recover()
 
-    assert caught.value is first
-    assert visited == runs
-
-
-@pytest.mark.asyncio
-async def test_recovery_pass_reraises_a_later_integrity_failure_ahead_of_a_retryable_first_failure(monkeypatch):
-    """Maintainer ruling: a non-retryable failure is re-raised in preference to a retryable one.
-
-    The periodic sweeper would retry the OperationalError and hide the
-    corruption; the pass re-raises the AuditIntegrityError instead. Each
-    failure is logged as it happens, then one event names the re-raised run.
-    """
-    from structlog.testing import capture_logs
-
-    first = _operational_error()
-    integrity = AuditIntegrityError("corrupt leadership context")
-    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], {"run-a": first, "run-b": integrity})
-
-    with capture_logs() as logs, pytest.raises(AuditIntegrityError) as caught:
-        await coordinator.recover()
-
-    assert caught.value is integrity
-    assert visited == ["run-a", "run-b"]
-    recovery_events = [
-        (entry["event"], entry["run_id"], entry["error_type"], entry["retryable"])
-        for entry in logs
-        if entry["event"] in {"run_recovery_candidate_failed", "run_recovery_pass_reraising"}
-    ]
-    assert recovery_events == [
-        ("run_recovery_candidate_failed", "run-a", "OperationalError", True),
-        ("run_recovery_candidate_failed", "run-b", "AuditIntegrityError", False),
-        ("run_recovery_pass_reraising", "run-b", "AuditIntegrityError", False),
+    assert visited == ["run-a", "run-b"] * 11
+    assert _recovery_events(logs) == [
+        ("run_recovery_candidate_failed", "run-a", type(failure).__name__),
+        ("run_recovery_candidate_failed", "run-a", "KeyError"),
+        ("run_recovery_candidate_no_longer_fails", "run-a", "KeyError"),
     ]
 
 
 @pytest.mark.asyncio
-async def test_recovery_pass_with_only_retryable_failures_reraises_the_first(monkeypatch):
-    first = _operational_error()
-    second = _refused_admission()
-    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], {"run-a": first, "run-b": second})
+async def test_a_failed_run_whose_session_is_held_keeps_its_logged_failure(monkeypatch):
+    """It is no candidate then, and the pass reads it by its id: still open, not readable, and at last ended."""
+    from types import SimpleNamespace
 
-    with pytest.raises(type(first)) as caught:
+    run_id = str(uuid4())
+    coordinator, _visited = _loop_coordinator(monkeypatch, [run_id], {run_id: _UnknownFailure("new")})
+    reads = iter([SimpleNamespace(status="running"), _UnknownFailure("no read"), None])
+
+    async def read_recoverable_run_record(_run_id):
+        read = next(reads)
+        if isinstance(read, Exception):
+            raise read
+        return read
+
+    coordinator._execution.left_open = frozenset({run_id})
+    with capture_logs() as logs:
         await coordinator.recover()
+        coordinator._sessions._runs = ()
+        monkeypatch.setattr(coordinator._sessions, "read_recoverable_run_record", read_recoverable_run_record)
+        await coordinator.recover()
+        await coordinator.recover()
+        assert _recovery_events(logs) == [("run_recovery_candidate_failed", run_id, "_UnknownFailure")]
+        assert coordinator._execution.left_open == {run_id}
+        await coordinator.recover()
+    assert _recovery_events(logs)[1:] == [("run_recovery_candidate_no_longer_fails", run_id, "_UnknownFailure")]
+    assert coordinator._execution.left_open == set()
 
-    assert caught.value is first
-    assert visited == ["run-a", "run-b"]
+
+@pytest.mark.asyncio
+async def test_a_run_that_is_only_left_open_is_kept_while_its_session_is_held(monkeypatch):
+    """The next attempt of its worker holds the session, so the run is no candidate and no visit of it has failed."""
+    from types import SimpleNamespace
+
+    run_id = str(uuid4())
+    coordinator, _visited = _loop_coordinator(monkeypatch, [], {})
+    coordinator._execution.left_open = frozenset({run_id})
+    reads = iter([SimpleNamespace(status="running"), SimpleNamespace(status="completed")])
+
+    async def read_recoverable_run_record(_run_id):
+        return next(reads)
+
+    monkeypatch.setattr(coordinator._sessions, "read_recoverable_run_record", read_recoverable_run_record)
+    await coordinator.recover()
+    assert coordinator._execution.left_open == {run_id}
+    await coordinator.recover()
+    assert coordinator._execution.left_open == set()
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_worker_leaves_it_open_during_the_list_is_not_forgotten_by_that_pass(monkeypatch):
+    coordinator, _visited = _loop_coordinator(monkeypatch, [], {})
+
+    async def list_recoverable_run_records():
+        coordinator._execution.left_open = frozenset({"run-a"})
+        return ()
+
+    monkeypatch.setattr(coordinator._sessions, "list_recoverable_run_records", list_recoverable_run_records)
+    await coordinator.recover()
+    assert coordinator._execution.left_open == {"run-a"}
+
+
+@pytest.mark.asyncio
+async def test_a_failure_at_one_run_during_the_stop_of_the_server_is_logged_and_the_pass_ends_as_cancelled(monkeypatch):
+    """The lease that closes after the failure hands both on as one group."""
+    both = BaseExceptionGroup("closed", [asyncio.CancelledError(), _UnknownFailure("visit")])
+    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], {"run-a": both})
+    with capture_logs() as logs, pytest.raises(asyncio.CancelledError):
+        await coordinator.recover()
+    assert visited == ["run-a"]
+    assert _recovery_events(logs) == [("run_recovery_candidate_failed", "run-a", "_UnknownFailure")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", [[asyncio.CancelledError()], [asyncio.CancelledError(), KeyboardInterrupt()], [KeyboardInterrupt()]])
+async def test_a_group_that_is_more_than_a_failed_visit_leaves_the_pass_as_it_is(monkeypatch, ended):
+    group = BaseExceptionGroup("closed", ended)
+    coordinator, _visited = _loop_coordinator(monkeypatch, ["run-a"], {"run-a": group})
+    with capture_logs() as logs, pytest.raises(BaseExceptionGroup) as caught:
+        await coordinator.recover()
+    assert caught.value is group
+    assert logs == []
+
+
+def test_the_logged_failure_of_a_run_that_recovery_is_done_with_is_forgotten():
+    from unittest.mock import Mock
+
+    from elspeth.web.execution.service import ExecutionServiceImpl
+
+    execution = Mock(spec=ExecutionServiceImpl)
+    execution._left_open = {"run-a": ("RuntimeError",), "run-b": ("RuntimeError",)}
+    assert ExecutionServiceImpl.get_left_open_runs(execution) == {"run-a", "run-b"}
+    ExecutionServiceImpl.forget_left_open_runs(execution, frozenset({"run-a", "run-c"}))
+    assert execution._left_open == {"run-b": ("RuntimeError",)}
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_cannot_list_the_runs_fails_as_a_whole(monkeypatch):
+    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a"], {})
+    failure = _operational_error()
+
+    async def list_recoverable_run_records():
+        raise failure
+
+    monkeypatch.setattr(coordinator._sessions, "list_recoverable_run_records", list_recoverable_run_records)
+    with pytest.raises(type(failure)) as caught:
+        await coordinator.recover()
+    assert caught.value is failure
+    assert visited == []
 
 
 @pytest.mark.asyncio
@@ -808,9 +911,6 @@ async def test_recovery_pass_without_failures_visits_every_non_live_candidate(mo
 
 @pytest.mark.asyncio
 async def test_recovery_pass_cancellation_is_not_deferred(monkeypatch):
-    import asyncio
-
-    from structlog.testing import capture_logs
 
     earlier = RuntimeError("restore failed")
     coordinator, visited = _loop_coordinator(
@@ -821,9 +921,8 @@ async def test_recovery_pass_cancellation_is_not_deferred(monkeypatch):
         await coordinator.recover()
 
     assert visited == ["run-a", "run-b"]
-    # A failure seen before the cancellation is logged as it happened; no pass event follows.
-    assert [entry["run_id"] for entry in logs if entry["event"] == "run_recovery_candidate_failed"] == ["run-a"]
-    assert not [entry for entry in logs if entry["event"] == "run_recovery_pass_reraising"]
+    # A failure seen before the cancellation is logged as it happened.
+    assert _recovery_events(logs) == [("run_recovery_candidate_failed", "run-a", "RuntimeError")]
 
 
 @pytest.mark.asyncio
@@ -835,12 +934,11 @@ async def test_integrity_failure_on_one_run_still_visits_the_next_run_and_change
     The second run has no baseline, so its visit moves it to RECOVERY_REQUIRED
     (MISSING_BASELINE): proof the pass reached it, not that it was resumed.
     """
-    import asyncio
     from unittest.mock import AsyncMock
 
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.web.blobs.service import BlobServiceImpl
-    from elspeth.web.coordination.contracts import FenceLossReason, RecoveryRequiredReason, RunSagaState, SessionOperationFenceLost
+    from elspeth.web.coordination.contracts import RecoveryRequiredReason, RunSagaState
     from elspeth.web.execution.recovery import RunRecoveryCoordinator
     from elspeth.web.sessions.models import session_operation_fences_table
     from tests.unit.web.execution.test_session_operation_lease import _execution_service
@@ -890,9 +988,9 @@ async def test_integrity_failure_on_one_run_still_visits_the_next_run_and_change
         sessions, execution, BlobServiceImpl(engine, tmp_path), landscape_url=landscape_url, create_tables=False
     )
     try:
-        with pytest.raises(SessionOperationFenceLost) as caught:
+        with capture_logs() as logs:
             await coordinator.recover()
-        assert caught.value.reason is FenceLossReason.MISSING
+        assert _recovery_events(logs) == [("run_recovery_candidate_failed", str(corrupt_run.id), "SessionOperationFenceLost")]
         healthy = await sessions.get_run(healthy_run.id)
         assert healthy.saga_state is RunSagaState.RECOVERY_REQUIRED
         assert healthy.recovery_required_reason is RecoveryRequiredReason.MISSING_BASELINE

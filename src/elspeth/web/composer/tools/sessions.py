@@ -85,6 +85,7 @@ from elspeth.web.composer.tools._common import (
     _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
+    _TRIGGER_CONDITION_DESCRIPTION,
     FailureRouteChoiceError,
     FailureRouteField,
     FailureRouteIntent,
@@ -2750,7 +2751,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                             "properties": {
                                 "count": {"type": ["integer", "null"]},
                                 "timeout_seconds": {"type": ["number", "null"]},
-                                "condition": {"type": ["string", "null"]},
+                                "condition": {"type": ["string", "null"], "description": _TRIGGER_CONDITION_DESCRIPTION},
                             },
                             "additionalProperties": False,
                         },

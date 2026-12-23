@@ -42,6 +42,7 @@ from elspeth.core.checkpoint.recovery import (
 )
 from elspeth.core.checkpoint.recovery import ResumeCheck as _ResumeCheck
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
 from elspeth.engine.orchestrator import run_status
 from elspeth.engine.orchestrator.run_status import (
     assert_bound_groups_settled_from_audit,
@@ -94,6 +95,9 @@ class _FakeRunStatusProjection:
 
     def count_failed_collector_groups(self, run_id: str) -> int:
         return 0
+
+    def count_refused_rejected_rows(self, run_id: str) -> RefusedRejectedRows:
+        return RefusedRejectedRows(on_fallback=0, discarded=0)
 
 
 @dataclass(frozen=True, slots=True)

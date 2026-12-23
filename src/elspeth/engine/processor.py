@@ -33,7 +33,7 @@ from elspeth.contracts import (
     TransformCompleted,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.barrier_scalars import BarrierScalars, CoalescePendingScalars
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
@@ -2390,7 +2390,7 @@ class RowProcessor:
         exc: InterruptedError,
         transform: TransformProtocol,
         token: TokenInfo,
-        attempt: int,
+        attempt: NodeAttempt,
     ) -> str:
         """Record the failed node visit for shutdown before plugin invocation."""
         node_id = transform.node_id
@@ -2403,7 +2403,7 @@ class RowProcessor:
             member_token=self._require_member_token(),
             step_index=self.resolve_node_step(NodeID(node_id)),
             input_data=token.row_data.to_dict(),
-            attempt=token.resume_attempt_offset + attempt,
+            attempt=attempt.raised_by(token.resume_attempt_offset),
             resume_checkpoint_id=token.resume_checkpoint_id,
             auto_fail_phase="retry_pre_attempt_shutdown",
         ) as guard:
@@ -2468,14 +2468,16 @@ class RowProcessor:
                     transform=transform,
                     token=token,
                     ctx=ctx,
-                    attempt=attempt_offset,
+                    attempt=NodeAttempt.begins_claim(attempt_offset),
                 )
             except InterruptedError as e:
                 state_id = stamped_node_state_id(e)
                 if isinstance(e, WorkAdmissionRefused) and state_id is None:
                     if allow_unstarted_shutdown:
                         raise UnstartedWorkInterrupted from e
-                    state_id = self._record_pre_attempt_shutdown_state(exc=e, transform=transform, token=token, attempt=attempt_offset)
+                    state_id = self._record_pre_attempt_shutdown_state(
+                        exc=e, transform=transform, token=token, attempt=NodeAttempt.begins_claim(attempt_offset)
+                    )
                 return self._convert_retryable_to_error_result(
                     e,
                     transform,
@@ -2539,7 +2541,7 @@ class RowProcessor:
                     transform=transform,
                     token=token,
                     ctx=ctx,
-                    attempt=attempt,
+                    attempt=NodeAttempt(number=attempt, claim_first=attempt_offset),
                 )
             except BaseException as e:
                 if isinstance(e, MalformedGenerationError):
@@ -2593,7 +2595,7 @@ class RowProcessor:
                     exc=e,
                     transform=transform,
                     token=token,
-                    attempt=next_attempt,
+                    attempt=NodeAttempt(number=next_attempt, claim_first=attempt_offset),
                 )
             return self._convert_retryable_to_error_result(
                 e,
@@ -4185,6 +4187,20 @@ class RowProcessor:
             caller_owner=self._scheduler_lease_owner,
         )
 
+    def seconds_until_open_write_rows_are_free(self) -> float | None:
+        """Time left on another worker's last lease of a row of an unfinished output write, or None."""
+        return self._scheduler.reads.seconds_until_open_write_rows_are_free(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
+
+    def peers_that_left_failed_work(self) -> Mapping[str, bool]:
+        """Other workers behind a failed row that still owes work, each with whether it has left the run."""
+        return self._scheduler.reads.peers_that_left_failed_work(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
+
+    def requeue_rows_of_departed_workers(self) -> int:
+        """Return to READY the rows that other workers failed without an outcome before they left the run."""
+        return self._scheduler.leases.requeue_undecided_failed_work(
+            coordination_token=self._require_coordination_token(), of_departed_workers=True
+        )
+
     def reap_expired_peer_leases(self) -> int:
         """Drive lease maintenance once so dead peers are actively reaped.
 
@@ -4367,7 +4383,9 @@ class RowProcessor:
 
         node_id = NodeID(residual.aggregation_node_id)
         parent_item = blocked_by_token[residual.children[0].parent_token_id]
-        coalesce_name = CoalesceName(parent_item.coalesce_name) if parent_item.coalesce_name is not None else None
+        # A merged row keeps the name of the coalesce that it has left. The branch
+        # says whether these rows still have one ahead, as in the live flush.
+        _coalesce_node_id, coalesce_name = self._derive_coalesce_from_tokens(child_tokens)
         row_union_name = RowUnionName(parent_item.row_union_name) if parent_item.row_union_name is not None else None
         next_node = self._nav.resolve_next_node(node_id)
         emitted_ready: list[BarrierEmission] = []
@@ -5359,6 +5377,7 @@ class RowProcessor:
             unsettled_group_losses=unsettled_group_losses,
             pending_empty_groups=pending_empty_groups,
             parked_group_failures=self._barrier_intake.count_parked_group_failures(),
+            workers_that_left_failed_rows=len(self.peers_that_left_failed_work()),
         )
 
     def run_barrier_intake(self, ctx: PluginContext) -> list[RowResult]:

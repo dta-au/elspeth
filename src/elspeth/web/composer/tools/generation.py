@@ -94,6 +94,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tool_result_envelope import ValidationCodeGuidance, ValidationGuidance
 from elspeth.web.composer.tools._common import (
     _PLUGIN_UNAVAILABLE_EXPLANATIONS,
+    _TRIGGER_CONDITION_DESCRIPTION,
     EmptyToolArgumentsModel,
     ToolContext,
     ToolResult,
@@ -504,7 +505,7 @@ _INVALID_OPTIONS_FIX: Final = (
     "component was not saved, so there is nothing to patch. Only a component get_pipeline_state shows can be edited in place."
 )
 _AGGREGATION_TRIGGER_FIX: Final = (
-    "For EOF omit trigger or use {} (required for EOF-only plugins). If allowed, set trigger.count only to a "
+    "For EOF omit trigger or use {} (required for EOF-only plugins). If allowed, trigger.count is a "
     "positive integer. Respect get_plugin_schema's composer_hints row cap even at EOF."
 )
 _CONSUMER_REWIRE: Final = (
@@ -1321,7 +1322,12 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"aggregation_trigger_invalid|trigger is invalid",
         "An aggregation's trigger failed to parse.",
-        f"Resubmit the complete set_pipeline proposal with a valid trigger or omit it. {_AGGREGATION_TRIGGER_FIX}",
+        "Resubmit the complete set_pipeline proposal. If the plugin works only after complete source exhaustion, leave the "
+        "trigger out. Otherwise keep only the trigger keys that the user asked for and a count that the plugin's row cap needs, "
+        "and correct them. "
+        f"trigger.timeout_seconds is a positive number. trigger.condition is a {_TRIGGER_CONDITION_DESCRIPTION} "
+        "For any other plugin leave the trigger out only if the user did not ask for an early flush and no row cap needs one. "
+        f"{_AGGREGATION_TRIGGER_FIX}",
     ),
     (
         r"web_scrape_http_identity_invalid",

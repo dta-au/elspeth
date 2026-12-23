@@ -12,9 +12,11 @@ import pytest
 from elspeth.contracts import RoutingMode, RunStatus, SinkName, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import NodeStateCompleted
 from elspeth.contracts.errors import SinkEffectCapabilityError
+from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.config import GateSettings
+from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.query_repository import QueryRepository
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -227,13 +229,35 @@ def test_rows_with_different_errors_in_one_write_keep_their_own_readable_reason(
         db.close()
 
 
-@pytest.mark.parametrize("corruption", ["missing", "duplicate", "hash", "context", "malformed-json", "event-mode", "reason-ref"])
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "missing",
+        "duplicate",
+        "last-attempt",
+        "two-routes-at-once",
+        "sent-elsewhere-last",
+        "hash",
+        "context",
+        "malformed-json",
+        "event-mode",
+        "reason-ref",
+    ],
+)
 def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path: Path, payload_store, monkeypatch, corruption) -> None:
     target = tmp_path / "retained.csv"
     config, _ordinary = _configuration(target)
     states_query = QueryRepository.get_node_states_for_token
     events_query = QueryRepository.get_routing_events
+    edge_query = DataFlowRepository.get_edge
     controlled = []
+    routes = []
+
+    def edge(self, edge_id):
+        if edge_id != "other":
+            return edge_query(self, edge_id)
+        other = replace(edge_query(self, routes[-1]), edge_id="other")
+        return replace(other, to_node_id="elsewhere") if corruption == "sent-elsewhere-last" else other
 
     def states(self, token_id):
         rows = states_query(self, token_id)
@@ -245,6 +269,12 @@ def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path:
             return [state for state in rows if state.state_id != gate.state_id]
         if corruption == "duplicate":
             return [*rows, gate]
+        if corruption == "last-attempt":
+            return [*rows, replace(gate, attempt=gate.attempt + 1, output_hash="f" * 64)]
+        if corruption == "two-routes-at-once":
+            return [*rows, replace(gate, state_id="other")]
+        if corruption == "sent-elsewhere-last":
+            return [*rows, replace(gate, state_id="other", attempt=gate.attempt + 1)]
         if corruption == "hash":
             return [replace(state, output_hash="f" * 64) if state.state_id == gate.state_id else state for state in rows]
         if corruption == "malformed-json":
@@ -257,8 +287,11 @@ def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path:
         return rows
 
     def events(self, state_id):
+        if state_id == "other":
+            return [replace(event, state_id="other", edge_id="other") for event in events_query(self, controlled[-1])]
         rows = events_query(self, state_id)
         assert len(rows) == 1
+        routes.append(rows[0].edge_id)
         if corruption == "event-mode":
             return [replace(rows[0], mode=RoutingMode.COPY)]
         if corruption == "reason-ref":
@@ -267,12 +300,54 @@ def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path:
 
     monkeypatch.setattr(QueryRepository, "get_node_states_for_token", states)
     monkeypatch.setattr(QueryRepository, "get_routing_events", events)
+    monkeypatch.setattr(DataFlowRepository, "get_edge", edge)
     db = make_landscape_db()
     try:
         with pytest.raises(LandscapeRecordError, match="Readable CSV gate retention"):
             Orchestrator(db).run(config, graph=build_production_graph(config), payload_store=payload_store)
         assert controlled
         assert not target.exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("earlier", ["another_row", "another_reason"])
+def test_the_last_attempt_of_a_gate_gives_the_reason(tmp_path: Path, payload_store, monkeypatch, earlier: str) -> None:
+    """An earlier attempt on the same route whose record cannot serve as proof does not stop the write."""
+    target = tmp_path / "retained.csv"
+    config, _ordinary = _configuration(target)
+    states_query = QueryRepository.get_node_states_for_token
+    events_query = QueryRepository.get_routing_events
+    asked_again = []
+    earlier_reason = stable_hash({"condition": "row['accepted'] is False", "result": "false"})
+
+    def states(self, token_id):
+        rows = []
+        for state in states_query(self, token_id):
+            if type(state) is NodeStateCompleted and state.context_after_json is not None:
+                asked_again.append(state.state_id)
+                first = {"output_hash": "f" * 64} if earlier == "another_row" else {}
+                rows += [replace(state, state_id="first", **first), replace(state, attempt=state.attempt + 1)]
+            else:
+                rows.append(state)
+        return rows
+
+    def events(self, state_id):
+        if state_id != "first":
+            return events_query(self, state_id)
+        other = {"reason_hash": earlier_reason, "reason_ref": earlier_reason} if earlier == "another_reason" else {}
+        return [replace(event, state_id="first", **other) for event in events_query(self, asked_again[-1])]
+
+    monkeypatch.setattr(QueryRepository, "get_node_states_for_token", states)
+    monkeypatch.setattr(QueryRepository, "get_routing_events", events)
+    db = make_landscape_db()
+    try:
+        Orchestrator(db).run(config, graph=build_production_graph(config), payload_store=payload_store)
+        assert asked_again
+        with target.open(encoding="utf-8", newline="") as stream:
+            kept = list(csv.DictReader(stream))
+        assert [record["disposition_kind"] for record in kept] == ["gate_route", "gate_route"]
+        assert len({record["disposition_reason"] for record in kept}) == 1
     finally:
         db.close()
 

@@ -238,6 +238,7 @@ def _create_nondeterministic_call(
                 node_id=node_id,
                 step_index=0,
                 attempt=0,
+                claim_first_attempt=0,
                 status=NodeStateStatus.COMPLETED,
                 input_hash=fake_sha256("in_hash"),
                 output_hash=fake_sha256("out_hash"),

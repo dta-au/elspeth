@@ -55,6 +55,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tools._common import (
     _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
+    _TRIGGER_CONDITION_DESCRIPTION,
     EmptyToolArgumentsModel,
     ExplicitNullFailureRoute,
     FailureRouteChoiceError,
@@ -446,7 +447,7 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
                 },
                 "condition": {
                     "type": ["string", "null"],
-                    "description": "Boolean expression over row['batch_count'] and row['batch_age_seconds']; do not use end_of_source here.",
+                    "description": _TRIGGER_CONDITION_DESCRIPTION,
                 },
             },
         },

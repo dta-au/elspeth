@@ -278,6 +278,7 @@ class _RivalInterposingLeases(SchedulerLeaseRepository):
         lease_seconds: int,
         membership_fenced: bool = False,
         strict_membership_fenced: bool = False,
+        names_earlier_claims: bool = False,
     ) -> RowMapping | None:
         try:
             self.rival_outcome = self._rival.claim_ready(
@@ -295,6 +296,7 @@ class _RivalInterposingLeases(SchedulerLeaseRepository):
             lease_seconds=lease_seconds,
             membership_fenced=membership_fenced,
             strict_membership_fenced=strict_membership_fenced,
+            names_earlier_claims=names_earlier_claims,
         )
 
 

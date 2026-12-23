@@ -2080,28 +2080,25 @@ def _batch_aware_placement_error(
     not emit exactly one row per buffered row as an aggregation under
     ``output_mode: passthrough``, and an aggregation whose trigger count
     exceeds the plugin's declared ``max_batch_rows``. An absent
-    ``output_mode`` is the runtime default, ``transform``.
+    ``output_mode`` is the runtime default, ``transform``. A trigger that does
+    not parse says nothing about the placement: the trigger check reports it
+    with its own code and repair.
     """
     if plugin_name is None:
         return None
 
     if node_type == "aggregation" and plugin_name in _known_transform_plugins_requiring_complete_source_batch():
-        parsed, error = _parse_aggregation_trigger(node_id, trigger or {})
-        if error is not None:
-            return error.message
-        assert parsed is not None
-        if parsed.has_count or parsed.has_timeout or parsed.has_condition:
+        parsed, _ = _parse_aggregation_trigger(node_id, trigger or {})
+        if parsed is not None and (parsed.has_count or parsed.has_timeout or parsed.has_condition):
             return f"Node '{node_id}' uses '{plugin_name}', which requires an EOF-only trigger; omit trigger or use {{}}"
 
     batch_caps = _known_transform_plugin_batch_caps() if node_type == "aggregation" else {}
     if plugin_name in batch_caps:
-        parsed, error = _parse_aggregation_trigger(node_id, trigger or {})
-        if error is not None:
-            return error.message
-        assert parsed is not None
-        cap_error = aggregation_trigger_count_cap_error(node_id, plugin_name, batch_caps[plugin_name], parsed.count)
-        if cap_error is not None:
-            return cap_error
+        parsed, _ = _parse_aggregation_trigger(node_id, trigger or {})
+        if parsed is not None:
+            cap_error = aggregation_trigger_count_cap_error(node_id, plugin_name, batch_caps[plugin_name], parsed.count)
+            if cap_error is not None:
+                return cap_error
 
     if node_type == "collector" and plugin_name in _known_transform_plugins_requiring_aggregation_batch_context():
         return (
@@ -4195,6 +4192,27 @@ def _validate_web_scrape_http_identity_not_placeholder(node: NodeSpec) -> tuple[
     return tuple(errors)
 
 
+def aggregation_trigger_error_detail(error: PydanticValidationError) -> str:
+    """Name each trigger key that ``TriggerConfig`` refused, and the keys it allows.
+
+    An unknown key is the user's own text, so the sentence shows at most three of
+    them and at most 40 characters of each.
+    """
+    unknown: list[str] = []
+    details: list[str] = []
+    for item in error.errors():
+        location = ".".join(str(part) for part in item["loc"])
+        if item["type"] == "extra_forbidden":
+            unknown.append(location)
+        else:
+            details.append(f"{location}: {item['msg']}" if location else str(item["msg"]))
+    if unknown:
+        shown = ", ".join(repr(key if len(key) <= 40 else f"{key[:40]}...") for key in unknown[:3])
+        more = f" and {len(unknown) - 3} more" if len(unknown) > 3 else ""
+        details.append(f"unknown trigger key {shown}{more}; allowed keys: {', '.join(TriggerConfig.model_fields)}")
+    return "; ".join(details)
+
+
 def _parse_aggregation_trigger(node_id: str, trigger: Mapping[str, Any]) -> tuple[TriggerConfig | None, ValidationEntry | None]:
     """Parse a composer-authored aggregation trigger at the Tier-3 boundary.
 
@@ -4211,10 +4229,9 @@ def _parse_aggregation_trigger(node_id: str, trigger: Mapping[str, Any]) -> tupl
     try:
         return TriggerConfig.model_validate(deep_thaw(trigger)), None
     except PydanticValidationError as exc:
-        detail = "; ".join(str(error["msg"]) for error in exc.errors())
         return None, ValidationEntry(
             component=f"node:{node_id}",
-            message=f"Aggregation '{node_id}' trigger is invalid: {detail}",
+            message=f"Aggregation '{node_id}' trigger is invalid: {aggregation_trigger_error_detail(exc)}",
             severity="high",
             error_code="aggregation_trigger_invalid",
         )

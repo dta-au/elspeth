@@ -47,6 +47,15 @@ class PayloadAuthorityError(PayloadLedgerError):
     """The supplied identity cannot act for this holder generation."""
 
 
+class RunTakenOverError(PayloadAuthorityError):
+    """A member's run has a new leader. The message is the text the operator reads."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Another process has taken over this run. This worker stopped; its open rows are processed by the other one. Nothing is lost."
+        )
+
+
 def _validate_id(value: str, limit: int) -> None:
     if type(value) is not str or not 1 <= len(value) <= limit or "\x00" in value:
         raise PayloadAuthorityError("Invalid payload holder identifier")
@@ -326,7 +335,9 @@ class UsePin:
         _validate_id(self.owner_id, 128)
         _check_time(self.issued_at)
         _check_time(self.expires_at)
-        if not isinstance(self.holder, HolderKey) or not timedelta(0) < self.expires_at - self.issued_at <= _MAX_DURATION:
+        # The interval of an issuance is bounded where it is issued. A recorded
+        # end can lie later, because its owner's progress moves it.
+        if not isinstance(self.holder, HolderKey) or self.expires_at <= self.issued_at:
             raise PayloadPinError("Invalid pin holder or duration")
         _check_members(self.members)
         # Immutable members let each page check the full header without

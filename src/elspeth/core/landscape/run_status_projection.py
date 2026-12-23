@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from elspeth.contracts import NodeStateStatus, NodeType
-from elspeth.contracts.enums import FrameKind, GroupSettlementReason
+from elspeth.contracts.enums import FrameKind, GroupSettlementReason, TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
 from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
+from elspeth.core.landscape.rejected_rows import RefusedRejectedRows, refused_rejected_rows
 from elspeth.core.landscape.schema import (
     node_states_table,
     nodes_table,
@@ -36,6 +37,15 @@ class AuditRunStatusProjection:
         if row is None:
             raise AuditIntegrityError("count_failed_collector_groups returned no row for a COUNT aggregate")
         return int(row[0])
+
+    def count_refused_rejected_rows(self, run_id: str) -> RefusedRejectedRows:
+        """Count the source-rejected rows that their output refused, by where they went."""
+        refused = refused_rejected_rows((run_id,)).subquery()
+        discarded = case((refused.c.outcome == TerminalOutcome.FAILURE.value, 1))
+        row = self._ops.execute_fetchone(select(func.count(), func.count(discarded)).select_from(refused))
+        if row is None:
+            raise AuditIntegrityError("count_refused_rejected_rows returned no row for a COUNT aggregate")
+        return RefusedRejectedRows(on_fallback=int(row[0]) - int(row[1]), discarded=int(row[1]))
 
     def count_distinct_source_rows_with_terminal_outcome(self, run_id: str) -> int:
         """Count the distinct source rows that reached a terminal outcome.

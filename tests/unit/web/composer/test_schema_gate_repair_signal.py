@@ -116,11 +116,12 @@ _MSG_INVALID_VALUE = "Value is invalid"
 
 
 class _RecordingComposeLLM(_FakeComposeLLM):
-    """Fake compose LLM that keeps every tool-role message it is sent."""
+    """Fake compose LLM that keeps every request and every tool-role message it is sent."""
 
     def __init__(self, responses: tuple[_FakeLLMResponse, ...]) -> None:
         super().__init__(responses)
         self.tool_messages: list[dict[str, Any]] = []
+        self.requests: list[str] = []
 
     async def __call__(
         self,
@@ -131,6 +132,7 @@ class _RecordingComposeLLM(_FakeComposeLLM):
         credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
+        self.requests.append(json.dumps(_messages))
         for message in _messages:
             if type(message) is dict and message["role"] == "tool":
                 self.tool_messages.append(dict(message))

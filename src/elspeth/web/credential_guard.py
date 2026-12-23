@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from elspeth.contracts.composer_llm_audit import ReasoningWithhold
 from elspeth.contracts.credential_material import (
@@ -458,7 +458,8 @@ def require_no_credential_material_in_tool_wire(
     raw_size = len(raw_arguments.encode("utf-8", errors="replace"))
     if raw_size > JSON_MAX_TOTAL_UTF8_BYTES:
         return
-    decoded = _decode_bounded_tool_wire(raw_arguments)
+    repeated: list[JsonValue] = []
+    decoded = _decode_bounded_tool_wire(raw_arguments, repeated)
     if decoded is _MALFORMED_TOOL_WIRE:
         require_no_credential_material(
             raw_arguments,
@@ -467,12 +468,27 @@ def require_no_credential_material_in_tool_wire(
         )
         return
     require_no_credential_material_for_tool(tool_name, decoded, surface=surface, credential_state=credential_state)
+    for member in repeated:
+        require_no_credential_material(member, surface=surface)
 
 
-def _decode_bounded_tool_wire(raw_arguments: str) -> Any:
-    """Return a decoded value or an explicit malformed-wire sentinel."""
+def _decode_bounded_tool_wire(raw_arguments: str, repeated: list[JsonValue]) -> Any:
+    """Return a decoded value or an explicit malformed-wire sentinel.
+
+    An object that repeats a member name keeps the last of them; each earlier
+    one is added to ``repeated`` as an object of its own.
+    """
+
+    def last_members(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+        members: dict[str, JsonValue] = {}
+        for name, value in pairs:
+            if name in members:
+                repeated.append({name: members[name]})
+            members[name] = value
+        return members
+
     try:
-        return bounded_json_loads(raw_arguments, label="composer tool arguments")
+        return bounded_json_loads(raw_arguments, label="composer tool arguments", object_pairs_hook=last_members)
     except (json.JSONDecodeError, JsonBoundaryError, TypeError, ValueError):
         return _MALFORMED_TOOL_WIRE
 

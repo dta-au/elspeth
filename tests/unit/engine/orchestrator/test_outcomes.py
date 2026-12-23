@@ -22,6 +22,7 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.results import RowResult, failed_barrier_group_results
 from elspeth.contracts.types import CoalesceName, NodeID
+from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.orchestrator.outcomes import (
     accumulate_row_outcomes,
     flush_coalesce_pending,
@@ -1123,7 +1124,7 @@ class TestReconcileSinkWriteDiversions:
             counters,
             sink_name="risk_sink",
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.GATE_ROUTED),
-            diversion_count=1,
+            diversions=DiversionCounts(failsink_mode=1),
         )
 
         assert counters.rows_succeeded == 6
@@ -1144,7 +1145,7 @@ class TestReconcileSinkWriteDiversions:
             counters,
             sink_name="output",
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.COALESCED, join_group_id="join-1"),
-            diversion_count=1,
+            diversions=DiversionCounts(failsink_mode=1),
         )
 
         assert counters.rows_coalesced == 0
