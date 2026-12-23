@@ -67,6 +67,7 @@ from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, Payload
 from elspeth.core.payload_ledger.member import for_claim
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
+from elspeth.core.payload_ledger.transitions import DigestVersion
 from tests.fixtures.landscape import expire_leader_seat
 from tests.unit.core.payload_ledger import test_runtime as runtime_cases
 from tests.unit.core.payload_ledger.test_admission import _RUN
@@ -327,8 +328,9 @@ def _counting(db: LandscapeDB, statement: object) -> Iterator[list[int]]:
         event.remove(db.engine, "before_execute", observe)
 
 
-# Measured on SQLite and PostgreSQL: what one member that joins another writer's first install adds to a transaction.
-_JOIN_STATEMENTS = 5
+# What the transition of one member that joins another writer's first install sends, on SQLite and PostgreSQL: the
+# namespace and the store identity, a savepoint, the update, the clock, the audit decision and the release.
+_JOIN_STATEMENTS = 7
 _DEATHS = ("temp_written", "renamed", "staged", "registered", "commit", "committed")
 
 
@@ -1308,12 +1310,19 @@ class InlineCases:
         self, ledger_db: LandscapeDB, tmp_path: Path
     ) -> None:
         store, token = _leader(ledger_db, tmp_path)
-        sent = [0]
+        sent, inside = [0], [0]
+        transition = inline.transition_digest
 
         def count(conn: object, cursor: object, statement: object, parameters: object, context: object, many: object) -> None:
             sent[0] += 1
 
-        def published(name: str, payloads: tuple[bytes, ...], joined: int, second: RunPayloadStore) -> tuple[int, int]:
+        def counted(*args: Any, **named: Any) -> DigestVersion:
+            before = sent[0]
+            version = transition(*args, **named)
+            inside[0] += sent[0] - before
+            return version
+
+        def published(name: str, payloads: tuple[bytes, ...], joined: int, second: RunPayloadStore) -> tuple[int, int, int]:
             refs = [store.store(payload) for payload in payloads]
             if joined:
                 # The other writer claimed these and went no further.
@@ -1321,18 +1330,19 @@ class InlineCases:
                     assert finish() is None
             roles = tuple(PayloadAssociation(f"field-{index}", ref, True) for index, ref in enumerate(refs))
             publication = store.prepare(roles, operation_id=f"op-{name}", publication_id=f"pub-{name}", owner_table="rows", owner_key=name)
-            with patch.object(inline, "transition_digest", wraps=inline.transition_digest) as transitions:
+            with patch.object(inline, "transition_digest", wraps=counted) as transitions:
                 event.listen(ledger_db.engine, "before_cursor_execute", count)
                 try:
-                    start = sent[0]
+                    start, within = sent[0], inside[0]
                     with _leading(store, token) as conn:
                         publication.publish_on(conn)
-                    statements = sent[0] - start
+                    transitions_sent = inside[0] - within
+                    others_sent = sent[0] - start - transitions_sent
                 finally:
                     event.remove(ledger_db.engine, "before_cursor_execute", count)
             keys = [sha256(payload).hexdigest() for payload in payloads]
             assert _digest_rows(ledger_db, keys) == {key: ("ACTIVE", 1, key, 1) for key in keys}
-            return transitions.call_count, statements
+            return transitions.call_count, transitions_sent, others_sent
 
         with _another_process(ledger_db) as other:
             context = staged(other, tmp_path, run_id="second")
@@ -1340,10 +1350,10 @@ class InlineCases:
             plain = published("plain", tuple(f"plain {index}".encode() for index in range(6)), 0, second)
             fewer = published("fewer", tuple(f"fewer {index}".encode() for index in range(6)), 2, second)
             mixed = published("mixed", tuple(f"mixed {index}".encode() for index in range(6)), 4, second)
-        assert plain[0] == 0 and fewer[0] == 2 and mixed[0] == 4
-        assert fewer[1] - plain[1] == 2 * _JOIN_STATEMENTS, (plain, fewer)
-        # Each joined member costs the same again: its savepoint, the binding check, the update and the audit decision.
-        assert mixed[1] - plain[1] == 4 * _JOIN_STATEMENTS, (plain, mixed)
+        assert (plain[0], fewer[0], mixed[0]) == (0, 2, 4)
+        assert (plain[1], fewer[1], mixed[1]) == (0, 2 * _JOIN_STATEMENTS, 4 * _JOIN_STATEMENTS), (plain, fewer, mixed)
+        # Everything else is sent once for the page, however many of its members join.
+        assert plain[2] == fewer[2] == mixed[2], (plain, fewer, mixed)
 
     def test_first_installs_that_lost_their_protection_after_staging_are_protected_again(
         self, ledger_db: LandscapeDB, tmp_path: Path
