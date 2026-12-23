@@ -16277,7 +16277,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
     # One stream per output changes two required schema names, and four index names join them.
     # Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "4638f7defaf02821e5c698a70af29a867e7571a42ff8aa7026175d41a9d956f4",
+    # A node state requires the column of the attempt its claim began with. No admission or stamp change.
+    "src/elspeth/core/landscape/database.py": "76a7b98b0425c8e42f24b644264722ea5fbb0ebbd96e7958f54ca9583d7f4e7c",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
