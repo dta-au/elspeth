@@ -40,6 +40,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import session_operation_fences_table
+from elspeth.web.sessions.protocol import DAMAGED_SESSION_DETAIL
 
 pytestmark = pytest.mark.testcontainer
 
@@ -542,7 +543,7 @@ def test_a_release_the_store_still_refuses_when_the_recovery_pass_comes_holds_th
     assert seen["said of the row left"] == [("error", seen["refused session"], "IntegrityError")]
     assert seen["told after the pass"] == (
         409,
-        "This session's record is damaged. A new session works; an administrator has to look at the record.",
+        DAMAGED_SESSION_DETAIL,
     )
     assert seen["a start in another session"] == "served"
     assert seen["a start where a row was released"] == "served"

@@ -127,6 +127,7 @@ from elspeth.web.sessions.http_group_reduction import http_route_template, prese
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
+    DAMAGED_RUN_DETAIL,
     CompositionStateNotFoundError,
     DamagedRunRecordError,
     RunDiagnosticsAuditAuthority,
@@ -1642,11 +1643,20 @@ def create_execution_router() -> APIRouter:
         user: Annotated[UserIdentity, Depends(require_pipeline_user)],
         service: ExecutionService = Depends(_get_execution_service),  # noqa: B008
     ) -> dict[str, str | bool]:
-        """Cancel a run. Idempotent on terminal runs."""
+        """Cancel a run. Idempotent on terminal runs. 409 when the request is stored and a damaged record keeps it waiting."""
         await _verify_run_ownership(run_id, user, request)
         try:
             await service.cancel(run_id, user=user)
             status = await _load_run_status_with_accounting(run_id, app=request.app, service=service)
+        except DamagedRunRecordError as damage:
+            session_service: SessionServiceProtocol = request.app.state.session_service
+            run = await session_service.get_run(run_id)
+            if run.cancel_requested_at is None or run.status in RUN_STATUS_TERMINAL_VALUES:
+                raise
+            raise HTTPException(
+                status_code=409,
+                detail=f"{DAMAGED_RUN_DETAIL} Your request to stop the run is kept and takes effect once the record is repaired.",
+            ) from damage
         except _RunStatusNotFoundError:
             raise _run_not_found_http() from None
         except (ValidationError, _RunStatusIntegrityError) as exc:

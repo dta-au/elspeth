@@ -4438,6 +4438,23 @@ class TestSessionCRUDRoutes:
         assert "active" in del_resp.json()["detail"].lower()
 
     @pytest.mark.asyncio
+    async def test_delete_session_blocked_by_a_damaged_run_does_not_advise_to_cancel_it(self, tmp_path, monkeypatch) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session_id = uuid.UUID(client.post("/api/sessions", json={"title": "Damaged Run"}).json()["id"])
+        state = await _save_test_composition_state(service, session_id, CompositionStateData(is_valid=True), provenance="session_seed")
+        async with _execute_session_operation_context(service, session_id) as context:
+            run = await service.create_run(session_id, state.id, session_operation_context=context)
+            await service.update_run_status(run.id, "running", session_operation_context=context)
+        monkeypatch.setattr(app.state.execution_service, "get_damaged_run_ids", lambda: frozenset({str(run.id)}))
+
+        refused = client.delete(f"/api/sessions/{session_id}")
+
+        assert refused.status_code == 409
+        assert "This run's record is damaged" in refused.json()["detail"]
+        assert "Cancel the run" not in refused.json()["detail"]
+
+    @pytest.mark.asyncio
     async def test_delete_session_serializes_active_run_check_with_execution_lock(self, tmp_path) -> None:
         """Delete must share execute()'s per-session lock across check+archive.
 
@@ -4544,7 +4561,8 @@ class TestSessionCRUDRoutes:
         assert listed[damaged]["accounting_corruption"] == {
             "landscape_run_id": damaged,
             "violations": [
-                "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
+                "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record. "
+                "Until then, start a new session to run a pipeline."
             ],
         }
 

@@ -45,7 +45,8 @@ from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 USERNAME = "damaged-record-owner"
 PASSWORD = "damaged record test password"
 DAMAGED_RUN_DETAIL = (
-    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
+    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record. "
+    "Until then, start a new session to run a pipeline."
 )
 _BOUND_SECONDS = 60.0
 

@@ -308,7 +308,11 @@ async def test_an_administrator_can_end_a_run_whose_resume_record_is_damaged_and
     async with app.router.lifespan_context(app):
         await _until(lambda: len(passes) > _PASSES)
         if cancelled:
-            assert (await request(app, "POST", f"/api/runs/{run.id}/cancel")).json()["detail"] == DAMAGED_RUN_DETAIL
+            refused = await request(app, "POST", f"/api/runs/{run.id}/cancel")
+            assert (refused.status_code, refused.json()["detail"]) == (
+                409,
+                f"{DAMAGED_RUN_DETAIL} Your request to stop the run is kept and takes effect once the record is repaired.",
+            )
         looked = len(passes)
         await _until(lambda: len(passes) > looked + _PASSES)
         waiting = await app.state.session_service.get_run(run.id)

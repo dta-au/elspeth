@@ -748,6 +748,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `elspeth abandon` ends a run whose recorded release or latest checkpoint is
   damaged, so that its session can start a new run. When the run's own row is
   damaged, it refuses and names the reason.
+- A session that waits for a damaged run says so when a new run or its deletion
+  is refused, and points to a new session. A request to stop such a run is
+  answered in the same words; it is kept, and takes effect after the repair.
 - An interrupted run that could not be resumed because its payload folder was
   away is resumed also when the folder is back before the failure is recorded.
   Before, such a run could end as failed.

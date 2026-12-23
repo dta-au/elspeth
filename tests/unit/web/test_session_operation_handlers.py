@@ -10,6 +10,7 @@ from structlog.testing import capture_logs
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.session_operation_handlers import register_session_operation_exception_handlers
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
+from elspeth.web.sessions.protocol import DAMAGED_SESSION_DETAIL
 from tests.helpers import execution_custody
 
 execution_fixture = execution_custody.execution_fixture
@@ -177,7 +178,7 @@ async def test_a_conflict_over_a_run_lease_that_ran_out_says_what_this_server_kn
         return response.status_code, response.json()["detail"]
 
     being_recovered = (409, "The last run in this session was interrupted and is being recovered. Try again shortly.")
-    record_damaged = (409, "This session's record is damaged. A new session works; an administrator has to look at the record.")
+    record_damaged = (409, DAMAGED_SESSION_DETAIL)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         # The lifespan gives every application its registry.
         registry = execution_fixture.registry(asyncio.get_running_loop())

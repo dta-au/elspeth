@@ -1834,10 +1834,12 @@ class RunNotFoundError(Exception):
     """The requested run ID has no durable run row."""
 
 
+#: The way out of a damaged stored record, the same wherever a user meets one.
+_UNTIL_REPAIRED = "An administrator has to repair the record. Until then, start a new session to run a pipeline."
 #: What a user reads about a run whose stored record is damaged.
-DAMAGED_RUN_DETAIL = (
-    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
-)
+DAMAGED_RUN_DETAIL = f"This run's record is damaged, so ELSPETH cannot continue or finish the run. {_UNTIL_REPAIRED}"
+#: The same for a session whose own record is damaged, when nothing says which run it hits.
+DAMAGED_SESSION_DETAIL = f"This session's record is damaged. {_UNTIL_REPAIRED}"
 
 
 @dataclass(frozen=True, slots=True)

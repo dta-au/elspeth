@@ -306,7 +306,9 @@ async def test_a_worker_that_finds_its_runs_own_record_damaged_records_nothing_a
             again = await run.client.post(f"/api/sessions/{session_id}/execute", headers=run.headers)
             assert again.status_code == 409, again.text
             if cancelled:
-                await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+                cancel = await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+                assert cancel.status_code == 409, cancel.text
+                assert "Your request to stop the run is kept" in cancel.json()["detail"]
                 await coordinator.recover()
             assert (run.stored_status(), run.terminal_writes(), run.stored_terminal_events(), run.output_finalisations) == (
                 "running",

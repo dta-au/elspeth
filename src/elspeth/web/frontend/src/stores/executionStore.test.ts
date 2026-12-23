@@ -813,6 +813,32 @@ describe("executionStore.execute", () => {
     expect(state.error).toBe("A run is already in progress for this pipeline.");
   });
 
+  it.each([
+    ["the session's own run is damaged", "session-1", "This run's record is damaged."],
+    ["another session's run is damaged", "session-2", "A run is already in progress for this pipeline."],
+  ])("names the damage that keeps a new run out only when %s", async (_case, sessionId, message) => {
+    const { executePipeline } = await import("@/api/client");
+    vi.mocked(executePipeline).mockRejectedValue({
+      status: 409,
+      detail: "run already active",
+      error_type: "run_already_active",
+    });
+    useExecutionStore.setState({
+      runs: [
+        makeRun({
+          id: "run-damaged",
+          session_id: sessionId,
+          status: "running",
+          accounting: null,
+          accounting_corruption: { landscape_run_id: "run-damaged", violations: ["This run's record is damaged."] },
+        }),
+      ],
+    });
+
+    expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+    expect(useExecutionStore.getState().error).toBe(message);
+  });
+
   it("does not point a transport failure at the run results panel", async () => {
     const { executePipeline } = await import("@/api/client");
     vi.mocked(executePipeline).mockRejectedValue(new TypeError("Failed to fetch"));
