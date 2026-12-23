@@ -1297,6 +1297,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   was never interrupted keeps its numbers and costs no further read.
 - A CSV sink with `include_error_reason` or `include_disposition_reason` writes a row whose error text the credential
   check withholds, with `<redacted-secret>` in place of the text, and the run continues.
+- Three displays read a row correctly that was processed more than once at a step, after a retry or when an interrupted
+  run was continued. The tree of `elspeth explain` shows the row and its outcome; it was missing there. The Web's
+  discard summary counts a row that a gate error discarded once, at that gate; it could count the row at two gates. A
+  failed run's message and event no longer name a step whose failed attempt the same row later replaced.
 - A stop signal is taken at every moment of a run. A signal that arrived in the instant in which the run itself was
   waiting on its stop signal, or a second signal in the instant of the first, could leave the process unable to answer
   any signal: the run stayed `running` until the process was killed. No row was lost by it.

@@ -568,6 +568,43 @@ class TestLineageTreeWidget:
             {"token_id": "token-parent-b", "row_id": "row-b"},
         ]
 
+    def test_explain_screen_places_a_token_once_at_a_node_it_was_processed_at_twice(self) -> None:
+        """Every attempt is a state of its own; the path through the graph names a node once.
+
+        The tree shows a token under the graph path that equals its own, so a
+        path with a node twice matched no place and hid the token.
+        """
+        from elspeth.tui.lineage_view import build_lineage_view_model
+        from elspeth.tui.screens.explain_screen import ExplainScreen, _LineageResultLike
+
+        lineage_result = cast(
+            _LineageResultLike,
+            _LineageResultLikeStub(
+                token=_TokenLike(token_id="token-again", row_id="row-again"),
+                node_states=(
+                    _NodeStateLike(node_id="src"),
+                    _NodeStateLike(node_id="step"),
+                    _NodeStateLike(node_id="step"),
+                    _NodeStateLike(node_id="out"),
+                ),
+            ),
+        )
+
+        token_info = ExplainScreen()._token_display_info(lineage_result, {}, {})
+
+        assert token_info["path"] == ["src", "step", "out"]
+        view = build_lineage_view_model(
+            run_id="run-1",
+            nodes=[
+                _node("src", "csv", NodeType.SOURCE, sequence=0),
+                _node("step", "passthrough", NodeType.TRANSFORM, sequence=1),
+                _node("out", "json_sink", NodeType.SINK, sequence=2),
+            ],
+            edges=[_edge("edge-step", "src", "step", "continue"), _edge("edge-out", "step", "out", "continue")],
+            tokens=[token_info],
+        )
+        assert [item.selection["token_id"] for item in view.items if item.selection["kind"] == "token"] == ["token-again"]
+
 
 class TestTreeNodeImmutability:
     """Tests for TreeNode frozen dataclass invariants."""

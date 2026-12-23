@@ -273,7 +273,10 @@ class ExplainScreen:
         token_info: TokenDisplayInfo = {
             "token_id": lineage_result.token.token_id,
             "row_id": lineage_result.token.row_id,
-            "path": [state.node_id for state in lineage_result.node_states],
+            # The path through the graph names a node once. Every attempt at a
+            # node is a state of its own, so a token that was processed again
+            # at a node holds several states there.
+            "path": list(dict.fromkeys(state.node_id for state in lineage_result.node_states)),
         }
         if lineage_result.parent_tokens:
             token_info["parent_tokens"] = [
