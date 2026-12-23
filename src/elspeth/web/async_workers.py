@@ -8,11 +8,14 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from types import MethodType
-from typing import Any, Final
+from typing import Any, Final, final
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -68,6 +71,34 @@ _INSTANCE_DRAINING = threading.Event()
 _APPLICATION_FINALIZER_OWNER: ApplicationFinalizerOwner | None = None
 _RECOVERY_CALLBACK: Callable[[RequiredGenerationDrainExpired], None] | None = None
 _CAPTURED_DRAIN_SECONDS = 10.0
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunWorkerCall:
+    """What one call of a pipeline run's worker is given when it asks for a shared worker.
+
+    ``passes_the_drain``: the call is served while the server is stopping. Nothing else is
+    served then except the named required work. It is for the facts of a run that is being
+    stopped in order; the default is the refusal every other caller gets.
+    """
+
+    passes_the_drain: bool = False
+
+
+_RUN_WORKER_CALL: ContextVar[RunWorkerCall | None] = ContextVar("elspeth_run_worker_call", default=None)
+
+
+@contextmanager
+def run_worker_call(call: RunWorkerCall) -> Iterator[None]:
+    """Mark the calls made inside as ``call``. The mark ends with the block; a task started inside keeps it."""
+    if type(call) is not RunWorkerCall:
+        raise TypeError("a run's worker call is marked with an exact RunWorkerCall")
+    token = _RUN_WORKER_CALL.set(call)
+    try:
+        yield
+    finally:
+        _RUN_WORKER_CALL.reset(token)
 
 
 def configure_required_executor_recovery(
@@ -148,7 +179,9 @@ def _install_replacement(executor: ThreadPoolExecutor) -> None:
         _SHARED_EXECUTOR = executor
 
 
-def _submission_unavailable(ticket: RequiredWorkTicket | None, finalizer: ApplicationFinalizerCapability | None = None) -> bool:
+def _submission_unavailable(
+    ticket: RequiredWorkTicket | None, finalizer: ApplicationFinalizerCapability | None = None, *, passes_the_drain: bool = False
+) -> bool:
     _assert_recovery_registered()
     if finalizer is not None and (_APPLICATION_FINALIZER_OWNER is None or not _APPLICATION_FINALIZER_OWNER.owns_claimed(finalizer)):
         raise AuditIntegrityError("Invalid application finalizer authority")
@@ -156,15 +189,22 @@ def _submission_unavailable(ticket: RequiredWorkTicket | None, finalizer: Applic
         finalizer is not None and _APPLICATION_FINALIZER_OWNER is not None and _APPLICATION_FINALIZER_OWNER.owns_claimed(finalizer)
     )
     return _GENERATION_UNAVAILABLE.is_set() or (
-        _INSTANCE_DRAINING.is_set() and not allowed_finalizer and (ticket is None or not ticket.permits_process_drain)
+        _INSTANCE_DRAINING.is_set()
+        and not allowed_finalizer
+        and not passes_the_drain
+        and (ticket is None or not ticket.permits_process_drain)
     )
 
 
 def _generation_for(
-    executor: ThreadPoolExecutor, ticket: RequiredWorkTicket | None = None, finalizer: ApplicationFinalizerCapability | None = None
+    executor: ThreadPoolExecutor,
+    ticket: RequiredWorkTicket | None = None,
+    finalizer: ApplicationFinalizerCapability | None = None,
+    *,
+    passes_the_drain: bool = False,
 ) -> RequiredExecutorGenerationCustodian:
     global _GENERATION_COUNTER, _GENERATION_CUSTODIAN
-    if _submission_unavailable(ticket, finalizer):
+    if _submission_unavailable(ticket, finalizer, passes_the_drain=passes_the_drain):
         raise RequiredGenerationUnavailable("Shared executor lifecycle unavailable")
     callback = _RECOVERY_CALLBACK
     if callback is None:
@@ -220,9 +260,12 @@ async def _submit_shared[T](
     ):
         raise AuditIntegrityError("Application finalizer dispatch changed its prebound invocation")
     loop = asyncio.get_running_loop()
+    # Read once, where the caller's own task asks: the mark of a run's call, or nothing.
+    run_call = _RUN_WORKER_CALL.get()
+    passes_the_drain = run_call is not None and run_call.passes_the_drain
     try:
         executor = _get_shared_executor()
-        generation = _generation_for(executor, ticket, finalizer)
+        generation = _generation_for(executor, ticket, finalizer, passes_the_drain=passes_the_drain)
         if watch_reader is not None:
             watch_reader.pin_generation(executor, generation)
     except BaseException as pre_submission_failure:
@@ -263,7 +306,7 @@ async def _submit_shared[T](
     future: ConcurrentFuture[T] | None = None
     with generation.submission_lock:
         try:
-            if generation.state != "active" or _submission_unavailable(ticket, finalizer):
+            if generation.state != "active" or _submission_unavailable(ticket, finalizer, passes_the_drain=passes_the_drain):
                 raise RequiredGenerationUnavailable("Shared executor generation quarantined")
             if watch_reader is not None:
                 _assert_current_watch_generation(watch_reader, executor, generation)
