@@ -805,7 +805,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   as `blocked_range` or `token_unavailable`; the text stays in `error`. The same holds for a `web_scrape` or
   `blob_fetch` row that failed while it followed a redirect: the target was refused or did not resolve, the connection
   failed, or there were too many redirects. The recorded call error has the kind of refusal in `url_refusal`, and the
-  recorded call keeps every redirect. It also holds for a `web_scrape` row that reached
+  recorded call keeps every redirect. If verify can now follow a redirect that ended the row in the source run, the run
+  stops, because it has no recorded request to compare. The rule also holds for a `web_scrape` row that reached
   `pagination.max_elapsed_seconds`. Replay and verify stop such a row at the page where the source run stopped it, and
   never by their own clock. The recorded reason of a pagination limit names it in `cause`: `elapsed_time`, `body_size`
   or `output_size`.
