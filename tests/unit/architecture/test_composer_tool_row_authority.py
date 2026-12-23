@@ -31,7 +31,7 @@ type _Site = tuple[str, str, str]
 _CONSTRUCTORS = frozenset({"ToolResultMessage", "DetachedPromptGuardEvidence", "_ToolTransportBinding", "build_tool_result_message"})
 _EXPECTED: dict[_Site, int] = {
     (_COMPOSER + "session_tool", "SessionToolOwner._dispatch_session_aware_tool", "ToolResultMessage"): 3,
-    (_COMPOSER + "tool_batch", "run_tool_batch", "ToolResultMessage"): 17,
+    (_COMPOSER + "tool_batch", "run_tool_batch", "ToolResultMessage"): 18,
     (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner", "ToolResultMessage"): 3,
     (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner._retain_terminal_rejection", "ToolResultMessage"): 2,
     (_COMPOSER + "context_budget_apply", "stubbed_tool_message", "ToolResultMessage"): 1,

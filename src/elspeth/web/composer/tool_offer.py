@@ -64,11 +64,6 @@ class ToolOffer:
         """Return whether the request offered exactly ``tool_name``."""
         return type(tool_name) is str and tool_name in self.names
 
-    def require(self, tool_name: str) -> None:
-        """Raise the refusal unless the request offered exactly ``tool_name``."""
-        if not self.admits(tool_name):
-            raise self.refusal()
-
     def refusal(self) -> ToolArgumentError:
         """Return the value-free refusal of a call outside this offer."""
         return ToolArgumentError(

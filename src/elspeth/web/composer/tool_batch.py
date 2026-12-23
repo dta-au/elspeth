@@ -1202,12 +1202,8 @@ async def run_tool_batch(
         private_authorings_by_call[tool_call.id] = PrivateToolAuthoring(tool_call.id, tool_name, None, None, private_raw_arguments)
         recorder.record_private_tool_authoring(private_authorings_by_call[tool_call.id])
         unknown_audit_arguments: dict[str, Any] | None = None
-        offer_refusal: ToolArgumentError | None = None
-        try:
-            offer.require(tool_name)
-        except ToolArgumentError as not_offered:
-            offer_refusal = not_offered
-        tool_offered = offer_refusal is None
+        tool_offered = offer.admits(tool_name)
+        offer_refusal = None if tool_offered else offer.refusal()
         if tool_name not in MANIFEST or not tool_offered:
             if tool_offered and (is_discovery_tool(tool_name) or is_mutation_tool(tool_name) or is_session_aware_tool(tool_name)):
                 raise AuditIntegrityError(f"Registered composer tool {tool_name!r} is missing from the redaction manifest")
@@ -1229,7 +1225,7 @@ async def run_tool_batch(
         # The request's offer decides. A name outside it is refused below,
         # before its arguments are decoded (D17), and carries no wire facts.
         wire_tools = _WIRE_TOOL_DEFS[ctx.tool_contract_dialect]
-        tool_was_sent = offer.admits(tool_name) and tool_name in wire_tools
+        tool_was_sent = tool_offered and tool_name in wire_tools
         call_wire_facts = _CallWireFacts()
         if tool_was_sent and ctx.tool_contract_dialect is ToolContractDialect.OPENAI_STRICT:
             call_wire_facts.strict_sent = wire_tools[tool_name].strict_capable
