@@ -26,6 +26,7 @@ class _RecordingHTTPXClient:
             headers=reply.headers,
             stream=httpx.ByteStream(reply.content),
             request=httpx.Request(method, url),
+            extensions=reply.extensions,
         )
         try:
             yield response

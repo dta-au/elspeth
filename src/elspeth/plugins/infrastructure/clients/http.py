@@ -13,6 +13,7 @@ import math
 import re
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -78,12 +79,16 @@ from elspeth.plugins.infrastructure.clients.deadline import (
     DeadlineHTTPTransport,
     HTTPDeadline,
     HTTPDeadlineExceeded,
+    InvalidRedirectURL,
     deadline_bound_client,
     http_deadline_scope,
 )
-from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE, assess_links
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    filter_response_headers as _filter_response_headers,
+    AuditedHeaders,
+    audited_response_headers,
+    audited_url,
+    names_second_address,
+    safe_http_error_text,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     fingerprint_headers as _fingerprint_headers,
@@ -109,18 +114,44 @@ logger = structlog.get_logger(__name__)
 
 LOGICAL_URL_EXTENSION = "elspeth_logical_url"
 
-_HTTP_URL_IN_TEXT = re.compile(r"https?://\S+", re.IGNORECASE)
 _FINGERPRINTED_AUTH = re.compile(r"<fingerprint:[0-9a-f]{64}>\Z")
 
 
-def _admit_raw_redirect_location(response: httpx.Response, *, manual_follow: bool) -> None:
-    """Admit the raw URI reference before httpx builds a redirect request."""
+def _admit_raw_redirect_location(response: httpx.Response, *, manual_follow: bool, logical_url: str) -> None:
+    """Admit the raw URI reference before httpx builds a redirect request.
+
+    ``logical_url`` is the requested address with its host name. A redirect
+    that we follow is resolved against it.
+    """
     if response.has_redirect_location or (manual_follow and response.is_redirect and "location" in response.headers):
+        if manual_follow and len(response.headers.get_list("location")) > 1:
+            raise SSRFBlockedError("Redirect names more than one target", kind="malformed_url")
         location = response.headers["location"]
         if not location.isascii():
             raise SSRFBlockedError("Redirect Location is not ASCII", kind="malformed_url")
         if contains_ascii_control_character(location):
             raise SSRFBlockedError("Redirect Location contains an ASCII control character", kind="malformed_url")
+        if manual_follow and names_second_address(location):
+            raise SSRFBlockedError("Redirect names more than one target", kind="malformed_url")
+        if manual_follow:
+            try:
+                # Reading the host decodes an IDNA name.
+                _ = httpx.URL(logical_url).join(location).host
+            except (httpx.InvalidURL, UnicodeError):
+                raise _invalid_redirect_url() from None
+
+
+def _invalid_redirect_url() -> SSRFBlockedError:
+    return SSRFBlockedError("Redirect Location is not a valid URL", kind="malformed_url")
+
+
+@contextmanager
+def _refuse_invalid_redirect() -> Iterator[None]:
+    """Refuse a ``Location`` that HTTPX cannot use, like each other refused redirect target."""
+    try:
+        yield
+    except InvalidRedirectURL:
+        raise _invalid_redirect_url() from None
 
 
 def _received_headers(response: httpx.Response) -> httpx.Headers:
@@ -130,21 +161,6 @@ def _received_headers(response: httpx.Response) -> httpx.Headers:
     if not isinstance(headers, httpx.Headers):
         raise contract_errors.FrameworkBugError("invalid received HTTP headers")
     return headers
-
-
-def _sanitize_http_error_message(message: str) -> str:
-    """Fingerprint URL candidates before an HTTP error enters the audit trail."""
-
-    def sanitize_match(match: re.Match[str]) -> str:
-        candidate = match.group(0)
-        try:
-            return _fingerprint_url(candidate)
-        except (ValueError, UnicodeError, contract_errors.FrameworkBugError):
-            # Audit persistence must neither leak an unparseable URL nor mask
-            # the original transport exception with a sanitization failure.
-            return "<redacted-http-url>"
-
-    return _HTTP_URL_IN_TEXT.sub(sanitize_match, message)
 
 
 # Transport failures a live call records as ERROR with no response payload
@@ -169,6 +185,7 @@ _REPLAYABLE_TRANSPORT_ERRORS: Mapping[str, type[httpx.TransportError]] = Mapping
             httpx.UnsupportedProtocol,
             httpx.LocalProtocolError,
             httpx.RemoteProtocolError,
+            InvalidRedirectURL,
         )
     }
 )
@@ -187,6 +204,20 @@ def _replayed_redirect_target(response: httpx.Response, logical_url: str) -> str
         return str(httpx.URL(logical_url).join(response.headers["location"]))
     except (httpx.InvalidURL, ValueError) as exc:
         raise AuditIntegrityError("Invalid retained redirect destination") from exc
+
+
+def _is_same_address(recorded_url: str, url: str) -> bool:
+    """Whether both addresses lead to the same request on the wire. HTTPX writes one of them in its own spelling."""
+    try:
+        recorded, given = (httpx.URL(address) for address in (recorded_url, audited_url(url).value))
+        return (recorded.raw_scheme, recorded.raw_host, recorded.port, recorded.raw_path) == (
+            given.raw_scheme,
+            given.raw_host,
+            given.port,
+            given.raw_path,
+        )
+    except httpx.InvalidURL as exc:
+        raise AuditIntegrityError("Invalid retained request address") from exc
 
 
 def _retained_limiter_refusal(evidence: ReplayCallEvidence) -> LimiterWaitExceeded:
@@ -589,7 +620,7 @@ def _http_error_evidence(error: Exception, *, policy_code: HTTPFailureCode | Non
             status_code=error.response_payload.status_code if error.response_payload is not None else None,
             reason=error.reason,
         )
-    message = policy_code if policy_code is not None else _sanitize_http_error_message(str(error))
+    message = policy_code if policy_code is not None else safe_http_error_text(str(error))
     return HTTPCallError(
         type="HTTPPolicyError" if policy_code is not None else type(error).__name__,
         message=message if message.strip() else type(error).__name__,
@@ -900,30 +931,14 @@ class AuditedHTTPClient(AuditedClientBase):
         )
 
     def _audit_headers(self, response: httpx.Response) -> dict[str, str]:
-        return self._filter_response_headers(dict(_received_headers(response)), response=response)
+        return self._filter_response_headers(_received_headers(response), response=response).joined()
 
-    def _headers_replayable(self, headers: httpx.Headers, response: httpx.Response) -> bool:
-        # A literal Link field can equal the redaction marker. Admission
-        # requires the parser's decision even when rendering changed no bytes.
-        if (
-            "link" in headers
-            and not assess_links(headers["link"], response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC).exact
-        ):
-            return False
-        fields = dict(headers)
-        return self._filter_response_headers(fields, response=response) == fields
-
-    def _filter_response_headers(self, headers: dict[str, str], *, response: httpx.Response | None = None) -> dict[str, str]:
+    def _filter_response_headers(self, headers: httpx.Headers, *, response: httpx.Response | None = None) -> AuditedHeaders:
+        fields = headers.multi_items()
         # h11 admits only ASCII token names, including for headers we exclude.
-        if any(not name.isascii() for name in headers):
+        if any(not name.isascii() for name, _value in fields):
             raise contract_errors.FrameworkBugError("HTTP transport returned a non-ASCII response header name")
-        # Mark before URL fingerprinting can percent-encode a guessed charset.
-        # Link has its own shared parser which emits the same marker.
-        received = {
-            name: value if value.isascii() or name.lower() == "link" else NOT_RETAINED_NON_ASCII_HEADER_VALUE
-            for name, value in headers.items()
-        }
-        return _filter_response_headers(received, response=response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
+        return audited_response_headers(fields, response=response, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC)
 
     def _record_call(
         self,
@@ -943,7 +958,7 @@ class AuditedHTTPClient(AuditedClientBase):
     ) -> Call:
         """Sanitize HTTP error URLs at the shared audit persistence boundary."""
         if type(error) is HTTPCallError:
-            error = replace(error, message=_sanitize_http_error_message(error.message))
+            error = replace(error, message=safe_http_error_text(error.message))
         return super()._record_call(
             call_index=call_index,
             call_type=call_type,
@@ -1125,7 +1140,7 @@ class AuditedHTTPClient(AuditedClientBase):
             Call object from Landscape recording (contains request_ref and response_ref blob hashes).
         """
         if type(error_data) is HTTPCallError:
-            error_data = replace(error_data, message=_sanitize_http_error_message(error_data.message))
+            error_data = replace(error_data, message=safe_http_error_text(error_data.message))
         call = self._record_call(
             call_index=call_index,
             call_type=CallType.HTTP,
@@ -1213,7 +1228,11 @@ class AuditedHTTPClient(AuditedClientBase):
             recorded_url = transport["request_url"]
         except KeyError as exc:
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} lacks required transport fields") from exc
-        if type(encoded_body) is not str or type(recorded_url) is not str or (expected_url is not None and recorded_url != expected_url):
+        if (
+            type(encoded_body) is not str
+            or type(recorded_url) is not str
+            or (expected_url is not None and recorded_url != audited_url(expected_url).value)
+        ):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has incomplete or divergent transport")
         if type(header_pairs) not in (tuple, list):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} lacks ordered headers")
@@ -1226,7 +1245,10 @@ class AuditedHTTPClient(AuditedClientBase):
                 not name.isascii()
                 or not value.isascii()
                 or name.lower() == "content-encoding"
-                or (name.lower() != "link" and self._filter_response_headers({name: value}) != {name: value})
+                or (
+                    name.lower() != "link"
+                    and self._filter_response_headers(httpx.Headers([pair])) != AuditedHeaders(((name.lower(), value),), True)
+                )
             ):
                 raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport headers")
             headers.append((name, value))
@@ -1236,15 +1258,15 @@ class AuditedHTTPClient(AuditedClientBase):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has invalid body encoding") from exc
         if body_size is not None and len(body) != body_size:
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has inconsistent body size")
-        if _fingerprint_url(recorded_url) != recorded_url:
+        if audited_url(recorded_url).hidden:
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport URL")
         request = httpx.Request(method, recorded_url, headers=request_headers)
         response = httpx.Response(status_code, headers=headers, content=body, request=request)
         if body and has_no_content(response):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unexpected content")
         response.headers = httpx.Headers(headers)
-        # Validate Link as one received field and reuse the parse during replay.
-        if "link" in response.headers and not self._headers_replayable(response.headers, response):
+        # Reuse the parse of the links during replay.
+        if "link" in response.headers and not self._filter_response_headers(response.headers, response=response).exact:
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport headers")
         if redirect_hop:
             status, error = _redirect_hop_verdict(status_code, self._audit_policy)
@@ -1578,12 +1600,12 @@ class AuditedHTTPClient(AuditedClientBase):
         if type(logical_url) is not str:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} lacks logical URL")
         validate_allowed_http_origin(logical_url, allowed_origins)
-        if _fingerprint_url(logical_url) != logical_url:
+        if audited_url(logical_url).hidden:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has unsafe logical URL")
         # A failed chain has no final response. The parent retained the
         # initial redirect, with each completed hop archived independently.
         initial_response = redirect_count == 0 or failure is not None
-        if initial_response and logical_url != logical_request_url:
+        if initial_response and not _is_same_address(logical_url, logical_request_url):
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} changed URL")
         if not initial_response and (logical_url != last_hop_url or transport["request_url"] != last_hop_transport_url):
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has inconsistent final redirect")
@@ -1813,10 +1835,10 @@ class AuditedHTTPClient(AuditedClientBase):
             return None
         if "content-encoding" in response.headers:
             return None
-        received = _received_headers(response)
-        if not self._headers_replayable(received, response):
+        if not self._filter_response_headers(_received_headers(response), response=response).exact:
             return None
-        if response.headers.raw != received.raw and not self._headers_replayable(response.headers, response):
+        observed = self._filter_response_headers(response.headers, response=response)
+        if not observed.exact:
             return None
         try:
             request_url = str(response.request.url)
@@ -1826,17 +1848,17 @@ class AuditedHTTPClient(AuditedClientBase):
             # reconstructed exactly for replay without that URL.
             return None
         try:
-            if _fingerprint_url(request_url) != request_url:
-                return None
-            if logical_url is not None and _fingerprint_url(logical_url) != logical_url:
+            request_address = audited_url(request_url)
+            logical_address = audited_url(logical_url) if logical_url is not None else None
+            if request_address.hidden or (logical_address is not None and logical_address.hidden):
                 return None
         except (ValueError, UnicodeError, contract_errors.FrameworkBugError):
             return None
         return HTTPResponseTransport(
             body_b64=base64.b64encode(response.content).decode("ascii"),
-            headers=tuple(response.headers.multi_items()),
-            request_url=request_url,
-            logical_url=logical_url,
+            headers=observed.fields,
+            request_url=request_address.value,
+            logical_url=None if logical_address is None else logical_address.value,
             redirect_hops=redirect_hops,
         )
 
@@ -2226,6 +2248,7 @@ class AuditedHTTPClient(AuditedClientBase):
         params: dict[str, str | int | float] | None,
         deadline: HTTPDeadline,
         follow_redirects: bool,
+        logical_url: str,
         timing: CallTiming,
         before_send: Callable[[], None] | None = None,
     ) -> httpx.Response:
@@ -2237,7 +2260,7 @@ class AuditedHTTPClient(AuditedClientBase):
 
         def send(transport: httpx.Client) -> httpx.Response:
             self._run_before_send(before_send)
-            with timing.provider_call():
+            with _refuse_invalid_redirect(), timing.provider_call():
                 return self._request_with_optional_body_cap(
                     transport,
                     method,
@@ -2257,7 +2280,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 follow_redirects=False,
                 trust_env=False,
                 transport=DeadlineHTTPTransport(deadline),
-                event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects)]},
+                event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects, logical_url=logical_url)]},
             ) as deadline_client:
                 return send(deadline_client)
         return send(client)
@@ -2445,7 +2468,9 @@ class AuditedHTTPClient(AuditedClientBase):
                 with deadline_bound_client(
                     timeout=effective_timeout,
                     trust_env=self._audit_policy is HTTPAuditPolicy.GENERIC,
-                    event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects)]},
+                    event_hooks={
+                        "response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects, logical_url=logical_request_url)]
+                    },
                 ) as ssrf_client:
                     response = self._send_ssrf_safe_request(
                         ssrf_client,
@@ -2459,6 +2484,7 @@ class AuditedHTTPClient(AuditedClientBase):
                         params=params,
                         deadline=deadline,
                         follow_redirects=follow_redirects,
+                        logical_url=logical_request_url,
                         before_send=before_send,
                         timing=timing,
                     )
@@ -2820,9 +2846,10 @@ class AuditedHTTPClient(AuditedClientBase):
                         raise httpx.ConnectTimeout("HTTP redirect exceeded its remaining deadline") from exc
                     raise
                 with (
+                    _refuse_invalid_redirect(),
                     deadline_bound_client(
                         timeout=timeout,
-                        event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=True)]},
+                        event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=True, logical_url=redirect_url)]},
                     ) as hop_client,
                     hop_timing.provider_call(parent=parent_timing),
                 ):

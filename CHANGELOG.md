@@ -357,6 +357,12 @@ or an image.
   [OTLP exporter headers](docs/guides/telemetry.md#otlp-exporter), use gRPC
   text metadata names. Remove `-bin` entries and resolve duplicates that
   differ only in case.
+- **Expect addresses as given.** The record of a request and the recorded
+  `Location` and `Content-Location` headers keep an address as given, without
+  its fragment. The query is no longer written anew: `?q=a%20b` does not become
+  `?q=a+b`, and an unescaped `:`, `,` or `;`, a name without `=`, an empty `?`
+  and `&&` stay. An upper-case scheme stays too. `fetch_url_final` has the query
+  as given.
 - **Check URLs in input rows.** `web_scrape` and `blob_fetch` now reject
   malformed `url_field` values before DNS and route the row through
   `on_error` with cause `malformed_url`. Use `/` between path segments,
@@ -959,6 +965,26 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- Replay goes on past an address in any valid spelling, for example `?q=a%20b`, `?t=10:30`, `?last`, an upper-case host or
+  letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
+  it used to write the query anew.
+- A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
+  Understanding whose `Operation-Location` names more than one address. A fragment in that address is not used.
+- When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
+  are not followed". For another error answer of these two, and for a network error of an Azure or Dataverse request, an
+  address in the error text has the same form as in the record of the call.
+- The record of a Dataverse call has a fixed marker in place of a response header value that is not ASCII, like the
+  record of each other HTTP call. The addresses in `Operation-Location` and `Azure-AsyncOperation` headers have the same
+  form in the record as those in `Location`, except that a control character in them stays as received.
+- The record has a fixed marker in place of an address if a control character makes it unclear where a part of the
+  address begins or ends. This holds for the address of a request, for each address that a redirect leads to and for
+  address headers. An address header that names more than one address gets the same marker.
+- A replay ends with exit code 4 when a recorded answer cannot be reproduced exactly, although the recorded run
+  succeeded. Examples are an address header that names two addresses, or one with a space that is not encoded or a
+  fragment that is not ASCII. A redirect that was refused for such a header is repeated.
+- A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
+  cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
+  again.
 - A database output needs INSERT and not SELECT on its target table, also when it inserts a single row.
 - Rows that an output receives from `on_validation_failure` or from a transform's `on_error` are written together,
   whatever their error messages are. Each row keeps its own error reference in the audit trail, and within one route the

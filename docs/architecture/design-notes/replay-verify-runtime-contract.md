@@ -81,6 +81,9 @@ A row can also fail while it follows a redirect. The first request then has a
 call, which keeps the redirect answer, each later request and the failure which
 ended the chain. A refused target has the kind of refusal in `url_refusal`.
 Replay repeats the chain and its failure from that record.
+If the address of a redirect contains user information or a query value which the
+audit replaces, the record has no exact copy of it. Replay refuses that call, also
+when the source row succeeded.
 
 A paginated row can stop because its pages took too long. That decision belongs
 to the clock of the source run. Replay and verify stop at the page where the
