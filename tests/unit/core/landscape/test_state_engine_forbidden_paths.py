@@ -879,6 +879,7 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "verify_resume_coverage",
         "register_candidate",
         "register_verified_candidate",
+        "reopen_plan",
         "reserve",
         "reset_adoption_marker_to_pending",
         "set_export_failed_unless_completed",
@@ -1268,6 +1269,10 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
             "test_sink_effect_verb_refused",
         ),
         "record_attempt_result": (
+            "tests/unit/core/landscape/test_leader_fence_stale_token.py",
+            "test_sink_effect_verb_refused",
+        ),
+        "reopen_plan": (
             "tests/unit/core/landscape/test_leader_fence_stale_token.py",
             "test_sink_effect_verb_refused",
         ),

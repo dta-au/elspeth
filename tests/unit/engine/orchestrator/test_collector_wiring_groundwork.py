@@ -11,20 +11,26 @@ against a REAL built graph, not a stub.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from elspeth.config_loading import load_settings_from_yaml_string
-from elspeth.contracts.config import RuntimeRetryConfig
-from elspeth.contracts.enums import NodeType
+from elspeth.contracts.config import RuntimeConcurrencyConfig, RuntimeRetryConfig, RuntimeTelemetryConfig
+from elspeth.contracts.enums import NodeType, RoutingMode
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.identity import TokenInfo
+from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
-from elspeth.contracts.types import CollectorName, NodeID
+from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.config import CoalesceSettings, ElspethSettings, RowUnionSettings
 from elspeth.core.dag import ExecutionGraph
-from elspeth.engine.orchestrator import PipelineConfig
-from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, build_dag_traversal_context
+from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
+from elspeth.engine.clock import MockClock
+from elspeth.engine.orchestrator import PipelineConfig, processor_factory
+from elspeth.engine.orchestrator.follower import build_follower_processor
+from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, build_dag_traversal_context, load_edge_map
 from elspeth.engine.orchestrator.landscape_registration import resolve_node_audit_metadata
 from elspeth.engine.orchestrator.preflight import (
     assemble_and_validate_pipeline_config,
@@ -33,11 +39,14 @@ from elspeth.engine.orchestrator.preflight import (
     sink_effect_modes_from_runtime_bindings,
     validate_pipeline_sink_effect_capabilities,
 )
-from elspeth.engine.orchestrator.processor_factory import build_row_processor
+from elspeth.engine.orchestrator.processor_factory import ProcessorFactory, build_row_processor
+from elspeth.engine.processor import CollectorRelease
 from elspeth.engine.scheduler_drain import ProcessorMode
 from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
-from tests.fixtures.landscape import make_recorder_with_run
+from elspeth.telemetry.manager import TelemetryManager
+from tests.fixtures.base_classes import create_observed_contract
+from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.fixtures.stores import MockPayloadStore
 
 _ONE_COLLECTOR_YAML = """
@@ -149,6 +158,199 @@ sinks:
     on_write_failure: discard
 """
 
+# Two last closers of each kind, each with a sink of its own.
+_TWO_SINKS_YAML = """
+sources:
+  main:
+    plugin: csv
+    on_success: rows
+    options:
+      path: in.csv
+      on_validation_failure: discard
+      schema: {mode: observed}
+gates:
+  - name: kind
+    input: rows
+    condition: "row['id'] > 2"
+    routes: {"true": plain, "false": document}
+  - name: which_plain
+    input: plain
+    condition: "row['id'] > 3"
+    routes: {"true": plain_one, "false": plain_two}
+  - name: fork_one
+    input: plain_one
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [one_a, one_b]
+  - name: fork_two
+    input: plain_two
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [two_a, two_b]
+  - name: which_document
+    input: document
+    condition: "row['id'] > 1"
+    routes: {"true": document_one, "false": document_two}
+transforms:
+  - name: explode_one
+    plugin: json_explode
+    input: document_one
+    on_success: pages_one
+    on_error: discard
+    options:
+      array_field: items
+      schema: {mode: observed}
+  - name: explode_two
+    plugin: json_explode
+    input: document_two
+    on_success: pages_two
+    on_error: discard
+    options:
+      array_field: items
+      schema: {mode: observed}
+coalesce:
+  - name: merge_one
+    branches: {one_a: one_a, one_b: one_b}
+    policy: require_all
+    merge: nested
+    on_success: first
+  - name: merge_two
+    branches: {two_a: two_a, two_b: two_b}
+    policy: require_all
+    merge: nested
+    on_success: second
+collectors:
+  - name: stitch_one
+    plugin: batch_stats
+    input: pages_one
+    on_success: first
+    options:
+      value_field: item
+      schema: {mode: observed}
+  - name: stitch_two
+    plugin: batch_stats
+    input: pages_two
+    on_success: second
+    options:
+      value_field: item
+      schema: {mode: observed}
+scopes:
+  - name: scope_one
+    opener: explode_one
+    closer: stitch_one
+    policy: require_all
+  - name: scope_two
+    opener: explode_two
+    closer: stitch_two
+    policy: require_all
+sinks:
+  first:
+    plugin: json
+    options:
+      path: first.json
+      schema: {mode: observed}
+    on_write_failure: discard
+  second:
+    plugin: json
+    options:
+      path: second.json
+      schema: {mode: observed}
+    on_write_failure: discard
+"""
+
+# Every kind of closer and an aggregation: a last coalesce, a row union, and a last collector.
+# A fork without a closer sends one branch straight to a sink and one to a step.
+_EVERY_CLOSER_YAML = """
+sources:
+  main:
+    plugin: csv
+    on_success: rows
+    options:
+      path: in.csv
+      on_validation_failure: discard
+      schema: {mode: observed}
+aggregations:
+  - name: buffer
+    plugin: batch_replicate
+    input: rows
+    on_success: buffered
+    on_error: discard
+    trigger: {count: 2}
+    options:
+      copies_field: copies
+      schema: {mode: observed}
+gates:
+  - name: size
+    input: buffered
+    condition: "row['id'] > 9"
+    routes: {"true": large, "false": small}
+  - name: large_fork
+    input: large
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [out, copy]
+  - name: kind
+    input: small
+    condition: "row['id'] > 1"
+    routes: {"true": plain, "false": document}
+  - name: plain_fork
+    input: plain
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [plain_a, plain_b]
+  - name: document_fork
+    input: document
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [document_a, document_b]
+transforms:
+  - name: explode
+    plugin: json_explode
+    input: united
+    on_success: pages
+    on_error: discard
+    options:
+      array_field: items
+      schema: {mode: observed}
+  - name: finish_copy
+    plugin: passthrough
+    input: copy
+    on_success: out
+    on_error: discard
+    options:
+      schema: {mode: observed}
+coalesce:
+  - name: merge_last
+    branches: {plain_a: plain_a, plain_b: plain_b}
+    policy: require_all
+    merge: nested
+    on_success: out
+row_unions:
+  - name: unite
+    branches: {document_a: document_a, document_b: document_b}
+    on_success: united
+collectors:
+  - name: page_stitcher
+    plugin: batch_stats
+    input: pages
+    on_success: out
+    options:
+      value_field: item
+      schema: {mode: observed}
+scopes:
+  - name: document_pages
+    opener: explode
+    closer: page_stitcher
+    policy: require_all
+sinks:
+  out:
+    plugin: json
+    options:
+      path: out.json
+      schema: {mode: observed}
+    on_write_failure: discard
+"""
+
 
 def _build(settings_yaml: str) -> tuple[ElspethSettings, Any, ExecutionGraph, PipelineConfig]:
     """Settings -> plugin bundle -> real graph -> PipelineConfig, the production shape."""
@@ -174,6 +376,8 @@ def _build(settings_yaml: str) -> tuple[ElspethSettings, Any, ExecutionGraph, Pi
         sinks=execution_sinks,
         aggregations=bundle.aggregations,
         gates=list(settings.gates),
+        coalesce_settings=list(settings.coalesce),
+        row_union_settings=list(settings.row_unions),
         collectors=bundle.collectors,
         scope_settings=list(settings.scopes),
         max_bound_region_depth=settings.max_bound_region_depth,
@@ -204,8 +408,6 @@ def _build(settings_yaml: str) -> tuple[ElspethSettings, Any, ExecutionGraph, Pi
 
 def _build_processor(graph: ExecutionGraph, config: PipelineConfig, settings: ElspethSettings | None, *, mode: ProcessorMode) -> Any:
     setup = make_recorder_with_run(source_node_id=str(graph.get_sources()[0]))
-    from tests.fixtures.landscape import leader_coordination_token
-
     leader = leader_coordination_token(setup.factory, setup.run_id)
     run = setup.run_lifecycle.get_run(setup.run_id)
     assert run is not None
@@ -228,8 +430,8 @@ def _build_processor(graph: ExecutionGraph, config: PipelineConfig, settings: El
         source_id=graph.get_sources()[0],
         edge_map={},
         route_resolution_map=None,
-        config_gate_id_map={},
-        coalesce_id_map={},
+        config_gate_id_map=graph.get_config_gate_id_map(),
+        coalesce_id_map=graph.get_coalesce_id_map(),
         payload_store=MockPayloadStore(),
         span_factory=SpanFactory(),
         clock=None,
@@ -331,6 +533,123 @@ class TestFactoryWiring:
         assert processor.collector_executor is None
         # The cursor map still exists on a follower — arrival routing keys on it.
         assert processor._collector_node_ids == graph.get_collector_id_map()
+
+    @pytest.mark.parametrize("mode", list(ProcessorMode))
+    def test_every_mode_knows_the_sink_behind_each_last_closer(self, mode: ProcessorMode) -> None:
+        settings, _bundle, graph, config = _build(_TWO_SINKS_YAML)
+        nav = _build_processor(graph, config, settings if mode is ProcessorMode.LEADER else None, mode=mode)._nav
+        assert [nav.resolve_coalesce_sink(CoalesceName(name), context="test") for name in ("merge_one", "merge_two")] == ["first", "second"]
+        assert [nav.resolve_collector_sink(CollectorName(name), context="test") for name in ("stitch_one", "stitch_two")] == [
+            "first",
+            "second",
+        ]
+
+    @pytest.mark.parametrize("mode", list(ProcessorMode))
+    def test_a_closer_followed_by_a_step_has_no_sink_of_its_own(self, mode: ProcessorMode) -> None:
+        settings, _bundle, graph, config = _build(_TWO_COLLECTOR_YAML)
+        processor = _build_processor(graph, config, settings if mode is ProcessorMode.LEADER else None, mode=mode)
+        assert processor._collector_on_success_map == {CollectorName("stitch_b"): "out"}
+
+    def test_a_follower_differs_from_the_leader_in_these_and_nothing_else(
+        self, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    ) -> None:
+        """Whatever a follower lacks, a row it claims must never need. Name a new entry here only with that proof."""
+        settings, _bundle, graph, config = _build(_EVERY_CLOSER_YAML)
+        config = replace(config, max_expand_group_width=7)
+        setup = make_recorder_with_run(source_node_id=str(graph.get_sources()[0]))
+        gate = register_test_node(setup.data_flow, setup.run_id, "gate")
+        token = leader_coordination_token(setup.factory, setup.run_id)
+        setup.data_flow.register_edge(str(graph.get_sources()[0]), gate, "continue", RoutingMode.MOVE, coordination_token=token)
+        run = setup.run_lifecycle.get_run(setup.run_id)
+        assert run is not None
+        member = setup.factory.run_coordination.admit_follower(
+            run_id=setup.run_id, worker_id="follower-1", config_hash=run.config_hash, window_seconds=80
+        )
+        payload_store, clock = MockPayloadStore(), MockClock()
+        telemetry = TelemetryManager(RuntimeTelemetryConfig.default(), exporters=[])
+        request.addfinalizer(telemetry.close)
+        concurrency = RuntimeConcurrencyConfig(max_workers=3)
+
+        built: list[dict[str, Any]] = []
+        monkeypatch.setattr(processor_factory, "RowProcessor", lambda **wiring: built.append(wiring))
+        # Every optional value is given, so that a follower which lacks it differs here.
+        ProcessorFactory(
+            span_factory=SpanFactory(telemetry_emit=telemetry.handle_event),
+            clock=clock,
+            concurrency_config=concurrency,
+            telemetry=telemetry,
+            coalesce_completed_keys_limit=10,
+        ).build_processor(
+            graph=graph,
+            config=config,
+            settings=settings,
+            factory=setup.factory,
+            run_id=setup.run_id,
+            source_id=graph.get_sources()[0],
+            edge_map=load_edge_map(setup.data_flow, setup.run_id),
+            route_resolution_map=graph.get_route_resolution_map(),
+            config_gate_id_map=graph.get_config_gate_id_map(),
+            coalesce_id_map=graph.get_coalesce_id_map(),
+            payload_store=payload_store,
+            barrier_restore=BarrierJournalRestoreContext(resume_checkpoint_id="checkpoint", barrier_scalars=None, batch_id_remap={}),
+            coordination_token=token,
+        )
+        build_follower_processor(
+            factory=setup.factory,
+            member_token=member,
+            graph=graph,
+            config=config,
+            payload_store=payload_store,
+            clock=clock,
+            concurrency_config=concurrency,
+            telemetry=telemetry,
+            retry_config=RuntimeRetryConfig.from_settings(settings.retry),
+        )
+        leader, follower = built
+        for wiring in built:
+            # Each builds its own of these two; compare what it is built from.
+            wiring["span_factory"] = wiring["span_factory"]._telemetry_emit
+            wiring["retry_manager"] = wiring["retry_manager"]._config
+        assert {name: follower[name] for name in leader if leader[name] != follower[name]} == {
+            # Closing a group and running a batch are the leader's work; the row is held for it.
+            "coalesce_executor": None,
+            "row_union_executor": None,
+            "collector_executor": None,
+            "aggregation_settings": {},
+            "follower_barrier_node_ids": frozenset(graph.get_aggregation_id_map().values()),
+            # Only the leader reads the source.
+            "source_plugin": None,
+            # Only a resuming leader rebuilds the held rows.
+            "barrier_restore": None,
+            "settlement_bindings": None,
+            # The leader's authority, and the follower's own in its place.
+            "coordination_token": None,
+            "run_coordination": None,
+            "member_token": member,
+            "scheduler_lease_owner": "follower-1",
+            "mode": ProcessorMode.FOLLOWER,
+        }
+        # A value that is empty for both would hide a difference: give the leader every new argument.
+        assert [name for name in leader if not leader[name] and not follower[name]] == []
+
+    @pytest.mark.parametrize("complete", ["coalesce", "row_union", "collector"])
+    def test_a_follower_cannot_close_a_group(self, complete: str) -> None:
+        _settings, _bundle, graph, config = _build(_EVERY_CLOSER_YAML)
+        processor = _build_processor(graph, config, None, mode=ProcessorMode.FOLLOWER)
+        member = TokenInfo(row_id="r", token_id="member", row_data=PipelineRow({"id": 1}, create_observed_contract({"id": 1})))
+        with pytest.raises(OrchestrationInvariantError, match="require the coordination token"):
+            if complete == "coalesce":
+                processor._complete_coalesce_fire(coalesce_name=CoalesceName("merge_last"), consumed_tokens=(member,), scope_row_id="r")
+            elif complete == "row_union":
+                processor._complete_row_union_fire(row_union_name=RowUnionName("unite"), consumed_tokens=(member,), scope_row_id="r")
+            else:
+                processor._complete_collector_fire(
+                    collector_name=CollectorName("page_stitcher"),
+                    group_id="g",
+                    consumed_tokens=(member,),
+                    scope_row_id="r",
+                    release=CollectorRelease(items=(), sink_results=()),
+                )
 
     def test_collector_free_graph_accepts_only_collector_free_settings(self) -> None:
         plain_yaml = _ONE_COLLECTOR_YAML.split("collectors:")[0] + "sinks:" + _ONE_COLLECTOR_YAML.split("sinks:")[1]

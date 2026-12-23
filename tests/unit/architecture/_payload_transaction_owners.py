@@ -274,7 +274,8 @@ _CALLBACKS = {
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
     # The locked authority proof and the one read that decides every staged seal of a publication.
-    "inline.decide_on": "299aef88770718c568502571",
+    # A publication without a payload leaves the digest and attempt reads out of that one read.
+    "inline.decide_on": "fec5fead137b1baf2790a093",
     "inline.prove_on": "7f3fadbb877a598593066b06",
     "runtime.RunPayloadPublication._validated_on": "662e3502042c505740575ec7",
     _PRIOR: "a21478585608b949e5bfa4da",

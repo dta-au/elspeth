@@ -41,6 +41,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
     filter_response_headers,
     fingerprint_headers,
     fingerprint_url,
+    safe_http_error_text,
 )
 from elspeth.plugins.infrastructure.clients.response_text import decode_response_text, has_no_content
 
@@ -172,6 +173,10 @@ class DataverseLimiterRefusal(DataverseClientError):
             request_headers=fingerprint_headers({**dataverse_request_headers(), **(extra_headers or {})}),
         )
         self.refusal = refusal
+
+
+class DataverseNotConnected(DataverseClientError):
+    """No connection was made or handed out, so no part of the request left."""
 
 
 class DataverseHeaderRefusal(DataverseClientError):
@@ -790,17 +795,18 @@ class DataverseClient:
             throttle_waits=tuple(waits),
         )
 
-    def _dispatch_request(
+    def _prepare_request(
         self,
-        method: str,
         url: str,
         *,
         timing: CallTiming,
-        json_body: dict[str, object] | None,
         extra_headers: dict[str, str] | None,
         before_send: Callable[[], None] | None,
-    ) -> tuple[httpx.Response, dict[str, str]]:
-        """Acquire a permit, authenticate and measure only the pinned HTTP exchange."""
+    ) -> tuple[str, dict[str, str], dict[str, bytes] | None, dict[str, str]]:
+        """Do everything that comes before the send. A failure here proves that nothing of this request left.
+
+        Returns the pinned URL, the headers, the transport extensions and the fingerprinted headers.
+        """
         try:
             acquire_rate_limit(self._limiter, self._shutdown_event, timing=timing)
         except LimiterWaitExceeded as exc:
@@ -843,31 +849,46 @@ class DataverseClient:
         # admission and request setup, immediately before each physical send.
         if before_send is not None:
             before_send()
+        return connection_url, headers, extensions, fingerprinted
+
+    def _send_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        connection_url: str,
+        headers: dict[str, str],
+        extensions: dict[str, bytes] | None,
+        fingerprinted: dict[str, str],
+        timing: CallTiming,
+        json_body: dict[str, object] | None,
+    ) -> httpx.Response:
+        """Measure only the pinned HTTP exchange."""
+        limiter_wait_ms = timing.limiter_wait_ms
         try:
             with http_deadline_scope(self._request_timeout_seconds), timing.provider_call():
                 if method == "PATCH":
-                    response = self._client.patch(
+                    return self._client.patch(
                         connection_url,
                         json=json_body,
                         headers=headers,
                         extensions=extensions,
                     )
-                else:
-                    response = self._client.get(connection_url, headers=headers, extensions=extensions)
+                return self._client.get(connection_url, headers=headers, extensions=extensions)
         except InvalidHTTPHeaderValue:
             raise DataverseHeaderRefusal(url=url, request_headers=fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
-        except httpx.TimeoutException as exc:
-            raise DataverseClientError(
-                f"Request timed out: {exc}",
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise DataverseNotConnected(
+                f"Connection failed: {safe_http_error_text(str(exc))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             ) from exc
-        except httpx.ConnectError as exc:
+        except httpx.TimeoutException as exc:
             raise DataverseClientError(
-                f"Connection failed: {exc}",
+                f"Request timed out: {safe_http_error_text(str(exc))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
@@ -876,15 +897,13 @@ class DataverseClient:
             ) from exc
         except httpx.HTTPError as exc:
             raise DataverseClientError(
-                f"HTTP error: {exc}",
+                f"HTTP error: {safe_http_error_text(str(exc))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             ) from exc
-
-        return response, fingerprinted
 
     def _execute_request(
         self,
@@ -901,24 +920,40 @@ class DataverseClient:
             self._before_request(url, extra_headers or {})
         timing = CallTiming()
         response = None
+        unsent = True
         try:
-            response, fingerprinted = self._dispatch_request(
-                method, url, timing=timing, json_body=json_body, extra_headers=extra_headers, before_send=before_send
+            connection_url, headers, extensions, fingerprinted = self._prepare_request(
+                url, timing=timing, extra_headers=extra_headers, before_send=before_send
             )
+            unsent = False
+            response = self._send_request(
+                method,
+                url,
+                connection_url=connection_url,
+                headers=headers,
+                extensions=extensions,
+                fingerprinted=fingerprinted,
+                timing=timing,
+                json_body=json_body,
+            )
+        except DataverseNotConnected:
+            unsent = True
+            raise
         finally:
             # Each dispatch contributes separately, even if the next acquisition
             # is refused or interrupted before the retry reaches the provider.
             record_member_call_timing(
-                latency_ms=timing.latency_ms,
+                latency_ms=None if unsent else timing.latency_ms,
                 limiter_wait_ms=timing.limiter_wait_ms,
                 status_code=response.status_code if response is not None else None,
+                unsent=unsent,
             )
         latency_ms = timing.latency_ms
         assert latency_ms is not None
         limiter_wait_ms = timing.limiter_wait_ms
         # Filter sensitive headers (Set-Cookie, WWW-Authenticate, etc.) at
         # the DTO boundary — same pattern as AuditedHTTPClient.
-        resp_headers = filter_response_headers(dict(response.headers))
+        resp_headers = filter_response_headers(response.headers.multi_items())
 
         # Handle redirects — reject, don't follow
         if 300 <= response.status_code < 400:

@@ -33,10 +33,14 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRoutingContext,
 )
 
+# The target of an effect that is not planned yet.
+EMPTY_TARGET_JSON: Final = "{}"
 MAX_LINEAGE_DEPTH: Final = 256
 MAX_LINEAGE_NODES_PER_MEMBER: Final = 4_096
 MAX_LINEAGE_PARENTS: Final = 1_024
 MAX_LINEAGE_EVIDENCE_BYTES: Final = 64 * 1024
+# Members of one output write whose lineage is read together.
+_MEMBER_PAGE: Final = 500
 _SAFE_INTEGER_MAX: Final = 9_007_199_254_740_991
 _LINEAGE_LIMITS: Final = {
     "depth": MAX_LINEAGE_DEPTH,
@@ -69,10 +73,9 @@ class _Parent(Protocol):
 
 
 class _LineageQuery(Protocol):
-    def get_token(self, token_id: str) -> _Token | None: ...
     def get_tokens_by_ids(self, token_ids: Sequence[str]) -> list[_Token]: ...
-    def get_token_parents(self, token_id: str) -> list[_Parent]: ...
-    def get_row(self, row_id: str) -> _Row | None: ...
+    def get_token_parents_for_tokens(self, token_ids: Sequence[str]) -> list[_Parent]: ...
+    def get_rows_by_ids(self, row_ids: Sequence[str]) -> list[_Row]: ...
 
 
 class _LineageSource(Protocol):
@@ -139,40 +142,69 @@ class _LineageQueryCache:
         self._parents: dict[str, tuple[_Parent, ...]] = {}
         self._rows: dict[str, _Row | None] = {}
 
+    def load(self, token_ids: Sequence[str]) -> None:
+        """Read these tokens with their rows and ancestors, a whole level at a time.
+
+        An output write then costs a few reads for each page of its members,
+        not a few for each member. Nothing is judged here: the resolver
+        refuses what it meets, member by member, and reads what is not loaded.
+        Loading ahead stops at the size of one member's largest lineage, so
+        damaged records cannot make it read without end.
+        """
+        level = tuple(token_ids)
+        loaded = 0
+        while level and loaded <= MAX_LINEAGE_NODES_PER_MEMBER:
+            loaded += len(level)
+            tokens = self.get_tokens_by_ids(level)
+            self._load_rows(token.row_id for token in tokens)
+            self._load_parents(level)
+            above = dict.fromkeys(parent.parent_token_id for token_id in level for parent in self._parents[token_id])
+            level = tuple(token_id for token_id in above if token_id not in self._tokens)
+
+    def _load_rows(self, row_ids: Iterable[str]) -> None:
+        missing = tuple(row_id for row_id in dict.fromkeys(row_ids) if row_id not in self._rows)
+        if missing:
+            self._rows.update(dict.fromkeys(missing))
+            self._rows.update({row.row_id: row for row in self._query.get_rows_by_ids(missing)})
+
+    def _load_parents(self, token_ids: Iterable[str]) -> None:
+        missing = tuple(token_id for token_id in token_ids if token_id not in self._parents)
+        if missing:
+            found: dict[str, list[_Parent]] = {token_id: [] for token_id in missing}
+            for parent in self._query.get_token_parents_for_tokens(missing):
+                if parent.token_id not in found:
+                    raise _audit_error(f"a relation child mismatch: token {parent.token_id!r} was not asked for")
+                found[parent.token_id].append(parent)
+            self._parents.update({token_id: tuple(parents) for token_id, parents in found.items()})
+
     def get_token(self, token_id: str) -> _Token | None:
-        if token_id not in self._tokens:
-            self._tokens[token_id] = self._query.get_token(token_id)
+        self.get_tokens_by_ids((token_id,))
         return self._tokens[token_id]
 
     def get_tokens_by_ids(self, token_ids: Sequence[str]) -> list[_Token]:
         missing = tuple(token_id for token_id in token_ids if token_id not in self._tokens)
-        fetched = self._query.get_tokens_by_ids(missing) if missing else []
-        for token in fetched:
-            self._tokens[token.token_id] = token
-        resolved: list[_Token] = []
-        for token_id in token_ids:
-            if token_id in self._tokens:
-                cached_token = self._tokens[token_id]
-                if cached_token is not None:
-                    resolved.append(cached_token)
-        resolved.extend(token for token in fetched if token.token_id not in token_ids)
-        return resolved
+        if missing:
+            fetched = {token.token_id: token for token in self._query.get_tokens_by_ids(missing)}
+            if not fetched.keys() <= set(missing):
+                raise _audit_error(f"tokens were read that were not asked for: {sorted(fetched.keys() - set(missing))}")
+            self._tokens.update(dict.fromkeys(missing))
+            self._tokens.update(fetched)
+        found = (self._tokens[token_id] for token_id in token_ids)
+        return [token for token in found if token is not None]
 
     def get_token_parents(self, token_id: str) -> list[_Parent]:
-        if token_id not in self._parents:
-            self._parents[token_id] = tuple(self._query.get_token_parents(token_id))
+        self._load_parents((token_id,))
         return list(self._parents[token_id])
 
     def get_row(self, row_id: str) -> _Row | None:
-        if row_id not in self._rows:
-            self._rows[row_id] = self._query.get_row(row_id)
+        self._load_rows((row_id,))
         return self._rows[row_id]
 
 
 class _BoundedLineageResolver:
     """Per-member resolver state; never shared across identity candidates."""
 
-    def __init__(self, query: _LineageQuery, expected_run: str, expected_row: str) -> None:
+    def __init__(self, query: _LineageQueryCache, expected_run: str, expected_row: str) -> None:
         self._query = query
         self._expected_run = expected_run
         self._expected_row = expected_row
@@ -204,8 +236,6 @@ class _BoundedLineageResolver:
         parents = list(self._query.get_token_parents(token.token_id))
         if len(parents) > MAX_LINEAGE_PARENTS:
             raise _audit_error(f"fan-in exceeds {MAX_LINEAGE_PARENTS}")
-        if any(parent.token_id != token.token_id for parent in parents):
-            raise _audit_error(f"token {token.token_id!r} has a relation child mismatch")
         if not parents and (token.join_group_id is not None or token.lineage_path):
             raise _audit_error(f"token {token.token_id!r} claims lineage metadata without a parent relation")
         ordinals = [parent.ordinal for parent in parents]
@@ -250,7 +280,9 @@ def resolve_sink_effect_members(
     ordered_inputs: list[
         tuple[int, LineageStructure, str, str, str, str, Mapping[str, object], str, str | None, SinkEffectRoutingContext | None]
     ] = []
-    for candidate in candidate_tuple:
+    for place, candidate in enumerate(candidate_tuple):
+        if place % _MEMBER_PAGE == 0:
+            query.load(token_ids[place : place + _MEMBER_PAGE])
         root = query.get_token(candidate.token_id)
         if root is None:
             raise _audit_error(f"member token {candidate.token_id!r} is missing")
@@ -386,7 +418,6 @@ def _pipeline_effect_hashes(
         "sink-effect-stream-v1",
         {
             "requested_target_hash": requested_target_hash,
-            "role": role.value,
             "run_id": run_id,
             "sink_node_id": sink_node_id,
         },
@@ -540,7 +571,6 @@ def compute_audit_export_effect_identity(
         "sink-effect-stream-v1",
         {
             "requested_target_hash": target_config_hash,
-            "role": role.value,
             "run_id": snapshot.source_run_id,
             "sink_node_id": sink_node_id,
         },

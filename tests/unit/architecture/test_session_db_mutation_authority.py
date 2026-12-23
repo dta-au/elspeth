@@ -3151,7 +3151,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="record_token_usage_on_connection",
         table="token_usage_ledger",
         operation="insert",
-        fingerprint="4ef5987a855f75de",
+        fingerprint="2faad7e40ef7977d",
         ordinal=1,
         authority="QuotaAuthority",
         connection_escape=False,
@@ -5582,12 +5582,35 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
+    # Discovery locks each candidate's session and reads its rows; the second
+    # look reads one run's row and its start permit without a lock. None of
+    # them writes: claiming a run takes a fresh EXECUTE lease.
     WriterIdentity(
         path="src/elspeth/web/coordination/run_recovery_authority.py",
         symbol="RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1df9e28a3d44d4d9",
+        fingerprint="84518f8bd1a1dab5",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/run_recovery_authority.py",
+        symbol="RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="1755d9120a356216",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/run_recovery_authority.py",
+        symbol="RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="ff44a02955964c22",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6310,6 +6333,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # p5-db-chroma (2026-11-15): 921 -> 915, POSITION ONLY (same -6 shift).
         connection_escape=True,
     ),
+    # Asks the output's own target database whether the target table exists. It
+    # reads the catalogue of that database, never Sessions, and writes nothing.
+    WriterIdentity(
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink._target_table_exists",
+        "<sessions-write-connection>",
+        "write_connection",
+        "6696683ff53c685d",
+        1,
+        None,
+    ),
     WriterIdentity(
         "src/elspeth/plugins/sinks/database_sink.py",
         "DatabaseSink.commit_effect",
@@ -6463,6 +6497,16 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
         # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
         connection_escape=True,
+    ),
+    # One SELECT of the run's own seat key; it returns nothing and opens no transaction of its own.
+    WriterIdentity(
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.require_seat",
+        "<non-session-write-connection>",
+        "write_connection",
+        "97d1a4d0bad36eca",
+        1,
+        None,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_coordination_repository.py",
@@ -14440,6 +14484,41 @@ def test_global_run_recovery_writer_is_exact_contained_and_replaces_direct_servi
     assert inventory_drift(acquisitions, reviewed_acquisitions) == ([], [])
 
 
+@pytest.mark.parametrize(
+    ("symbol", "read"),
+    [
+        (
+            "RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
+            "select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())",
+        ),
+        (
+            "RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
+            "select(runs_table)\n                    .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
+        ),
+        (
+            "RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+            "select(run_start_permits_table).where(run_start_permits_table.c.run_id == str(run.id))",
+        ),
+    ],
+)
+def test_global_run_recovery_readers_refuse_an_injected_write(tmp_path: Path, symbol: str, read: str) -> None:
+    path = "src/elspeth/web/coordination/run_recovery_authority.py"
+    source = (_repo_root() / path).read_text(encoding="utf-8")
+    copied = tmp_path / path
+    copied.parent.mkdir(parents=True)
+    copied.write_text(source, encoding="utf-8")
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == path and site.symbol == symbol]
+    baseline = [site for site in scan_production_writers([copied], anchor=tmp_path) if site.symbol == symbol]
+    assert len(baseline) == len(reviewed) == 1
+    assert subtract_reviewed_read_identities(baseline, reviewed) == ([], [])
+    assert source.count(read) == 1
+    copied.write_text(source.replace(read, 'update(runs_table).values(status="failed")'), encoding="utf-8")
+    mutated = [site for site in scan_production_writers([copied], anchor=tmp_path) if site.symbol == symbol]
+    remaining, stale = subtract_reviewed_read_identities(mutated, reviewed)
+    assert stale == reviewed
+    assert any(site.table == "runs" and site.operation == "update" for site in remaining)
+
+
 def test_web_instance_membership_writer_is_exact_contained_and_operation_exact() -> None:
     """``web_instances`` has one writer: the membership authority's four lifecycle methods.
 
@@ -22151,7 +22230,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 67
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 69
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

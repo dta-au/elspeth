@@ -406,6 +406,42 @@ class TestSchemaCompatibilityGuards:
         assert "scheduler_events.ck_scheduler_events_event_type CHECK constraint SQL mismatch" in msg
         assert "Missing indexes" not in msg
 
+    def test_from_url_rejects_a_sink_effect_streams_table_made_with_one_stream_per_role(self, tmp_path: Path) -> None:
+        """An epoch-54 store from before streams lost their role is refused, not silently opened.
+
+        The change carries no epoch bump, because no release had epoch 54, so
+        the epoch cannot tell such a store apart; the required index does.
+        """
+        db_path = tmp_path / "stream_per_role.db"
+        engine = create_engine(f"sqlite:///{db_path}")
+        metadata.create_all(engine)
+        _stamp_current_landscape_identity(engine)
+        table = metadata.tables["sink_effect_streams"]
+        ddl = str(CreateTable(table).compile(dialect=engine.dialect))
+        earlier_ddl = ddl.replace(
+            "requested_target_hash VARCHAR(64) NOT NULL",
+            "role VARCHAR(16) NOT NULL CONSTRAINT ck_sink_effect_streams_role CHECK (role IN ('primary','failsink')), "
+            "requested_target_hash VARCHAR(64) NOT NULL",
+        )
+        assert earlier_ddl != ddl
+        with engine.begin() as conn:
+            conn.exec_driver_sql("DROP TABLE sink_effect_streams")
+            conn.exec_driver_sql(earlier_ddl)
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX uq_sink_effect_stream_identity "
+                "ON sink_effect_streams (run_id, sink_node_id, role, requested_target_hash)"
+            )
+        engine.dispose()
+        before = db_path.read_bytes()
+
+        with pytest.raises(SchemaCompatibilityError) as exc_info:
+            LandscapeDB.from_url(f"sqlite:///{db_path}")
+
+        msg = str(exc_info.value)
+        assert "Missing indexes" in msg
+        assert "sink_effect_streams.uq_sink_effect_stream_output" in msg
+        assert db_path.read_bytes() == before
+
     def test_checkpoint_sequence_uniqueness_is_required_schema_contract(self) -> None:
         """Per-run checkpoint ordering must be mechanically unique in fresh and stale DBs."""
         assert ("checkpoints", "ix_checkpoints_run_sequence_unique") in database_module._REQUIRED_INDEXES

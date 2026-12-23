@@ -1112,8 +1112,16 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # digest moves in 15 node records and in the reopen-resume full-history
 # projection (fbe295fc... -> 2d9412da...). Captured from this file's parity
 # failure (previous pin ef409ba0...).
+# One stream per output (2026-12-23): 14 stream records lose their role and are
+# keyed "|stream", and the JSON sink source digest moves in its node records.
+# The full history of the reopen-resume case (2d9412da... -> e354cd08...) was
+# compared record by record with the previous tree: those are its only
+# differences. Previous registry pin 0e65357a...
 # The json_explode source digest appears once, in json-explode-parent-child.
-EXPECTED_CASE_REGISTRY_SHA256 = "e2aa75a637c073e99e533cb463afcf060877abe47851739b0e240177d04ce239"
+# The JSON sink source digest moves again (2026-12-24): an output that gives no
+# answer is asked again. It is the only difference in the full history of the
+# reopen-resume case (e354cd08... -> c40ca56f...). Previous registry pin 1d7fea41...
+EXPECTED_CASE_REGISTRY_SHA256 = "00a50bb60ebea19faf26e8c17377626f8b793a5f557e084570f42ce387d80a5b"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

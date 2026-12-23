@@ -18,6 +18,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast, final
 from uuid import UUID
 
@@ -121,8 +122,9 @@ from elspeth.web.coordination.contracts import (
     SessionOperationKind,
 )
 from elspeth.web.coordination.database_clock import database_now
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import _RENEWAL_MAX_CONSECUTIVE_TRANSIENT_FAILURES, SessionOperationLease
 from elspeth.web.coordination.quota_authority import (
+    RUN_TOKEN_USAGE_PAGE,
     ProviderAttempt,
     QuotaExceeded,
     TokenUsageEntry,
@@ -132,6 +134,7 @@ from elspeth.web.coordination.quota_authority import (
     llm_call_usage_entries,
     record_token_usage_on_connection,
     settle_provider_attempt_on_connection,
+    unsettled_run_usage_on_connection,
 )
 from elspeth.web.coordination.repository import (
     PostgresSessionOperationRepository,
@@ -377,6 +380,8 @@ from elspeth.web.sessions.protocol import (
     CompositionStateProvenance,
     CompositionStateRecord,
     CompositionValidationError,
+    DamagedRunRecordError,
+    DamagedRunRow,
     GlobalRunRecoveryAuthority,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
@@ -503,6 +508,11 @@ _SESSION_WRITE_LOCK_HELD: ContextVar[frozenset[tuple[int, str]]] = ContextVar(
     "_SESSION_WRITE_LOCK_HELD",
     default=frozenset(),
 )
+
+# Pause before the lease renewal after a charged page of a run's calls is tried
+# again. Shorter than the background renewal's interval, because the caller waits.
+_USAGE_PAGE_RENEWAL_PAUSE_SECONDS = 1.0
+
 _PIPELINE_METER = metrics.get_meter(__name__)
 _PIPELINE_PLANNER_COUNTER = _PIPELINE_METER.create_counter("composer.pipeline_proposal.created_total")
 _PIPELINE_CUSTODY_COUNTER = _PIPELINE_METER.create_counter("composer.pipeline_proposal.custody_total")
@@ -7988,6 +7998,40 @@ class SessionServiceImpl:
             await self._run_sync(self._quota_exceeded_recorder, self._quota_exceeded_outcome(session, decision, operation=operation))
         return decision
 
+    def _require_run_usage_authority(self, conn: Connection, context: SessionOperationContext, run_id: UUID) -> None:
+        """Prove the live EXECUTE fence and that the run belongs to its session, in this transaction."""
+        sid = context.fence.session_id
+        self._require_session_operation_context_on_connection(
+            conn, context, session_id=sid, expected_kind=SessionOperationKind.EXECUTE, now=database_now(conn)
+        )
+        if conn.execute(select(runs_table.c.session_id).where(runs_table.c.id == str(run_id))).scalar_one_or_none() != sid:
+            raise AuditIntegrityError("Run token usage names a run outside the operation's session")
+
+    async def unsettled_run_token_usage(
+        self,
+        *,
+        session_operation_context: SessionOperationContext,
+        run_id: UUID,
+        entries: tuple[TokenUsageEntry, ...],
+    ) -> tuple[TokenUsageEntry, ...]:
+        """Check a run's complete LLM call list against the ledger; return the calls still to be charged.
+
+        One short transaction that writes nothing. The caller charges the
+        result with ``record_token_usage``, ``RUN_TOKEN_USAGE_PAGE`` calls at a time.
+        """
+        if type(session_operation_context) is not SessionOperationContext:
+            raise TypeError("session_operation_context must be an exact SessionOperationContext")
+        if session_operation_context.operation_kind is not SessionOperationKind.EXECUTE:
+            raise ValueError("source='run' token usage requires execute authority")
+        sid = session_operation_context.fence.session_id
+
+        def _sync() -> tuple[TokenUsageEntry, ...]:
+            with self._session_process_locked_begin(sid) as conn, self._session_write_lock(conn, sid):
+                self._require_run_usage_authority(conn, session_operation_context, run_id)
+                return unsettled_run_usage_on_connection(conn, session_id=sid, run_id=str(run_id), entries=entries)
+
+        return cast("tuple[TokenUsageEntry, ...]", await self._run_sync(_sync))
+
     async def record_token_usage(
         self,
         *,
@@ -8001,6 +8045,14 @@ class SessionServiceImpl:
         Auto-title spends under COMPOSE authority; a run's LLM calls are charged
         under the run's EXECUTE authority. Composer cohorts are charged inside
         their own audit transaction and never come through here.
+
+        A run's calls come in pages of at most ``RUN_TOKEN_USAGE_PAGE``. After
+        each page the lease is renewed here, once the page has given the
+        session lock back: the background renewal waits on that same lock and
+        must not have to win it between two pages. A passing database error in
+        that renewal is tried again while the lease can still hold. A lease that
+        is really lost raises ``SessionOperationFenceLost`` and ends the
+        caller's loop.
         """
         if type(session_operation_context) is not SessionOperationContext:
             raise TypeError("session_operation_context must be an exact SessionOperationContext")
@@ -8009,23 +8061,24 @@ class SessionServiceImpl:
             raise ValueError(f"source={source!r} token usage requires {expected_kind.value} authority")
         if not entries:
             return ()
+        if source == "run" and len(entries) > RUN_TOKEN_USAGE_PAGE:
+            raise ValueError(f"Run token usage is charged at most {RUN_TOKEN_USAGE_PAGE} calls at a time")
         sid = session_operation_context.fence.session_id
 
         def _sync() -> tuple[str, ...]:
+            started_at = monotonic()
             with self._session_process_locked_begin(sid) as conn, self._session_write_lock(conn, sid):
-                self._require_session_operation_context_on_connection(
-                    conn,
-                    session_operation_context,
-                    session_id=sid,
-                    expected_kind=expected_kind,
-                    now=database_now(conn),
-                )
-                if (
-                    run_id is not None
-                    and conn.execute(select(runs_table.c.session_id).where(runs_table.c.id == str(run_id))).scalar_one_or_none() != sid
-                ):
-                    raise AuditIntegrityError("Run token usage names a run outside the operation's session")
-                return record_token_usage_on_connection(
+                if run_id is None:
+                    self._require_session_operation_context_on_connection(
+                        conn,
+                        session_operation_context,
+                        session_id=sid,
+                        expected_kind=expected_kind,
+                        now=database_now(conn),
+                    )
+                else:
+                    self._require_run_usage_authority(conn, session_operation_context, run_id)
+                recorded = record_token_usage_on_connection(
                     conn,
                     session_id=sid,
                     source=source,
@@ -8033,8 +8086,46 @@ class SessionServiceImpl:
                     entries=entries,
                     recorded_at=database_now(conn),
                 )
+            if source == "run":
+                self._renew_after_usage_page(session_operation_context, started_at=started_at)
+            return recorded
 
         return cast("tuple[str, ...]", await self._run_sync(_sync))
+
+    def _renew_after_usage_page(self, context: SessionOperationContext, *, started_at: float) -> None:
+        """Renew a run's lease after one charged page, as patiently as its background renewal.
+
+        The page is committed, so an ``OperationalError`` here says nothing
+        against the run: the renewal is tried again, as often in a row as the
+        background renewal allows and only while a lease that was live at
+        ``started_at`` can still be. The database decides each attempt; an
+        expired or taken lease raises ``SessionOperationFenceLost`` at once.
+        """
+        failures = 0
+        while True:
+            try:
+                self._session_operation_authority.renew(context, lease_seconds=self._session_operation_lease_seconds)
+                return
+            except OperationalError as error:
+                failures += 1
+                elapsed = monotonic() - started_at
+                if (
+                    failures >= _RENEWAL_MAX_CONSECUTIVE_TRANSIENT_FAILURES
+                    or elapsed + _USAGE_PAGE_RENEWAL_PAUSE_SECONDS >= self._session_operation_lease_seconds
+                ):
+                    raise
+                # exc_info is omitted: SQLAlchemy cause chains carry the database URL.
+                self._log.warning(
+                    "session_operation.renewal_retrying",
+                    session_id=context.fence.session_id,
+                    operation_id=context.fence.operation_id,
+                    operation_epoch=context.fence.operation_epoch,
+                    operation_kind=context.operation_kind.value,
+                    exc_class=type(error).__name__,
+                    consecutive_failures=failures,
+                    seconds_since_page_start=round(elapsed, 3),
+                )
+            sleep(_USAGE_PAGE_RENEWAL_PAUSE_SECONDS)
 
     async def begin_provider_attempt(
         self,
@@ -8339,13 +8430,22 @@ class SessionServiceImpl:
             ),
         )
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]:
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
         return cast(
-            "tuple[RunRecord, ...]",
+            "tuple[RunRecord | DamagedRunRecordError, ...]",
             await self._run_sync(
                 RepositoryGlobalRunRecoveryAuthority(self._engine).list_recoverable_run_records,
             ),
         )
+
+    async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        return cast(
+            "RunRecord | None",
+            await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).read_recoverable_run_record, run_id),
+        )
+
+    async def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).verify_recoverable_start_permit, run)
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None:
         from elspeth.web.execution.envelope import RunExecutionInput
@@ -8395,8 +8495,8 @@ class SessionServiceImpl:
             raise RunNotFoundError(f"Run not found: {run_id}")
         return run
 
-    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]:
-        """List all runs for a session, newest first."""
+    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord | DamagedRunRow]:
+        """List all runs for a session, newest first; one damaged row does not hide the others."""
         sid = str(session_id)
 
         def _sync() -> Any:
@@ -8406,7 +8506,7 @@ class SessionServiceImpl:
                 ).fetchall()
 
         rows = await self._run_sync(_sync)
-        return [self._row_to_run_record(row) for row in rows]
+        return [self._row_to_listed_run(row) for row in rows]
 
     async def append_run_event(
         self,
@@ -9580,6 +9680,19 @@ class SessionServiceImpl:
             if row.recovery_required_reason is not None
             else None,
         )
+
+    def _row_to_listed_run(self, row: Row[Any]) -> RunRecord | DamagedRunRow:
+        """Convert a row for a list. A malformed run or state id names nothing to list and still raises."""
+        try:
+            return self._row_to_run_record(row)
+        except (AuditIntegrityError, ValueError):
+            return DamagedRunRow(
+                id=UUID(row.id),
+                state_id=UUID(row.state_id),
+                status=row.status,
+                started_at=restore_utc(row.started_at),
+                landscape_run_id=row.landscape_run_id,
+            )
 
     def _row_to_run_event_record(self, row: Any) -> RunEventRecord:
         """Convert a SQLAlchemy row to a RunEventRecord."""

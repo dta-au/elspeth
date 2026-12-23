@@ -1330,6 +1330,11 @@ class TestStaleMembershipTokenFenceRefusals:
                 id="complete_plan",
             ),
             pytest.param(
+                "reopen_plan",
+                lambda effects, token: effects.reopen_plan(_STALE_EFFECT_ID, lease=_stale_lease(), coordination_token=token),
+                id="reopen_plan",
+            ),
+            pytest.param(
                 "acquire_lease",
                 lambda effects, token: effects.acquire_lease(
                     _STALE_EFFECT_ID, owner="worker-a", ttl=timedelta(seconds=30), coordination_token=token

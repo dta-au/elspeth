@@ -59,6 +59,9 @@ RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
 Effects targeting a replacing or append stream have a predecessor chain. A
 new effect is a **blocked successor** until its predecessor is `FINALIZED`;
 this prevents a later generation from overtaking uncertain earlier work.
+An output has one such chain in a run, also when it receives rows directly and
+as another output's fallback. A resumed run first finishes the writes that were
+left open and then writes its new rows.
 
 Inspection and reconciliation answer different questions. `inspect_effect`
 runs before a plan exists and describes the current target so preparation can
@@ -74,6 +77,24 @@ one of three closed results:
   coordinator stops. This is an operator boundary, not a retry hint.
 
 There is no safe speculative commit after `UNKNOWN`.
+
+An answer that contradicts the plan is recorded as `UNKNOWN` and kept; a resume
+does not ask again. A target that could not be asked gives no verdict: restore
+access and resume. This covers a refused connection, a timeout, refused access,
+a busy service, a locked database and a missing folder. The attempt is recorded
+as `response-lost`, nothing is written, and the command ends with exit code 1
+and, for the local file, database, Dataverse and audit bundle outputs, with a
+message that names the output plugin.
+
+One case is not a refusal. A local file output that replaces its file
+(`mode: write` without `collision_policy: fail_if_exists`) does so whatever the
+earlier file holds. When the earlier file was changed, removed or put back
+before the run's first write to it was swapped in, the coordinator records the
+reconciliation, returns the effect to `RESERVED`, inspects the file again,
+stores a new plan and replaces the file. All attempts stay on record: the
+earlier inspection, the reconciliation with the file it was planned for and the
+file it found, and the new inspection. A file that this run already swapped in
+is not written again.
 
 ## Diagnose
 
@@ -109,13 +130,33 @@ There is no safe speculative commit after `UNKNOWN`.
 | Commit outcome is `response-lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
 | Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
-| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked. Escalate with the target evidence; do not commit or manually finalize. |
+| Reconcile gave no verdict (`response-lost`) | Restore access to the target and resume. The coordinator asks again. |
+| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked; do not commit or manually finalize. A resume does not ask again. [Finish the work with a new run](#finish-the-work-after-unknown). |
 | `FINALIZED` | Reuse the durable finalization. Scheduler repair may close remaining pending-sink work without re-publication. |
 
 Lease takeover is a fencing operation, not permission to guess. The new owner
 must use the persisted plan, close abandoned attempts under the new generation,
 and reconcile before it can publish. A stale owner cannot finalize after its
 lease or generation is lost.
+
+### Resume right after a message that an output gave no verdict
+
+The ended command still holds its lease on the write. A resume started at once
+waits for the lease to run out, up to about five minutes, and shows no message
+during that time. Let it wait.
+
+### Finish the work after `UNKNOWN`
+
+The blocked run cannot be finished. Its audit trail shows which rows it
+delivered.
+
+1. Compare the output with the run's rows and keep the result with the
+   incident.
+2. Decide what the output must hold. A new run writes all its rows again. An
+   output that appends would then hold the delivered rows twice: remove them
+   from the output first, or give the new run only the rows that are missing.
+   An output that replaces its content or updates by key needs no such step.
+3. Start a new run of the pipeline.
 
 ## Target-specific checks
 
@@ -125,7 +166,13 @@ Local append and replacement recovery requires the supported filesystem
 semantics documented by the adapter. Preserve the target and any code-owned
 staging files until reconciliation completes. A divergent final file,
 unsupported filesystem, ambiguous rename result, or unverifiable tail is
-`UNKNOWN`; do not append or replace it again.
+`UNKNOWN`; do not append or replace it again. An earlier file that the run was
+about to replace is the exception described under "Mental model".
+
+Before you resume a run whose output is on a network share, check that the
+share is mounted: a run that was cut after its write and is resumed while the
+folder exists but the share is not mounted finds neither the output nor its
+staged file, records `UNKNOWN` and stays blocked.
 
 Perform **staging cleanup** only after the owning effect is `FINALIZED`, or
 after code has proved that the candidate is unreferenced and outside the
@@ -159,6 +206,10 @@ claim must share the target transaction. Missing ledger DDL, insufficient
 permissions, or a transaction boundary that cannot prove the effect ID is a
 preflight failure; it is not a reason to fall back to legacy writes.
 
+A ledger that is missing next to an existing target table is `UNKNOWN`: the
+record of the write is gone. If the target table is missing too, the
+connection leads to another or an empty database, and that gives no verdict.
+
 A row with a field the target table has no column for is refused whole: none of
 its values are written. It is recorded with a reason that names the fields and
 follows the output's `on_write_failure`; the other rows are written. A field
@@ -171,15 +222,43 @@ This adapter reconciles durable member sub-effects. Recovery is per member;
 one uncertain member must not cause already proven members to be submitted
 again.
 
+`elspeth resume` finishes a run that writes to Dataverse. A row with a recorded
+result is not sent again. A row without one is looked up first: an exact record
+means it was stored, and no record means it is sent, also when Dataverse
+refused it before. For a record that differs from the row, the record of the
+earlier writes decides:
+
+| What the audit trail holds for this row's writes | A differing record |
+|---|---|
+| Nothing was sent: no access token, no address for the host, or no connection to Dataverse | `NOT_APPLIED`: the row is sent |
+| Every request was answered with 400, 401, 403, 404, 409, 412, 413 or 429 | `NOT_APPLIED`: the row is sent again |
+| Dataverse answered 429 or 503, and the run was stopped while the repeated request waited for its turn under the rate limit | No new lookup: the row is sent again. It is an update by key, so no second record appears |
+| Any other case: a request was cut or had no answer on an open connection, got another error, such as 408, 425 or a server error, or the process ended during the write | `UNKNOWN`: the write may have arrived, and another user may have changed the record since |
+
+Each write of the row counts, and within a write each request: one that may
+have arrived is enough for `UNKNOWN`. Correct the cause, such as an expired
+permission or a missing connection, before you resume.
+
 When a member is first reconciled before any write attempt, a single existing
 record that differs from the plan does not block it: the member performs its
 declared upsert. An exact existing record lets the member finalize without a
-write. After any recorded write attempt, a differing record remains `UNKNOWN`
-until resolved.
+write.
 
-A reconcile verdict already recorded as `UNKNOWN` is kept when the same run is
-resumed; resuming does not write. Start a new run of the pipeline to perform
-the upsert.
+A lookup that Dataverse did not answer, or answered with 401, 403, 408, 429 or a
+server error, gives no verdict; the next resume looks the row up again. The same
+holds for an answer that says nothing about the record, such as a redirect, 400
+or a page that is not JSON, if no write of the row can have been applied. The
+message names the status. For 400, check the key and column names: if the
+pipeline names them wrongly, correct it and start a new run, because a resume
+refuses changed settings. Two records for one key, and after a write that may
+have arrived a differing record or such an answer, are recorded as `UNKNOWN` and
+kept.
+
+To finish the work after `UNKNOWN`, look at the record in Dataverse. If two
+records share the key, remove one or make their keys different. If another user
+changed the record and that change must stay, take the row out of the new run's
+input. Then start a new run of the pipeline: it updates each record to its row
+again, and records that already hold the planned values are not written.
 
 A row whose alternate key is missing, empty or not text, that lacks a mapped
 field, or whose lookup value is not a record reference is refused before any
@@ -209,7 +288,8 @@ the configured secret reference and are never stored in Landscape.
 ## Operator repair boundary
 
 An operator may restore service, correct credentials or target availability,
-provision approved target ledger DDL, and resume the coordinator. An operator
+provision approved target ledger DDL, and resume the coordinator. Do not
+provision an empty ledger for a run that has already written. An operator
 must not manufacture a descriptor, change the plan hash, mark an effect
 `FINALIZED`, or convert `UNKNOWN` to `NOT_APPLIED` with SQL. If native target
 evidence cannot establish an exact result, preserve the incident as

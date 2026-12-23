@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import Connection, Insert, event, select
@@ -25,9 +26,11 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.payload_fencing import leader_payload_preparation
+from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM
 from elspeth.core.landscape.run_coordination_repository import SeatReleaseOutcome
 from elspeth.core.landscape.schema import (
     PayloadAuditEventKind,
+    nodes_table,
     payload_associations_table,
     payload_attempts_table,
     payload_audit_events_table,
@@ -179,6 +182,24 @@ class SourcePublicationCases:
             assert json.loads(refusal.context_json) == {"verb": verb}
             for table in (rows_table, tokens_table, token_work_items_table, payload_attempts_table, payload_audit_events_table):
                 assert conn.execute(select(table)).all() == []
+
+    def test_each_source_node_is_asked_for_its_determinism_once(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """The answer decides whether the row's payload is critical, so it must stay the node's own."""
+        factory, _store, leader = _factory(ledger_db, tmp_path)
+        tokens = factory.data_flow.tokens
+        with ledger_db.read_only_connection() as conn:
+            kinds = dict(conn.execute(select(nodes_table.c.node_id, nodes_table.c.determinism)).tuples().all())
+        expected = {node: kind in _REPLAY_ONLY_DETERMINISM for node, kind in kinds.items()}
+        assert set(expected.values()) == {True, False}
+        with patch.object(tokens._ops, "execute_fetchone", wraps=tokens._ops.execute_fetchone) as reads:
+            for _ in range(3):
+                assert {node: tokens._critical_for_source(leader.run_id, row_id="row", source_node_id=node) for node in kinds} == expected
+            assert reads.call_count == len(kinds)
+            # Another run has nodes of its own, and a node that is not there is never remembered.
+            for _ in range(2):
+                with pytest.raises(AuditIntegrityError, match="Missing source node"):
+                    tokens._critical_for_source("another", row_id="row", source_node_id=next(iter(kinds)))
+            assert reads.call_count == len(kinds) + 2
 
     def test_ingest_failure_rolls_back_publication_and_owner(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)

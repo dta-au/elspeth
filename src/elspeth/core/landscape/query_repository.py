@@ -170,6 +170,15 @@ class QueryRepository:
             return None
         return self._row_loader.load(r)
 
+    def get_rows_by_ids(self, row_ids: Sequence[str]) -> list[Row]:
+        """Get rows by ID with one query per chunk. A missing row is left out, and the order is not defined."""
+        ordered = tuple(dict.fromkeys(row_ids))
+        rows: list[Row] = []
+        for offset in range(0, len(ordered), self._QUERY_CHUNK_SIZE):
+            query = select(rows_table).where(rows_table.c.row_id.in_(ordered[offset : offset + self._QUERY_CHUNK_SIZE]))
+            rows.extend(self._row_loader.load(row) for row in self._ops.execute_fetchall(query))
+        return rows
+
     def _retrieve_and_parse_payload(self, row_id: str, source_data_ref: str) -> dict[str, object]:
         """Retrieve and parse a payload, returning the validated dict.
 

@@ -128,6 +128,7 @@ from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
     CompositionStateNotFoundError,
+    DamagedRunRecordError,
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
     RunEventRecord,
@@ -622,6 +623,7 @@ async def _verify_run_ownership(run_id: UUID, user: UserIdentity, request: Reque
     session_service: SessionServiceProtocol = request.app.state.session_service
     settings: WebSettings = request.app.state.settings
     try:
+        # A row that cannot be read keeps the general integrity answer here: its owner is not known yet.
         run = await session_service.get_run(run_id)
     except RunNotFoundError:
         raise HTTPException(status_code=404, detail="Run not found") from None
@@ -1826,6 +1828,9 @@ def create_execution_router() -> APIRouter:
             except _RunStatusNotFoundError:
                 await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
                 return
+            except DamagedRunRecordError as damage:
+                await _close_stream_of_damaged_run(websocket, run_id, phase="seed", damage=damage)
+                return
             except (ValueError, _RunStatusIntegrityError) as integrity_exc:
                 # Tier-1 accounting projection failed integrity validation on
                 # the seed snapshot. The close frame is the routed outcome for
@@ -1905,6 +1910,9 @@ def create_execution_router() -> APIRouter:
                             raise _RunStatusIntegrityError(
                                 f"Run {run_id} row vanished after the seed snapshot proved it existed"
                             ) from vanished_exc
+                    except DamagedRunRecordError as damage:
+                        await _close_stream_of_damaged_run(websocket, run_id, phase="idle_recheck", damage=damage)
+                        return
                     except (ValueError, _RunStatusIntegrityError) as integrity_exc:
                         # Same Tier-1 integrity failure handling as the seed
                         # path, on the idle-timeout recheck. Record the detail
@@ -2290,6 +2298,17 @@ async def _stream_durable_run_progress(
         await asyncio.gather(disconnect, poller, return_exceptions=True)
 
 
+async def _close_stream_of_damaged_run(websocket: WebSocket, run_id: str, *, phase: str, damage: DamagedRunRecordError) -> None:
+    """End the stream for good; the page then reads the run list, which says that the record is damaged.
+
+    Not raised again: recovery has reported the damage, and the application's handler for it answers HTTP requests only.
+    """
+    try:
+        slog.error("websocket_run_status_integrity_error", run_id=run_id, phase=phase, exc_class=type(damage).__name__)
+    finally:
+        await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run record failed integrity validation")
+
+
 async def _poll_durable_run_progress(
     websocket: WebSocket,
     run_id: str,
@@ -2359,6 +2378,8 @@ async def _poll_durable_run_progress(
         return
     except InvalidRunEventCursorError:
         await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+    except DamagedRunRecordError as damage:
+        await _close_stream_of_damaged_run(websocket, run_id, phase="durable_poll", damage=damage)
     except (ValueError, contract_errors.AuditIntegrityError, _RunStatusIntegrityError, RunSessionIntegrityError) as exc:
         try:
             slog.error("websocket_run_status_integrity_error", run_id=run_id, phase="durable_poll", exc_class=type(exc).__name__)

@@ -7,15 +7,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Any
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import NodeStateStatus, NodeType, RunStatus
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.sink_effects import SinkEffectInputKind, SinkEffectMember, SinkEffectMemberCandidate, SinkEffectRole
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.execution import sink_effect_reservation
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_effect_identity, resolve_sink_effect_members
 from elspeth.core.landscape.execution.sink_effect_reservation import (
     _TOKEN_ID_CHUNK_SIZE,
@@ -31,6 +33,7 @@ from elspeth.core.landscape.schema import (
     sink_effect_export_snapshots_table,
     sink_effect_members_table,
     sink_effects_table,
+    tokens_table,
 )
 from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db, register_test_node
 
@@ -172,6 +175,40 @@ def test_reservation_lock_seams_receive_constant_size_values_in_order(
     assert len(token_calls) == len(token_ids) == 12
     assert len(state_calls) == len(state_ids) == 12
     assert len(pid_calls) == 1
+
+
+def test_reservation_locks_its_rows_in_pages(db_factory: tuple[LandscapeDB, RecorderFactory], monkeypatch: pytest.MonkeyPatch) -> None:
+    db, factory = db_factory
+    run_id, sink_id, members = _pipeline_members(factory, 12)
+    token_ids = tuple(sorted(member.token_id for member in members))
+    monkeypatch.setattr(sink_effect_reservation, "_TOKEN_ID_CHUNK_SIZE", 5)
+    reservation = factory.execution.sink_effects._reservation
+    lock_in_order = reservation._lock_in_order
+    pages: list[int] = []
+
+    def counting(conn: Connection, *args: Any, **kwargs: Any) -> list[Any]:
+        def count(*_event: object) -> None:
+            pages[-1] += 1
+
+        pages.append(0)
+        event.listen(conn, "before_cursor_execute", count)
+        try:
+            return lock_in_order(conn, *args, **kwargs)
+        finally:
+            event.remove(conn, "before_cursor_execute", count)
+
+    monkeypatch.setattr(reservation, "_lock_in_order", counting)
+    reserved = factory.execution.sink_effects.reserve(
+        _pipeline_request(run_id, sink_id, members), coordination_token=leader_coordination_token(factory, run_id)
+    )
+    assert reserved.new_effect is not None
+    assert pages == [3, 3]
+
+    with db.write_connection() as conn:
+        key = tokens_table.c.token_id
+        assert [row.token_id for row in lock_in_order(conn, key, token_ids, what="member token")] == list(token_ids)
+        with pytest.raises(ValueError, match="member token 'zz-gone' disappeared"):
+            lock_in_order(conn, key, (*token_ids, "zz-gone"), what="member token")
 
 
 def test_pipeline_reservation_refuses_terminal_run_before_effect_mutation(

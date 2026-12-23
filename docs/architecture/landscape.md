@@ -149,15 +149,22 @@ Every supported sink publication follows one persisted lifecycle:
 RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
 ```
 
-- `sink_effect_streams` orders effects for one target/role and prevents a
-  successor from overtaking an uncertain predecessor.
+- `sink_effect_streams` orders all effects of one output in a run and prevents
+  a successor from overtaking an uncertain predecessor. An output that is a
+  normal target and another output's fallback has one stream; each effect and
+  member records in which role its rows came.
 - `sink_effects` stores the immutable target binding and plan, current fenced
   lease generation, reconciliation result, and final descriptor.
 - `sink_effect_members` binds the ordered pipeline tokens and per-member
   outcome evidence. Failsink members retain the exact primary effect that
   produced them.
 - `sink_effect_attempts` records inspect, commit, and reconcile intent before
-  the adapter call, then records returned, response-lost, or error state.
+  the adapter call, then records returned, response-lost, or error state. The
+  evidence of a response-lost attempt can name a cause: `result_refused` (the
+  returned result was refused, with the type of the refusal), `error_answers`
+  (every request of the write got an HTTP error answer, with the ordered list
+  of statuses) or `not_sent` (the client reported that no part of the request
+  left). Without a cause, no answer is on record.
 - `audit_export_snapshots` and `sink_effect_export_snapshots` bind a sealed
   export snapshot to the effect that publishes it.
 

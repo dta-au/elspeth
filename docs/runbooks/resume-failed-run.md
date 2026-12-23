@@ -382,11 +382,12 @@ for a run whose source was not read to its end apply.
 
 To reduce resume scenarios:
 
-1. **Use frequent checkpoints** for critical pipelines:
+1. **Keep checkpoints enabled.** A resume needs one. The frequency does not
+   decide which rows a resume repeats, because finished rows are recorded with
+   the output write itself:
    ```yaml
    checkpoint:
      enabled: true
-     frequency: every_row
    ```
 
 2. **Monitor pipeline processes** with health checks

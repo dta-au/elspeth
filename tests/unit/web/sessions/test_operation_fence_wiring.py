@@ -943,6 +943,10 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                     (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
                     sessions_protocol.RunStartPermitRecord,
                 ),
+                "verify_start_permit_for_recovery": (
+                    (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
+                    type(None),
+                ),
                 "complete_admission_refusal": (
                     (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
                     type(None),
