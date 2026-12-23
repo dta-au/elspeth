@@ -24,6 +24,7 @@ import structlog
 from fastapi import FastAPI
 from sqlalchemy.exc import OperationalError
 from starlette.requests import Request
+from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -39,7 +40,7 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.execution import recovery as recovery_module
 from elspeth.web.execution.errors import NoCompositionStateError
 from elspeth.web.execution.progress import ProgressBroadcaster
-from elspeth.web.execution.recovery import RunRecoveryCoordinator, is_retryable_recovery_failure
+from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.execution.service import ExecutionServiceImpl, close_execute_lease_before_transfer
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
@@ -715,7 +716,7 @@ async def test_actual_cancel_while_a_damaged_runs_lease_closes_leaves_alone(actu
 
 
 @pytest.mark.asyncio
-async def test_actual_store_failure_while_a_damaged_runs_lease_closes_is_retried(actual, monkeypatch, tmp_path):
+async def test_actual_store_failure_while_a_damaged_runs_lease_closes_is_logged_for_that_run(actual, monkeypatch, tmp_path):
     failure = OperationalError("UPDATE session_operation_fences", {}, Exception("the store did not answer"))
 
     def not_answered():
@@ -723,9 +724,11 @@ async def test_actual_store_failure_while_a_damaged_runs_lease_closes_is_retried
 
     actual.witnessed_cleanup_errors.append(failure)
     coordinator, run_id = await _pass_over_a_damaged_run(actual, monkeypatch, tmp_path, not_answered)
-    with pytest.raises(OperationalError) as raised:
+    with capture_logs() as logs:
         await asyncio.wait_for(coordinator.recover(), 5)
-    assert raised.value is failure and is_retryable_recovery_failure(raised.value)
+    assert [(event["run_id"], event["error_type"]) for event in logs if event["event"] == "run_recovery_candidate_failed"] == [
+        (str(run_id), "OperationalError")
+    ]
     assert actual.service.get_damaged_run_ids() == {str(run_id)}
 
 

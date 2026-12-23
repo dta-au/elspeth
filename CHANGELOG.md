@@ -27,6 +27,11 @@ or an image.
 
 ### Upgrade notes
 
+- **Finish or cancel running runs before you change the allowed plugins, their
+  credentials or the rate limits.** A run that is interrupted across such a
+  change ends, also when it does not use the changed plugin or credential. Run
+  it again. A credential that is only missing ends no run: the run waits and
+  continues once the credential is back, or until its user cancels it.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except
@@ -685,11 +690,38 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A run interrupted by the loss of its server continues when the next server
+  has the same installation on another host. The kernel release and the name of
+  the host no longer count as a change of the runtime. Another Python version,
+  machine type or C library still does.
+- An interrupted run no longer stays "running" and blocks its session when the
+  next server allows other plugins, has other credentials or rate limits, finds
+  a changed secret, or cannot use the saved progress. The run ends with a
+  message that says what changed, and what it has written is kept. Run it again.
+  The same now holds for a run that was interrupted before its first step, also
+  when the telemetry settings that are recorded with a run have changed.
+  When such a run fails while it starts again, its audit record ends too, and a
+  run that was ended only in its audit record is shown with a message.
+- An interrupted run continues by itself when a credential or the fingerprint
+  key was missing on the next server and is back. Until then the run waits, the
+  server log says so once, and its user can cancel it.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can
   be resumed or recovered. Charging a call no longer gets slower as the run
   gets longer.
+- An error while the server recovers one run no longer ends the server or stops
+  its start. The run stays as it is and each recovery pass tries it again, the
+  other runs are recovered, and the log names the run and the error once
+  (`run_recovery_candidate_failed`). A run whose payload folder is away waits
+  for the folder, and a cancel that its user asked for takes effect then.
+- An interrupted run whose recorded release or latest checkpoint fails its
+  checks is now reported once as a damaged run (`run_recovery_record_damaged`).
+  Only its own session waits, and the run continues by itself when the record is
+  repaired. Before, every recovery pass tried it again and failed.
+- An interrupted run that could not be resumed because its payload folder was
+  away is resumed also when the folder is back before the failure is recorded.
+  Before, such a run could end as failed.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.

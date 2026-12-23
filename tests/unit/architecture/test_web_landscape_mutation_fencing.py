@@ -20448,6 +20448,7 @@ _COORDINATION_FINALIZATION_RECIPES[
     ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository._observe_header_on")
 ] = """
 def _observe_header_on(self, conn: Connection, run_id: str, binding: RunStartPermitBinding | None, *, config_hash: str, rate_limit_policy_json: str, canonical_version: str, openrouter_catalog_sha256: str, openrouter_catalog_source: str, initiated_by_user_id: str | None, auth_provider_type: str | None, source_schema_json: str | None, runtime_val_manifest_json: str | None, web_plugin_policy_evidence: WebPluginPolicyEvidence | None, run_prompt_inputs: tuple[RunPromptInputEvidence, ...] | None) -> Run | None:
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
     row = conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).one_or_none()
     if row is None:
         return None
@@ -20455,10 +20456,14 @@ def _observe_header_on(self, conn: Connection, run_id: str, binding: RunStartPer
         raise AuditIntegrityError('A purged run cannot be admitted again')
     if binding is not None and RunStartAdmissionRepository.observe_on(conn, binding) is None:
         raise AuditIntegrityError('Existing legacy run has no permit-bound baseline')
-    if (row.config_hash, row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (config_hash, canonical_version, openrouter_catalog_sha256, openrouter_catalog_source):
-        raise AuditIntegrityError('Permit retry changed immutable run configuration or catalog')
-    if row.rate_limit_policy_json != rate_limit_policy_json:
-        raise AuditIntegrityError('Permit retry changed rate limit policy')
+    if (row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (canonical_version, openrouter_catalog_sha256, openrouter_catalog_source):
+        raise AuditIntegrityError('Permit retry changed canonical version or catalog')
+    if row.config_hash != config_hash:
+        raise NonResumableRunError(run_id, 'The settings recorded with the run differ from the present ones.', cause=ResumeRefusalCause.RUN_SETTINGS_CHANGED)
+    rate_limits = check_stored_rate_limit_policy(row.rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))
+    if not rate_limits.can_resume:
+        assert rate_limits.reason is not None and rate_limits.cause is not None
+        raise NonResumableRunError(run_id, rate_limits.reason, cause=rate_limits.cause)
     attribution = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == run_id)).one_or_none()
     actual_attribution = (None, None) if attribution is None else (attribution.initiated_by_user_id, attribution.auth_provider_type)
     if actual_attribution != (initiated_by_user_id, auth_provider_type):

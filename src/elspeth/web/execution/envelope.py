@@ -48,7 +48,7 @@ from elspeth.core.secrets import (
 from elspeth.plugins.sources.blob_rows import BlobRowsEntry
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.retained_inputs import RetainedInputUnavailable, RetainedRunInput, verify_retained_input
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 
 
 class EnvelopeRecoveryReason(StrEnum):
@@ -431,6 +431,29 @@ def capture_execution_envelope(
     return ExecutionEnvelope(json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
 
+def _credential_is_away(
+    admitted: PluginAvailabilitySnapshot, current: PluginAvailabilitySnapshot, configured_profiles: frozenset[tuple[PluginId, str]]
+) -> bool:
+    """Whether the snapshots differ because a credential is missing now, and can be equal again once it is back.
+
+    A plugin says so itself. The snapshot does not say why a profile cannot be
+    used: while the operator still configures its name, its credential or a
+    local package that it needs is missing, and either can come back. A name
+    that is gone from the settings is a change that does not come back by itself.
+    """
+    usable = dict(current.usable_profile_aliases)
+    lost = {
+        (plugin_id, alias)
+        for plugin_id, aliases in admitted.usable_profile_aliases
+        for alias in aliases
+        if plugin_id not in usable or alias not in usable[plugin_id]
+    }
+    if not lost <= configured_profiles:
+        return False
+    without_credential = {item.plugin_id for item in current.unavailable if item.reason is PluginUnavailableReason.CREDENTIAL_MISSING}
+    return bool(lost) or not admitted.available.isdisjoint(without_credential)
+
+
 def restore_execution_envelope(
     serialized: str,
     *,
@@ -441,6 +464,7 @@ def restore_execution_envelope(
     implementation_fingerprint: str,
     deployment_generation: str,
     secret_wiring_hash: str,
+    configured_profiles: frozenset[tuple[PluginId, str]] = frozenset(),
     blob_verifier: Callable[[RetainedBlobInput], None] | None = None,
 ) -> RestoredExecutionEnvelope:
     """Re-admit current authority and pin exact admitted credential versions."""
@@ -457,6 +481,8 @@ def restore_execution_envelope(
         # The admitted sites were judged under another wiring allowlist.
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.POLICY_CHANGED)
     if admitted != current_snapshot:
+        if _credential_is_away(admitted, current_snapshot, configured_profiles):
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE)
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.BINDING_CHANGED)
     if payload.implementation_fingerprint != implementation_fingerprint:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
@@ -545,8 +571,23 @@ def _digest_json(value: JsonValue) -> str:
 
 
 def current_runtime_fingerprint() -> str:
-    """The interpreter and platform identity required by admitted execution."""
-    return _digest_json({"python": sys.version, "implementation": sys.implementation.name, "platform": platform.platform()})
+    """The installed runtime that an admitted run must continue on.
+
+    It names what can change a result: the interpreter with its own build, the
+    machine type, and the C library with its version. The host's kernel, its
+    name and the distribution's name are left out. They belong to the host and
+    not to the installation: one image runs on hosts with different kernels,
+    and a server replaced on another host continues the same work.
+    """
+    libc_name, libc_version = platform.libc_ver()
+    return _digest_json(
+        {
+            "python": sys.version,
+            "implementation": sys.implementation.name,
+            "machine": platform.machine(),
+            "libc": [libc_name, libc_version],
+        }
+    )
 
 
 def discover_execution_blob_inputs(frozen: FrozenRunSettings) -> tuple[ExecutionBlobReference, ...]:
