@@ -6671,6 +6671,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
+    # The drain guard's progress measure: two read-only SELECTs over the journal
+    # under the same shared-connection lock. It exposes no connection.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.remaining_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        "e4318ce8ee77c43d",
+        1,
+        None,
+    ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.summarize_unquiesced_work",
@@ -22113,7 +22124,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 64
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 65
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
