@@ -40,6 +40,7 @@ from elspeth.contracts.composer_effect_receipts import (
     ToolEffectBinding,
 )
 from elspeth.contracts.composer_llm_audit import (
+    AdmittedThinkingArtifact,
     ComposerContextBudgetRecord,
     ComposerLLMCall,
     ComposerLLMCallStatus,
@@ -91,7 +92,6 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo
-from elspeth.web.composer._compose_loop_carriers import _AdmittedThinkingArtifact
 from elspeth.web.composer.advisor_content import PreparedAdvisorContent
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner, AdvisorVisibleTranscript
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
@@ -2244,7 +2244,7 @@ def _replayability_refusal(calls: tuple[_ParsedToolCall, ...], *, has_native_thi
 
 
 def _assistant_tool_calls_message(
-    message: AssistantMessage, calls: tuple[_ParsedToolCall, ...], *, thinking_blocks: _AdmittedThinkingArtifact = None
+    message: AssistantMessage, calls: tuple[_ParsedToolCall, ...], *, thinking_blocks: AdmittedThinkingArtifact = None
 ) -> AssistantMessage:
     from elspeth.web.composer.provider_thinking import attach_provider_thinking
 
@@ -4779,7 +4779,7 @@ async def _plan_pipeline_inner(
         parsed_calls: tuple[_ParsedToolCall, ...],
         terminal_call: _ParsedToolCall,
         feedback: _PlannerFeedbackWire | ArgumentErrorResponse,
-        thinking_blocks: _AdmittedThinkingArtifact,
+        thinking_blocks: AdmittedThinkingArtifact,
     ) -> None:
         # A rejected terminal proposal was evaluated and its safe result is
         # known, so retain the exact provider-authored tool call together with

@@ -38,7 +38,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from elspeth.contracts.composer_audit import (
@@ -47,7 +46,7 @@ from elspeth.contracts.composer_audit import (
     PrivateToolAuthoring,
     ToolArgumentErrorCategory,
 )
-from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource, ReasoningWithhold
+from elspeth.contracts.composer_llm_audit import AdmittedThinkingArtifact, ComposerLLMProviderCostSource, ReasoningWithhold
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.token_usage import TokenUsage
@@ -69,7 +68,6 @@ if TYPE_CHECKING:
     from elspeth.web.composer.turn_effects import BlobDeliveryAttempt
 
 _ToolOutcomeResponse = ToolResult | Mapping[str, Any] | None
-type _AdmittedThinkingArtifact = tuple[MappingProxyType[str, str], ...] | str | None
 
 
 class UnusableModelResponse(ValueError):
@@ -127,7 +125,7 @@ class _AdmittedLLMProviderMetadata:
     provider_request_id: str | None
     reasoning_content: str | None
     reasoning_details: FrozenResponseJSON
-    thinking_blocks: _AdmittedThinkingArtifact
+    thinking_blocks: AdmittedThinkingArtifact
     provider_served: str | None
     reasoning_withholds: tuple[ReasoningWithhold, ...] = ()
 

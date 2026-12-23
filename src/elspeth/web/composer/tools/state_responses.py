@@ -21,6 +21,8 @@ from elspeth.web.composer.tools._common import (
     _serialize_node,
     _serialize_output,
     _serialize_source,
+    _SetPipelineArgumentsPayload,
+    _SetPipelineSourcePayload,
 )
 
 
@@ -635,20 +637,24 @@ def parse_pipeline_state_response(value: object) -> PipelineStateResponse:
         raise FrameworkBugError(_ERROR) from None
 
 
-def _authoring_source_wire(value: AuthoringSource) -> JsonValue:
+def _authoring_source_wire(value: AuthoringSource) -> _SetPipelineSourcePayload:
     source = _serialize_source(value.source)
     if value.blob_id is None:
-        return _json(source)
-    return _json(
-        {
+        return {
             "plugin": source["plugin"],
             "on_success": source["on_success"],
-            "blob_id": value.blob_id,
             "options": source["options"],
             "on_validation_failure": source["on_validation_failure"],
             "description": source["description"],
         }
-    )
+    return {
+        "plugin": source["plugin"],
+        "on_success": source["on_success"],
+        "blob_id": value.blob_id,
+        "options": source["options"],
+        "on_validation_failure": source["on_validation_failure"],
+        "description": source["description"],
+    }
 
 
 def state_inspection_page_payload(value: StateInspectionPage) -> StateInspectionPagePayload:
@@ -706,10 +712,10 @@ def _encode(value: PipelineStateResponse) -> JsonValue:
         }
     if not isinstance(value, AuthoringStateResponse) or type(value) is not AuthoringStateResponse:
         raise FrameworkBugError(_ERROR)
-    result: dict[str, JsonValue] = {
-        "nodes": [_json(_serialize_node(node)) for node in value.nodes],
-        "edges": [_json(_serialize_edge(edge)) for edge in value.edges],
-        "outputs": [_json(_serialize_output(output)) for output in value.outputs],
+    result: _SetPipelineArgumentsPayload = {
+        "nodes": [_serialize_node(node) for node in value.nodes],
+        "edges": [_serialize_edge(edge) for edge in value.edges],
+        "outputs": [_serialize_output(output) for output in value.outputs],
         "metadata": {"name": value.metadata.name, "description": value.metadata.description},
     }
     if value.source is not None:
@@ -717,7 +723,7 @@ def _encode(value: PipelineStateResponse) -> JsonValue:
     else:
         assert value.sources is not None
         result["sources"] = {name: _authoring_source_wire(source) for name, source in value.sources.items()}
-    return result
+    return _json(result)
 
 
 @dataclass(frozen=True, slots=True)

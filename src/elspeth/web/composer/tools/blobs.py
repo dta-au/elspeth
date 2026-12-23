@@ -76,6 +76,7 @@ from elspeth.web.blobs.service import (
     sanitize_filename,
 )
 from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT
+from elspeth.web.composer._state_json import project_composition_json_object
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
@@ -369,7 +370,7 @@ def _encode_blob_metadata_response(value: _BlobMetadataResponse) -> JsonValue:
 
 
 def _encode_blob_content_response(value: _BlobContentResponse) -> JsonValue:
-    payload: dict[str, JsonValue] = {
+    payload: BlobContentPayload = {
         "blob_id": value.blob_id,
         "filename": value.filename,
         "mime_type": value.mime_type,
@@ -386,7 +387,7 @@ def _encode_blob_content_response(value: _BlobContentResponse) -> JsonValue:
     }
     if value.read_attachment_suggestion is not None:
         payload["read_attachment_suggestion"] = value.read_attachment_suggestion
-    return payload
+    return project_composition_json_object(payload, "blob content")
 
 
 def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> JsonValue:

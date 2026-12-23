@@ -44,6 +44,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import (
     PROVIDER_SERVED_UNRECOGNISED,
+    AdmittedThinkingArtifact,
     ComposerContextBudgetRecord,
     ComposerLLMCall,
     ComposerLLMCallStatus,
@@ -72,7 +73,7 @@ from elspeth.core.llm_pricing import (
 from elspeth.core.llm_pricing import (
     provider_cost_from_response as _provider_cost_from_response,
 )
-from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata, _AdmittedThinkingArtifact
+from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata
 from elspeth.web.composer._response_json import FrozenResponseJSON, parse_response_json
 from elspeth.web.composer.bounded_json import (
     PROVIDER_ARTIFACT_UNAVAILABLE,
@@ -585,7 +586,7 @@ def _native_thinking_artifact(value: object) -> _NativeThinkingArtifact:
         return PROVIDER_ARTIFACT_UNAVAILABLE
 
 
-def _freeze_native_thinking_artifact(value: _NativeThinkingArtifact) -> _AdmittedThinkingArtifact:
+def _freeze_native_thinking_artifact(value: _NativeThinkingArtifact) -> AdmittedThinkingArtifact:
     match value:
         case list():
             return tuple(MappingProxyType(block.copy()) for block in value)
@@ -849,7 +850,6 @@ def build_llm_call_record(
     from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts
 
     reasoning_details: JsonValue | FrozenResponseJSON
-    thinking_blocks: _NativeThinkingArtifact | _AdmittedThinkingArtifact
     if response_metadata is None:
         usage = token_usage_from_response(response)
         provider_cost, provider_cost_source = _provider_cost_from_response(
@@ -858,7 +858,7 @@ def build_llm_call_record(
         reasoning_metadata = _reasoning_metadata_from_response(response)
         reasoning_content = reasoning_metadata["reasoning_content"]
         reasoning_details = reasoning_metadata["reasoning_details"]
-        thinking_blocks = reasoning_metadata["thinking_blocks"]
+        thinking_blocks = _freeze_native_thinking_artifact(reasoning_metadata["thinking_blocks"])
         model_returned = safe_response_model(response)
         finish_reason = _finish_reason_from_response(response)
         provider_request_id = _safe_provider_request_id(response)
