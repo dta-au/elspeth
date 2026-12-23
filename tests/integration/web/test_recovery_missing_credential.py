@@ -29,7 +29,7 @@ _CREDENTIALS = [
     pytest.param(_PROFILED, "OPENROUTER_API_KEY", id="key-of-a-profile"),
 ]
 _CHANGED = (
-    "The connections or credentials that this run was started with changed while it was in progress, and the run cannot "
+    "The connections or credentials that are available to this run are not the same as when it began, and the run cannot "
     "continue; run it again. What it has already written is kept."
 )
 

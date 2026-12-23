@@ -97,11 +97,11 @@ _ITEM_LEASE_DEADLINE = 360.0
 _MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
 _PLUGINS_CHANGED_MESSAGE = (
-    "The plugins or rules that this server allows changed while this run was in progress, and the run cannot continue with the "
-    "old ones; run it again. What it has already written is kept."
+    "The plugins or rules of this server are not the ones that this run began with, and the run cannot continue; run it "
+    "again. What it has already written is kept."
 )
 _CREDENTIALS_CHANGED_MESSAGE = (
-    "The connections or credentials that this run was started with changed while it was in progress, and the run cannot "
+    "The connections or credentials that are available to this run are not the same as when it began, and the run cannot "
     "continue; run it again. What it has already written is kept."
 )
 

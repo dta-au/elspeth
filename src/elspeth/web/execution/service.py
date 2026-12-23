@@ -5209,8 +5209,6 @@ class ExecutionServiceImpl:
             with output_admission:
                 if resume_existing:
                     assert checkpoint_manager is not None
-                    if checkpoint_manager.get_latest_checkpoint(run_id) is None:
-                        raise _RunRecoveryRequired(RecoveryRequiredReason.MISSING_BASELINE)
                     lifecycle = check_source_lifecycle_resumable(landscape_db, run_id)
                     if not lifecycle.check.can_resume:
                         raise _RunRecoveryRequired(RecoveryRequiredReason.INCOMPLETE_SOURCE)

@@ -17,14 +17,14 @@ _CHANGES = pytest.mark.parametrize(
         pytest.param(
             {"plugin_allowlist": ("transform:passthrough",)},
             {"plugin_allowlist": ()},
-            "The plugins or rules that this server allows changed while this run was in progress, and the run cannot continue "
-            "with the old ones; run it again. What it has already written is kept.",
+            "The plugins or rules of this server are not the ones that this run began with, and the run cannot continue; run it "
+            "again. What it has already written is kept.",
             id="plugins",
         ),
         pytest.param(
             {"secret_key": "the first secret key of this deployment"},
             {"secret_key": "the second secret key of this deployment"},
-            "The connections or credentials that this run was started with changed while it was in progress, and the run cannot "
+            "The connections or credentials that are available to this run are not the same as when it began, and the run cannot "
             "continue; run it again. What it has already written is kept.",
             id="credentials",
         ),

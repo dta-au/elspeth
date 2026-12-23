@@ -80,13 +80,15 @@ ENGINE_CANNOT_CONTINUE = RecoverySettlement(
 # The next five compare what the run was admitted with against what the server
 # offers now, or find that the saved progress cannot be used. Nobody asks again
 # with the old values, so each has an ending. The reasons are the ones the
-# recovery-required mark stores for the same refusals.
+# recovery-required mark stores for the same refusals. The first two compare all
+# that the server offers, with every plugin's version and source, so an upgrade
+# or a key that this run does not use differs too: their texts name no cause.
 POLICY_CHANGED = RecoverySettlement(
     kind=RecoverySettlementKind.POLICY_CHANGED,
     reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
     message=(
-        "The plugins or rules that this server allows changed while this run was in progress, and the run cannot continue "
-        "with the old ones; run it again. What it has already written is kept."
+        "The plugins or rules of this server are not the ones that this run began with, and the run cannot continue; run it "
+        "again. What it has already written is kept."
     ),
     abandon_running=True,
 )
@@ -94,7 +96,7 @@ BINDING_CHANGED = RecoverySettlement(
     kind=RecoverySettlementKind.BINDING_CHANGED,
     reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
     message=(
-        "The connections or credentials that this run was started with changed while it was in progress, and the run cannot "
+        "The connections or credentials that are available to this run are not the same as when it began, and the run cannot "
         "continue; run it again. What it has already written is kept."
     ),
     abandon_running=True,
@@ -144,8 +146,8 @@ class RecoveryWait(StrEnum):
     # a run of another principal is not this one's to end.
     FOR_THE_USER = "for_the_user"
     # The run has ended, or another process owns or has moved it. Its observed
-    # state decides it before this cause is asked, and the next pass looks at
-    # it again.
+    # state decides it before this cause is asked. Met all the same, it leaves a
+    # run whose leader is alive to the next pass, and marks any other running run.
     FOR_THE_RUNS_OWN_STATE = "for_the_runs_own_state"
     # Raised at admission, or by a command line resume, abandon or export,
     # never while the web recovers a run.

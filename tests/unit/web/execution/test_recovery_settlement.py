@@ -149,10 +149,10 @@ def test_every_refusal_cause_has_an_ending_or_a_deliberate_wait() -> None:
 
 def test_the_endings_of_changed_settings_and_unusable_progress_say_what_happened_and_what_to_do() -> None:
     messages = {
-        POLICY_CHANGED: "The plugins or rules that this server allows changed while this run was in progress, and the run "
-        "cannot continue with the old ones; run it again. What it has already written is kept.",
-        BINDING_CHANGED: "The connections or credentials that this run was started with changed while it was in progress, and "
-        "the run cannot continue; run it again. What it has already written is kept.",
+        POLICY_CHANGED: "The plugins or rules of this server are not the ones that this run began with, and the run cannot "
+        "continue; run it again. What it has already written is kept.",
+        BINDING_CHANGED: "The connections or credentials that are available to this run are not the same as when it began, "
+        "and the run cannot continue; run it again. What it has already written is kept.",
         SECRET_CHANGED: "A secret that this run uses was changed while the run was in progress, and a run keeps to the "
         "version it started with; run it again. What it has already written is kept.",
         RATE_LIMITS_CHANGED: "The rate limits for this run's external calls changed while it was in progress, and the run "

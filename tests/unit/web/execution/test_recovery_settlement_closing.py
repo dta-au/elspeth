@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Engine, delete, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
@@ -1999,6 +1999,48 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
 
 
 @pytest.mark.asyncio
+async def test_a_run_whose_saved_progress_is_gone_ends_with_its_message(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
+) -> None:
+    """The real worker finds no checkpoint, and the run ends instead of staying recovery-required."""
+    import threading
+    from types import SimpleNamespace
+
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.schema import checkpoints_table
+
+    world = await _admitted_world(world_factory)
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    pipeline_yaml, _owner = _leaderless_checkpoint(world, execution, tmp_path)
+    run_id = str(world.run_id)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db, db.engine.begin() as conn:
+        assert conn.execute(delete(checkpoints_table).where(checkpoints_table.c.run_id == run_id)).rowcount == 1
+
+    async with asyncio.timeout(_WORKER_TEST_DEADLINE_SECONDS):
+        result = await asyncio.to_thread(
+            execution._run_pipeline,
+            run_id,
+            pipeline_yaml,
+            threading.Event(),
+            session_operation_lease=world.lease,
+            durable_admission=True,
+            resume_existing=True,
+            restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+        )
+
+    assert result is None
+    row = world.row()
+    assert (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason) == (
+        "cancelled",
+        "terminal",
+        PROGRESS_UNUSABLE.message,
+        "reconciler",
+        PROGRESS_UNUSABLE.reason.value,
+    )
+    assert recovery_module.observe_run(world.landscape_url, run_id, create_tables=False).status is RunStatus.INTERRUPTED
+
+
+@pytest.mark.asyncio
 async def test_engine_release_refusal_marks_recovery_required_when_settlement_declines(
     world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
 ) -> None:
@@ -2111,7 +2153,6 @@ async def test_each_worker_refusal_arm_takes_the_refusal_decision(
     ("cause", "settlement"),
     [
         (ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED, RATE_LIMITS_CHANGED),
-        (ResumeRefusalCause.CHECKPOINT_MISSING, PROGRESS_UNUSABLE),
         (ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING, PROGRESS_UNUSABLE),
         (ResumeRefusalCause.GROUP_UNSATISFIABLE, PROGRESS_UNUSABLE),
         (ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT, None),
@@ -2167,7 +2208,7 @@ async def test_the_worker_recovery_required_write_yields_to_a_user_cancel_after_
 ) -> None:
     """The worker's own recovery-required write never overwrites a user cancel that lands after its decision.
 
-    The seam: the precheck refusal (missing baseline) is raised at the
+    The seam: the precheck refusal (incomplete source) is raised at the
     worker's first Landscape read, on a run still running in Landscape with no
     live leader. The decision and the cancel are the real ones; the cancel is
     committed through the real session store after the decision returns and
@@ -2220,13 +2261,13 @@ async def test_the_worker_recovery_required_write_yields_to_a_user_cancel_after_
 
     execution._settle_worker_recovery_refusal = decide_then_cancel
     execution._materialize_durable_cancellation = record_materialization
-    assert await _run_refused_resume(execution, world, _RunRecoveryRequired(RecoveryRequiredReason.MISSING_BASELINE)) is None
+    assert await _run_refused_resume(execution, world, _RunRecoveryRequired(RecoveryRequiredReason.INCOMPLETE_SOURCE)) is None
 
     row = world.row()
     if case == "no-cancel":
         assert decisions == ["DECLINED"], decisions
         assert materialized == []
-        assert (row.status, row.saga_state, row.recovery_required_reason) == ("running", "recovery_required", "missing_baseline")
+        assert (row.status, row.saga_state, row.recovery_required_reason) == ("running", "recovery_required", "incomplete_source")
         return
     assert row.cancel_requested_at is not None
     assert materialized == [(world.run_id, True)]
