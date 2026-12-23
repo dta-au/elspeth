@@ -4367,7 +4367,9 @@ class RowProcessor:
 
         node_id = NodeID(residual.aggregation_node_id)
         parent_item = blocked_by_token[residual.children[0].parent_token_id]
-        coalesce_name = CoalesceName(parent_item.coalesce_name) if parent_item.coalesce_name is not None else None
+        # A merged row keeps the name of the coalesce that it has left. The branch
+        # says whether these rows still have one ahead, as in the live flush.
+        _coalesce_node_id, coalesce_name = self._derive_coalesce_from_tokens(child_tokens)
         row_union_name = RowUnionName(parent_item.row_union_name) if parent_item.row_union_name is not None else None
         next_node = self._nav.resolve_next_node(node_id)
         emitted_ready: list[BarrierEmission] = []
