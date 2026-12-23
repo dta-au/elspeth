@@ -732,6 +732,10 @@ read its exit code and the ledger:
   `RunWorkerEvictedError`, CLI **exit 3** (`cli.py:2572-2590`). The follower
   abandoned in-flight work without emitting (the lease-lost discipline). Its
   identity is spent; re-admit a fresh one if you want the capacity back.
+- **An error in a row** — a step raised an unexpected error in the follower:
+  CLI **exit 4**. The run goes on, and the leader processes the row (see "A row
+  that a follower gave up" above). Read the follower's error: if its cause is in
+  the pipeline and not in that machine, the leader meets it too.
 - **Another leader** — an `elspeth resume` took the run over while the follower
   worked on a row: `RunTakenOverError`, CLI **exit 1**. The new leader
   processes the row. Re-attach with `elspeth join` if you want the capacity
