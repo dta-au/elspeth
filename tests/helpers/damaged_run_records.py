@@ -9,8 +9,8 @@ stored value back.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import AsyncExitStack, ExitStack, contextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import UUID
@@ -89,12 +89,29 @@ class RecoveryPasses:
     finished: int = 0
     coordinator: RunRecoveryCoordinator | None = None
     _allowed: asyncio.Event = field(default_factory=asyncio.Event)
+    _held_back: bool = False
 
     def allow(self) -> None:
         self._allowed.set()
 
     def hold(self) -> None:
         self._allowed.clear()
+
+    async def wait_until_allowed(self) -> None:
+        self._held_back = True
+        try:
+            await self._allowed.wait()
+        finally:
+            self._held_back = False
+
+    async def park(self, app: Any) -> None:
+        """Hold the passes and return once the periodic task waits before its next one."""
+        self.hold()
+        deadline = asyncio.get_running_loop().time() + _BOUND_SECONDS
+        while not self._held_back:
+            assert_server_stays_up(app)
+            assert asyncio.get_running_loop().time() < deadline, "the periodic task did not come to its next pass"
+            await asyncio.sleep(0.02)
 
     async def wait_for_more(self, app: Any, count: int) -> None:
         """Return after ``count`` further passes; fail at once if the server starts to shut down."""
@@ -117,7 +134,7 @@ def observed_recovery_passes() -> Iterator[RecoveryPasses]:
 
     async def recover(coordinator: RunRecoveryCoordinator) -> None:
         if passes.coordinator is not None:
-            await passes._allowed.wait()
+            await passes.wait_until_allowed()
         passes.coordinator = coordinator
         try:
             await real_recover(coordinator)
@@ -139,6 +156,14 @@ def make_app(settings: WebSettings) -> Any:
 
 def assert_server_stays_up(app: Any) -> None:
     assert (app.state.instance_draining.is_set(), app.state.process_watchdog.reasons) == (False, []), "the server is shutting down"
+
+
+@asynccontextmanager
+async def serving(app: Any, passes: RecoveryPasses) -> AsyncIterator[None]:
+    """The app's lifespan, left with no pass under way: at 50 ms a pass would meet nearly every shutdown."""
+    async with app.router.lifespan_context(app):
+        yield
+        await passes.park(app)
 
 
 async def ensure_owner(app: Any) -> str:
@@ -357,7 +382,7 @@ async def damaged_run_beside_a_healthy_one(
     with observed_recovery_passes() as passes, capture_logs() as logs:
         if found == "at start-up":
             before = make_app(settings)
-            async with before.router.lifespan_context(before):
+            async with serving(before, passes):
                 owner_id = await ensure_owner(before)
                 damaged = await seed_ended_run(before, owner_id, ENDED_AS[kind])
                 healthy = await seed_ended_run(before, owner_id, "completed")
@@ -365,7 +390,7 @@ async def damaged_run_beside_a_healthy_one(
             as_found = stored_rows(settings, damaged.run_id)
             passes.coordinator = None
         app = make_app(settings)
-        async with app.router.lifespan_context(app), AsyncExitStack() as stack:
+        async with serving(app, passes), AsyncExitStack() as stack:
             if found == "while serving":
                 owner_id = await ensure_owner(app)
                 damaged = await seed_ended_run(app, owner_id, ENDED_AS[kind])
@@ -432,7 +457,7 @@ async def a_pass_that_cannot_look_keeps_the_run_damaged(
     """A pass kept away from a damaged run has not seen it repaired: the run stays listed and is not reported again."""
     with observed_recovery_passes() as passes, capture_logs() as logs:
         app = make_app(settings)
-        async with app.router.lifespan_context(app), AsyncExitStack() as stack:
+        async with serving(app, passes), AsyncExitStack() as stack:
             run = await seed_ended_run(app, await ensure_owner(app), "completed")
             repair = damage_record(settings, run.run_id, kind)
             client = await signed_in_client(app, stack)
@@ -482,7 +507,7 @@ async def a_run_without_its_coordination_seat_blocks_only_itself(settings: WebSe
         app = make_app(settings)
         landscape = create_engine(settings.get_landscape_url())
         try:
-            async with app.router.lifespan_context(app):
+            async with serving(app, passes):
                 run = await seed_ended_run(app, await ensure_owner(app), "interrupted_mid_read")
                 own_seat = run_coordination_table.c.run_id == run.run_id
                 with landscape.begin() as connection:

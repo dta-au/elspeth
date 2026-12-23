@@ -44,6 +44,7 @@ from tests.helpers.damaged_run_records import (
     observed_recovery_passes,
     raising,
     seed_ended_run,
+    serving,
     session_operation,
     session_status,
     signed_in_client,
@@ -109,7 +110,7 @@ async def test_a_pass_that_cannot_look_keeps_the_run_damaged(
 async def test_every_damage_is_found_again_without_a_lease(settings: WebSettings, kind: DamageKind) -> None:
     with observed_recovery_passes() as passes, capture_logs() as logs:
         app = make_app(settings)
-        async with app.router.lifespan_context(app):
+        async with serving(app, passes):
             run = await seed_ended_run(app, await ensure_owner(app), ENDED_AS[kind])
             repair = damage_record(settings, run.run_id, kind)
             passes.allow()
@@ -129,7 +130,7 @@ async def test_every_damage_is_found_again_without_a_lease(settings: WebSettings
 async def test_a_damaged_run_leaves_the_list_with_its_session(settings: WebSettings, gone: str) -> None:
     with observed_recovery_passes() as passes:
         app = make_app(settings)
-        async with app.router.lifespan_context(app):
+        async with serving(app, passes):
             run = await seed_ended_run(app, await ensure_owner(app), "completed")
             damage_record(settings, run.run_id, "run_row")
             passes.allow()
@@ -152,7 +153,7 @@ async def test_a_damaged_run_leaves_the_list_with_its_session(settings: WebSetti
 async def test_a_repaired_run_taken_up_by_another_server_is_no_longer_damaged_here(settings: WebSettings, finished: bool) -> None:
     with observed_recovery_passes() as passes, capture_logs() as logs:
         app = make_app(settings)
-        async with app.router.lifespan_context(app), AsyncExitStack() as stack:
+        async with serving(app, passes), AsyncExitStack() as stack:
             run = await seed_ended_run(app, await ensure_owner(app), "completed")
             repair = damage_record(settings, run.run_id, "run_row")
             client = await signed_in_client(app, stack)
@@ -178,9 +179,9 @@ async def test_a_repaired_run_taken_up_by_another_server_is_no_longer_damaged_he
 
 
 async def _seed_before_the_start(settings: WebSettings, *ended_as: Any) -> list[SeededRun]:
-    with observed_recovery_passes():
+    with observed_recovery_passes() as passes:
         app = make_app(settings)
-        async with app.router.lifespan_context(app):
+        async with serving(app, passes):
             owner_id = await ensure_owner(app)
             return [await seed_ended_run(app, owner_id, ended) for ended in ended_as]
 
@@ -190,7 +191,7 @@ async def test_two_records_that_contradict_each_other_block_only_that_run(settin
     """The session store says ``failed``, Landscape says ``completed``: neither is changed, and no leadership is taken."""
     with observed_recovery_passes() as passes, capture_logs() as logs:
         app = make_app(settings)
-        async with app.router.lifespan_context(app), AsyncExitStack() as stack:
+        async with serving(app, passes), AsyncExitStack() as stack:
             owner_id = await ensure_owner(app)
             contradicting = await seed_ended_run(app, owner_id, "completed", session_status="failed")
             healthy = await seed_ended_run(app, owner_id, "completed")
@@ -285,7 +286,7 @@ async def test_a_run_damaged_again_after_its_repair_is_reported_again(settings: 
 
     with observed_recovery_passes() as passes, capture_logs() as logs:
         app = make_app(settings)
-        async with app.router.lifespan_context(app):
+        async with serving(app, passes):
             run = await seed_ended_run(app, await ensure_owner(app), "interrupted_mid_read")
             repair = damage_record(settings, run.run_id, "run_status")
             passes.allow()
