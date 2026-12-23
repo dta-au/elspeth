@@ -11,11 +11,11 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import _dispatch as dispatch_module
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.fixtures.argument_refusals import assert_schema_refusal
+from tests.helpers import tool_calls
 
 
 def _empty_state() -> CompositionState:
@@ -54,7 +54,7 @@ def execute_tool(
     **kwargs: Any,
 ) -> ToolResult:
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    return dispatch_module.execute_tool(
+    return tool_calls.execute_tool(
         tool_name,
         arguments,
         state,

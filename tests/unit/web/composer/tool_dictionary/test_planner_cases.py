@@ -48,24 +48,24 @@ async def test_planner_discovery_and_receiving_request(tmp_path: Path, live: Reg
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ("inspect_prompt_targets", "set_metadata"))
-async def test_excluded_tools_stop_before_dispatch(tmp_path: Path, live: RegistrarSnapshot, name: str) -> None:
+async def test_excluded_tools_are_refused_before_dispatch(tmp_path: Path, live: RegistrarSnapshot, name: str) -> None:
     runs = await run_planner_case(live, tmp_path, ToolId(name), "excluded")
     assert tuple(run.surface.member.dialect for run in runs) == _DIALECTS
     for run in runs:
         assert_planner_meaning(run)
-        assert not run.steps
-        assert len(run.attempts) == 1
+        (step,) = run.steps
+        assert step.invocation.status is ComposerToolStatus.ARG_ERROR
+        assert len(run.attempts) == 2
 
 
 @pytest.mark.asyncio
-async def test_omitted_grammar_is_still_dispatched_without_wire_decode(tmp_path: Path, live: RegistrarSnapshot) -> None:
-    """Characterize the effective-offer divergence until the offer guard lands."""
+async def test_omitted_grammar_is_refused_without_wire_decode(tmp_path: Path, live: RegistrarSnapshot) -> None:
     runs = await run_planner_case(live, tmp_path, _GRAMMAR, "omitted")
     assert tuple(run.surface.member.dialect for run in runs) == _DIALECTS
     for run in runs:
         assert_planner_meaning(run)
         (step,) = run.steps
-        assert step.invocation.status is ComposerToolStatus.SUCCESS
+        assert step.invocation.status is ComposerToolStatus.ARG_ERROR
         assert step.wire.strict_stamp is None and step.wire.wire_conformant is None
     flat, strict = (run.observation() for run in runs)
     case_bytes(_GRAMMAR, "omitted", "test", (flat, strict))

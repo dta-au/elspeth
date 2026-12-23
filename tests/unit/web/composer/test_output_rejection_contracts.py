@@ -20,13 +20,14 @@ from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgument
 from elspeth.web.composer.service import ComposerAvailability
 from elspeth.web.composer.state import CompositionState, OutputSpec, ValidationSummary
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
-from elspeth.web.composer.tools import execute_tool, outputs
+from elspeth.web.composer.tools import outputs
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _validate_sink_path, normalize_tool_result_validation
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses
 from tests.unit.web.composer.test_compose_loop_audit_wiring import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_semantic_validator import _wardline_state

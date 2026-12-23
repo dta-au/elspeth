@@ -14,9 +14,9 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_fork_relay_real_config import _gate
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _named_multi_source_queue_args, _trained_context
 from tests.unit.web.composer.test_transform_rejection_contracts import _assert_refusal, _saved_state

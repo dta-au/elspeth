@@ -59,6 +59,36 @@ records a new audit call with the source-call relationship. It refuses an
 original error unless the adapter can reconstruct the same classified error.
 Unmatched current calls and unconsumed source calls are run failures.
 
+A row can fail before it sends a request, for example when its host name does
+not resolve. Such a row has no call, so the adapter records the kind of failure
+in the row's node state. Replay repeats that recorded failure without a lookup.
+Verify repeats the live steps up to the one that failed and compares the kind
+of failure; it sends no request. If the kind differs, or the step works now, the
+row fails with that outcome and counts as a mismatch. The run goes on with the
+other rows and fails at the end, as for a call that differs. The two node states
+of the row hold the difference, because there is no call to compare. A source
+row with neither the request nor such a failure is incomplete audit evidence and
+stops the run.
+
+A recorded failure must also agree with the calls of its row. A paginated row
+records the pages it delivered, and must have one call for each. If a call is
+missing or there is one too many, the evidence is incomplete and the run stops.
+
+Verify compares calls and the failures described here. It does not compare the
+status of each row.
+
+A row can also fail while it follows a redirect. The first request then has a
+call, which keeps the redirect answer, each later request and the failure which
+ended the chain. A refused target has the kind of refusal in `url_refusal`.
+Replay repeats the chain and its failure from that record.
+
+A paginated row can stop because its pages took too long. That decision belongs
+to the clock of the source run. Replay and verify stop at the page where the
+source run stopped, and do not apply the limit themselves: their own speed says
+nothing about the recorded pages, and there is no later page to compare. In
+verify each request keeps its own time limit. If the last page differs now, the
+row still stops there and counts as a mismatch.
+
 Verify makes its live call only after explicit mode admission, records the
 actual result, compares it with the corresponding source call, and durably
 records match, mismatch, missing-recording, or unverifiable evidence. A

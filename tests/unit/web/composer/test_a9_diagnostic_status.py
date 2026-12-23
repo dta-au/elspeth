@@ -23,7 +23,6 @@ from elspeth.web.composer.audit import (
     PrivateCandidateWithoutResult,
     PrivateCandidateWithResult,
     PrivatePlannerCandidate,
-    begin_dispatch,
     finish_plugin_crash,
 )
 from elspeth.web.composer.audit_storage import (
@@ -45,6 +44,7 @@ from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts,
 from elspeth.web.composer.provider_context import capture_provider_context
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
+from tests.helpers.tool_calls import begin_dispatch
 
 _SESSION = UUID("22222222-2222-4222-8222-222222222222")
 _FENCE = SessionOperationFence(str(_SESSION), "compose-fence", "lease", 4)
@@ -116,11 +116,7 @@ def _with_payload(original: ComposerDiagnosticEvidence, **changes: JsonValue) ->
 @pytest.mark.parametrize("status", ["not_a_tool_status", "operation_failure"])
 def test_non_dispatch_status_refused_for_tool_authoring(status: str) -> None:
     original = _tool_evidence("success")
-    payload = original.to_dict()
-    payload["status"] = status
-    envelope = original.to_envelope()
-    envelope["evidence"] = payload
-    envelope["evidence_sha256"] = sha256(canonical_json(payload).encode()).hexdigest()
+    envelope = _with_payload(original, status=status)
 
     try:
         restored = _read(envelope)

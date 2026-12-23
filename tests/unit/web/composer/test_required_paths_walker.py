@@ -10,8 +10,9 @@ from jsonschema.exceptions import SchemaError
 
 from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.tools._dispatch import execute_tool, require_arguments_conform_to_schema, require_schema_valid_arguments
+from elspeth.web.composer.tools._dispatch import require_arguments_conform_to_schema, require_schema_valid_arguments
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
 

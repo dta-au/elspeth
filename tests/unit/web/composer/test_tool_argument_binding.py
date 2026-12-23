@@ -44,6 +44,7 @@ from elspeth.web.composer.tools.declarations import (
 )
 from elspeth.web.composer.tools.graph_mutation_responses import METADATA_UNCHANGED_MESSAGE
 from elspeth_lints.core.ast_walker import iter_python_files
+from tests.helpers import tool_calls
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tool_path_parity import FIXTURE_PLANES, FIXTURES
 from tests.unit.web.composer.test_tools import _empty_state
@@ -320,7 +321,7 @@ def test_execute_tool_admits_once_with_each_flag_combination(monkeypatch, schema
     monkeypatch.setattr(_PositiveVersion, "model_validate", validate)
     declaration = _declared(binding_api.bind_arguments(_PositiveVersion, handle, label="set_metadata arguments"), name="set_metadata")
     monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
-    result = _dispatch.execute_tool(
+    result = tool_calls.execute_tool(
         "set_metadata",
         {"patch": {}},
         state,
@@ -347,7 +348,7 @@ def test_model_invalid_arguments_never_run_or_advance_state(monkeypatch, schema,
     monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
     state, context = _empty_state(), _context()
     with pytest.raises(ToolArgumentError) as actual:
-        _dispatch.execute_tool(
+        tool_calls.execute_tool(
             "set_metadata",
             {"patch": {"name": "rejected"}},
             state,
@@ -370,7 +371,7 @@ def test_precondition_failure_is_finalized_like_handler_failure(monkeypatch) -> 
         name="set_metadata",
     )
     monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
-    result = _dispatch.execute_tool(
+    result = tool_calls.execute_tool(
         "set_metadata",
         {"patch": {"name": "rejected"}},
         state,
@@ -398,7 +399,7 @@ def test_discovery_rejects_non_dict_before_admission(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(binding_api.ToolArgumentBinding, "admit", no_admission)
     with pytest.raises(ToolArgumentError) as actual:
-        _dispatch.execute_discovery_tool_with_context("list_sources", MappingProxyType({}), state, context)
+        tool_calls.execute_discovery_tool_with_context("list_sources", MappingProxyType({}), state, context)
     assert actual.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
 
 
@@ -441,9 +442,9 @@ def test_bound_dispatch_admits_once_with_frozen_evidence_and_a_fresh_thaw(monkey
     # Public schema validation uses the registry's advertised schema.
     monkeypatch.setattr(_dispatch, "_TOOL_SCHEMA_BY_NAME", {**_dispatch._TOOL_SCHEMA_BY_NAME, "list_sources": declaration.json_schema})
     if discovery:
-        result = _dispatch.execute_discovery_tool_with_context("list_sources", raw, state, context)
+        result = tool_calls.execute_discovery_tool_with_context("list_sources", raw, state, context)
     else:
-        result = _dispatch.execute_tool("list_sources", raw, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+        result = tool_calls.execute_tool("list_sources", raw, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
     assert result.success
     assert len(models) == len(received) == len(parser_inputs) == 1
     frozen = received[0].value
@@ -603,7 +604,7 @@ def test_default_dispatch_reports_public_schema_errors(
     state, context = _empty_state(), _context()
     before = state.to_dict()
     with pytest.raises(ToolArgumentError) as caught:
-        _dispatch.execute_tool(name, arguments, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+        tool_calls.execute_tool(name, arguments, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
     assert caught.value.code == "schema_validation"
     assert caught.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     assert caught.value.schema_violations == violations
@@ -806,7 +807,7 @@ def test_schema_refusal_precedes_bound_admission(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(binding_api.ToolArgumentBinding, "admit", no_admission)
     if raise_schema_error:
         with pytest.raises(ToolArgumentError) as actual:
-            _dispatch.execute_tool(
+            tool_calls.execute_tool(
                 "set_metadata",
                 {},
                 state,
@@ -816,7 +817,7 @@ def test_schema_refusal_precedes_bound_admission(monkeypatch: pytest.MonkeyPatch
             )
         assert actual.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     else:
-        result = _dispatch.execute_tool(
+        result = tool_calls.execute_tool(
             "set_metadata",
             {},
             state,
@@ -845,6 +846,6 @@ def test_bound_effects_reach_interpretation_gate(monkeypatch: pytest.MonkeyPatch
         return gate(result, tool_name=tool_name, effects=effects, prior_state=prior_state)
 
     monkeypatch.setattr(_dispatch, "_enforce_composition_interpretation_gate", observe)
-    result = _dispatch.execute_tool("set_metadata", {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    result = tool_calls.execute_tool("set_metadata", {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
     assert result.success
     assert observed == [expected]
