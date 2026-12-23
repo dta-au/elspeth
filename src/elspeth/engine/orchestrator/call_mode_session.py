@@ -177,6 +177,7 @@ class AuditedCallModeSession:
         self._coordination_token = coordination_token
         self._consumed: set[str] = set()
         self._failed_decisions: set[str] = set()
+        self._row_mismatches: set[str] = set()
         self._verify_admissions: dict[tuple[CallType, str | None, str | None, int | None], str] = {}
         self._mi_verify_admissions: dict[tuple[CallType, str | None, str | None, int], str | None] = {}
         self._unsent_calls: dict[str, _RefusalKind] = {}
@@ -565,6 +566,19 @@ class AuditedCallModeSession:
         if state is None:
             raise AuditIntegrityError("Matched source row state disappeared")
         return state
+
+    def source_call_count(self, *, call_type: CallType, current_state_id: str) -> int:
+        calls = self._factory.execution.list_source_calls_for_current_parent(
+            source_run_id=self._source_run_id, call_type=call_type, current_state_id=current_state_id, current_operation_id=None
+        )
+        return len(calls)
+
+    def record_row_mismatch(self, *, current_state_id: str) -> None:
+        if self._mode is not RunMode.VERIFY:
+            raise AuditIntegrityError("A row mismatch requires verify mode")
+        # Both runs keep the row's node state, which holds the two outcomes.
+        # A verify run cannot be resumed, so this count lives as long as the run.
+        self._row_mismatches.add(current_state_id)
 
     def archived_call_request(
         self,
@@ -1022,6 +1036,12 @@ class AuditedCallModeSession:
                 f"{self._mode.value} call verification incomplete: {len(missing)} unconsumed source calls, "
                 f"{len(self._failed_decisions)} failed decisions, {len(self._verify_admissions)} unsettled admissions, "
                 f"{pending_preflights} unsettled managed-identity preflights"
+            )
+        if self._row_mismatches:
+            raise VerificationMismatchError(
+                f"Verify row outcomes differ from the source run: {len(self._row_mismatches)} rows, "
+                f"and {len(self._failed_decisions)} call results. "
+                "Compare the node states of these rows in the two runs."
             )
         if self._failed_decisions:
             raise VerificationMismatchError(

@@ -71,7 +71,13 @@ class RetrievalNotSentError(RetrievalError, AuditEvidenceBase):
                     and "error" in details
                 ):
                     recorded = cls._from_record(details["cause"], details["error"], retryable=False)
-            elif "type" in details and details["type"] == cls.__name__ and type(context) is dict and "cause" in context:
+            elif (
+                "type" in details
+                and details["type"] == cls.__name__
+                and type(context) is dict
+                and "cause" in context
+                and "exception" in details
+            ):
                 recorded = cls._from_record(context["cause"], details["exception"], retryable=True)
         if recorded is None:
             raise AuditIntegrityError("The source row has neither a search request nor a recorded reason for sending none") from unsent

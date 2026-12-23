@@ -15,7 +15,6 @@ from elspeth.contracts.call_data import HTTPCallRequest, RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest, SourceRequestNotSentError
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallType, RunMode
-from elspeth.contracts.errors import VerificationMismatchError
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_http_header_value
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
@@ -407,8 +406,8 @@ class AzureSearchProvider:
         except NetworkError as exc:
             raise RetrievalNotSentError.from_refusal(f"Azure AI Search endpoint DNS validation failed: {exc}", exc) from exc
 
-    def _verify_not_sent(self, recorded: RetrievalNotSentError) -> RetrievalNotSentError:
-        """Repeat the live steps up to the one which failed in the source row, and require the same failure."""
+    def _verify_not_sent(self, recorded: RetrievalNotSentError, *, session: CallModeSession, state_id: str) -> RetrievalError:
+        """Repeat the live steps up to the one which failed in the source row, and record a different outcome."""
         try:
             self._safe_request(self._search_url)
             if recorded.cause == "token_unavailable":
@@ -416,10 +415,11 @@ class AzureSearchProvider:
         except RetrievalNotSentError as live:
             if live.cause == recorded.cause:
                 return live
-            raise VerificationMismatchError(
-                f"Verify search failure differs from the source run: {live.cause}, not {recorded.cause}"
-            ) from live
-        raise VerificationMismatchError(f"Verify search could send a request which the source run could not: {recorded.cause}")
+            session.record_row_mismatch(current_state_id=state_id)
+            # The source row has another attempt only if it could retry its own failure.
+            return RetrievalNotSentError(str(live), cause=live.cause, retryable=live.retryable and recorded.retryable)
+        session.record_row_mismatch(current_state_id=state_id)
+        return RetrievalError("The search could be sent now, but the source run has no request for it", retryable=False)
 
     def _verify_preflight_request(
         self,
@@ -531,7 +531,10 @@ class AzureSearchProvider:
                 safe_request = self._safe_request(self._search_url, state_id=state_id)
             except SourceRequestNotSentError as unsent:
                 recorded = RetrievalNotSentError.from_source_row(unsent)
-                raise (recorded if unsent.mode is RunMode.REPLAY else self._verify_not_sent(recorded)) from unsent
+                session = self._call_mode_session
+                if session is None or session.mode is RunMode.REPLAY:
+                    raise recorded from unsent
+                raise self._verify_not_sent(recorded, session=session, state_id=state_id) from unsent
 
             response, _final_hostname_url, _call = self._http_client.request_ssrf_safe(
                 "POST",

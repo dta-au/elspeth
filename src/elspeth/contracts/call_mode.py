@@ -111,6 +111,10 @@ class SourceRequestNotSentError(AuditIntegrityError):
     records such failures reads ``state`` and repeats the recorded failure.
     ``recorded_calls`` counts the calls of the same type which the source row did
     make. Without a handler, the missing record stops the run.
+
+    In verify, the adapter then repeats the live steps up to the recorded failure:
+    it looks the name up, and asks for a token only if the source row recorded that
+    it got none. It never sends the request, because there is no call to compare.
     """
 
     def __init__(self, message: str, *, mode: RunMode, state: NodeState, recorded_calls: int) -> None:
@@ -162,6 +166,7 @@ class CallModeSession(Protocol):
         """Recover a recorded DNS pin without doing current DNS resolution.
 
         Raises SourceRequestNotSentError when the source row has no such request.
+        The adapter may then resolve the name in verify, as that error describes.
         """
         ...
 
@@ -177,6 +182,17 @@ class CallModeSession(Protocol):
 
     def source_node_state(self, *, current_state_id: str) -> NodeState:
         """Read the exact source row state, including a follower with no call."""
+        ...
+
+    def source_call_count(self, *, call_type: CallType, current_state_id: str) -> int:
+        """The number of calls of this type which the source row recorded."""
+        ...
+
+    def record_row_mismatch(self, *, current_state_id: str) -> None:
+        """Count a verify row whose outcome differs without a call to compare.
+
+        The run goes on with the other rows, and assert_complete reports the mismatch.
+        """
         ...
 
     def archived_call_request(
@@ -246,6 +262,7 @@ class CallModeSession(Protocol):
         """Require one archived MI HTTP request before DNS or token acquisition.
 
         Raises SourceRequestNotSentError when the source row has no such request.
+        The adapter may then resolve the name or ask for a token, as that error describes.
         """
         ...
 
@@ -259,6 +276,7 @@ class CallModeSession(Protocol):
         """Require one exact archived HTTP request before current DNS resolution.
 
         Raises SourceRequestNotSentError when the source row has no such request.
+        The adapter may then resolve the name, as that error describes.
         """
         ...
 
@@ -310,5 +328,5 @@ class CallModeSession(Protocol):
     ) -> VerificationDecision: ...
 
     def assert_complete(self) -> None:
-        """Refuse unmatched or unconsumed source calls and failed comparisons."""
+        """Refuse unmatched or unconsumed source calls, failed comparisons and row mismatches."""
         ...

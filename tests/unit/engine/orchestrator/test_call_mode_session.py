@@ -482,6 +482,42 @@ def test_managed_identity_preflight_compares_frozen_form_without_auth_value() ->
     assert evidence.source_call_id == "source-call"
 
 
+def test_managed_identity_preflight_counts_the_calls_of_a_row_without_the_request() -> None:
+    factory, call = _factory()
+    archived = {
+        "method": "GET",
+        "url": "https://example.org/",
+        "resolved_ip": "93.184.216.34",
+        "headers": {"Host": "example.org", "Authorization": f"<fingerprint:{'0' * 64}>"},
+    }
+    factory.execution.list_source_calls_for_current_parent.return_value = [call]
+    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=archived)
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=RunMode.VERIFY, coordination_token=_CURRENT_TOKEN
+    )
+    other = {"method": "GET", "url": "https://example.org/other", "headers": {"Host": "example.org"}}
+    with pytest.raises(SourceRequestNotSentError, match="missing before token acquisition") as unsent:
+        session.preflight_verify_http_managed_identity(request_data=other, current_state_id="current-state", current_operation_id=None)
+    assert unsent.value.recorded_calls == 1
+    assert session.source_call_count(call_type=CallType.HTTP, current_state_id="current-state") == 1
+
+
+def test_a_row_mismatch_is_reported_at_the_end_of_a_verify_run() -> None:
+    factory, _call = _factory()
+    factory.query.get_all_calls_for_run.return_value = []
+    verify, replay = (
+        AuditedCallModeSession(factory, current_run_id="current", source_run_id="source", mode=mode, coordination_token=_CURRENT_TOKEN)
+        for mode in (RunMode.VERIFY, RunMode.REPLAY)
+    )
+    verify.assert_complete()
+    for state_id in ("one", "two", "one"):
+        verify.record_row_mismatch(current_state_id=state_id)
+    with pytest.raises(VerificationMismatchError, match="2 rows, and 0 call results"):
+        verify.assert_complete()
+    with pytest.raises(AuditIntegrityError, match="requires verify mode"):
+        replay.record_row_mismatch(current_state_id="one")
+
+
 def test_managed_identity_verify_refuses_missing_auth_and_ambiguous_parent() -> None:
     factory, call = _factory()
     archived = {
