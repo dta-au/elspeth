@@ -250,9 +250,8 @@ def test_a_living_peer_keeps_its_row_until_the_end_of_the_run_signs_it_off(tmp_p
         env["db"].close()
 
 
-def _pause_once(owner: object, name: str, pause: Callable[[], None]) -> None:
-    """Pause at the first call of this function. The process ends with it in place."""
-    original = getattr(owner, name)
+def _pausing_once(original: Callable[..., Any], pause: Callable[[], None]) -> Callable[..., Any]:
+    """Return this function with a pause before its first call."""
     met: list[bool] = []
 
     def wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -261,25 +260,26 @@ def _pause_once(owner: object, name: str, pause: Callable[[], None]) -> None:
             pause()
         return original(*args, **kwargs)
 
-    setattr(owner, name, wrapped)
+    return wrapped
 
 
 def _leader(root: Path, pipe: Connection, place: str) -> None:
     """Lead the run up to a place and pause there. Report how it ended, if it is ever let go."""
-    _shorten_the_waits(pytest.MonkeyPatch())
+    patch = pytest.MonkeyPatch()  # never undone: the process ends with it in place
+    _shorten_the_waits(patch)
 
     def pause() -> None:
         pipe.send("paused")
         pipe.recv()
 
     if place == "in a transform":
-        _pause_once(ValueTransform, "process", pause)
+        patch.setattr(ValueTransform, "process", _pausing_once(ValueTransform.process, pause))
         env = _pipeline(root)
     else:
-        owner, name = (
-            (SinkEffectCoordinator, "_execute") if place == "before the output is written" else (_local_file_effects, "_after_replace")
-        )
-        _pause_once(owner, name, pause)
+        if place == "before the output is written":
+            patch.setattr(SinkEffectCoordinator, "_execute", _pausing_once(SinkEffectCoordinator._execute, pause))
+        else:
+            patch.setattr(_local_file_effects, "_after_replace", _pausing_once(_local_file_effects._after_replace, pause))
         env = _pipeline(root, _RESUME)
     try:
         if place == "in a transform":
