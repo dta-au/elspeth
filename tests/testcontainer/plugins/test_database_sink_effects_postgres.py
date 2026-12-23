@@ -205,3 +205,59 @@ def test_postgres_constraint_diversion_reasons_carry_no_row_value(postgres_url: 
     for sentinel in (_DUPLICATE_EMAIL, _CHECK_ROW_EMAIL, _NOT_NULL_ROW_EMAIL, _NOT_A_NUMBER, "SNTL_PG"):
         assert not any(sentinel in reason for reason in reasons)
     engine.dispose()
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["narrow-first", "wide-first"])
+def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url: str, reverse: bool) -> None:
+    engine = create_engine(postgres_url)
+    metadata = MetaData()
+    target = Table(
+        "mixed_fields_output",
+        metadata,
+        Column("written", Integer, primary_key=True, autoincrement=True),
+        Column("id", Integer, unique=True),
+        Column("amount", Text),
+        Column("note", Text, nullable=False, server_default="no note"),
+        Column("level", Integer, server_default="7"),
+    )
+    database_effect_ledger_table(metadata, "_elspeth_sink_effects")
+    metadata.drop_all(engine, checkfirst=True)
+    metadata.create_all(engine)
+    rows: list[dict[str, object]] = [
+        {"id": 1},
+        {"id": 2, "amount": "two"},
+        {"id": 2, "note": "a duplicate id"},
+        {"note": "three", "id": 3},
+        {"id": 4, "level": None, "note": "four", "amount": "4"},
+    ]
+    if reverse:
+        rows.reverse()
+    sink = inject_write_failure(
+        DatabaseSink(
+            {
+                "url": postgres_url,
+                "table": "mixed_fields_output",
+                "schema": {"mode": "observed"},
+                "if_exists": "append",
+                "effect_ledger": {"table": "_elspeth_sink_effects", "schema_version": 1, "permissions": ["select", "insert"]},
+            }
+        )
+    )
+    members = tuple(_member(ordinal, row) for ordinal, row in enumerate(rows))
+    effect_input = SinkEffectPipelineMembersInput(
+        members=members, target_snapshot_members=members, target_delivered_member_count=len(members)
+    )
+    inspection = sink.inspect_effect(SinkEffectInspectionRequest(effect_id="b" * 64, target="{}", predecessor_descriptor=None), _CTX)
+    plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="b" * 64, effect_input=effect_input, inspection=inspection), _CTX)
+
+    result = sink.commit_effect(plan, _CTX)
+
+    # The second of the two rows with id 2 is refused; every other row is stored whole.
+    assert result.diverted_ordinals == ((3,) if reverse else (2,))
+    absent: dict[str, object] = {"amount": None, "note": "no note", "level": 7}
+    with engine.connect() as conn:
+        stored = conn.execute(select(target).order_by(target.c.written)).mappings().all()
+    assert [{name: value for name, value in row.items() if name != "written"} for row in stored] == [
+        {**absent, **rows[ordinal]} for ordinal in result.accepted_ordinals
+    ]
+    engine.dispose()
