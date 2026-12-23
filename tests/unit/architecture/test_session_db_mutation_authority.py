@@ -6671,7 +6671,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
-    # The drain guard's progress measure: two read-only SELECTs over the journal
+    # The drain guard's progress measure: one read-only SELECT over the journal
     # under the same shared-connection lock. It exposes no connection.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",

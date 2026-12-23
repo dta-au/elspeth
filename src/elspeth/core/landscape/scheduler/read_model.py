@@ -13,7 +13,7 @@ from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
 
-from sqlalchemy import ColumnElement, and_, case, func, or_, select
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, true
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.sql import FromClause
 
@@ -761,31 +761,34 @@ class SchedulerReadModel:
         def count(condition: ColumnElement[bool]) -> ColumnElement[int]:
             return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
 
-        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
-            rows_entered = conn.execute(select(func.count(items.row_id.distinct())).where(items.run_id == run_id)).scalar_one()
-            groups = (
-                conn.execute(
-                    select(
-                        items.step_index,
-                        merged,
-                        count(claimable),
-                        count(items.status == TokenWorkStatus.BLOCKED.value),
-                        count(handoff),
-                        count(held),
-                    )
-                    .where(items.run_id == run_id, items.status.in_(active))
-                    .group_by(items.step_index, merged)
-                )
-                .tuples()
-                .all()
+        # One statement, so that a peer's commit cannot fall between the two counts.
+        entered = select(func.count(items.row_id.distinct()).label("rows")).where(items.run_id == run_id).subquery()
+        groups = (
+            select(
+                items.step_index,
+                merged.label("merged"),
+                count(claimable).label("claimable"),
+                count(items.status == TokenWorkStatus.BLOCKED.value).label("blocked"),
+                count(handoff).label("handoffs"),
+                count(held).label("held"),
             )
+            .where(items.run_id == run_id, items.status.in_(active))
+            .group_by(items.step_index, merged)
+            .subquery()
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            # A run without open work still answers with one row, whose group is empty.
+            measured = conn.execute(select(entered.c.rows, groups).select_from(entered.outerjoin(groups, true()))).tuples().all()
+        groups_left = [group for _, *group in measured if group[0] is not None]
         return RemainingWork(
-            rows_entered=int(rows_entered),
+            rows_entered=int(measured[0][0]),
             by_position={
-                (int(step), bool(after)): (int(ready), int(blocked)) for step, after, ready, blocked, _, _ in groups if ready or blocked
+                (int(step), bool(after)): (int(ready), int(blocked))
+                for step, after, ready, blocked, _, _ in groups_left
+                if ready or blocked
             },
-            sink_handoffs=sum(int(group[4]) for group in groups),
-            peer_leases=sum(int(group[5]) for group in groups),
+            sink_handoffs=sum(int(group[4]) for group in groups_left),
+            peer_leases=sum(int(group[5]) for group in groups_left),
         )
 
     def count_unquiesced_work(self, *, run_id: str) -> int:
