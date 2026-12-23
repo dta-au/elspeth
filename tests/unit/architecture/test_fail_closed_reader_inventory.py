@@ -87,6 +87,10 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
         "elspeth.web.doctor._inspect_via_engine",
     ): "Schema inspection SQL execute does not dispatch a session reader.",
     (
+        "src/elspeth/web/execution/recovery.py",
+        "elspeth.web.execution.recovery.RunRecoveryCoordinator._reconcile_resumable_terminal",
+    ): "Landscape run-lifecycle read, not a session reader; every failure except a file store without an answer is raised again.",
+    (
         "src/elspeth/web/schema_probe.py",
         "elspeth.web.schema_probe._run_locked",
     ): "Schema probe SQL execute does not dispatch a session reader.",
