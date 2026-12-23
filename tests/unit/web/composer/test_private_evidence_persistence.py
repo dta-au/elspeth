@@ -20,7 +20,6 @@ from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessag
 from elspeth.web.composer.audit import (
     BufferingRecorder,
     ComposerToolCancellation,
-    begin_dispatch,
     begin_dispatch_or_arg_error,
     finish_arg_error,
     finish_cancelled,
@@ -41,6 +40,7 @@ from elspeth.web.sessions.models import chat_messages_table, quota_provider_atte
 from elspeth.web.sessions.routes import _helpers
 from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer._helpers import _empty_state, _make_llm_response
 from tests.unit.web.composer.conftest import _make_settings, _mock_catalog
 from tests.unit.web.composer.test_compose_loop_persistence import _tool_batch_response
@@ -440,7 +440,7 @@ async def test_private_replay_checks_unlocated_identity_with_discriminator_on_ot
 async def test_cancelled_alternate_tool_has_authored_arguments_and_absent_result(private_writer):
     service, session, context, _ = private_writer
     invocation = finish_cancelled(
-        begin_dispatch("cancelled-call", "create_blob", {"content": "unfinished authored content"}, version_before=0, actor="test"),
+        begin_dispatch("cancelled-call", "create_blob", {"content": "unfinished authored content"}, version_before=1, actor="test"),
         exc=asyncio.CancelledError("arbitrary external cancellation reason"),
     )
     draft = private_tool_invocation_draft(invocation, session_id=str(session.id), session_operation_context=context)
@@ -556,9 +556,9 @@ async def test_send_turn_propagates_unlocated_private_transcript_refusal(tmp_pat
     try:
         session = await service.create_session("alice", "Private transcript", "local")
         async with acquire_compose_context(service, session.id) as context:
-            audit = begin_dispatch("prior-call", "get_pipeline_state", {}, version_before=0, actor="composer-web:user:alice")
+            audit = begin_dispatch("prior-call", "get_pipeline_state", {}, version_before=1, actor="composer-web:user:alice")
             draft = private_tool_invocation_draft(
-                finish_success(audit, result_payload={"success": True}, version_after=0),
+                finish_success(audit, result_payload={"success": True}, version_after=1),
                 session_id=str(session.id),
                 session_operation_context=context,
             )
@@ -703,10 +703,13 @@ async def test_received_and_accepted_one_shot_candidates_settle_in_actual_planne
     assert len(received) == 3
     requests = [item for item in evidence if item.status == "provider_request"]
     assert len(requests) == len(recorder.llm_calls) == 2
+    assert all(item.admission is None for item in (*requests, *received))
     for request, call in zip(requests, recorder.llm_calls, strict=True):
         assert request.arguments.content == call.private_request.canonical
     evidence = [item for item in evidence if item.status not in {"received_response", "provider_request"}]
     assert [item.status for item in evidence] == ["received_not_dispatched", "accepted"]
+    assert evidence[0].admission is None
+    assert evidence[1].admission.reference == recorder.private_candidates[1].admission.reference
     assert all(type(item.status) is str for item in evidence)
     assert all(item.authority_arguments is not None for item in evidence)
     assert all(item.wire_arguments.disposition == "retained" for item in evidence)
@@ -764,6 +767,11 @@ async def test_rejected_and_interrupted_one_shot_candidates_settle_in_actual_pla
     candidates = recorder.private_candidates
     stored = [by_identity[candidate.evidence_id] for candidate in candidates]
     assert [item.status for item in stored] == ["rejected", "rejected", "arg_error", "candidate_evaluation_started"]
+    assert [item.admission.reference if item.admission is not None else None for item in stored] == [
+        candidate.admission.reference if candidate.admission is not None else None for candidate in candidates
+    ]
+    assert stored[0].admission is None
+    assert stored[1].admission is not None and stored[3].admission is not None
     assert all(type(item.status) is str for item in stored)
     assert [item.result.disposition for item in stored] == ["retained", "retained", "retained", "not_returned"]
     assert [item.result.content for item in stored] == [candidate.result_canonical for candidate in candidates]
@@ -875,7 +883,7 @@ def test_recorder_binds_owned_receipt_and_public_projection_never_carries_it():
             "receipt-call",
             "create_blob",
             {"filename": "ordinary.txt", "mime_type": "text/plain", "content": "public execution value"},
-            version_before=0,
+            version_before=1,
             actor="test",
         ),
         result_payload={
@@ -891,14 +899,14 @@ def test_recorder_binds_owned_receipt_and_public_projection_never_carries_it():
             "affected_nodes": [],
             "version": 0,
         },
-        version_after=0,
+        version_after=1,
     )
     recorder = BufferingRecorder()
     with pytest.raises(TypeError, match="owned receipt"):
         recorder.record_private_tool_authoring(object())
     recorder.record_private_tool_authoring(receipt)
     with pytest.raises(ValueError, match="another dispatch"):
-        recorder.record(replace(invocation, tool_name="another-tool"))
+        recorder.record(replace(invocation, tool_name="another-tool", admission=None))
     recorder.record(invocation)
     (bound,) = recorder.invocations
     assert bound.private_authoring is receipt
@@ -1397,7 +1405,7 @@ async def test_alternate_tool_cohort_retains_private_nested_options(tmp_path):
                 "on_validation_failure": "discard",
                 "options": {"path": "ordinary.csv", "prompt_template": "Classify {{ row.category }}."},
             },
-            version_before=0,
+            version_before=1,
             actor="composer-web:user:alice",
         ),
         result_payload={
@@ -1413,7 +1421,7 @@ async def test_alternate_tool_cohort_retains_private_nested_options(tmp_path):
             "affected_nodes": [],
             "version": 0,
         },
-        version_after=0,
+        version_after=1,
     )
     await _helpers._persist_turn_audit_cohort(
         service,

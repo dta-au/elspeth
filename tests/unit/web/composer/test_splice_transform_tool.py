@@ -18,12 +18,13 @@ from elspeth.web.composer.redaction import MANIFEST, SpliceTransformArgumentsMod
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools._common import ToolContext, _prevalidate_transform_for_context
-from elspeth.web.composer.tools._dispatch import execute_tool, get_tool_definitions
+from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 
 
 def _node(

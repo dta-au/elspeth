@@ -11,7 +11,7 @@ import pytest
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.web.composer.audit import begin_dispatch, finish_success, rebind_dispatch_arguments
+from elspeth.web.composer.audit import finish_success, rebind_dispatch_arguments
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import (
     canonical_json_and_hash,
@@ -34,6 +34,8 @@ from elspeth.web.sessions.proposal_authority import (
     _pipeline_private_arguments_hash,
 )
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.helpers.proposal_admission import admitted
+from tests.helpers.tool_calls import begin_dispatch
 
 _PRE_UPGRADE_GENERIC_HASH = "14f0c4aa54cd8886ed195d28306a44beca435cbbae95f831be6a459dabbfc9b6"
 _PRE_UPGRADE_AUTHORITY_HASH = "edc01541b29f82a1a14e842d2c7c5b5bdcd2c3431f48083d1ac10fb708630e1d"
@@ -72,7 +74,7 @@ def test_reserved_route_arguments_round_trip_through_dispatch_audit() -> None:
     arguments = _reserved_arguments()
     dispatch = begin_dispatch("reserved-route-call", "set_pipeline", arguments, version_before=1, actor="test")
     invocation = finish_success(dispatch, result_payload=_dispatch_result(), version_after=2)
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
 
     binding = PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
 
@@ -245,7 +247,7 @@ def test_set_pipeline_redacted_storage_preserves_tool_shape_and_rebinds_authorit
     pipeline = _pipeline(("a", "c", "b"))
     audit = begin_dispatch("call-redacted", "set_pipeline", pipeline, version_before=1, actor="test")
     invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=2)
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
     persisted = envelope["invocation"]
     assert type(persisted) is dict
 
@@ -277,7 +279,7 @@ def test_persisted_set_pipeline_binding_normalizes_legacy_absent_inline_blob_def
     }
     audit = begin_dispatch("call-legacy-inline-default", "set_pipeline", pipeline, version_before=1, actor="test")
     invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=2)
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
     persisted = envelope["invocation"]
     assert type(persisted) is dict
 
@@ -306,7 +308,7 @@ def test_persisted_set_pipeline_binding_rejects_recomputed_authority_member_tamp
     pipeline = _pipeline(("a", "c", "b"))
     audit = begin_dispatch("call-tampered", "set_pipeline", pipeline, version_before=1, actor="test")
     invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=2)
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
     persisted = envelope["invocation"]
     assert type(persisted) is dict
     authority_canonical = persisted.get("authority_arguments_canonical")
@@ -332,7 +334,7 @@ def test_persisted_binding_rejects_deeply_nested_canonical_payload_as_integrity_
     pipeline = _pipeline(("a", "b", "c"))
     audit = begin_dispatch("call-deep", "set_pipeline", pipeline, version_before=1, actor="test")
     invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=2)
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
     persisted = envelope["invocation"]
     assert type(persisted) is dict
     persisted[field] = _DEEP_CANONICAL_OBJECT
@@ -352,7 +354,7 @@ def test_persisted_binding_control_round_trips_within_depth_budget() -> None:
     pipeline = _pipeline(("a", "b", "c"))
     audit = begin_dispatch("call-control", "set_pipeline", pipeline, version_before=1, actor="test")
     invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=2)
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
     binding = PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
     assert binding.tool_name == "set_pipeline"
 
@@ -363,7 +365,7 @@ def test_set_pipeline_list_branches_round_trips_through_generic_and_authority_au
     audit = begin_dispatch("call-list-branches", "set_pipeline", pipeline, version_before=1, actor="test")
     invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=1)
 
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
     persisted = envelope["invocation"]
     assert type(persisted) is dict
     generic = json.loads(persisted["arguments_canonical"])

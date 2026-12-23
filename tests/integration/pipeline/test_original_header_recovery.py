@@ -98,6 +98,9 @@ def test_resumes_mapped_and_source_quarantine_headers(
     ]
     for name, field in (("out", "acct_id"), ("bad", "customer_id")):
         config["sinks"][name]["options"].update(headers="original", schema={"mode": "fixed", "fields": [f"{field}: any"]})
+    if programmatic:
+        # Only an output that keeps the existing file has its target checked on resume.
+        config["sinks"]["out"]["options"].update(mode="append", collision_policy="append_or_create")
     settings_path.write_text(yaml.safe_dump(config, sort_keys=False))
     matrix.crash_run(settings_path, url, matrix.WINDOWS[window], process_death=False, monkeypatch=monkeypatch)
     with LandscapeDB.from_url(url, create_tables=False) as db:
@@ -405,6 +408,32 @@ def test_sparse_first_batch_keeps_headers_of_admitted_existing_file(tmp_path: Pa
             ]
         output.write_text(baseline.replace("Optional Amount", "opt"))
         assert not validate_original_header_target(factory, run_id, node_id, append_sink(), graph=graph).valid
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("kind", ["csv", "jsonl"])
+def test_resume_binds_recorded_names_and_checks_the_target_of_an_appending_sink_only(tmp_path: Path, kind: str, mode: str) -> None:
+    from elspeth.engine.orchestrator.resume import check_original_header_output_for_resume
+    from elspeth.plugins.infrastructure.display_headers import get_effective_display_headers
+    from tests.fixtures.landscape import leader_coordination_token
+
+    output = tmp_path / f"earlier.{kind}"
+    output.write_text("sku\n1\n" if kind == "csv" else '{"sku":1}\n')
+    with LandscapeDB.in_memory() as db:
+        factory, run_id, source = _begin(db)
+        node = _register_sink(factory, run_id, name="out", plugin_name="csv" if kind == "csv" else "json")
+        factory.data_flow.update_node_output_contract(
+            node, _contract("id", "Customer ID"), member_token=leader_coordination_token(factory, run_id).membership
+        )
+        config = {"path": str(output), "headers": "original", "mode": mode, "schema": {"mode": "fixed", "fields": ["id: int"]}}
+        sink = inject_write_failure(CSVSink(config) if kind == "csv" else JSONSink(dict(config, format="jsonl")))
+
+        checked = check_original_header_output_for_resume(
+            factory, run_id, node, sink, effect_mode=mode, graph=_direct_sink_graph(source, node)
+        )
+
+        assert checked.valid is (mode == "write")
+        assert get_effective_display_headers(sink) == {"id": "Customer ID"}
 
 
 @pytest.mark.parametrize("cut", ["before_transform", "before_sink"])

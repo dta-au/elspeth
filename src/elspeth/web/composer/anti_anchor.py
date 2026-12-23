@@ -30,8 +30,8 @@ Detection criteria (deliberately conservative):
   canonicalization rejection, MissingRequiredPaths, ToolArgumentError, or a
   completed refusal (e.g., set_pipeline
   whose validation rejects the resulting state).
-- Identical means: same `(tool_name, arguments_hash)` pair where
-  `arguments_hash` is the canonical SHA-256 from `DispatchAudit.arguments_hash`.
+- Identical means the same tool and admitted operation in its original
+  scope. Before model admission, compare the received argument evidence.
 - Three-in-a-row means: the LAST 3 entries in the bounded failure deque are
   all the same `(tool_name, hash)` pair. Earlier non-matching entries do not
   poison the trigger; the deque length is bounded so stale entries age out.
@@ -88,7 +88,7 @@ def build_anti_anchor_hint(failures: FailureDeque) -> str:
     tool_name = failures[-1][0]
     return (
         f"[ELSPETH-SYSTEM-HINT] Your last {_RETRY_THRESHOLD} calls to `{tool_name}` "
-        "all failed with byte-identical arguments. "
+        "all failed with identical effective arguments. "
         "Inspect the reported issue before retrying the same payload. "
         "Before the next attempt, reason only about redacted structure. "
         "Do not repeat, quote, summarize, or otherwise reproduce any literal values from prior arguments or errors "
@@ -171,7 +171,7 @@ class AntiAnchorTracker:
             }
             for category in list(self._categories)[-_RETRY_THRESHOLD:]
         ):
-            pattern = "with different arguments" if should_inject_drift_hint(self._failures) else "with byte-identical arguments"
+            pattern = "with different arguments" if should_inject_drift_hint(self._failures) else "with identical effective arguments"
             return (
                 f"[ELSPETH-SYSTEM-HINT] Your last {_RETRY_THRESHOLD} calls to `{self._failures[-1][0]}` failed {pattern}. "
                 "The error details and validation changes were not compared; these observations alone do not establish repair progress. "

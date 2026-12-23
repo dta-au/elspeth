@@ -468,8 +468,7 @@ async def _settle_pipeline_proposal_under_compose_lock(
                 ),
                 recorder=recorder,
                 actor=f"user:{user_id}",
-                recovery_dispatch=recovery.binding if recovery is not None else None,
-                recovery_executor_content_hash=recovery.executor_content_hash if recovery is not None else None,
+                recovery=recovery,
             ),
             state=cancellation_state,
         )

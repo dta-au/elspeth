@@ -29,7 +29,6 @@ from elspeth.web.composer.state import (
     SourceSpec,
 )
 from elspeth.web.composer.tools import _common as common_tools
-from elspeth.web.composer.tools import execute_tool as _execute_tool
 from elspeth.web.composer.tools._common import (
     _resolver_owned_interpretation_requirement_error,
     _runtime_owned_llm_option_error,
@@ -45,6 +44,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 from tests.unit.web.composer.test_authoring_reconciliation import _resolved_source_contract_state
 from tests.unit.web.composer.test_set_source_from_blobs import _create_ready_blob

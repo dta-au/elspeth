@@ -69,6 +69,7 @@ from elspeth.core.security.web import (
     SSRFBlockedError,
     SSRFSafeRequest,
     contains_ascii_control_character,
+    recorded_url_refusal,
     validate_allowed_http_origin,
     validate_url_for_ssrf,
 )
@@ -149,9 +150,9 @@ def _sanitize_http_error_message(message: str) -> str:
 # Transport failures a live call records as ERROR with no response payload
 # (``HTTPCallError(type=type(e).__name__, message=...)``) and that replay can
 # rebuild as the same exception class from the recorded name and message
-# alone. Anything outside this closed set (for example an SSRF refusal, whose
-# ``kind`` is never recorded) cannot be reconstructed faithfully and is
-# refused as before.
+# alone. A refused redirect target is rebuilt from its recorded
+# ``url_refusal``. Anything else cannot be reconstructed faithfully and is
+# refused.
 _REPLAYABLE_TRANSPORT_ERRORS: Mapping[str, type[httpx.TransportError]] = MappingProxyType(
     {
         cls.__name__: cls
@@ -204,13 +205,33 @@ def _retained_limiter_refusal(evidence: ReplayCallEvidence) -> LimiterWaitExceed
     return refusal
 
 
-type _ReplayFailure = tuple[httpx.TransportError | LimiterWaitExceeded | InvalidHTTPHeaderValue, RawCallPayload]
+type _URLRefusal = SSRFBlockedError | NetworkError
+type _ReplayFailure = tuple[httpx.TransportError | LimiterWaitExceeded | InvalidHTTPHeaderValue | _URLRefusal, RawCallPayload]
+
+
+def _ends_redirects_in_replay(error: Exception) -> bool:
+    """Whether replay can rebuild this failure of a redirect hop from the hop's record."""
+    name = type(error).__name__
+    return type(error) in (LimiterWaitExceeded, SSRFBlockedError, NetworkError) or (
+        name in _REPLAYABLE_TRANSPORT_ERRORS and type(error) is _REPLAYABLE_TRANSPORT_ERRORS[name]
+    )
+
+
+def _recorded_redirect_limit(evidence: ReplayCallEvidence, *, request: httpx.Request) -> httpx.TooManyRedirects | None:
+    """Rebuild the failure of a chain in which every permitted hop answered with another redirect."""
+    error = evidence.error_data
+    if evidence.status is not CallStatus.ERROR or error is None or set(error) != {"type", "message"}:
+        return None
+    if error["type"] != httpx.TooManyRedirects.__name__ or type(error["message"]) is not str:
+        return None
+    return httpx.TooManyRedirects(error["message"], request=request)
 
 
 def _recorded_transport_failure(evidence: ReplayCallEvidence, *, request: httpx.Request) -> _ReplayFailure | None:
     """Rebuild a recorded transport failure and its error evidence, or None when the evidence is not one.
 
     Header and limiter refusals have their own closed pre-dispatch shapes.
+    A refused redirect target names the check which refused it.
     Library transport failures name a class in ``_REPLAYABLE_TRANSPORT_ERRORS``.
     """
     error = evidence.error_data
@@ -231,10 +252,13 @@ def _recorded_transport_failure(evidence: ReplayCallEvidence, *, request: httpx.
         return InvalidHTTPHeaderValue(), RawCallPayload(error)
     if evidence.status is not CallStatus.ERROR or evidence.response_data is not None:
         return None
-    if set(error) != {"type", "message"}:
+    if set(error) - {"url_refusal"} != {"type", "message"}:
         return None
     error_type = error["type"]
     message = error["message"]
+    if "url_refusal" in error and type(message) is str:
+        refusal = recorded_url_refusal(error["url_refusal"], message)
+        return (refusal, RawCallPayload(error)) if refusal is not None and error_type == type(refusal).__name__ else None
     if type(error_type) is not str or type(message) is not str or error_type not in _REPLAYABLE_TRANSPORT_ERRORS:
         return None
     return _REPLAYABLE_TRANSPORT_ERRORS[error_type](message, request=request), RawCallPayload(error)
@@ -250,7 +274,7 @@ def _admit_replay_request(
     already determines the outcome without constructing a sendable request.
     """
     failure = _recorded_transport_failure(evidence, request=request)
-    if failure is None or isinstance(failure[0], httpx.TransportError):
+    if failure is None or type(failure[0]) not in (LimiterWaitExceeded, InvalidHTTPHeaderValue):
         require_http_headers(request_headers)
     timing.latency_ms = evidence.latency_ms
     timing.limiter_wait_ms = evidence.limiter_wait_ms
@@ -569,6 +593,7 @@ def _http_error_evidence(error: Exception, *, policy_code: HTTPFailureCode | Non
     return HTTPCallError(
         type="HTTPPolicyError" if policy_code is not None else type(error).__name__,
         message=message if message.strip() else type(error).__name__,
+        url_refusal=error.kind if policy_code is None and (type(error) is SSRFBlockedError or type(error) is NetworkError) else None,
     )
 
 
@@ -1448,7 +1473,12 @@ class AuditedHTTPClient(AuditedClientBase):
         next_hop_url: str | None = None
         last_hop_url: str | None = None
         last_hop_transport_url: str | None = None
-        refusal: LimiterWaitExceeded | None = None
+        redirect_limit = _recorded_redirect_limit(evidence, request=httpx.Request(method, request.connection_url, params=params))
+        # The failure which ended the chain, and the error which the parent must have recorded for it.
+        failure: Exception | None = redirect_limit
+        failure_evidence = evidence.error_data
+        if redirect_limit is not None and redirect_count != max_redirects:
+            raise AuditIntegrityError("Contradictory HTTP redirect limit")
         for hop_number, raw_hop in enumerate(raw_hops, start=1):
             if type(raw_hop) not in (dict, MappingProxyType):
                 raise AuditIntegrityError("SSRF-safe HTTP replay has malformed redirect evidence")
@@ -1476,9 +1506,6 @@ class AuditedHTTPClient(AuditedClientBase):
                 first_hop_url = archived_hop_url
             elif archived_hop_url != next_hop_url:
                 raise AuditIntegrityError("Inconsistent retained redirect destination")
-            validate_allowed_http_origin(archived_hop_url, allowed_origins)
-            if bound_header_origin is not None:
-                validate_allowed_http_origin(archived_hop_url, (bound_header_origin,))
             hop_response = hop_evidence.response_data
             if "error" in raw_hop:
                 if (
@@ -1489,8 +1516,16 @@ class AuditedHTTPClient(AuditedClientBase):
                     or canonical_json(hop_evidence.error_data) != canonical_json(raw_hop["error"])
                 ):
                     raise AuditIntegrityError("Invalid retained redirect refusal")
-                refusal = _retained_limiter_refusal(hop_evidence)
-            else:
+                hop_failure = _recorded_transport_failure(hop_evidence, request=httpx.Request("GET", archived_hop_url))
+                if redirect_limit is not None or hop_failure is None or type(hop_failure[0]) is InvalidHTTPHeaderValue:
+                    raise AuditIntegrityError("Invalid retained redirect refusal")
+                failure, failure_evidence = hop_failure[0], hop_evidence.error_data
+            # A refused target was never requested. Its record already says which check refused it.
+            if type(failure) not in (SSRFBlockedError, NetworkError):
+                validate_allowed_http_origin(archived_hop_url, allowed_origins)
+                if bound_header_origin is not None:
+                    validate_allowed_http_origin(archived_hop_url, (bound_header_origin,))
+            if "error" not in raw_hop:
                 if hop_response is None or hop_response != raw_hop["response"]:
                     raise AuditIntegrityError(f"SSRF-safe HTTP replay hop {hop_evidence.source_call_id} differs from parent archive")
                 if "transport" not in hop_response:
@@ -1506,7 +1541,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 restored_hop = self._restore_replay_response(
                     hop_evidence, method="GET", expected_url=hop_url, request_headers=request_headers, redirect_hop=True
                 )
-                if hop_number < redirect_count:
+                if hop_number < redirect_count or redirect_limit is not None:
                     next_hop_url = _replayed_redirect_target(restored_hop, archived_hop_url)
                 elif "status_code" not in payload or restored_hop.status_code != payload["status_code"]:
                     raise AuditIntegrityError("HTTP redirect final status differs from the parent")
@@ -1545,9 +1580,9 @@ class AuditedHTTPClient(AuditedClientBase):
         validate_allowed_http_origin(logical_url, allowed_origins)
         if _fingerprint_url(logical_url) != logical_url:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has unsafe logical URL")
-        # A refused hop never supplied a response. The parent retained the
+        # A failed chain has no final response. The parent retained the
         # initial redirect, with each completed hop archived independently.
-        initial_response = redirect_count == 0 or refusal is not None
+        initial_response = redirect_count == 0 or failure is not None
         if initial_response and logical_url != logical_request_url:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} changed URL")
         if not initial_response and (logical_url != last_hop_url or transport["request_url"] != last_hop_transport_url):
@@ -1556,10 +1591,11 @@ class AuditedHTTPClient(AuditedClientBase):
         response = self._restore_replay_response(
             evidence, method=method if initial_response else "GET", expected_url=expected_url, request_headers=request_headers
         )
-        parent_error = _redirect_refusal_error(response.status_code) if refusal is not None else None
-        if parent_error is not None and (
+        if type(failure) is LimiterWaitExceeded:
+            failure_evidence = _redirect_refusal_error(response.status_code).to_dict()
+        if failure is not None and (
             evidence.status is not CallStatus.ERROR
-            or canonical_json(evidence.error_data) != canonical_json(parent_error.to_dict())
+            or canonical_json(evidence.error_data) != canonical_json(failure_evidence)
             or _replayed_redirect_target(response, logical_url) != first_hop_url
         ):
             raise AuditIntegrityError("Contradictory HTTP redirect refusal")
@@ -1578,13 +1614,13 @@ class AuditedHTTPClient(AuditedClientBase):
                 limiter_wait_ms=hop_evidence.limiter_wait_ms,
                 source_call_id=hop_evidence.source_call_id,
             )
-        if refusal is not None:
+        if failure is not None:
             self._record_and_emit(
                 call_index=call_index,
                 full_url=logical_url,
                 request_data=audit_request_data,
                 response_data=payload,
-                error_data=parent_error,
+                error_data=RawCallPayload(evidence.error_data or {}),
                 latency_ms=evidence.latency_ms,
                 limiter_wait_ms=evidence.limiter_wait_ms,
                 call_status=evidence.status,
@@ -1592,7 +1628,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 response_payload=RawCallPayload(payload),
                 source_call_id=evidence.source_call_id,
             )
-            raise refusal
+            raise failure
         response.extensions[LOGICAL_URL_EXTENSION] = logical_url
         call = self._record_replayed_response(
             evidence,
@@ -2463,7 +2499,8 @@ class AuditedHTTPClient(AuditedClientBase):
             elif isinstance(e, HTTPResponseBodyRefused):
                 response_payload = e.response_payload
                 error_response_data = e.response_data
-            elif isinstance(e, LimiterWaitExceeded) and response is not None:
+            elif response is not None and self._audit_policy is HTTPAuditPolicy.GENERIC:
+                # Keep the initial redirect and each hop, so that replay can repeat a chain which failed.
                 response_payload, error_response_data = self._build_response_payload(
                     response,
                     logical_request_url,
@@ -2471,8 +2508,6 @@ class AuditedHTTPClient(AuditedClientBase):
                     redirect_count=len(replay_hops),
                     redirect_hops=tuple(replay_hops),
                 )
-            elif response is not None and self._audit_policy is HTTPAuditPolicy.GENERIC:
-                response_payload, error_response_data = self._build_response_payload(response, request.original_url)
             elif response is not None:
                 retained = response.extensions["elspeth_decoded_body"]
                 if not isinstance(retained, HTTPDecodedBodyEvidence):
@@ -2722,10 +2757,9 @@ class AuditedHTTPClient(AuditedClientBase):
                     request_data=blocked_hop_request_dto.to_dict(),
                     call_index=hop_call_index,
                 )
-                error_data = HTTPCallError(
-                    type=type(redirect_err).__name__,
-                    message=_sanitize_http_error_message(str(redirect_err)),
-                )
+                error_data = _http_error_evidence(redirect_err)
+                if replay_hops is not None and _ends_redirects_in_replay(redirect_err):
+                    replay_hops.append(HTTPRedirectReplayHop(request=blocked_hop_request_dto, error=error_data))
                 blocked_call = self._record_call(
                     call_index=hop_call_index,
                     call_type=CallType.HTTP_REDIRECT,
@@ -2807,7 +2841,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 hop_response_payload = hop_err.response_payload if isinstance(hop_err, HTTPResponseBodyRefused) else None
                 # Record the failed hop in the audit trail so lineage is complete
                 error_data = _http_error_evidence(hop_err)
-                if replay_hops is not None and isinstance(hop_err, LimiterWaitExceeded):
+                if replay_hops is not None and _ends_redirects_in_replay(hop_err):
                     replay_hops.append(HTTPRedirectReplayHop(request=hop_request_dto, error=error_data))
                 failed_hop_call = self._record_call(
                     call_index=hop_call_index,

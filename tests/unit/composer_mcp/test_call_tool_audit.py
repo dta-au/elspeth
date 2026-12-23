@@ -35,10 +35,10 @@ from elspeth.web.composer.discovery_response import admit_discovery_result, seri
 from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_state_response_contracts import state_cases
 
 

@@ -17,6 +17,7 @@ from elspeth.contracts.call_mode import (
     ReplayCallEvidence,
     ReplaySSRFRequest,
     SourceCallParentIdentity,
+    SourceRequestNotSentError,
     VerificationDecision,
 )
 from elspeth.contracts.enums import CallStatus, CallType, NodeType, RunMode
@@ -176,6 +177,7 @@ class AuditedCallModeSession:
         self._coordination_token = coordination_token
         self._consumed: set[str] = set()
         self._failed_decisions: set[str] = set()
+        self._row_mismatches: set[str] = set()
         self._verify_admissions: dict[tuple[CallType, str | None, str | None, int | None], str] = {}
         self._mi_verify_admissions: dict[tuple[CallType, str | None, str | None, int], str | None] = {}
         self._unsent_calls: dict[str, _RefusalKind] = {}
@@ -469,12 +471,13 @@ class AuditedCallModeSession:
             raise AuditIntegrityError("Archived DNS pin requires replay or verify mode")
         matches: set[str] = set()
         expected_url = audited_url if audited_url is not None else original_url
-        for call in self._factory.execution.list_source_calls_for_current_parent(
+        calls = self._factory.execution.list_source_calls_for_current_parent(
             source_run_id=self._source_run_id,
             call_type=call_type,
             current_state_id=current_state_id,
             current_operation_id=current_operation_id,
-        ):
+        )
+        for call in calls:
             request = self._archived_request(call)
             if request.state is not CallDataState.AVAILABLE or request.data is None:
                 raise AuditIntegrityError(f"Source call {call.call_id} has no retained request for DNS replay")
@@ -487,8 +490,10 @@ class AuditedCallModeSession:
                 if type(pin) is not str or not pin:
                     raise AuditIntegrityError(f"Source call {call.call_id} lacks a DNS pin")
                 matches.add(pin)
+        if not matches:
+            raise self._missing_request("Archived DNS pin is missing", current_state_id=current_state_id, recorded_calls=len(calls))
         if len(matches) != 1:
-            raise AuditIntegrityError("Archived DNS pin is missing or ambiguous")
+            raise AuditIntegrityError("Archived DNS pin is ambiguous")
         try:
             target = parse_http_target(original_url)
         except SSRFBlockedError as exc:
@@ -544,10 +549,16 @@ class AuditedCallModeSession:
             source_token_id=None,
         )
 
+    def _missing_request(self, message: str, *, current_state_id: str | None, recorded_calls: int) -> AuditIntegrityError:
+        """Give the caller the source row, which may have recorded why it sent nothing."""
+        if current_state_id is None:
+            return AuditIntegrityError(message)
+        return SourceRequestNotSentError(
+            message, mode=self._mode, state=self.source_node_state(current_state_id=current_state_id), recorded_calls=recorded_calls
+        )
+
     def source_node_state(self, *, current_state_id: str) -> NodeState:
-        """Read a replay row's source state without consulting its calls."""
-        if self._mode is not RunMode.REPLAY:
-            raise AuditIntegrityError("Source row state lookup requires replay mode")
+        """Read a replay or verify row's source state without consulting its calls."""
         source_state_id = self._factory.execution.source_state_id_for_current_state(
             source_run_id=self._source_run_id, current_state_id=current_state_id
         )
@@ -555,6 +566,19 @@ class AuditedCallModeSession:
         if state is None:
             raise AuditIntegrityError("Matched source row state disappeared")
         return state
+
+    def source_call_count(self, *, call_type: CallType, current_state_id: str) -> int:
+        calls = self._factory.execution.list_source_calls_for_current_parent(
+            source_run_id=self._source_run_id, call_type=call_type, current_state_id=current_state_id, current_operation_id=None
+        )
+        return len(calls)
+
+    def record_row_mismatch(self, *, current_state_id: str) -> None:
+        if self._mode is not RunMode.VERIFY:
+            raise AuditIntegrityError("A row mismatch requires verify mode")
+        # Both runs keep the row's node state, which holds the two outcomes.
+        # A verify run cannot be resumed, so this count lives as long as the run.
+        self._row_mismatches.add(current_state_id)
 
     def archived_call_request(
         self,
@@ -699,12 +723,13 @@ class AuditedCallModeSession:
             raise AuditIntegrityError("Managed-identity HTTP preflight requires a URL")
         current = _mi_non_auth_request(request_data, before_dns=True)
         candidates: list[ArchivedCallRequestEvidence] = []
-        for call in self._factory.execution.list_source_calls_for_current_parent(
+        calls = self._factory.execution.list_source_calls_for_current_parent(
             source_run_id=self._source_run_id,
             call_type=CallType.HTTP,
             current_state_id=current_state_id,
             current_operation_id=current_operation_id,
-        ):
+        )
+        for call in calls:
             archived = self._archived_request(call)
             if archived.state is not CallDataState.AVAILABLE or archived.data is None:
                 raise AuditIntegrityError(f"Source HTTP request {call.call_id} is unavailable")
@@ -713,8 +738,14 @@ class AuditedCallModeSession:
             del source["resolved_ip"]
             if source == current:
                 candidates.append(ArchivedCallRequestEvidence(source_call_id=call.call_id, request_data=archived.data))
+        if not candidates:
+            raise self._missing_request(
+                "Managed-identity source request is missing before token acquisition",
+                current_state_id=current_state_id,
+                recorded_calls=len(calls),
+            )
         if len(candidates) != 1:
-            raise AuditIntegrityError("Managed-identity source request is missing or ambiguous before token acquisition")
+            raise AuditIntegrityError("Managed-identity source request is ambiguous before token acquisition")
         self._mi_preflights[(current_state_id, current_operation_id, url)] = candidates[0].source_call_id
         return candidates[0]
 
@@ -731,12 +762,13 @@ class AuditedCallModeSession:
         if "resolved_ip" in current:
             del current["resolved_ip"]
         candidates: list[ArchivedCallRequestEvidence] = []
-        for call in self._factory.execution.list_source_calls_for_current_parent(
+        calls = self._factory.execution.list_source_calls_for_current_parent(
             source_run_id=self._source_run_id,
             call_type=CallType.HTTP,
             current_state_id=current_state_id,
             current_operation_id=current_operation_id,
-        ):
+        )
+        for call in calls:
             archived = self._archived_request(call)
             if archived.state is not CallDataState.AVAILABLE or archived.data is None:
                 raise AuditIntegrityError(f"Source HTTP request {call.call_id} is unavailable")
@@ -745,8 +777,12 @@ class AuditedCallModeSession:
             del source["resolved_ip"]
             if source == current:
                 candidates.append(ArchivedCallRequestEvidence(source_call_id=call.call_id, request_data=archived.data))
+        if not candidates:
+            raise self._missing_request(
+                "HTTP source request is missing before DNS", current_state_id=current_state_id, recorded_calls=len(calls)
+            )
         if len(candidates) != 1:
-            raise AuditIntegrityError("HTTP source request is missing or ambiguous before DNS")
+            raise AuditIntegrityError("HTTP source request is ambiguous before DNS")
         return candidates[0]
 
     def admit_verify_http_managed_identity(
@@ -1000,6 +1036,12 @@ class AuditedCallModeSession:
                 f"{self._mode.value} call verification incomplete: {len(missing)} unconsumed source calls, "
                 f"{len(self._failed_decisions)} failed decisions, {len(self._verify_admissions)} unsettled admissions, "
                 f"{pending_preflights} unsettled managed-identity preflights"
+            )
+        if self._row_mismatches:
+            raise VerificationMismatchError(
+                f"Verify row outcomes differ from the source run: {len(self._row_mismatches)} rows, "
+                f"and {len(self._failed_decisions)} call results. "
+                "Compare the node states of these rows in the two runs."
             )
         if self._failed_decisions:
             raise VerificationMismatchError(

@@ -28,6 +28,8 @@ from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
     SinkEffectAttemptState,
     SinkEffectFinalizationMember,
+    SinkEffectFinalizationResult,
+    SinkEffectFinalizeRequest,
     SinkEffectMemberCandidate,
     SinkEffectPipelineMembersInput,
     SinkEffectReconcileKind,
@@ -723,23 +725,86 @@ def _batch_request(
     )
 
 
-def test_rows_sharing_an_alternate_key_in_one_batch_are_refused_before_any_write(
+def test_of_rows_sharing_an_alternate_key_in_one_batch_only_the_first_is_sent(
     setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Within one effect the sink refuses duplicate alternate keys while planning, so nothing is written.
     client = _TracingDataverseClient()
     sink = _dataverse_sink(monkeypatch, client)
     sink_id = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
-    request = _batch_request(setup, sink_id, [{"email": _KEY, "name": "First Name"}, {"email": _KEY, "name": "Second Name"}])
+    other = "b@example.com"
+    # Keys are compared as exact text: a value that differs in case is another key.
+    rows = [(_KEY, "First"), (_KEY, "Second"), (other, "Other"), (_KEY.upper(), "Upper"), (_KEY, "Third")]
+    request = _batch_request(setup, sink_id, [{"email": email, "name": name} for email, name in rows])
 
-    with pytest.raises(ValueError, match="require unique alternate-key values"):
-        SinkEffectCoordinator(
-            factory=setup.factory,
-            worker_id=setup.coordination_token.worker_id,
-            coordination_token=setup.coordination_token,
-        ).execute(request, sink)
+    result = SinkEffectCoordinator(
+        factory=setup.factory,
+        worker_id=setup.coordination_token.worker_id,
+        coordination_token=setup.coordination_token,
+    ).execute(request, sink)
 
-    assert client.patch_count_by_key == {}
+    assert result.effect.state is SinkEffectState.FINALIZED
+    descriptor = SinkEffectCoordinator._load_plan(result.effect).expected_descriptor
+    assert descriptor is not None and descriptor.metadata is not None and descriptor.metadata["row_count"] == 3
+    assert client.patch_count_by_key == {_KEY: 1, other: 1, _KEY.upper(): 1}
+    assert client.records[_KEY] == {"emailaddress1": _KEY, "fullname": "First"}
+    members = setup.factory.execution.sink_effects.get_members(result.effect.effect_id)
+    assert [member.prepared_disposition for member in members] == ["accepted", "diverted", "accepted", "accepted", "diverted"]
+    assert [refused.row_index for refused in sink._get_diversions()] == [1, 4]
+
+
+@pytest.mark.parametrize("with_good_rows", [True, False])
+def test_a_row_that_cannot_be_sent_is_refused_and_the_others_are_sent(
+    setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch, with_good_rows: bool
+) -> None:
+    client = _TracingDataverseClient()
+    sink = _dataverse_sink(monkeypatch, client)
+    sink_id = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
+    # The key of a row that was refused for another reason is still free.
+    bad: list[dict[str, object]] = [{"email": _KEY}, {"email": 7, "name": "x"}, {"email": " ", "name": "x"}, {"name": "x"}]
+    good: list[dict[str, object]] = [{"email": _KEY, "name": "Sent"}] if with_good_rows else []
+    request = _batch_request(setup, sink_id, [*bad, *good])
+
+    result = SinkEffectCoordinator(
+        factory=setup.factory,
+        worker_id=setup.coordination_token.worker_id,
+        coordination_token=setup.coordination_token,
+    ).execute(request, sink)
+
+    assert result.effect.state is SinkEffectState.FINALIZED
+    assert client.patch_count_by_key == ({_KEY: 1} if with_good_rows else {})
+    members = setup.factory.execution.sink_effects.get_members(result.effect.effect_id)
+    assert [member.prepared_disposition for member in members] == ["diverted"] * len(bad) + ["accepted"] * len(good)
+    assert [refused.row_index for refused in sink._get_diversions()] == [0, 1, 2, 3]
+
+
+def test_a_repeated_finalization_of_a_per_row_write_returns_the_recorded_result(
+    setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The answer to a finalization can be lost after it was committed. The last
+    # row's record names only that row, so a repeat must not expect the group.
+    sink = _dataverse_sink(monkeypatch, _TracingDataverseClient())
+    sink_id = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
+    request = _batch_request(setup, sink_id, [{"email": key, "name": key} for key in ("a", "b", "a", "c")])
+    effects = setup.factory.execution.sink_effects
+    finalize = effects.finalize
+    repeated = []
+
+    def twice(final: SinkEffectFinalizeRequest, *, coordination_token: CoordinationToken) -> SinkEffectFinalizationResult:
+        winner = finalize(final, coordination_token=coordination_token)
+        repeated.append(finalize(final, coordination_token=coordination_token) == winner)
+        divergent = replace(final, evidence={**final.evidence, "classification": "other"})
+        with pytest.raises(LandscapeRecordError, match="evidence differs from the returned attempt winner"):
+            finalize(divergent, coordination_token=coordination_token)
+        return winner
+
+    monkeypatch.setattr(effects, "finalize", twice)
+    SinkEffectCoordinator(
+        factory=setup.factory,
+        worker_id=setup.coordination_token.worker_id,
+        coordination_token=setup.coordination_token,
+    ).execute(request, sink)
+
+    assert repeated == [True]
 
 
 def test_rows_sharing_an_alternate_key_across_batches_are_written_in_order(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:

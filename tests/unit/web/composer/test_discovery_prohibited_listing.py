@@ -22,7 +22,6 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import planner_authoring_aids
 from elspeth.web.composer.planner_authoring_aids import discovery_digest
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.plugin_policy.models import (
     PluginAvailability,
     PluginAvailabilitySnapshot,
@@ -30,6 +29,7 @@ from elspeth.web.plugin_policy.models import (
     PluginUnavailableReason,
 )
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer._helpers import _mock_catalog
 
 _SOURCE_AWS_S3 = PluginId("source", "aws_s3")

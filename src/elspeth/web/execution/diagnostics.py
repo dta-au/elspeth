@@ -49,6 +49,7 @@ from elspeth.web.execution.schemas import (
     RunDiagnosticToken,
 )
 from elspeth.web.sessions.protocol import SessionRunStatus
+from elspeth.web.sessions.time_normalization import restore_utc
 
 _DEFAULT_DIAGNOSTIC_LIMIT = 50
 _MAX_DIAGNOSTIC_LIMIT = 100
@@ -371,7 +372,7 @@ def _max_datetime(values: list[datetime | None]) -> datetime | None:
     present = [value for value in values if value is not None]
     if not present:
         return None
-    return max(present)
+    return restore_utc(max(present))
 
 
 def _count_by_value(conn: Connection, table: Any, column: Any, *, run_id: str) -> dict[Any, Any]:
@@ -571,8 +572,8 @@ def load_run_diagnostics_from_db(
                         attempt=row.attempt,
                         status=row.status,
                         duration_ms=row.duration_ms,
-                        started_at=row.started_at,
-                        completed_at=row.completed_at,
+                        started_at=restore_utc(row.started_at),
+                        completed_at=None if row.completed_at is None else restore_utc(row.completed_at),
                         error=read_node_error(row.error_json) if row.error_json is not None or row.status == "failed" else None,
                         success_reason=_decode_json(row.success_reason_json),
                     )
@@ -602,8 +603,8 @@ def load_run_diagnostics_from_db(
                 sink_effect_id=row.sink_effect_id,
                 status=row.status,
                 duration_ms=row.duration_ms,
-                started_at=row.started_at,
-                completed_at=row.completed_at,
+                started_at=restore_utc(row.started_at),
+                completed_at=None if row.completed_at is None else restore_utc(row.completed_at),
                 error_message=row.error_message,
             )
             for row in conn.execute(operation_stmt)
@@ -728,7 +729,7 @@ def load_run_diagnostics_from_db(
                 node_id=failure_node_id,
                 operation_type=failure_row.operation_type,
                 error_message=failure_row.error_message,
-                failed_at=failed_at,
+                failed_at=restore_utc(failed_at),
             )
 
         artifact_stmt = (
@@ -772,7 +773,7 @@ def load_run_diagnostics_from_db(
                     size_bytes=row.size_bytes,
                     publication_performed=row.publication_performed,
                     publication_evidence_kind=row.publication_evidence_kind,
-                    created_at=row.created_at,
+                    created_at=restore_utc(row.created_at),
                 )
             )
 
@@ -813,7 +814,7 @@ def load_run_diagnostics_from_db(
                     node_id=row.node_id,
                     schema_mode=row.schema_mode,
                     error=row.error,
-                    created_at=row.created_at,
+                    created_at=restore_utc(row.created_at),
                 )
                 for row in conn.execute(discard_stmt)
             ]
@@ -862,7 +863,7 @@ def load_run_diagnostics_from_db(
                 lineage=lineage_by_token[row.token_id],
                 join_group_id=row.join_group_id,
                 step_in_pipeline=row.step_in_pipeline,
-                created_at=row.created_at,
+                created_at=restore_utc(row.created_at),
                 terminal_outcome=row.terminal_outcome,
                 states=states_by_token[row.token_id],
             )

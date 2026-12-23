@@ -9,7 +9,6 @@ import pytest
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import (
     REVIEW_RECONCILIATION_FAILURE_PREFIX,
     _authored_interpretation_requirement_id,
@@ -24,6 +23,7 @@ from elspeth.web.interpretation_state import (
     _render_prompt_parts,
     reconcile_authoritative_reviews,
 )
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_authoring_reconciliation import (
     _exact_arguments,
     _node,

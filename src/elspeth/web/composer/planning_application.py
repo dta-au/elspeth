@@ -438,6 +438,7 @@ class PlanningApplication:
                 evidence_id=candidate.evidence_id,
                 tool_name=candidate.tool_name,
                 status=candidate.status,
+                admission=candidate.admission,
                 arguments_canonical=candidate.arguments_canonical,
                 authority_arguments_canonical=candidate.authority_arguments_canonical,
                 result_canonical=candidate.result_canonical,
@@ -1159,6 +1160,9 @@ class PlanningApplication:
             secret_wiring_policy=self._secret_wiring_policy,
             runtime_preflight=preview_preflight_callbacks.runtime,
             structural_preflight=preview_preflight_callbacks.structural,
+            preview_settings_hash=self._preflight.key(
+                state, session_scope=f"session:{session_id}", plugin_snapshot=plugin_snapshot
+            ).settings_hash,
         )
         planner_llm_start = len(recorder.llm_calls)
         planner_attempt_start = len(recorder.planner_attempts)

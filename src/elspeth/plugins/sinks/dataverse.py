@@ -62,7 +62,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
-from elspeth.plugins.sinks._diversion_attribution import build_diversion_attribution
+from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 
 # HTTP status codes that may be single-row-attributable when Dataverse also
 # provides a structured row-data classification. These statuses alone are not
@@ -160,13 +160,31 @@ _EXAMPLE_ENVIRONMENT_URL = "https://tenant.crm.dynamics.com"
 SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENVIRONMENT_URL})
 
 
+class _RowRefusedError(ValueError):
+    """This row's own content cannot be sent; its message is the recorded reason."""
+
+
+class _PlannedRow(NamedTuple):
+    """One member: either a PATCH body, or the reason why it is refused at preparation and never sent."""
+
+    ordinal: int
+    member_effect_id: str | None
+    payload: dict[str, object] | None
+    refusal: str | None
+    target_hash: str | None
+
+    @property
+    def payload_hash(self) -> str | None:
+        return None if self.payload is None else stable_hash(self.payload)
+
+
 class _MemberEffectMaterial(NamedTuple):
-    """Plan material recomputed from one member batch."""
+    """Plan material recomputed from one member batch, with one row per member in ordinal order."""
 
     descriptor: ArtifactDescriptor
     payload_hash: str
     plan_hash: str
-    payloads: tuple[dict[str, object], ...]
+    rows: tuple[_PlannedRow, ...]
 
 
 class LookupConfig(BaseModel):
@@ -373,7 +391,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6658a0366ed853b6"
+    source_file_hash: str | None = "sha256:19aed3097a2eb47f"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -388,7 +406,8 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         "key for the target entity set."
     )
     usage_when_not_to_use: str = (
-        "Do not use for create, update, delete, or bulk modes; duplicate alternate keys; arbitrary lookup URIs; or "
+        "Do not use for create, update, delete, or bulk modes; to keep every one of several rows with the same alternate key; "
+        "arbitrary lookup URIs; or "
         "endpoints outside approved Microsoft Dataverse domains."
     )
     example_use: str = (
@@ -455,7 +474,11 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                         "environment_url must be HTTPS and within the allowed Dataverse domain patterns.", requires_tools=frozenset()
                     ),
                     ComposerHint(
-                        "Alternate-key values must be non-empty strings at write time; an empty or non-string key crashes the run (it cannot form a valid OData URL).",
+                        "Alternate-key values must be non-empty strings. A row with an empty or non-string key, without a mapped field, or with an invalid lookup value is refused on its own and follows on_write_failure.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "When rows of one write have the same alternate-key value, only the first is sent; the later ones are refused and follow on_write_failure.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
@@ -559,7 +582,10 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         payload: dict[str, Any] = {}
 
         for pipeline_field, dataverse_column in self._field_mapping.items():
-            # Tier 2: schema guarantees field exists. KeyError = upstream bug.
+            # A field the schema requires is enforced before the sink sees the
+            # row. Any other mapped field may be absent from a single row.
+            if pipeline_field not in row:
+                raise _RowRefusedError(f"mapped field '{pipeline_field}' is missing from the row")
             value = row[pipeline_field]
 
             # Check if this field has a lookup binding
@@ -577,7 +603,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                     if not _SAFE_LOOKUP_BIND_VALUE.match(bind_value):
                         # Value-free: the value is the row's reference data;
                         # the reason names the field, the target and the rule.
-                        raise ValueError(
+                        raise _RowRefusedError(
                             f"lookup field {pipeline_field!r} (type {type(value).__name__}) is "
                             f"not a valid record reference for @odata.bind to "
                             f"entity {lookup.target_entity!r}: only alphanumerics "
@@ -601,61 +627,86 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         encoded_api_version = urllib.parse.quote(self._api_version, safe="")
         return f"dataverse://{environment.hostname}/{encoded_entity}?api_version={encoded_api_version}"
 
+    def _row_key(self, member: SinkEffectMember) -> str:
+        """Return the row's alternate-key value, or refuse the row.
+
+        The key is the row's business key (an email in the plugin's own
+        example), so each reason names the field and the failure kind, never
+        the value.
+        """
+        key_field = self._alternate_key_pipeline_field
+        if key_field is None:  # pragma: no cover - config validator establishes it
+            raise FrameworkBugError("Dataverse alternate-key pipeline field was not resolved")
+        if key_field not in member.row:
+            raise _RowRefusedError(f"alternate_key field '{key_field}' is missing from the row")
+        key_value = member.row[key_field]
+        if not isinstance(key_value, str):
+            raise _RowRefusedError(
+                f"alternate_key field '{key_field}' has a non-string value "
+                f"(type {type(key_value).__name__}) — cannot construct PATCH URL for entity '{self._entity}'"
+            )
+        if not key_value.strip():
+            raise _RowRefusedError(
+                f"alternate_key field '{key_field}' is empty or whitespace-only — cannot construct PATCH URL for entity '{self._entity}'"
+            )
+        return key_value
+
+    def _planned_row(self, member: SinkEffectMember, keys_to_send: set[str]) -> _PlannedRow:
+        """Decide whether this member is sent, and add its key to ``keys_to_send`` when it is.
+
+        The members and their order are durable, so a recovered effect refuses
+        the same rows.
+        """
+        row = deep_thaw(member.row)
+        if not isinstance(row, dict):  # pragma: no cover - member contract guarantees a mapping
+            raise FrameworkBugError("Dataverse effect member row is not an object")
+        target_hash: str | None = None
+        try:
+            key_value = self._row_key(member)
+            target_hash = stable_hash(self._build_upsert_url(key_value))
+            # Two rows of one write with the same key name one record: the
+            # later PATCH would replace the earlier row's values, and a lookup
+            # could not tell which row the record shows. The first row in
+            # ordinal order is sent and each later one is refused.
+            if key_value in keys_to_send:
+                raise _RowRefusedError(
+                    f"Dataverse alternate key column '{self._alternate_key}' has the same value as an earlier row "
+                    f"of this write; the row was not sent"
+                )
+            payload = self._map_row(row)
+        except _RowRefusedError as exc:
+            return _PlannedRow(member.ordinal, member.member_effect_id, None, str(exc), target_hash)
+        keys_to_send.add(key_value)
+        return _PlannedRow(member.ordinal, member.member_effect_id, payload, None, target_hash)
+
     def _member_effect_material(
         self,
         effect_id: str,
         effect_input: SinkEffectPipelineMembersInput,
     ) -> _MemberEffectMaterial:
-        payloads: list[dict[str, object]] = []
-        member_bindings: list[dict[str, object]] = []
-        first_ordinal_by_key: dict[str, int] = {}
-        if self._alternate_key_pipeline_field is None:  # pragma: no cover - config validator establishes it
-            raise FrameworkBugError("Dataverse alternate-key pipeline field was not resolved")
-        for member in effect_input.members:
-            row = deep_thaw(member.row)
-            if not isinstance(row, dict):  # pragma: no cover - member contract guarantees a mapping
-                raise FrameworkBugError("Dataverse effect member row is not an object")
-            key_value = row[self._alternate_key_pipeline_field]
-            # Value-free reasons: the alternate key is the row's business key
-            # (an email in the plugin's own example), so each reason names the
-            # field, the failure kind and member ordinals — never the value.
-            if not isinstance(key_value, str):
-                raise ValueError(
-                    f"alternate_key field '{self._alternate_key_pipeline_field}' has a non-string value "
-                    f"(type {type(key_value).__name__}) — cannot construct PATCH URL for entity '{self._entity}'"
-                )
-            if not key_value.strip():
-                raise ValueError(
-                    f"alternate_key field '{self._alternate_key_pipeline_field}' is empty or whitespace-only "
-                    f"— cannot construct PATCH URL for entity '{self._entity}'"
-                )
-            if key_value in first_ordinal_by_key:
-                raise ValueError(
-                    f"Dataverse effect members require unique alternate-key values: members "
-                    f"{first_ordinal_by_key[key_value]} and {member.ordinal} carry the same "
-                    f"'{self._alternate_key_pipeline_field}' value"
-                )
-            first_ordinal_by_key[key_value] = member.ordinal
-            payload = self._map_row(row)
-            payloads.append(payload)
-            member_bindings.append(
-                {
-                    "member_effect_id": member.member_effect_id,
-                    "ordinal": member.ordinal,
-                    "payload_hash": stable_hash(payload),
-                    "target_hash": stable_hash(self._build_upsert_url(key_value)),
-                }
-            )
-        canonical_payload = canonical_json(payloads).encode("utf-8")
+        keys_to_send: set[str] = set()
+        rows = tuple(self._planned_row(member, keys_to_send) for member in effect_input.members)
+        sent = [row.payload for row in rows if row.payload is not None]
+        canonical_payload = canonical_json(sent).encode("utf-8")
         payload_hash = hashlib.sha256(canonical_payload).hexdigest()
         descriptor = ArtifactDescriptor(
             artifact_type="webhook",
             path_or_uri=self._effect_target,
             content_hash=payload_hash,
             size_bytes=len(canonical_payload),
-            metadata=MappingProxyType({"row_count": len(payloads), "entity": self._entity, "mode": self._mode}),
+            metadata=MappingProxyType({"row_count": len(sent), "entity": self._entity, "mode": self._mode}),
         )
-        bindings_hash = stable_hash(member_bindings)
+        bindings_hash = stable_hash(
+            [
+                {
+                    "member_effect_id": row.member_effect_id,
+                    "ordinal": row.ordinal,
+                    "payload_hash": row.payload_hash,
+                    "target_hash": row.target_hash,
+                }
+                for row in rows
+            ]
+        )
         plan_hash = stable_hash(
             {
                 "bindings_hash": bindings_hash,
@@ -672,7 +723,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                 "schema": "dataverse-member-effect-plan-v1",
             }
         )
-        return _MemberEffectMaterial(descriptor, payload_hash, plan_hash, tuple(payloads))
+        return _MemberEffectMaterial(descriptor, payload_hash, plan_hash, rows)
 
     def inspect_effect(
         self,
@@ -694,27 +745,46 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         del ctx
         if type(request.effect_input) is not SinkEffectPipelineMembersInput:
             raise TypeError("Dataverse effects require pipeline member input")
-        descriptor, payload_hash, plan_hash, payloads = self._member_effect_material(request.effect_id, request.effect_input)
+        descriptor, payload_hash, plan_hash, rows = self._member_effect_material(request.effect_id, request.effect_input)
+        accepted_ordinals: list[int] = []
+        diverted_ordinals: list[int] = []
+        diversion_attribution: list[DiversionAttribution] = []
+        for member, planned in zip(request.effect_input.members, rows, strict=True):
+            if planned.refusal is None:
+                accepted_ordinals.append(member.ordinal)
+                continue
+            row = deep_thaw(member.row)
+            assert isinstance(row, dict)
+            self._divert_row(row, row_index=member.ordinal, reason=planned.refusal)
+            diverted_ordinals.append(member.ordinal)
+            diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=planned.refusal))
+        # When every row is refused there is no request to make, so the plan says
+        # that nothing is published and no attempt is expected.
+        publishes = bool(accepted_ordinals)
         return SinkEffectPlan(
             effect_id=request.effect_id,
             protocol_version=SINK_EFFECT_PROTOCOL_VERSION,
             input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
-            descriptor_mode=SinkEffectDescriptorMode.PRECOMPUTED,
+            descriptor_mode=SinkEffectDescriptorMode.PRECOMPUTED if publishes else SinkEffectDescriptorMode.NO_PUBLICATION,
             inspection_mode=request.inspection.mode,
             target=self._effect_target,
             plan_hash=plan_hash,
             payload_hash=payload_hash,
             expected_descriptor=descriptor,
             safe_evidence={
-                "member_count": len(payloads),
+                **({} if publishes else {"publication_kind": "virtual"}),
+                "accepted_ordinals": accepted_ordinals,
+                "diverted_ordinals": diverted_ordinals,
+                "diversion_attribution": [attribution.as_mapping() for attribution in diversion_attribution],
+                "member_count": len(rows),
                 "member_plans_hash": stable_hash(
                     [
                         {
-                            "member_effect_id": member.member_effect_id,
-                            "ordinal": member.ordinal,
-                            "payload_hash": stable_hash(payload),
+                            "member_effect_id": row.member_effect_id,
+                            "ordinal": row.ordinal,
+                            "payload_hash": row.payload_hash,
                         }
-                        for member, payload in zip(request.effect_input.members, payloads, strict=True)
+                        for row in rows
                     ]
                 ),
                 "schema": "dataverse-member-effect-plan-v1",
@@ -738,7 +808,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         else:
             material = self._member_effect_material(plan.effect_id, effect_input)
             self._member_material_cache = (plan.effect_id, effect_input, material)
-        descriptor, payload_hash, plan_hash, payloads = material
+        descriptor, payload_hash, plan_hash, rows = material
         if (
             plan.protocol_version != SINK_EFFECT_PROTOCOL_VERSION
             or plan.input_kind is not SinkEffectInputKind.PIPELINE_MEMBERS
@@ -753,14 +823,10 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
             raise ValueError("Dataverse member does not match its exact stored ordinal")
         if member.member_effect_id is None:
             raise ValueError("Dataverse member effect requires a durable member_effect_id")
-        row = deep_thaw(member.row)
-        assert isinstance(row, dict)
-        key_field = self._alternate_key_pipeline_field
-        if key_field is None:  # pragma: no cover - config validator establishes it
-            raise FrameworkBugError("Dataverse alternate-key pipeline field was not resolved")
-        key_value = row[key_field]
-        assert isinstance(key_value, str)
-        return self._build_upsert_url(key_value), payloads[member.ordinal], descriptor
+        payload = rows[member.ordinal].payload
+        if payload is None:
+            raise FrameworkBugError("Dataverse member was refused when its write was prepared and must not be sent or looked up")
+        return self._build_upsert_url(self._row_key(member)), payload, descriptor
 
     @staticmethod
     def _member_group_evidence(plan: SinkEffectPlan, classification: str, *, throttle_waits: tuple[float, ...] = ()) -> dict[str, object]:
@@ -813,13 +879,15 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                     **evidence,
                     "diversion_attribution": [attribution.as_mapping()],
                 },
-                accepted_ordinals=tuple(item.ordinal for item in effect_input.members if item.ordinal != member.ordinal),
+                accepted_ordinals=(),
                 diverted_ordinals=(member.ordinal,),
             )
         return SinkEffectCommitResult(
             descriptor=descriptor,
             evidence=self._member_group_evidence(plan, "committed", throttle_waits=response.throttle_waits),
-            accepted_ordinals=tuple(item.ordinal for item in effect_input.members),
+            # One record is stored per row, so it names only its own row. The
+            # group's partition is read from the durable members.
+            accepted_ordinals=(member.ordinal,),
             diverted_ordinals=(),
         )
 

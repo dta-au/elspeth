@@ -13,11 +13,11 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.models import blob_deletion_cleanups_table, blobs_table
 from tests.helpers.composer_effect_origins import composer_origin, effect_binder
 from tests.helpers.session_fences import seed_live_compose_context
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.blobs import test_service as service_fixtures
 from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog

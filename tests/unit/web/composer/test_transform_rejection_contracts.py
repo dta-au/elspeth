@@ -28,7 +28,7 @@ from elspeth.web.composer.state import (
     ValidationEntry,
     ValidationSummary,
 )
-from elspeth.web.composer.tools import execute_tool, transforms
+from elspeth.web.composer.tools import transforms
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
 from elspeth.web.composer.tools._dispatch import finalize_tool_result
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
@@ -38,6 +38,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer import test_profile_policy_validation_adapter as profile_fixtures
 from tests.unit.web.composer import test_splice_transform_tool as splice_fixtures
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses
