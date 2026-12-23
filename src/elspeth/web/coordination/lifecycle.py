@@ -463,18 +463,41 @@ async def release_ended_run_leases(
     that had the same instance id are released the same way.
 
     A store that gives no answer ends the pass as it ends any other pass; the
-    next one tries again.
+    next one tries again. A row whose lock, read or release the store answers
+    with an error is that session's damage alone: the row is left, the others
+    are released, and the pass goes on. Such a session is logged once for each
+    cause and remembered, so its user is told of the damage.
     """
     from elspeth.web.coordination.repository import _SessionOperationAuthorityRepository
 
     if type(registry) is not ExecutionLeaseReleaseRegistry or not isinstance(authority, _SessionOperationAuthorityRepository):
         raise contract_errors.AuditIntegrityError("ended run leases lack the application's own registry and authority")
+    left: dict[str, str] = {}
+
+    def row_is_left(session_id: str, error: Exception) -> bool:
+        if leaves_the_lease_unproved(error):
+            return False
+        left[session_id] = type(error).__name__
+        return True
+
     released = await run_sync_in_worker(
         authority.release_ended_run_leases,
         owner_instance_id=owner_instance_id,
         held=registry.open_operations,
         live_run_ids=live_run_ids,
+        row_is_left=row_is_left,
     )
+    for session_id, error_type in registry.ended_run_leases_left(left).items():
+        slog.error(
+            "session_operation.ended_run_lease_left",
+            operation_kind=SessionOperationKind.EXECUTE.value,
+            session_id=session_id,
+            error_type=error_type,
+            operator_action=(
+                "look at this session's row in session_operation_fences: the store refuses to read or release it; "
+                "until it is repaired no work starts in this session, all other sessions go on"
+            ),
+        )
     if released:
         slog.warning(
             "session_operation.ended_run_leases_released",

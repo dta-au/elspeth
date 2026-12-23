@@ -358,6 +358,7 @@ def contracts(h):
                 assign(s("_sealed"), c(False)),
                 annotate(s("_pending"), index(n("dict"), seq(n("int"), n("ExecutionAcquisitionObligation"))), ast.Dict(keys=[], values=[])),
                 annotate(s("_failures"), index(n("list"), n("BaseException")), list_()),
+                annotate(s("_ended_run_leases_left"), index(n("dict"), seq(n("str"), n("str"))), ast.Dict(keys=[], values=[])),
                 assign(s("_recovery_requested"), c(False)),
                 assign(s("_given_up_unreported"), c(0)),
                 annotate(s("_given_up_reported_at"), union(n("float"), c(None)), c(None)),

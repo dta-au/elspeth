@@ -5452,12 +5452,8 @@ class ExecutionServiceImpl:
                         settings=settings,
                         shutdown_event=shutdown_event,
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
-                        check_coordination_latch=partial(
-                            self._check_run_goes_on_here,
-                            bridged_run,
-                            session_operation_lease.guard_running_pipeline,
-                            landscape_db,
-                            shutdown_event,
+                        check_coordination_latch=lambda: self._check_run_goes_on_here(
+                            bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
                         ),
                         stop_cause=partial(self._stop_cause, run_id),
                         resumed_by_admitting_service=True,
@@ -5490,12 +5486,8 @@ class ExecutionServiceImpl:
                             admission_decision=admission_decision,
                         ),
                         run_prompt_inputs=_run_prompt_input_evidence(prompt_snapshots),
-                        check_coordination_latch=partial(
-                            self._check_run_goes_on_here,
-                            bridged_run,
-                            session_operation_lease.guard_running_pipeline,
-                            landscape_db,
-                            shutdown_event,
+                        check_coordination_latch=lambda: self._check_run_goes_on_here(
+                            bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
                         ),
                         stop_cause=partial(self._stop_cause, run_id),
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
@@ -6495,20 +6487,22 @@ class ExecutionServiceImpl:
         )
         stopping = self.execution_lease_release_registry.recovery.instance_draining
 
-        def charge(page: tuple[TokenUsageEntry, ...]) -> tuple[str, ...]:
-            return self._call_async(
-                self._session_service.record_token_usage(
-                    session_operation_context=session_operation_lease.context,
-                    source="run",
-                    run_id=run_uuid,
-                    entries=page,
-                    stopping=stopping,
+        def charge(page: tuple[TokenUsageEntry, ...]) -> None:
+            session_operation_lease.guard_external_effect()
+            session_operation_lease.until_answered(
+                lambda: self._call_async(
+                    self._session_service.record_token_usage(
+                        session_operation_context=session_operation_lease.context,
+                        source="run",
+                        run_id=run_uuid,
+                        entries=page,
+                        stopping=stopping,
+                    )
                 )
             )
 
         for page in batched(unsettled, RUN_TOKEN_USAGE_PAGE, strict=False):
-            session_operation_lease.guard_external_effect()
-            session_operation_lease.until_answered(partial(charge, page))
+            charge(page)
 
     def _persist_failed_run_status(
         self,

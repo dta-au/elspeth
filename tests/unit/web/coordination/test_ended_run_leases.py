@@ -16,9 +16,11 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, Engine, event, insert, select, update
+from sqlalchemy.exc import IntegrityError
 from tests.helpers.session_fences import seed_session_operation_fence
 from tests.unit.web.conftest import _make_session
 
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination.repository import OperationIdentity
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -91,9 +93,18 @@ def _run(engine: Engine, session_id: str) -> str:
     return run_id
 
 
+def _no_row_is_left(_session_id: str, _error: Exception) -> bool:
+    return False
+
+
 def _step(authority: SQLiteLocalSessionOperationAuthority, **given: Any) -> int:
     """One step. ``held`` is given here as the set that the process names when it is asked."""
-    request: dict[str, Any] = {"owner_instance_id": _SERVER, "held": frozenset(), "live_run_ids": frozenset()}
+    request: dict[str, Any] = {
+        "owner_instance_id": _SERVER,
+        "held": frozenset(),
+        "live_run_ids": frozenset(),
+        "row_is_left": _no_row_is_left,
+    }
     request.update(given)
     named = request["held"]
     request["held"] = lambda: named
@@ -172,7 +183,9 @@ def test_a_lease_that_this_process_takes_while_the_step_reads_its_rows_is_left(e
 
     event.listen(engine, "before_cursor_execute", taken_as_the_step_begins)
     try:
-        released = authority.release_ended_run_leases(owner_instance_id=_SERVER, held=lambda: frozenset(opened), live_run_ids=frozenset())
+        released = authority.release_ended_run_leases(
+            owner_instance_id=_SERVER, held=lambda: frozenset(opened), live_run_ids=frozenset(), row_is_left=_no_row_is_left
+        )
     finally:
         event.remove(engine, "before_cursor_execute", taken_as_the_step_begins)
 
@@ -244,6 +257,76 @@ def test_a_row_that_a_later_lease_took_since_it_was_found_is_left(engine: Engine
 
     assert _step(authority) == 0
     assert _row(engine, session_id) == later[0]
+
+
+def damage_the_deadline(engine: Engine, session_id: str) -> None:
+    """The row's deadline is no time any more: no read of the row is served."""
+    with engine.begin() as connection:
+        connection.exec_driver_sql("UPDATE session_operation_fences SET lease_expires_at = 'no time' WHERE session_id = ?", (session_id,))
+
+
+def _refuse_the_release_of(engine: Engine, session_id: str, *, how: str) -> None:
+    """From here on the store refuses a release of this one row (``refused``), or leaves it out without a word (``skipped``)."""
+    answer = "RAISE(ABORT, 'this release is refused')" if how == "refused" else "RAISE(IGNORE)"
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER refuse_the_release_of_one_session BEFORE UPDATE OF released_at ON session_operation_fences "
+            f"WHEN NEW.released_at IS NOT NULL AND NEW.session_id = '{session_id}' BEGIN SELECT {answer}; END"
+        )
+
+
+def _as_stored(engine: Engine, session_id: str) -> tuple[Any, ...]:
+    """The row as the file holds it; a damaged value is not read as a time here."""
+    with engine.connect() as connection:
+        return tuple(connection.exec_driver_sql("SELECT * FROM session_operation_fences WHERE session_id = ?", (session_id,)).one())
+
+
+@pytest.mark.parametrize(
+    ("damage", "answer"),
+    [("deadline", ValueError), ("refused", IntegrityError), ("skipped", AuditIntegrityError)],
+)
+def test_a_row_the_store_answers_with_an_error_is_left_and_every_other_row_is_released(
+    engine: Engine, authority: Any, damage: str, answer: type[Exception]
+) -> None:
+    """One session's damage is that session's alone: its read fails, its release is refused, or its release changes nothing."""
+    sessions = [_session(engine) for _ in range(3)]
+    for session_id in sessions:
+        _hold(engine, session_id)
+    damaged = sessions[1]
+    if damage == "deadline":
+        damage_the_deadline(engine, damaged)
+    else:
+        _refuse_the_release_of(engine, damaged, how=damage)
+    stored = _as_stored(engine, damaged)
+    left: list[tuple[str, type[Exception]]] = []
+
+    def row_is_left(session_id: str, error: Exception) -> bool:
+        left.append((session_id, type(error)))
+        return True
+
+    assert _step(authority, row_is_left=row_is_left) == 2
+    assert left == [(damaged, answer)]
+    assert _as_stored(engine, damaged) == stored
+    assert [_row(engine, session_id)["released_at"] is not None for session_id in (sessions[0], sessions[2])] == [True, True]
+    # The damage is still there: the next step meets it again and nothing else.
+    assert _step(authority, row_is_left=row_is_left) == 0
+    assert left == [(damaged, answer), (damaged, answer)]
+    assert _as_stored(engine, damaged) == stored
+
+
+def test_a_row_the_caller_does_not_leave_ends_the_step_with_its_error(engine: Engine, authority: Any) -> None:
+    session_id = _session(engine)
+    _hold(engine, session_id)
+    damage_the_deadline(engine, session_id)
+    asked: list[str] = []
+
+    def row_is_left(session_id: str, _error: Exception) -> bool:
+        asked.append(session_id)
+        return False
+
+    with pytest.raises(ValueError, match="isoformat"):
+        _step(authority, row_is_left=row_is_left)
+    assert asked == [session_id]
 
 
 def test_the_step_takes_only_what_it_is_given_exactly(engine: Engine, authority: Any) -> None:

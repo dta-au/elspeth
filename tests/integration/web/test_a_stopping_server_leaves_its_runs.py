@@ -14,9 +14,10 @@ import json
 import shutil
 import sqlite3
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -25,7 +26,8 @@ import pytest
 import structlog
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.coordination import CoordinationToken, mint_worker_id
 from elspeth.contracts.enums import RunStatus
@@ -39,12 +41,19 @@ from elspeth.web.app import create_app
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.coordination.upkeep_engine import lease_upkeep_authority
 from elspeth.web.execution import envelope, recovery
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.service import ExecutionServiceImpl
 from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, CONTINUATIONS_USED_UP, MID_READ, RUNTIME_CHANGED, WRITTEN_AGAIN
-from elspeth.web.sessions.models import run_events_table, run_execution_inputs_table, runs_table
+from elspeth.web.sessions.models import (
+    quota_provider_attempts_table,
+    run_events_table,
+    run_execution_inputs_table,
+    runs_table,
+    token_usage_ledger_table,
+)
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.integration.web.test_execute_terminal_write_held import _SCHEMA, TEST_CSV, _bounded, _HeldRun, _run_with_a_held_write
@@ -751,3 +760,70 @@ async def test_a_lost_lease_beside_the_servers_stop_records_nothing(
         await letting_go
         assert _in_order(run) == {**_STOPPED_IN_ORDER, "audit record": "running"}
         assert _decided_by_the_stop(run) == []
+
+
+def _charged_and_waiting(engine: Any) -> tuple[int, int, int]:
+    """The charged calls, how many different ones they are, and the calls still waiting to be charged."""
+    ledger, attempts = token_usage_ledger_table, quota_provider_attempts_table
+    with engine.connect() as connection:
+        charged, different = connection.execute(select(func.count(), func.count(ledger.c.prompt_tokens.distinct()))).one()
+        waiting = connection.execute(select(func.count()).select_from(attempts).where(attempts.c.settled_at.is_(None))).scalar_one()
+    return charged, different, waiting
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_stop_while_a_finished_runs_model_calls_are_charged_leaves_the_rest_to_the_next_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
+) -> None:
+    """150 calls are charged in two pages. The store does not answer the renewal between them, and the server does not wait for it."""
+    async with _run_with_a_held_write(
+        tmp_path / "data", monkeypatch, hold="progress event", deployment=deployment, snapshot_for_resume=True
+    ) as run:
+        sessions = run.app.state.session_service
+        (obligation,) = tuple(run.app.state.execution_service.execution_lease_release_registry._pending.values())
+
+        def admit_the_calls() -> tuple[TokenUsageEntry, ...]:
+            admitted = [
+                sessions.begin_run_provider_attempt_sync(session_operation_context=obligation.context, run_id=UUID(run.run_id))
+                for _call in range(150)
+            ]
+            return tuple(
+                TokenUsageEntry(
+                    model="test/model",
+                    prompt_tokens=number,
+                    completion_tokens=1,
+                    cached_prompt_tokens=None,
+                    reasoning_tokens=None,
+                    recorded_at=datetime(2026, 12, 1, tzinfo=UTC) + timedelta(seconds=number),
+                    call_id=attempt.attempt_id,
+                )
+                for number, attempt in enumerate(admitted)
+            )
+
+        calls = await asyncio.to_thread(admit_the_calls)
+        for module in (service_module, recovery):
+            monkeypatch.setattr(module, "_run_token_usage_entries", lambda *_args, **_kwargs: calls)
+        unanswered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def renew(*_args: Any, **_kwargs: Any) -> None:
+            loop.call_soon_threadsafe(unanswered.set)
+            raise OperationalError("UPDATE", {}, Exception("database is locked"))
+
+        # The background renewal has an authority of its own, so the lease itself is held.
+        monkeypatch.setattr(sessions.session_operation_authority, "renew", renew)
+        run.release.set()
+        await run.until(unanswered.is_set)
+        asked_to_stop = time.monotonic()
+        await run.app_lifetime.aclose()
+        assert time.monotonic() - asked_to_stop < 15, "the stopping server waited for the store"
+        assert (run.stored_status(), run.stored_terminal_events(), run.audit_status()) == ("running", [], "completed")
+        assert _charged_and_waiting(run.session_engine) == (100, 100, 50)
+
+        async with _next_server(run.settings, deployment) as app:
+            engine = app.state.session_engine
+            await run.until(lambda: _stored(engine, run.run_id)[1] != [])
+            assert _stored(engine, run.run_id) == ("completed", ["completed"])
+            assert _charged_and_waiting(engine) == (150, 150, 0)
+            assert sorted(_output_ids(run.output_file)) == ["1", "2", "3"]
