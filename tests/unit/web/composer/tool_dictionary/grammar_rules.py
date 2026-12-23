@@ -8,29 +8,18 @@ from functools import cache
 from types import MappingProxyType
 from typing import Any
 
+from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, SurfaceKey
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario
 from elspeth.web.composer.tools import get_expression_grammar
 from tests.unit.web.composer.tool_dictionary.claim_rules import LEFT_OUT, ClaimRule, Facet, Ground, decided, never_filled, result_rule
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
-from tests.unit.web.composer.tool_dictionary.test_grammar_meaning import (
-    test_documented_builtin_signatures_and_types as check_functions,
-)
-from tests.unit.web.composer.tool_dictionary.test_grammar_meaning import (
-    test_examples_and_forbidden_constructs_match_the_language as check_examples,
-)
-from tests.unit.web.composer.tool_dictionary.test_grammar_meaning import (
-    test_missing_fields_methods_and_conversions as check_fields,
-)
-from tests.unit.web.composer.tool_dictionary.test_grammar_meaning import (
-    test_operators_and_literal_values as check_operators,
-)
+from tests.unit.web.composer.tool_dictionary.reference_sentences import check_reference
 
 
 @cache
 def _true_of_the_language(text: str) -> bool:
-    """The checks that need only the language. What the text says of transforms and gates has its own tests beside them."""
-    for check in (check_examples, check_fields, check_operators, check_functions):
-        check(text)
+    """Every sentence of the text is in the table, and the language does what each one says."""
+    check_reference(text)
     return True
 
 
@@ -71,6 +60,29 @@ def reference_is_taught(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
     return shown
 
 
+ATTEMPT = "the planner's record of what a call asked for"
+_ASKED = ["expression.grammar"]
+
+
+def attempt_recorded(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+    """The record names what a call asked for as soon as its wire form could be read, also if the tool then refuses it.
+
+    Only a call that got the reference can bring new information.
+    """
+    if cell.scenario is not Scenario.REVIEWED or cell.subject != (ATTEMPT,) or run.surface.offer_profile is not OfferProfile.FULL:
+        return None
+    for step in run.steps:
+        asked, new = step.resources["information"]
+        unreadable = step.unread or (step.refused_arguments and step.actual["category"] == "wire_envelope")
+        assert asked == ([] if unreadable else _ASKED), (asked, step.received)
+        assert new in ([], _ASKED) and (step.succeeded or not new)
+    return Facet.SHOWN
+
+
+def _planned(surface: SurfaceKey) -> tuple[str, ...]:
+    return (ATTEMPT,) if surface.member.path is EntryPath.PLANNER else ()
+
+
 GRAMMAR_RULES: Mapping[str, ClaimRule] = MappingProxyType(
     {
         "reference_returned": ClaimRule(RequirementKind.RESULT, result_rule(_own_value)),
@@ -80,5 +92,6 @@ GRAMMAR_RULES: Mapping[str, ClaimRule] = MappingProxyType(
             never_filled("affected_nodes", "applied_component", "post_call_hints", "runtime_preflight", "validation_delta"),
         ),
         "reference_is_taught": ClaimRule(RequirementKind.TEACHING, reference_is_taught),
+        "attempt_recorded": ClaimRule(RequirementKind.EVIDENCE, attempt_recorded, _planned),
     }
 )
