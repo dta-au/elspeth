@@ -1042,6 +1042,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
   run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
   `elapsed_time`, `body_size` or `output_size`.
+- Replay goes on past a row whose response body was refused while it was read, for example because it was larger than
+  `max_body_bytes`, and gives the row the same failure. The recorded call error has the number of bytes in
+  `refused_body_size` and an exceeded size limit in `body_limit`; replay needs both.
 
 ### Dependencies
 

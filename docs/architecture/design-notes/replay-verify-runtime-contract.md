@@ -85,6 +85,11 @@ If the address of a redirect contains user information or a query value which th
 audit replaces, the record has no exact copy of it. Replay refuses that call, also
 when the source row succeeded.
 
+A body can be refused while it is read, for example because it is too large. The
+call then records the reason, the bytes counted in `refused_body_size` and an
+exceeded limit in `body_limit`. Replay rebuilds the refusal from these fields and
+the recorded response, which must agree.
+
 A paginated row can stop because its pages took too long. That decision belongs
 to the clock of the source run. Replay and verify stop at the page where the
 source run stopped, and do not apply the limit themselves: their own speed says

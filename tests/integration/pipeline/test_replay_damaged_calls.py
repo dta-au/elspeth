@@ -114,10 +114,11 @@ def _failed_state(connection: Connection, run_id: str) -> str:
     return str(states.scalars().all()[-1])
 
 
-def _assert_stops(pipeline: _Pipeline, mode: str, names: Names) -> None:
+def _assert_stops(pipeline: _Pipeline, mode: str, names: Names) -> str:
     result = pipeline.replay() if mode == "replay" else pipeline.verify(names)
     assert result.exit_code == 4, result.output
     assert '"error_type": "AuditIntegrityError"' in result.output
+    return result.output
 
 
 _PAGES_THEN_REFUSED = [(1, "first"), (3, "first"), (3, "middle"), (3, "last"), (3, "duplicate")]

@@ -167,8 +167,8 @@ def _received_headers(response: httpx.Response) -> httpx.Headers:
 # (``HTTPCallError(type=type(e).__name__, message=...)``) and that replay can
 # rebuild as the same exception class from the recorded name and message
 # alone. A refused redirect target is rebuilt from its recorded
-# ``url_refusal``. Anything else cannot be reconstructed faithfully and is
-# refused.
+# ``url_refusal``, and a refused body from its recorded reason and sizes.
+# Anything else cannot be reconstructed faithfully and is refused.
 _REPLAYABLE_TRANSPORT_ERRORS: Mapping[str, type[httpx.TransportError]] = MappingProxyType(
     {
         cls.__name__: cls
@@ -237,13 +237,15 @@ def _retained_limiter_refusal(evidence: ReplayCallEvidence) -> LimiterWaitExceed
 
 
 type _URLRefusal = SSRFBlockedError | NetworkError
-type _ReplayFailure = tuple[httpx.TransportError | LimiterWaitExceeded | InvalidHTTPHeaderValue | _URLRefusal, RawCallPayload]
+type _ReplayFailure = tuple[
+    httpx.TransportError | LimiterWaitExceeded | InvalidHTTPHeaderValue | HTTPResponseBodyRefused | _URLRefusal, RawCallPayload
+]
 
 
 def _ends_redirects_in_replay(error: Exception) -> bool:
     """Whether replay can rebuild this failure of a redirect hop from the hop's record."""
     name = type(error).__name__
-    return type(error) in (LimiterWaitExceeded, SSRFBlockedError, NetworkError) or (
+    return type(error) in (LimiterWaitExceeded, SSRFBlockedError, NetworkError, HTTPResponseBodyRefused) or (
         name in _REPLAYABLE_TRANSPORT_ERRORS and type(error) is _REPLAYABLE_TRANSPORT_ERRORS[name]
     )
 
@@ -258,11 +260,47 @@ def _recorded_redirect_limit(evidence: ReplayCallEvidence, *, request: httpx.Req
     return httpx.TooManyRedirects(error["message"], request=request)
 
 
+def _recorded_body_refusal(evidence: ReplayCallEvidence) -> HTTPResponseBodyRefused:
+    """Rebuild the refusal of a body from the error and the bounded response which the call recorded."""
+    error, response = evidence.error_data, evidence.response_data
+    if evidence.status is not CallStatus.ERROR or error is None or response is None:
+        raise AuditIntegrityError("Invalid HTTP body refusal")
+    try:
+        reasons = [reason for reason in HTTP_BODY_POLICY_CODES if reason == error["reason"]]
+        recorded = HTTPCallError(
+            type=error["type"],
+            message=error["message"],
+            status_code=error["status_code"],
+            reason=reasons[0],
+            refused_body_size=error["refused_body_size"],
+            body_limit=error["body_limit"] if "body_limit" in error else None,
+        )
+        payload = HTTPCallResponse(
+            status_code=response["status_code"], headers=response["headers"], body_size=response["body_size"], body=response["body"]
+        )
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise AuditIntegrityError("Invalid HTTP body refusal") from exc
+    refusal = HTTPResponseBodyRefused(
+        reason=reasons[0],
+        response_payload=payload,
+        body_size=recorded.refused_body_size if recorded.body_limit is not None else None,
+        max_body_bytes=recorded.body_limit,
+    )
+    # A response with other fields was accepted, or begins a chain of redirects.
+    if canonical_json(error) != canonical_json(_http_error_evidence(refusal).to_dict()) or canonical_json(response) != canonical_json(
+        refusal.response_data
+    ):
+        raise AuditIntegrityError("Contradictory HTTP body refusal")
+    return refusal
+
+
 def _recorded_transport_failure(evidence: ReplayCallEvidence, *, request: httpx.Request) -> _ReplayFailure | None:
     """Rebuild a recorded transport failure and its error evidence, or None when the evidence is not one.
 
     Header and limiter refusals have their own closed pre-dispatch shapes.
-    A refused redirect target names the check which refused it.
+    A refused redirect target names the check which refused it. A refused
+    body has its sizes; if the call kept a chain of redirects, the refusal
+    belongs to the last redirect.
     Library transport failures name a class in ``_REPLAYABLE_TRANSPORT_ERRORS``.
     """
     error = evidence.error_data
@@ -281,6 +319,8 @@ def _recorded_transport_failure(evidence: ReplayCallEvidence, *, request: httpx.
             has_provider_usage=evidence.token_usage.has_data,
         )
         return InvalidHTTPHeaderValue(), RawCallPayload(error)
+    if "refused_body_size" in error and not (evidence.response_data is not None and "transport" in evidence.response_data):
+        return _recorded_body_refusal(evidence), RawCallPayload(error)
     if evidence.status is not CallStatus.ERROR or evidence.response_data is not None:
         return None
     if set(error) - {"url_refusal"} != {"type", "message"}:
@@ -614,11 +654,14 @@ def _http_error_evidence(error: Exception, *, policy_code: HTTPFailureCode | Non
     if isinstance(error, HTTPPolicyError) and error.limiter_refusal is not None:
         return HTTPCallError.from_limiter_refusal(error.limiter_refusal)
     if isinstance(error, (HTTPResponseBodyRefused, HTTPPolicyError)) and error.reason is not None:
+        refused = error if policy_code is None and isinstance(error, HTTPResponseBodyRefused) else None
         return HTTPCallError(
             type=response_error_type(error.reason),
             message=error.reason.value if policy_code is None else policy_code,
             status_code=error.response_payload.status_code if error.response_payload is not None else None,
             reason=error.reason,
+            refused_body_size=refused.response_payload.body_size if refused is not None else None,
+            body_limit=refused.max_body_bytes if refused is not None else None,
         )
     message = policy_code if policy_code is not None else safe_http_error_text(str(error))
     return HTTPCallError(
@@ -1349,12 +1392,13 @@ class AuditedHTTPClient(AuditedClientBase):
                 call_index=call_index,
                 full_url=full_url,
                 request_data=request_data,
-                response_data=None,
+                response_data=evidence.response_data,
                 error_data=failure_payload,
                 latency_ms=evidence.latency_ms,
                 limiter_wait_ms=evidence.limiter_wait_ms,
                 call_status=evidence.status,
                 request_payload=request_dto,
+                response_payload=RawCallPayload(evidence.response_data) if evidence.response_data is not None else None,
                 token_id_override=token_id,
                 source_call_id=evidence.source_call_id,
             )
@@ -1465,12 +1509,13 @@ class AuditedHTTPClient(AuditedClientBase):
                 call_index=call_index,
                 full_url=str(httpx.Request(method, request.original_url, params=params).url),
                 request_data=audit_request_data,
-                response_data=None,
+                response_data=evidence.response_data,
                 error_data=recorded_error,
                 latency_ms=evidence.latency_ms,
                 limiter_wait_ms=evidence.limiter_wait_ms,
                 call_status=evidence.status,
                 request_payload=audit_request_payload,
+                response_payload=RawCallPayload(evidence.response_data) if evidence.response_data is not None else None,
                 source_call_id=evidence.source_call_id,
             )
             if self._audit_policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 and isinstance(transport_failure, LimiterWaitExceeded):
@@ -1539,7 +1584,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 ):
                     raise AuditIntegrityError("Invalid retained redirect refusal")
                 hop_failure = _recorded_transport_failure(hop_evidence, request=httpx.Request("GET", archived_hop_url))
-                if redirect_limit is not None or hop_failure is None or type(hop_failure[0]) is InvalidHTTPHeaderValue:
+                if hop_failure is None or type(hop_failure[0]) is InvalidHTTPHeaderValue:
                     raise AuditIntegrityError("Invalid retained redirect refusal")
                 failure, failure_evidence = hop_failure[0], hop_evidence.error_data
             # A refused target was never requested. Its record already says which check refused it.
@@ -2522,7 +2567,7 @@ class AuditedHTTPClient(AuditedClientBase):
             if isinstance(e, HTTPPolicyError):
                 response_payload = e.response_payload
                 error_response_data = response_payload.to_dict() if response_payload is not None else None
-            elif isinstance(e, HTTPResponseBodyRefused):
+            elif isinstance(e, HTTPResponseBodyRefused) and (response is None or self._audit_policy is not HTTPAuditPolicy.GENERIC):
                 response_payload = e.response_payload
                 error_response_data = e.response_data
             elif response is not None and self._audit_policy is HTTPAuditPolicy.GENERIC:
