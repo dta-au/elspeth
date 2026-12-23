@@ -15,6 +15,7 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     WITNESS_ROOT,
     Backlog,
+    ClaimSelector,
     EntryDocument,
     ReviewedClaim,
     SharedDocument,
@@ -226,7 +227,8 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     """Hold the shared claims to the base. They speak for every tool, and no backlog names them.
 
     A shared claim keeps its meaning. To correct or retire one, give the new rule its own name and let it name the
-    old claim that it replaces. No shared claim comes without such a predecessor.
+    old claim that it replaces. A claim about a whole Web answer may be new, because it can hold no difference between
+    paths. Any other shared claim needs such a predecessor.
     """
     raw = _base_blob(repo, merge_base, SHARED_PATH)
     if raw is None:
@@ -243,6 +245,8 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     replaced: set[str] = set()
     for name in sorted(after.keys() - before.keys()):
         old = {replacement.old.claim_id for replacement in after[name].replaces}
+        if not old and after[name].applies is ClaimSelector.WEB_TURN:
+            continue
         if not old or not old <= before.keys() - after.keys():
             raise ValueError(f"new shared claim must replace a removed one: {name}")
         replaced |= old

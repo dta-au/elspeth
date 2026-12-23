@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
@@ -63,9 +64,13 @@ class ExceptionDefinition:
     retirement_condition: str
 
 
+NAMED_TEST = re.compile(r"tests/[\w/]+\.py::\w+")
+
+
 class ClaimSelector(StrEnum):
     GRAPH_MUTATIONS = "graph_mutations"
     WEB_PLANNER_FRAMING = "web_planner_framing"
+    WEB_TURN = "web_turn"
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +330,10 @@ def parse_entry(path: Path) -> EntryDocument:
     return parse_entry_text(path.read_text(encoding="utf-8"), path.stem, source_root=path.parents[3])
 
 
+def names_a_test(text: str) -> bool:
+    return NAMED_TEST.fullmatch(text) is not None
+
+
 def parse_shared(path: Path) -> SharedDocument:
     if path.stem != "shared":
         raise ValueError("shared document has wrong stem")
@@ -419,6 +428,8 @@ def parse_entry_text(
             applies = None
         if (namespace.value == "shared") != (applies is not None):
             raise ValueError("only shared claims use the closed selector")
+        if applies is ClaimSelector.WEB_TURN and (cases or not names_a_test(_string(row["assertion"]))):
+            raise ValueError(f"a claim about a whole Web answer is held by a named test, not by a tool's runs: {claim_id}")
         claims.append(
             ReviewedClaim(
                 claim_id,

@@ -42,6 +42,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     shared_claims_of,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    NAMED_TEST,
     ClaimOwner,
     ClaimSelector,
     EntryDocument,
@@ -60,6 +61,9 @@ from tests.unit.web.composer.tool_dictionary.metadata_rules import METADATA_RULE
 RULES: Mapping[str, ClaimRule] = MappingProxyType({**SHARED_RULES, **GRAMMAR_RULES, **METADATA_RULES})
 _RECIPE = "observe_case"
 _FRAMING = "array"
+# The marks that the default selection leaves out, and those that let a test pass without proving anything.
+DESELECTED = frozenset({"slow", "stress", "performance", "testcontainer", "live_provider", "timing_sensitive"})
+_NOT_RUN = DESELECTED | {"skip", "skipif", "xfail"}
 _CALLS = frozenset({SurfaceCapability.CALLABLE, SurfaceCapability.STAGEABLE, SurfaceCapability.REPLAYABLE})
 
 
@@ -139,6 +143,22 @@ def check_claim_owner(repo: Path, place: str, owner: PythonOwnerRef) -> None:
 def check_claim_owners(repo: Path, place: str, owners: tuple[ClaimOwner, ...]) -> None:
     for owner in owners:
         check_claim_owner(repo, place, owner.ref)
+
+
+def check_named_tests(repo: Path, place: str, claim: ReviewedClaim) -> None:
+    """A test that a claim names has to exist, and nothing may keep it from running in the default selection."""
+    for name in NAMED_TEST.findall(f"{claim.assertion_id} {claim.rule}"):
+        file, _, function = name.partition("::")
+        path = repo / file
+        body = ast.parse(path.read_text(encoding="utf-8")).body if path.is_file() else []
+        found = _defined(body, function)
+        if not isinstance(found, ast.FunctionDef | ast.AsyncFunctionDef) or not function.startswith("test_"):
+            raise ValueError(f"claim names a test that does not exist: {place}: {name}")
+        module_marks = _defined(body, "pytestmark")
+        marked = [*found.decorator_list, *([] if module_marks is None else [module_marks])]
+        marks = {node.attr for part in marked for node in ast.walk(part) if isinstance(node, ast.Attribute)}
+        if marks & _NOT_RUN:
+            raise ValueError(f"claim names a test that is not run: {place}: {name}: {sorted(marks & _NOT_RUN)}")
 
 
 def _check_teaching(tool: str, claim: ReviewedClaim, facts: tuple[SurfaceFacts, ...]) -> None:
@@ -274,7 +294,9 @@ def assess_entries(
     for document in documents:
         for claim in document.claims:
             if isinstance(claim, ReviewedClaim):
-                check_claim_owners(repo, f"{document.namespace.value}/{claim.id}", claim.owners)
+                place = f"{document.namespace.value}/{claim.id}"
+                check_claim_owners(repo, place, claim.owners)
+                check_named_tests(repo, place, claim)
     records = {record.tool: record for record in inventory_records(snapshot, entries)}
     return tuple(
         assess_tool(snapshot, records[entry.namespace], entry, shared, approved_runs(repo, entry.namespace))

@@ -15,3 +15,49 @@ claims:
     assertion: test_identifiable_framing
     applies:
       selector: web_planner_framing
+  - id: turn.call_outside_the_offer
+    kind: refusal
+    ruling: reviewed
+    rule: >-
+      The Web runs a call only if its own request offered the tool. Any other call runs nothing and changes nothing.
+      Its answer has the code tool_not_offered and lists the tools that were offered. An offered call beside it runs.
+      Each tool of the Web's list is refused in the same way:
+      tests/unit/web/composer/test_tool_offer.py::test_loop_refuses_every_tool_when_its_request_did_not_offer_it.
+      A tool that the answer lists runs in the next request:
+      tests/unit/web/composer/test_tool_offer.py::test_loop_runs_a_tool_that_the_refusal_names.
+    implementation_owner:
+      module: elspeth.web.composer.tool_offer
+      qualname: ToolOffer
+    assertion: tests/unit/web/composer/test_tool_offer.py::test_loop_refuses_a_registered_tool_that_its_request_did_not_offer
+    applies:
+      selector: web_turn
+  - id: turn.repeated_failure
+    kind: evidence
+    ruling: reviewed
+    rule: >-
+      After three failed calls of one tool in a row the Web adds one hint to the next request. The hint names the tool.
+      It is stored before that request is sent:
+      tests/unit/web/composer/test_compose_loop_anti_anchor.py::test_anti_anchor_hint_is_durable_before_fourth_call_and_replays_once.
+      Two failures bring no hint:
+      tests/unit/web/composer/test_compose_loop_anti_anchor.py::test_two_identical_failures_do_not_inject_hint.
+      A change that succeeds in between starts the count again:
+      tests/unit/web/composer/test_compose_loop_anti_anchor.py::test_mutation_success_breaks_anchor.
+    implementation_owner:
+      module: elspeth.web.composer.anti_anchor
+      qualname: should_inject_hint
+    assertion: tests/unit/web/composer/test_compose_loop_anti_anchor.py::test_three_identical_arg_error_failures_inject_hint_before_fourth_turn
+    applies:
+      selector: web_turn
+  - id: turn.several_changes
+    kind: effects
+    ruling: reviewed
+    rule: >-
+      While the user approves each change, an answer with more than one pipeline change is refused as a whole. Each of
+      these calls gets the code approval_batch_not_atomic. None of them is applied and no proposal is made. A read in the
+      same answer still runs. One complete change in a later answer makes one proposal.
+    implementation_owner:
+      module: elspeth.web.composer.tool_batch
+      qualname: _approval_containment_refusal
+    assertion: tests/integration/web/composer/test_explicit_approval_containment.py::test_batch_with_two_staged_edits_is_refused_before_effects_then_one_complete_change_stages
+    applies:
+      selector: web_turn

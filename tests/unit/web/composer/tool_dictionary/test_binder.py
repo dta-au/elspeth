@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
+import re
+import tomllib
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -31,10 +33,11 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     ImplementationBasis,
     ObservationBinding,
     ReviewedClaim,
+    parse_shared,
 )
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from tests.unit.web.composer.tool_dictionary import binder, carried_envelope, facts
-from tests.unit.web.composer.tool_dictionary.binder import RULES, check_claim_owner, check_claim_owners
+from tests.unit.web.composer.tool_dictionary.binder import DESELECTED, RULES, check_claim_owner, check_claim_owners, check_named_tests
 from tests.unit.web.composer.tool_dictionary.claim_rules import Facet, Ground
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_claim, sample_entry, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
@@ -43,6 +46,8 @@ from tests.unit.web.composer.tool_dictionary.observations import case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.reference_cases import direct_observations, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+
+_REPO = Path(__file__).parents[5]
 
 _TOOL = ToolId("get_expression_grammar")
 _CLAIMS = {
@@ -249,6 +254,30 @@ async def test_a_wire_constraint_needs_a_record_that_notes_the_breach(live: Regi
 
 
 @pytest.mark.asyncio
+async def test_the_attempt_record_names_what_a_readable_call_asked_for(live: RegistrarSnapshot, tmp_path: Path) -> None:
+    cases, found = ("read", "extra", "array", "repeat"), []
+    for case in cases:
+        observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path / case, _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, "test", observed), _TOOL, case))
+    planner = tuple(found)
+    entry = _entry(planner, {"attempt_recorded": cases})
+    (claim,) = entry.claims
+    assert ClaimRef(_TOOL, claim.id) not in _assess(live, planner, entry).outstanding
+    asked = ["expression.grammar"]
+    # Refused by the tool's schema, by the wire form, unread, and answered.
+    for case, variant, told in (
+        ("extra", "planner.none", [[], []]),
+        ("extra", "planner.openai_strict", [asked, []]),
+        ("array", "planner.none", [asked, []]),
+        ("read", "planner.none", [[], []]),
+        ("extra", "planner.none", [asked, asked]),
+    ):
+        changed = altered(planner, case, variant, lambda step, told=told: step["resources"].update(information=told))
+        with pytest.raises(ValueError, match=f"contradicts {claim.id}: get_expression_grammar/{case}/{variant}"):
+            _assess(live, changed, entry)
+
+
+@pytest.mark.asyncio
 async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_stale(live: RegistrarSnapshot, tmp_path: Path) -> None:
     observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "array"))
     discarded = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")
@@ -394,3 +423,59 @@ def test_each_of_several_owners_has_to_exist() -> None:
     gone = replace(refused, ref=PythonOwnerRef(SymbolRef(audit, "finish_refusal")))
     with pytest.raises(ValueError, match=r"sample/claim: elspeth\.web\.composer\.audit\.finish_refusal"):
         check_claim_owners(repo, "sample/claim", (ran, gone))
+
+
+_OFFER_TESTS = "tests/unit/web/composer/test_tool_offer.py"
+_TIMED_TEST = "tests/unit/web/composer/test_sample.py::test_timed"
+
+
+@pytest.mark.parametrize(
+    ("text", "fault"),
+    [
+        (f"{_OFFER_TESTS}::test_loop_runs_a_tool_its_request_offered", None),
+        (f"{_OFFER_TESTS}::test_loop_runs_every_tool", "does not exist"),
+        ("tests/unit/web/composer/test_absent.py::test_loop_runs_a_tool_its_request_offered", "does not exist"),
+        # A helper of that file, and a name that it only imports.
+        (f"{_OFFER_TESTS}::_run_loop", "does not exist"),
+        (f"{_OFFER_TESTS}::instructed_tools", "does not exist"),
+    ],
+    ids=["present", "no-function", "no-file", "helper", "imported"],
+)
+@pytest.mark.parametrize("place", ["assertion", "rule"])
+def test_a_claim_names_a_test_that_exists(text: str, fault: str | None, place: str) -> None:
+    (sample, *_) = parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml").claims
+    claim = replace(sample, assertion_id=text) if place == "assertion" else replace(sample, rule=f"Held by {text}.")
+    if fault is None:
+        check_named_tests(_REPO, "shared/sample", claim)
+        return
+    with pytest.raises(ValueError, match=fault):
+        check_named_tests(_REPO, "shared/sample", claim)
+
+
+@pytest.mark.parametrize(
+    ("source", "runs"),
+    [
+        ("import pytest\n\ndef test_timed(): ...\n", True),
+        ("import pytest\n\n@pytest.mark.asyncio\nasync def test_timed(): ...\n", True),
+        ("import pytest\n\n@pytest.mark.timing_sensitive\ndef test_timed(): ...\n", False),
+        ("import pytest\n\n@pytest.mark.skipif(True, reason='x')\ndef test_timed(): ...\n", False),
+        ("import pytest\n\npytestmark = [pytest.mark.testcontainer]\n\ndef test_timed(): ...\n", False),
+    ],
+    ids=["plain", "async", "deselected", "skipped", "module-mark"],
+)
+def test_a_claim_names_a_test_that_the_ordinary_run_takes(tmp_path: Path, source: str, runs: bool) -> None:
+    (sample, *_) = parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml").claims
+    path = tmp_path / _TIMED_TEST.partition("::")[0]
+    path.parent.mkdir(parents=True)
+    path.write_text(source, encoding="utf-8")
+    claim = replace(sample, assertion_id=_TIMED_TEST)
+    if runs:
+        check_named_tests(tmp_path, "shared/sample", claim)
+        return
+    with pytest.raises(ValueError, match="names a test that is not run: shared/sample"):
+        check_named_tests(tmp_path, "shared/sample", claim)
+
+
+def test_the_marks_left_out_are_those_of_the_project() -> None:
+    options = tomllib.loads((_REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]["addopts"]
+    assert set(re.findall(r"not (\w+)", options[options.index("-m") + 1])) == DESELECTED

@@ -763,6 +763,14 @@ def test_g4_shared_claim_replacement_refused(tmp_path: Path) -> None:
 
 
 _SHARED_SUCCESSOR = _SHARED_CLAIM.replace("framing.q1b_i", "framing.answered")
+_TURN_TEST = "tests/unit/web/composer/test_tool_offer.py::test_loop_runs_a_tool_its_request_offered"
+_SHARED_TURN = (
+    _SHARED_CLAIM.replace("framing.q1b_i", "turn.offered")
+    .replace("web_planner_framing", "web_turn")
+    .replace("assertion: identifiable_framing", f"assertion: {_TURN_TEST}")
+    .partition("claims:\n")[2]
+)
+_SHARED_TURN_ALONE = "schema_version: 1\nnamespace: shared\nclaims:\n" + _SHARED_TURN
 _SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: framing.q1b_i\n"
 
 
@@ -773,6 +781,8 @@ _SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: 
         (_SHARED_CLAIM.replace("Identifiable framing.", "Any framing."), "shared claim meaning changed"),
         ("schema_version: 1\nnamespace: shared\nclaims: []\n", "shared claims removed without a replacement"),
         (_SHARED_CLAIM + _SHARED_SUCCESSOR.partition("claims:\n")[2], "new shared claim must replace a removed one: framing.answered"),
+        (_SHARED_CLAIM + _SHARED_TURN, None),
+        (_SHARED_TURN_ALONE, "shared claims removed without a replacement"),
         (_SHARED_SUCCESSOR, "new shared claim must replace a removed one: framing.answered"),
         (_SHARED_SUCCESSOR + _SHARED_REPLACES, None),
         (
@@ -780,7 +790,7 @@ _SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: 
             "new shared claim must replace a removed one: framing.answered",
         ),
     ],
-    ids=["same", "reworded", "deleted", "second", "renamed", "replaced", "replaced-but-kept"],
+    ids=["same", "reworded", "deleted", "second", "turn", "turn-instead", "renamed", "replaced", "replaced-but-kept"],
 )
 def test_g4_shared_claims_are_held_to_the_base(tmp_path: Path, current: str, message: str | None) -> None:
     repo, _ = _repo(tmp_path)
@@ -795,6 +805,21 @@ def test_g4_shared_claims_are_held_to_the_base(tmp_path: Path, current: str, mes
         return
     with pytest.raises(ValueError, match=message):
         compare_shared_base(repo, base, parse_shared(path))
+
+
+@pytest.mark.parametrize("change", ["no-test", "with-case"])
+def test_g4_a_claim_about_a_whole_answer_is_held_by_a_named_test(change: str) -> None:
+    text = _SHARED_CLAIM + _SHARED_TURN
+    assert len(parse_entry_text(text, "shared").claims) == 2
+    if change == "no-test":
+        text = text.replace(_TURN_TEST, "offered_calls_run")
+    else:
+        text += (
+            "    cases:\n      - id: read\n        recipe: observe_case\n        assertion: offered\n"
+            "        inputs: {semantic_json: '{}'}\n        observation_bindings: []\n"
+        )
+    with pytest.raises(ValueError, match=r"held by a named test, not by a tool's runs: turn\.offered$"):
+        parse_entry_text(text, "shared")
 
 
 def test_g4_tool_claim_cannot_replace_a_shared_claim() -> None:

@@ -28,6 +28,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     Backlog,
     BacklogMember,
     Basis,
+    ClaimSelector,
     EntryDocument,
     FindingBasis,
     ImplementationBasis,
@@ -65,7 +66,8 @@ def test_live_universe_and_inventory() -> None:
     assert {evaluate_inventory(record, None).verdict for record in records} == {InventoryVerdict.INVENTORY_ONLY}
     audit = next(record for record in records if record.tool.value == "get_audit_info")
     assert len(audit.members) == 7
-    assert [claim.id for claim in parse_shared(ENTRIES / "shared.yaml").claims] == ["framing.q1b_i"]
+    shared = parse_shared(ENTRIES / "shared.yaml").claims
+    assert [claim.id for claim in shared if claim.applies is not ClaimSelector.WEB_TURN] == ["framing.q1b_i"]
 
 
 @pytest.mark.parametrize("family", ("declared", "async_names", "mcp", "planner"))
