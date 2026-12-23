@@ -12,11 +12,12 @@ import pytest
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.tools import _dispatch
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.tools.generation import ProofNotApplicable
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from tests.helpers import tool_calls
 from tests.unit.web.composer.test_pipeline_planner import (
     _custody,
     _empty_state,
@@ -60,7 +61,7 @@ def test_dispatch_preserves_operation_context_and_authority(
 
     monkeypatch.setattr(BoundToolCall, "run", observe)
     try:
-        result = _dispatch.execute_tool(
+        result = tool_calls.execute_tool(
             "get_pipeline_state",
             {},
             _empty_state(),
@@ -96,10 +97,15 @@ async def test_planner_preserves_authority_through_discovery_and_inline_publicat
     discovery = pipeline_planner.execute_discovery_tool_with_context
 
     def observe(
-        tool_name: str, arguments: dict[str, Any], state: pipeline_planner.CompositionState, request_context: ToolContext
+        tool_name: str,
+        arguments: dict[str, Any],
+        state: pipeline_planner.CompositionState,
+        request_context: ToolContext,
+        *,
+        admission: AdmissionCapture,
     ) -> ToolResult:
         observed.append(request_context)
-        return discovery(tool_name, arguments, state, request_context)
+        return discovery(tool_name, arguments, state, request_context, admission=admission)
 
     monkeypatch.setattr(pipeline_planner, "execute_discovery_tool_with_context", observe)
     try:

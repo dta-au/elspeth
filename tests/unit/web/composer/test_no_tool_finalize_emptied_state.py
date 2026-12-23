@@ -16,7 +16,7 @@ import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_messages import AssistantMessage
-from elspeth.web.composer.audit import begin_dispatch, finish_arg_error, finish_success
+from elspeth.web.composer.audit import finish_arg_error, finish_success
 from elspeth.web.composer.no_tool_policy import AssistantTextSegment, TrustedSystemNoticeSegment, visible_message_segments
 from elspeth.web.composer.protocol import ComposerHistoryMessage, ComposerResult
 from elspeth.web.composer.service import ComposerServiceImpl
@@ -32,6 +32,7 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.sessions.routes import _composer_chat_history
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer._helpers import _empty_state, _make_settings, _mock_catalog
 
 _PROSE = "Done. I removed the source and the output battery_out, so the pipeline is empty again."

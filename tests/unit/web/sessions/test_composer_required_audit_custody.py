@@ -8,7 +8,7 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.diagnostic_evidence import DIAGNOSTIC_EVIDENCE_KIND, ComposerDiagnosticEvidence
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -19,6 +19,7 @@ from elspeth.web.required_work import (
 )
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes import _helpers
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.sessions.test_token_usage_adapters import _call, _quota_service
 
 
@@ -59,9 +60,9 @@ async def test_required_audit_owner_prepares_and_joins_actual_sql(tmp_path, monk
         )
     call = _call()
     invocation = finish_success(
-        begin_dispatch(str(uuid4()), "list_sources", {}, version_before=0, actor="composer-web:user:alice"),
+        begin_dispatch(str(uuid4()), "list_sources", {}, version_before=1, actor="composer-web:user:alice"),
         result_payload={"success": True},
-        version_after=0,
+        version_after=1,
     )
     if helper == "llm":
         operation = _helpers._persist_llm_calls(

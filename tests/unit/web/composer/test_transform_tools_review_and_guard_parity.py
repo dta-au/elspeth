@@ -40,7 +40,6 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools import ToolResult, transforms
 from elspeth.web.composer.tools._common import REVIEW_RECONCILIATION_FAILURE_PREFIX, ToolContext
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
 from elspeth.web.dependencies import create_catalog_service
@@ -55,6 +54,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer import test_splice_transform_tool as splice_fixtures
 from tests.unit.web.test_interpretation_state import _gate, _llm, _passthrough, _state, _web_scrape
 

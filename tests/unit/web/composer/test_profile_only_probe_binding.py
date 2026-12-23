@@ -39,7 +39,6 @@ from elspeth.web.composer._validation_probe import prepare_validation_probe_opti
 from elspeth.web.composer.source_demand import backtraced_source_demand
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate, _finalize_completed_incremental_mutation
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginId
@@ -50,6 +49,7 @@ from elspeth.web.plugin_policy.profiles import (
     OperatorProfileRegistry,
     RuntimeWebPluginConfig,
 )
+from tests.helpers.tool_calls import execute_tool, open_call
 from tests.unit.web.composer.test_planner_authoring_aids import (
     _catalog_with_llm_source,
     _compiler_manager_with_llm_source,
@@ -607,7 +607,14 @@ def test_authored_control_after_a_profile_only_node_passes_without_rewriting(tmp
     arguments = _with_authored_controls(_content_safety_before_llm_candidate(), llm_id="assess_ticket")
 
     admitted = asyncio.run(
-        _finalize_complete_set_pipeline_candidate(arguments, _empty_state(), context, plugin_snapshot=snapshot, policy_catalog=view)
+        _finalize_complete_set_pipeline_candidate(
+            arguments,
+            _empty_state(),
+            context,
+            plugin_snapshot=snapshot,
+            policy_catalog=view,
+            admission=open_call("set_pipeline", _empty_state(), context),
+        )
     )
 
     assert admitted.candidate.acceptable, admitted.candidate.result.to_dict()["validation"]["errors"]

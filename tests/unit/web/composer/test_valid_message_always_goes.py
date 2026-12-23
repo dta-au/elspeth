@@ -25,6 +25,7 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _composer_service_with_session
 from tests.unit.web.composer._large_graph import (
     LARGE_GRAPH_NODE_COUNT,
@@ -87,7 +88,8 @@ async def _compose(
 ) -> Any:
     results = iter(range(2, 100))
 
-    def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **_kwargs: Any) -> ToolResult:
+    def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         version = next(results)
         updated = replace(current, metadata=PipelineMetadata(name=f"v{version}"), version=version)
         return ToolResult(

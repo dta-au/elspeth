@@ -17,7 +17,7 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge requires explicit enrollment. The session epoch moves to 83
+Payload purge requires explicit enrollment. The session epoch moves to 84
 and the Landscape epoch moves to 54. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
@@ -192,7 +192,23 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 83 and Landscape epoch 54.** Sessions epoch 83 records
+- **Sessions epoch 84 and Landscape epoch 54.** Sessions epoch 84 records
+  the operation that every completed web Composer tool call was admitted as.
+  Private tool records use `composer.private-tool-evidence.v2` and describe
+  that operation in `admission`. Stored tool records, pipeline dispatch
+  records and `composer_tool_effect_receipts` name it with the new
+  `admission_reference`. Every successful call has a reference. It is null
+  for a call that was refused before its arguments were read, or that never
+  completed. A stored call that only staged a proposal carries
+  `staged_proposal_id`.
+  A pending proposal keeps the admission of the call that made it
+  (`tool_proposal_created.v2`) or its reference
+  (`pipeline_proposal_created.v4`). Accepting an ordinary proposal runs only
+  that same change, and its accepted or automatically rejected record keeps
+  the operation the acceptance ran. The proposal events API omits this
+  evidence. Keep earlier private evidence with the application that recorded
+  it for reinspection.
+  Do not reconstruct admission from old arguments. Epoch 83 records
   the tools required by each post-call hint and omits hints from stored
   source and sink inventories. Epoch 82 records shared pipeline imports,
   their files and publication attempts in `shared_imports`,
@@ -201,9 +217,10 @@ or an image.
   (`composer_tool_effect_receipts`) introduced in epoch 80 and the two
   indexed keys for replaying private Composer evidence introduced in epoch 81.
   ELSPETH refuses Sessions stores from earlier releases on open. It also
-  refuses epoch-80, epoch-81 and epoch-82 stores from earlier 0.8.21 builds.
+  refuses epoch-80, epoch-81, epoch-82 and epoch-83 stores from earlier
+  0.8.21 builds.
   Preserve the old store with the application that recorded it and provision
-  a new epoch-83 Sessions store. There is no migration. Start new conversations
+  a new epoch-84 Sessions store. There is no migration. Start new conversations
   in the new store.
 - **Update Composer clients and custom plugins.** The `list_sources` and
   `list_sinks` tools omit `composer_hints`. Request hints for the chosen
@@ -474,7 +491,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 | Scope | Previous value | 0.8.21 value |
 |---|---|---|
 | Tool | `SCHEMA_VALIDATION` | `schema_validation` |
-| Tool and planner | `DISCOVERY_ONLY` | `discovery_only` |
+| Tool | `DISCOVERY_ONLY` | `discovery_only` |
 | Tool | `DUPLICATE_RESOLVED_INTERPRETATION` | `duplicate_resolved_interpretation` |
 | Tool | `RATE_CAP_PER_TERM` | `rate_cap_per_term` |
 | Tool | `RATE_CAP_PER_SESSION_DAY` | `rate_cap_per_session_day` |
@@ -524,6 +541,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Scripts: `scripts/worktree-cleanup.sh --execute --delete-branches` now refuses to run (exit 2) unless `--branch` or `--path` names what to delete; an unfiltered dry run still previews worktree removals and notes that branch deletion needs a filter. An IGNORED worktree shows `-` under AHEAD and its item count on the holds line, and an ignored directory that contains only directories no longer holds a tree.
 - Scripts: `scripts/worktree-cleanup.sh` now counts a branch as landed only when its tip is reachable from the base and off the base's first-parent chain. A branch cut from the line with no commits of its own (or landed by fast-forward) now classifies FRESH and is kept; a fast-forward landing is removed only with a `--superseded` verdict. Merged local branches with no worktree are listed as LANDED-REF and are deleted only when named with `--branch` together with `--delete-branches --execute`.
 - Scripts: the contracts check refuses to run unless given a census base (`--census-base REF`) or told to skip the increase-reason ratchet (`--no-census-base`). The full-suite gate's contracts stage passes the merge base with `refs/remotes/origin/main`, as CI does, and fails if it cannot resolve it. The pre-commit hook skips the ratchet explicitly.
+- The 55 Composer tools are listed in `config/cicd/composer-tool-contracts/`, one file per tool, and CI refuses a tool
+  that is not in the list. No tool has a tested contract yet: all 55 are open in
+  `config/cicd/composer-tool-contract-backlog.yaml`.
+- A Composer tool call runs only when its tool was in the list sent with that provider request. A call to any other name, including a name that does not exist, is answered with `error_code: "tool_not_offered"` and the tools offered in that request; it is recorded as an argument error in the new `tool_not_offered` category, changes nothing, and the turn or the planning continues within its existing limits; for the planner, identical refused calls in one answer count once towards them. Its arguments are stored as the marker `tool_not_offered`. The planner code `DISCOVERY_ONLY` is removed. Update saved filters that look for such calls under the status `failed` or that planner code: the record is `arg_error` with that category on both paths.
 - Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
 - Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
 - **Read CLI diagnostics from stderr in JSON mode.** Standard output carries
@@ -766,8 +787,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The LLM-audit messages view now shows stored END advisor review passes that made three provider attempts (a
   size resend after two ordinary attempts). The view's accepted values now come from the same definitions the
   pass record and response schema use.
-- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate call ID, invalid
-  arguments or an unusable control call), instead of ending the turn at once.
+- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate or already used
+  call ID, invalid arguments or an unusable control call), instead of ending the turn at once. This now covers
+  ordinary editing turns as well as the planner.
+- Composer: a pipeline proposed for approval can be accepted after the turn that proposed it was interrupted.
+  Accepting it used to fail with a server error each time.
+- Composer: a file named by a pending change is kept until the change is accepted or rejected, whichever tool
+  proposed the change.
 - Composer: on an escape-hatch turn, a refused admission (a credential in the model's reply, an invalid thinking
   state, or a refused chargeable admission) is reported as that refusal instead of as an exhausted repair budget.
 - Composer: persisted tool responses keep the error codes `connection_label_invalid` and `contract_probe_failed` in

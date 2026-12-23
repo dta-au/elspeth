@@ -16,7 +16,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
-from elspeth.web.composer.audit import begin_dispatch, finish_arg_error
+from elspeth.web.composer.audit import finish_arg_error
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.composer.hint_projection import (
@@ -26,13 +26,14 @@ from elspeth.web.composer.hint_projection import (
     project_wire_result,
 )
 from elspeth.web.composer.planner_authoring_aids import planner_plugin_contract
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
+from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, StoredToolInvocation
 from elspeth.web.composer.tool_error_payloads import unknown_tool_response_redaction
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions._persist_payload import RedactedToolRow
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import _composer_chat_history, _message_response
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.sessions.test_token_usage_adapters import _quota_service
 
 
@@ -443,14 +444,16 @@ async def test_advisor_refuses_earlier_result_before_sending_request(tmp_path, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("writer", ["dispatch", "unwind", "settlement"])
 @pytest.mark.parametrize("name", ["list_sources", "inspect_prompt_targets"], ids=["success", "refusal"])
-async def test_invocation_only_writers_reload_with_result_variant(visible_writer, writer, name):
+async def test_invocation_only_writers_reload_with_result_variant(visible_writer, writer, name, tmp_path):
     from elspeth.web.sessions.composer_turn import _turn_audit_cohort_drafts
+    from elspeth.web.sessions.engine import create_session_engine
     from elspeth.web.sessions.routes._helpers import _persist_tool_invocations, _persist_turn_audit_cohort
     from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
 
     service, session, _, holder = visible_writer
     context = holder["context"]
-    _, invocation = await _web_dispatch(name, node_id="missing" if name == "inspect_prompt_targets" else None)
+    _, invocation = await _web_dispatch(name, node_id="missing" if name == "inspect_prompt_targets" else None, session_id=str(session.id))
+    assert invocation.admission is not None
     if writer == "dispatch":
         await _persist_tool_invocations(
             service, session.id, (invocation,), None, plugin_crash_pending=True, required_audit=True, session_operation_context=context
@@ -478,6 +481,14 @@ async def test_invocation_only_writers_reload_with_result_variant(visible_writer
         )
         await service.add_messages_atomic(session.id, drafts, writer_principal="compose_loop", session_operation_context=context)
 
+    reader = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    try:
+        with reader.connect() as connection:
+            calls = connection.scalars(select(chat_messages_table.c.tool_calls).where(chat_messages_table.c.session_id == str(session.id)))
+            (receipt,) = (item for group in calls for item in group or () if item["_kind"] == "audit")
+    finally:
+        reader.dispose()
+    assert StoredToolInvocation.from_envelope(receipt).admission_reference == invocation.admission.reference
     await _assert_retained_invocation_reaches_hatch(service, session, context, name, success=name == "list_sources")
 
 
@@ -499,6 +510,7 @@ async def _assert_retained_invocation_reaches_hatch(service, session, context, n
         (event,) = (event for event in json.loads(projected.provider_json)["events"] if event.get("tool_name") == name)
         assert event["content_ref"] == "legacy_invocations[0].result_canonical"
         (canonical,) = event["legacy_invocations"]
+        assert "admission_" not in projected.provider_json
         assert canonical["result_variant"] == ToolResultVariant.COMPLETED.value
         assert json.loads(canonical["result_canonical"])["success"] is success
 

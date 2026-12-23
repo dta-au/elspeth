@@ -8,7 +8,7 @@ from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
-from elspeth.web.composer.tools._dispatch import execute_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
 

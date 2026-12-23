@@ -20,6 +20,7 @@ from elspeth.web.composer.prompt_guard_rendering import json_argument_content_pa
 from elspeth.web.composer.prompts import build_messages
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -89,7 +90,7 @@ def _tool_messages(options):
     response = _response(("emit_pipeline_proposal", {}))
     response.choices[0].message.tool_calls[0].function.arguments = arguments
     message, calls = _parse_response_tool_calls(
-        response, max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset({"emit_pipeline_proposal"})
+        response, max_tool_calls=1, dialect=ToolContractDialect.NONE, offer=ToolOffer(("emit_pipeline_proposal",))
     )
     return [_assistant_tool_calls_message(message, calls), UserMessage(_USER)]
 

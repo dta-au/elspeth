@@ -34,12 +34,12 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools import transforms
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
-from elspeth.web.composer.tools._dispatch import execute_tool as dispatch_tool
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import pending_execution_interpretation_sites
 from elspeth.web.plugin_policy.models import PluginId, PluginUnavailableReason
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool as dispatch_tool
 from tests.unit.web.composer import test_transform_rejection_contracts as rejection_fixtures
 from tests.unit.web.composer import test_transform_tools_review_and_guard_parity as review_fixtures
 from tests.unit.web.composer.test_tools import (

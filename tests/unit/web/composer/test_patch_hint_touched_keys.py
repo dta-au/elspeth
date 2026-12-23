@@ -23,10 +23,11 @@ from elspeth.plugins.sources.json_source import JSONSource
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import ToolContext, ToolResult, execute_tool
+from elspeth.web.composer.tools import ToolContext, ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 
 Surface = Literal["handler", "dispatch"]
 _FIXED_SCHEMA = {"mode": "fixed", "fields": ["text: str"]}
