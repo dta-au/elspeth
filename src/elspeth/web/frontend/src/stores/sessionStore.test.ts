@@ -2550,20 +2550,17 @@ describe("sessionStore", () => {
       expect(useSessionStore.getState().compositionState?.id).toBe("10000000-0000-4000-8000-000000000003");
     });
 
-    it.each([
-      ["proposal_base_state_changed", "Rebase required."],
-      ["proposal_from_earlier_version", "This proposal was made by an earlier version of ELSPETH."],
-    ])("retires a proposal refused as %s even while its lifecycle is pending", async (errorType, detail) => {
+    it("retires a confirmed stale-base proposal even while its lifecycle is pending", async () => {
       const api = await import("@/api/client");
       const proposal = makeCompositionProposal({ base_state_id: "10000000-0000-4000-8000-000000000001" });
       vi.mocked(api.acceptCompositionProposal).mockRejectedValue({
-        status: 409, error_type: errorType, detail,
+        status: 409, error_type: "proposal_base_state_changed", detail: "Rebase required.",
       });
       vi.mocked(api.fetchCompositionProposals).mockResolvedValue([proposal]);
       useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: "20000000-0000-4000-8000-000000000001", compositionProposals: [proposal], compositionState: makeCompositionState(2) });
       await useSessionStore.getState().acceptProposal(proposal.id);
       expect(useSessionStore.getState().staleProposalIds).toContain(proposal.id);
-      expect(useSessionStore.getState().error).toBe(detail);
+      expect(useSessionStore.getState().error).toBe("Rebase required.");
     });
 
     it("keeps the newest proposal snapshot when reads complete in reverse order", async () => {

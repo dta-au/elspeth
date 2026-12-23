@@ -132,7 +132,6 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     (compose.PROPOSALS, "accept_composition_proposal", "if not qualification.eligible:", "if False:"),
     (compose.PROPOSALS, "accept_composition_proposal", "validate_arguments=True", "validate_arguments=False"),
     (compose.PROPOSALS, "accept_composition_proposal", "expected=proposal_authority.admission", "expected=None"),
-    (compose.PROPOSALS, "accept_composition_proposal", "'proposal_from_earlier_version'", "'proposal_argument_invalid'"),
     (
         compose.PROPOSALS,
         "accept_composition_proposal",

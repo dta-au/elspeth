@@ -326,15 +326,13 @@ async function reconcileProposalConflict(
   isCurrent: () => boolean,
 ): Promise<void> {
   if (!isCurrent()) return;
-  // The server will not accept either proposal, although each stays pending until it is rejected.
-  const cannotBeAccepted =
-    error.error_type === "proposal_base_state_changed" || error.error_type === "proposal_from_earlier_version";
-  if (cannotBeAccepted && isCurrent()) {
+  const confirmedStaleBase = error.error_type === "proposal_base_state_changed";
+  if (confirmedStaleBase && isCurrent()) {
     useSessionStore.setState((state) => ({
       staleProposalIds: Array.from(new Set([...state.staleProposalIds, proposalId])),
     }));
   }
-  // Contention alone cannot retire a proposal. Only one of these named refusals or
+  // Contention alone cannot retire a proposal. Only a named base refusal or
   // an authoritative lifecycle read may disable acceptance.
   const snapshot = beginProposalSnapshot();
   try {
@@ -342,7 +340,7 @@ async function reconcileProposalConflict(
     if (!isCurrent() || !snapshot.isCurrent()) return;
     useSessionStore.setState((state) => ({
       compositionProposals: snapshot.reconcile(state.compositionProposals, proposals),
-      staleProposalIds: !cannotBeAccepted && proposals.some(
+      staleProposalIds: !confirmedStaleBase && proposals.some(
         (proposal) => proposal.id === proposalId && proposal.status === "pending",
       )
         ? state.staleProposalIds

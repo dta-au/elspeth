@@ -40,7 +40,6 @@ from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPlug
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel, UpdateBlobArgumentsModel
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import admitted_arguments
 from elspeth.web.composer.tools.admitted_arguments import project_admitted_arguments
 from elspeth.web.composer.tools.blobs import BlobIdArgumentsModel
 from elspeth.web.composer.tools.transforms import _SetMetadataArgumentsModel
@@ -512,6 +511,7 @@ _CREATION_CHANGES: dict[str, Callable[[AdmittedOperation], AdmittedOperation]] =
     "another-session": lambda op: replace(op, scope=replace(op.scope, subject_hash=stable_hash({"session_scope": f"session:{uuid4()}"}))),
     "another-base": lambda op: replace(op, scope=replace(op.scope, content_hash="0" * 64)),
     "another-tool": lambda op: replace(op, tool_name="remove_node"),
+    "another-arguments": lambda op: replace(op, arguments_hash="0" * 64),
 }
 
 
@@ -536,61 +536,9 @@ async def test_acceptance_refuses_a_substituted_admission_before_any_effect(
         assert _graph(ws) == before
 
 
-def _install_later_build(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give every argument model one more supplied path, as a later build with changed arguments would."""
-    supplied = admitted_arguments._supplied_paths
-
-    def changed(value: Any, prefix: Any = ()) -> Any:
-        yield from supplied(value, prefix)
-        if prefix == ():
-            yield ("later_field",)
-
-    monkeypatch.setattr(admitted_arguments, "_supplied_paths", changed)
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["set_metadata", "update_blob"])
-async def test_a_proposal_from_an_earlier_version_is_refused_and_can_be_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str
-) -> None:
-    async with _workspace(tmp_path, monkeypatch) as ws:
-        _result, proposal = await _staged(ws, tool_name)
-        before = _graph(ws)
-        _install_later_build(monkeypatch)
-        for _attempt in range(2):
-            refused = _accept(ws, proposal)
-            assert refused.status_code == 409, refused.text
-            detail = refused.json()["detail"]
-            assert (detail["error_type"], detail["tool_name"]) == ("proposal_from_earlier_version", tool_name)
-            assert "earlier version" in detail["detail"]
-            assert "again" in detail["detail"]
-        assert _graph(ws) == before
-        (listed,) = await ws.sessions.list_composition_proposals(ws.session.id)
-        assert listed.status == "pending"
-        rejected = ws.client.post(f"/api/sessions/{ws.session.id}/proposals/{proposal.id}/reject", json={})
-        assert rejected.status_code == 200, rejected.text
-        assert rejected.json()["status"] == "rejected"
-        assert _graph(ws) == before
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", list(_CREATION_CHANGES))
-async def test_an_earlier_version_does_not_excuse_any_other_difference(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
-    async with _workspace(tmp_path, monkeypatch) as ws:
-        _result, proposal = await _staged(ws, "set_metadata")
-        _rewrite_creation(ws, proposal, lambda payload: _substitute(payload, _CREATION_CHANGES[change](_stored(payload))))
-        before = _graph(ws)
-        _install_later_build(monkeypatch)
-        with pytest.raises(AuditIntegrityError):
-            _accept(ws, proposal)
-        assert _graph(ws) == before
-
-
-@pytest.mark.asyncio
-async def test_a_later_version_finishes_a_file_change_that_already_happened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The earlier version ran the recorded change, so only its settlement is left to do."""
+async def test_acceptance_finishes_a_file_change_that_already_happened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first attempt ran the recorded change, so only its settlement is left to do."""
     async with _workspace(tmp_path, monkeypatch) as ws:
         _result, proposal = await _staged(ws, "update_blob")
 
@@ -601,30 +549,10 @@ async def test_a_later_version_finishes_a_file_change_that_already_happened(tmp_
             stop.setattr(ws.sessions, "accept_composition_proposal", interrupted)
             assert _accept(ws, proposal, client=ws.quiet_client).status_code == 500
         changed = _graph(ws)[1]
-        _install_later_build(monkeypatch)
         monkeypatch.setattr("elspeth.web.sessions.routes.composer.proposals.execute_tool", None)
         accepted = _accept(ws, proposal)
         assert accepted.status_code == 200, accepted.text
         assert _graph(ws)[1] == changed
-
-
-@pytest.mark.asyncio
-async def test_a_later_version_accepts_a_staged_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A pipeline is stored whole after preparation, and the stored pipeline is what binds its acceptance."""
-    async with _workspace(tmp_path, monkeypatch) as ws:
-        _result, proposal = await _staged(ws, "set_pipeline")
-        _install_later_build(monkeypatch)
-        accepted = _accept(ws, proposal)
-        assert accepted.status_code == 200, accepted.text
-
-
-@pytest.mark.asyncio
-async def test_a_later_version_recovers_an_interrupted_pipeline_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    async with _workspace(tmp_path, monkeypatch) as ws, _interrupted_settlement(ws, monkeypatch) as (proposal, executions):
-        _install_later_build(monkeypatch)
-        recovered = _accept(ws, proposal)
-        assert recovered.status_code == 200, recovered.text
-        assert executions == ["set_pipeline"]
 
 
 @pytest.mark.asyncio

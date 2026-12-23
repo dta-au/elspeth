@@ -386,7 +386,7 @@ def _source3_local_transfers(units):
 _REVIEWED_METHOD_SHAPES = {
     TURN: "6ea36551ab848b669c71227179a102cb68953443457cccb24027094cc5181bc9",
     SERVICE: "169a39bc1eb1b7061c75cb37bea9a2db22ed0f68f3243121c91a9b28750d43f1",
-    PROPOSALS: "c4cf3fa48e2c3edd4ad441e8dd81303da3b29e767007416ed8931863c23ed117",
+    PROPOSALS: "3bb64235c1aeaa4ae8affbee85156cafb7af9f1916d87106c78ed8b93d647e6d",
     SETTLEMENT: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
 }
 _REVIEWED_ANNOTATIONS = {TURN: frozenset({"assistant_write", "parent_assistant_id"})}

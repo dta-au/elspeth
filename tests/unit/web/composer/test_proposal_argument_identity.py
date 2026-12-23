@@ -1,4 +1,4 @@
-"""A pending proposal survives an upgrade only while its tool reads the stored arguments the same way."""
+"""A change in how a tool reads its stored arguments raises the Sessions epoch."""
 
 from __future__ import annotations
 
@@ -96,12 +96,9 @@ _PINNED: dict[str, str] = {
     "wire_secret_ref": "a82d6901ae6babe22c5cba811711362b8ead248f5c0c522076e7de7240ef84fa",
 }
 
-_REFUSED = "will be refused with proposal_from_earlier_version and must be asked for again"
-# A pipeline is stored whole after preparation and is not compared with what the model sent.
-_REINTERPRETED = "will be accepted with the new reading"
 _CHANGED = (
-    "{tool} now reads the same stored arguments differently. Pending {tool} proposals from earlier builds {effect}. "
-    "Say so in the upgrade notes in CHANGELOG.md (the Sessions epoch entry), then pin {digest}."
+    "{tool} now reads the same stored arguments differently. Raise SESSION_SCHEMA_EPOCH, "
+    "name the new epoch in the upgrade notes, then pin {digest}."
 )
 
 
@@ -144,4 +141,4 @@ def test_every_proposal_eligible_tool_and_argument_model_is_pinned() -> None:
 def test_a_proposal_eligible_tool_keeps_the_identity_of_its_stored_arguments(tool: str) -> None:
     model = _DECLARATIONS_BY_NAME[tool].binding.model
     digest = stable_hash([project_admitted_arguments(model.model_validate(call)).to_dict() for call in _CALLS[tool]])
-    assert digest == _PINNED[tool], _CHANGED.format(tool=tool, digest=digest, effect=_REINTERPRETED if tool == "set_pipeline" else _REFUSED)
+    assert digest == _PINNED[tool], _CHANGED.format(tool=tool, digest=digest)

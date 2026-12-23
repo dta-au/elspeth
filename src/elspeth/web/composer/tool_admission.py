@@ -20,10 +20,6 @@ if TYPE_CHECKING:
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
 
-class EarlierVersionOperationError(Exception):
-    """The recorded change is intact, but this version reads its stored arguments differently."""
-
-
 def require_accepted_change(expected: AdmittedOperation, actual: AdmittedOperation) -> None:
     """Refuse an execution that is not the change its proposal recorded.
 
@@ -191,11 +187,7 @@ class AdmissionCapture:
         self._operation = AdmittedOperation(self.tool_name, arguments_hash, self.scope)
         self._admitted_arguments = arguments
         if self._expected is not None:
-            # The owner verified the stored arguments. A different meaning alone comes from a
-            # changed argument model; any other difference is an integrity failure.
-            require_accepted_change(self._expected, replace(self._operation, arguments_hash=self._expected.arguments_hash))
-            if arguments_hash != self._expected.arguments_hash:
-                raise EarlierVersionOperationError
+            require_accepted_change(self._expected, self._operation)
         return self._operation
 
     def _not_canonical(self, expected: str, error: CanonicalizationError) -> ToolArgumentError:

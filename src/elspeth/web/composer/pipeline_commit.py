@@ -614,8 +614,7 @@ async def prepare_pipeline_proposal_commit(
         raise AuditIntegrityError("pipeline commit candidate was built without its admission")
     if recovery is not None:
         # The dispatch ran under this proposal's own call ID, and the service matched its arguments
-        # with the proposal. The same base and the same resulting pipeline make it this acceptance,
-        # whichever version of ELSPETH ran it.
+        # with the proposal. The same base and the same resulting pipeline make it this acceptance.
         if recovery.version_before != current_state.version:
             raise AuditIntegrityError("recovered pipeline dispatch started from another base")
         if candidate_hash != recovery.executor_content_hash:

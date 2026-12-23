@@ -172,13 +172,8 @@ or an image.
   (`pipeline_proposal_created.v4`). Accepting an ordinary proposal runs only
   that same change, and its accepted or automatically rejected record keeps
   the operation the acceptance ran. The proposal events API omits this
-  evidence.
-  Accept or reject pending proposals before installing a later build that
-  changes a Composer tool's arguments. Such a build answers 409 with
-  `proposal_from_earlier_version` when you accept one. Ask for the change
-  again and reject the old proposal. Pending pipeline proposals are not
-  refused for this reason, because the whole prepared pipeline is stored. Keep earlier
-  private evidence with the application that recorded it for reinspection.
+  evidence. Keep earlier private evidence with the application that recorded
+  it for reinspection.
   Do not reconstruct admission from old arguments. Epoch 83 records
   the tools required by each post-call hint and omits hints from stored
   source and sink inventories. Epoch 82 records shared pipeline imports,

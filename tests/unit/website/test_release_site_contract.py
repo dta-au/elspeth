@@ -61,7 +61,6 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     assert "Epoch 83 records the tools required by each post-call hint" in upgrade
     assert "`composer.private-tool-evidence.v2`" in upgrade
     assert "`admission_reference`" in upgrade
-    assert "`proposal_from_earlier_version`" in upgrade
     assert "Epoch 82 records shared pipeline imports, their files and publication attempts" in upgrade
     assert "two indexed keys for replaying private Composer evidence introduced in epoch 81" in upgrade
     assert "retains the Composer tool effect receipt table" in upgrade

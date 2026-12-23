@@ -1015,12 +1015,6 @@ async with ...:
                 ),
                 state=legacy_cancellations,
             )
-        except EarlierVersionOperationError as earlier_version:
-            legacy_cancellations.raise_if_requested()
-            raise HTTPException(
-                status_code=409,
-                detail={"error_type": "proposal_from_earlier_version", "detail": ..., "tool_name": proposal.tool_name},
-            ) from earlier_version
         except ToolArgumentError as argument_error:
             durable_transition = await _reject_legacy_proposal_refusal(
                 service,
