@@ -143,6 +143,7 @@ from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.deployment_profiles import deployment_startup_profile, read_platform_identity, resolve_instance_id
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.recovery import RunRecoveryCoordinator, is_retryable_recovery_failure
+from elspeth.web.execution.recovery_requests import EarlyRecoveryPasses
 from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
@@ -474,6 +475,45 @@ failure surfaces at lifespan shutdown instead of being absorbed every
 interval forever."""
 
 
+# How long after an early recovery pass a run it could not decide is looked at
+# once more. An engine seat whose holder vanished stays live for one liveness
+# window after its last heartbeat; 5 s covers the pass that finds it lapsed.
+_EARLY_PASS_RETRY_SECONDS = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS + 5.0
+
+
+async def _early_recovery_passes_until(due: float, coordinator: RunRecoveryCoordinator, early_passes: EarlyRecoveryPasses) -> None:
+    """Make the recovery passes that are asked for, until the loop's clock reaches ``due``.
+
+    A run an early pass could not decide gets one more early pass, after
+    ``_EARLY_PASS_RETRY_SECONDS``; after that it waits for the periodic pass.
+    A failure the periodic task would retry is logged and left to that task,
+    and does not count towards its limit; any other failure ends the task as
+    it would in a periodic pass.
+    """
+    import structlog
+
+    slog = structlog.get_logger()
+    loop = asyncio.get_running_loop()
+    retry_at: dict[str, float] = {}
+    while (now := loop.time()) < due:
+        wake = min([due, *retry_at.values()])
+        named = await early_passes.wait(max(0.0, wake - now))
+        retried = {run_id for run_id, at in retry_at.items() if at <= loop.time()}
+        if not named and not retried:
+            continue
+        for run_id in retried:
+            del retry_at[run_id]
+        try:
+            undecided = await coordinator.recover()
+        except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as failure:
+            if not is_retryable_recovery_failure(failure):
+                raise
+            slog.warning("early_recovery_pass_failed", exc_class=type(failure).__name__)
+            undecided = named
+        for run_id in named & undecided:
+            retry_at[run_id] = loop.time() + _EARLY_PASS_RETRY_SECONDS
+
+
 async def _periodic_orphan_cleanup(
     session_service: SessionServiceImpl,
     execution_service: ExecutionServiceImpl,
@@ -484,12 +524,14 @@ async def _periodic_orphan_cleanup(
     landscape_url: str | None = None,
     create_tables: bool = True,
     recovery_coordinator: RunRecoveryCoordinator | None = None,
+    early_passes: EarlyRecoveryPasses | None = None,
 ) -> None:
     """Periodically recover runs whose durable owners have expired.
 
     Production supplies the coordinator, which classifies Landscape truth
     before any terminal projection. Local worker exclusion avoids reclaiming
     a thread during its final unwind; durable fences decide replica ownership.
+    Between periodic passes it makes the passes ``early_passes`` asks for.
     """
     import structlog
 
@@ -497,7 +539,10 @@ async def _periodic_orphan_cleanup(
     consecutive_failures = 0
     archive_cleanup_failures = 0
     while True:
-        await asyncio.sleep(interval_seconds)
+        if recovery_coordinator is None or early_passes is None:
+            await asyncio.sleep(interval_seconds)
+        else:
+            await _early_recovery_passes_until(asyncio.get_running_loop().time() + interval_seconds, recovery_coordinator, early_passes)
         cancelled = 0
         live_run_ids: frozenset[str] = frozenset()
         archive_cap_original: OSError | None = None
@@ -1230,6 +1275,8 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             # its engine names the driver for judging a failed observation.
             audit_engine=share_grants.db.engine,
         )
+        early_passes = EarlyRecoveryPasses()
+        execution_service.connect_run_recovery(early_passes=early_passes, audit_engine=share_grants.db.engine)
         await recovery_coordinator.recover()
         await app.state.composer_async_worker.reap_once()
 
@@ -1245,6 +1292,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
                 landscape_url=landscape_url,
                 create_tables=create_landscape_tables,
                 recovery_coordinator=recovery_coordinator,
+                early_passes=early_passes,
             )
         )
 

@@ -1,0 +1,340 @@
+"""A run's status in the page follows its audit record, whatever its worker met on the way.
+
+Through the real routes, execution service, engine, session store, audit store
+and the recovery task the application starts. The run is made to need the
+audit store while another connection holds that store's write lock, or its
+worker meets an error at a place where such an error can arise; nothing else
+is replaced. Time is not waited for: where an engine seat has to lapse, its
+stored deadline is moved into the past, and an audit write gives up on the
+held store after one busy limit.
+"""
+
+from __future__ import annotations
+
+import csv
+import sqlite3
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+import structlog
+from sqlalchemy import select
+
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
+from elspeth.core import rate_limit
+from elspeth.core.checkpoint import CheckpointManager
+from elspeth.core.landscape import database as landscape_database
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_ledger.activation import ActivationTarget
+from elspeth.web import app as app_module
+from elspeth.web.execution import recovery
+from elspeth.web.execution import service as service_module
+from elspeth.web.execution.recovery import RunRecoveryCoordinator
+from elspeth.web.sessions.models import runs_table
+from tests.integration.web import test_execute_terminal_write_held as held
+from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _run_with_a_held_write
+
+#: More passes than either bound allows, so a missing bound ends the test instead of hanging it.
+_PASSES = 7
+
+
+@pytest.fixture(autouse=True)
+def _wait_out_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A write to the held audit store is asked again for the run liveness window (80 s) before it gives up, and a
+    # worker makes more than one. One busy limit shows the same refusal, so that length alone is shortened here.
+    monkeypatch.setattr(landscape_database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 1.0)
+    monkeypatch.setattr(held, "_BOUND_SECONDS", 100.0)
+    monkeypatch.setattr(held, "_SCENARIO_BOUND_SECONDS", 240.0)
+
+
+def _audit_path(run: _HeldRun) -> Path:
+    return Path(str(run.settings.landscape_url).removeprefix("sqlite:///"))
+
+
+@contextmanager
+def _audit_store_held(run: _HeldRun) -> Iterator[None]:
+    """Another connection holds the audit store's write lock: every audit write gets no answer."""
+    holder = sqlite3.connect(_audit_path(run), isolation_level=None, check_same_thread=False, timeout=30)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        yield
+    finally:
+        holder.close()
+
+
+def _let_the_seat_lapse(run: _HeldRun) -> None:
+    """The time an engine seat stays live after its last heartbeat has passed."""
+    with sqlite3.connect(_audit_path(run), timeout=30) as store:
+        for table, column in (("run_coordination", "leader_heartbeat_expires_at"), ("run_workers", "heartbeat_expires_at")):
+            store.execute(
+                f"UPDATE {table} SET {column} = '2020-01-01 00:00:00.000000' WHERE run_id = ? AND {column} IS NOT NULL", (run.run_id,)
+            )
+    store.close()
+
+
+def _page_record(run: _HeldRun) -> dict[str, Any]:
+    with run.session_engine.connect() as connection:
+        row = connection.execute(
+            select(runs_table.c.status, runs_table.c.saga_state, runs_table.c.recovery_required_reason, runs_table.c.error).where(
+                runs_table.c.id == run.run_id
+            )
+        ).one()
+    return dict(row._mapping)
+
+
+def _output_ids(run: _HeldRun) -> list[str]:
+    with run.output_file.open(newline="") as handle:
+        return [row["id"] for row in csv.DictReader(handle)]
+
+
+def _early_requests(run: _HeldRun, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every early recovery pass asked for from here on, by run."""
+    requests: list[str] = []
+    early = run.app.state.execution_service._early_recovery_passes
+    ask = early.request
+
+    def request(run_id: str) -> None:
+        requests.append(run_id)
+        ask(run_id)
+
+    monkeypatch.setattr(early, "request", request)
+    return requests
+
+
+def _coordinator(run: _HeldRun) -> RunRecoveryCoordinator:
+    """One coordinator kept across passes, as the application keeps its own."""
+    return RunRecoveryCoordinator(
+        run.app.state.session_service,
+        run.app.state.execution_service,
+        run.app.state.blob_service,
+        landscape_url=str(run.settings.landscape_url),
+        create_tables=True,
+        landscape_passphrase=run.settings.landscape_passphrase,
+    )
+
+
+@asynccontextmanager
+async def _started_run_whose_input_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_HeldRun]:
+    """A real run held at its first progress event, with its whole input already in the audit store."""
+    control = tmp_path / "control"
+    control.mkdir(mode=0o700)
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    async with _run_with_a_held_write(
+        data, monkeypatch, hold="progress event", deployment=ActivationTarget(control / "record", "web", 1), snapshot_for_resume=True
+    ) as run:
+        yield run
+
+
+async def _leave_the_run_running(run: _HeldRun) -> None:
+    """The audit store gives no answer while the run needs it, so the run's failure is never recorded there."""
+    with _audit_store_held(run):
+        run.release.set()
+        await run.until(run.thread_has_left_the_run)
+    assert run.audit_status() == "running"
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_run_the_audit_store_could_not_answer_for_is_continued_by_the_same_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page never says failed, and the application's own early pass finishes the run without a restart."""
+    monkeypatch.setattr(app_module, "_EARLY_PASS_RETRY_SECONDS", 3.0, raising=False)
+    with structlog.testing.capture_logs() as logs:
+        async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+            await _leave_the_run_running(run)
+            assert {
+                "status": _page_record(run)["status"],
+                "terminal writes": run.terminal_writes(),
+                "terminal events": run.stored_terminal_events(),
+                "output finalisations": run.output_finalisations,
+            } == {"status": "running", "terminal writes": [], "terminal events": [], "output finalisations": []}
+
+            _let_the_seat_lapse(run)
+            # No pass is driven from here: the application's recovery task does it.
+            await run.until(lambda: run.stored_status() != "running")
+            await run.until(lambda: run.stored_terminal_events() != [])
+
+            assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
+            assert sorted(_output_ids(run)) == ["1", "2", "3"]
+    left = [entry for entry in logs if entry["event"] == "run_worker_failure_left_to_recovery"]
+    assert [(entry["run_id"], entry["handed_to_engine"]) for entry in left] == [(run.run_id, True)]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_run_that_completed_before_its_worker_failed_is_shown_completed_with_its_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The audit record says completed; the error comes from the engine's own cleanup after that."""
+    real_delete = CheckpointManager.delete_checkpoints
+    failed: list[str] = []
+
+    def delete_that_fails_once(manager: CheckpointManager, **kwargs: Any) -> int:
+        if not failed:
+            failed.append("once")
+            raise sqlite3.OperationalError("database is locked")
+        return real_delete(manager, **kwargs)
+
+    monkeypatch.setattr(CheckpointManager, "delete_checkpoints", delete_that_fails_once)
+    async with _run_with_a_held_write(tmp_path, monkeypatch, hold="progress event") as run:
+        run.release.set()
+        await run.until(run.thread_has_left_the_run)
+        await run.until(lambda: run.stored_status() != "running")
+        await run.until(lambda: run.stored_terminal_events() != [])
+
+        assert failed == ["once"]
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
+        assert ("failed", "written") not in run.terminal_writes()
+        assert False not in run.output_finalisations
+        outputs = await run.client.get(f"/api/runs/{run.run_id}/outputs", headers=run.headers)
+        assert outputs.status_code == 200, outputs.text
+        assert [Path(artifact["path_or_uri"]).name for artifact in outputs.json()["artifacts"]] == ["result.csv"]
+        assert sorted(_output_ids(run)) == ["1", "2", "3"]
+
+
+class _SetupThatFails:
+    """The rate-limit registry a worker opens in its setup, on a state directory that refuses it ``times`` times."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, times: int | None) -> None:
+        self.attempts = 0
+        self.entered = threading.Event()
+        self.go_on = threading.Event()
+        real = rate_limit.RateLimitRegistry
+
+        def open_registry(*args: Any, **kwargs: Any) -> Any:
+            self.attempts += 1
+            if times is not None and self.attempts > times:
+                return real(*args, **kwargs)
+            self.entered.set()
+            assert self.go_on.wait(60)
+            self.go_on.clear()
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(rate_limit, "RateLimitRegistry", open_registry)
+
+    async def one_failure(self, run: _HeldRun, while_it_is_live: Callable[[], Any]) -> None:
+        """Let the worker now in its setup fail, after something was done while it held the run."""
+        await run.until(self.entered.is_set)
+        await while_it_is_live()
+        self.entered.clear()
+        self.go_on.set()
+        await run.until(run.thread_has_left_the_run)
+        await run.until(lambda: not _lease_is_held(run))
+
+
+def _lease_is_held(run: _HeldRun) -> bool:
+    return bool(run.app.state.execution_service.execution_lease_release_registry._pending)
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_continuation_whose_setup_always_fails_is_settled_once_after_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setup takes no engine seat, so only the pass's own count can end this; both records then say the same."""
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        await _leave_the_run_running(run)
+        await run.until(lambda: not _lease_is_held(run))
+        _let_the_seat_lapse(run)
+        requests = _early_requests(run, monkeypatch)
+        setup = _SetupThatFails(monkeypatch, times=None)
+        coordinator = _coordinator(run)
+
+        seen: list[tuple[str | None, str]] = []
+        for _ in range(_PASSES):
+            attempts = setup.attempts
+            await coordinator.recover()
+            if run.stored_status() == "running":
+                # A pass that lands while the worker holds the run must not restart the count.
+                await setup.one_failure(run, coordinator.recover)
+                assert setup.attempts == attempts + 1
+            seen.append((run.audit_status(), run.stored_status()))
+
+        limit = recovery.HANDOVERS_AT_ONE_EPOCH_LIMIT
+        assert limit == 3
+        assert seen == [("running", "running")] * limit + [("interrupted", "cancelled")] * (_PASSES - limit)
+        assert setup.attempts == limit
+        record = _page_record(run)
+        assert record["error"] == "This run was continued several times but could not finish, so it was stopped; run it again."
+        assert record["recovery_required_reason"] == "unknown"
+        assert run.stored_terminal_events() == ["cancelled"]
+        assert (await run.status())["settlement"] == "stopped_by_system"
+        # A worker that never reached the engine asks for no early pass.
+        assert requests == []
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_continuation_whose_setup_fails_once_goes_on_and_completes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        await _leave_the_run_running(run)
+        await run.until(lambda: not _lease_is_held(run))
+        _let_the_seat_lapse(run)
+        setup = _SetupThatFails(monkeypatch, times=1)
+        coordinator = _coordinator(run)
+
+        await coordinator.recover()
+        await setup.one_failure(run, coordinator.recover)
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("running", "running", [])
+
+        await coordinator.recover()
+        await run.until(lambda: run.stored_status() != "running")
+        await run.until(lambda: run.stored_terminal_events() != [])
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
+        assert _page_record(run)["recovery_required_reason"] is None
+        assert sorted(_output_ids(run)) == ["1", "2", "3"]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_continuation_that_reaches_the_engine_and_never_ends_stops_at_the_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each attempt takes the seat and is cut off with no outcome recorded, so the epoch moves and the ceiling ends it."""
+    ceiling = 4
+    monkeypatch.setattr(recovery, "RESUME_LEADER_EPOCH_CEILING", ceiling)
+    resumed: list[str] = []
+
+    def resume_cut_off_after_the_takeover(orchestrator: Any, resume_point: Any, *_args: Any, **_kwargs: Any) -> Any:
+        run_id = resume_point.checkpoint.run_id
+        coordination = RecorderFactory(orchestrator._db).run_coordination
+        token = coordination.acquire_run_leadership(
+            run_id=run_id,
+            worker_id=mint_worker_id(run_id),
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            entry_point="resume",
+            payload_binding=run.app.state.execution_service.recovery_payload_binding(orchestrator._db, run_id),
+        )
+        coordination.release_seat(token=token)
+        resumed.append(run_id)
+        raise RuntimeError("cut off before any outcome was recorded")
+
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        await _leave_the_run_running(run)
+        await run.until(lambda: not _lease_is_held(run))
+        _let_the_seat_lapse(run)
+        monkeypatch.setattr(service_module.Orchestrator, "resume", resume_cut_off_after_the_takeover)
+        # The passes are driven here, so the application's own early pass is only asked for, not made.
+        early = run.app.state.execution_service._early_recovery_passes
+        requests: list[str] = []
+        monkeypatch.setattr(early, "request", requests.append)
+        coordinator = _coordinator(run)
+        for _ in range(_PASSES):
+            await coordinator.recover()
+            await run.until(run.thread_has_left_the_run)
+            await run.until(lambda: not _lease_is_held(run))
+
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("interrupted", "cancelled", ["cancelled"])
+        # The first leader is epoch 1; the continuations took 2, 3 and 4.
+        assert len(resumed) == ceiling - 1
+        # Each of those workers had reached the engine, so each asked for an early pass.
+        assert requests == [run.run_id] * len(resumed)
+        assert (await run.app.state.session_service.get_run(UUID(run.run_id))).error == (
+            "This run was continued several times but could not finish, so it was stopped; run it again."
+        )

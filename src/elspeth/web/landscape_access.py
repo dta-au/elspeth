@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING, Literal
 from sqlalchemy import Engine
 from sqlalchemy.exc import DBAPIError
 
+from elspeth.contracts.enums import RunStatus
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.arbitration import transient_reason
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.schema_probe import postgres_engine_kwargs
@@ -44,6 +46,13 @@ def open_landscape_db(
         create_tables=create_tables,
         **postgres_engine_kwargs(url),
     )
+
+
+def read_audit_run_status(settings: WebSettings, run_id: str) -> RunStatus | None:
+    """The run's status in the audit record, read on a connection of its own; None when it has no record there."""
+    with open_landscape_db(settings) as db:
+        run = RecorderFactory(db).run_lifecycle.get_run(run_id)
+    return None if run is None else run.status
 
 
 def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:

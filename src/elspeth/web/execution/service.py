@@ -37,7 +37,7 @@ from uuid import UUID
 import structlog
 from opentelemetry import metrics
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import and_, select
+from sqlalchemy import Engine, and_, select
 from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
@@ -85,6 +85,7 @@ from elspeth.core.blobs_inline import (
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager, check_source_lifecycle_resumable
 from elspeth.core.config import load_bounded_pipeline_yaml
 from elspeth.core.events import EventBus
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
@@ -204,6 +205,7 @@ from elspeth.web.execution.preflight import (
 from elspeth.web.execution.progress import BroadcastResult, ProgressBroadcaster
 from elspeth.web.execution.protocol import ExecutionService, FrozenRunSettings, StateAccessError, YamlGenerator
 from elspeth.web.execution.provider_clock import RunProviderAttemptClock
+from elspeth.web.execution.recovery_requests import EarlyRecoveryPasses
 from elspeth.web.execution.retained_inputs import read_retained_input, retain_execution_inputs, retain_source_bytes
 from elspeth.web.execution.schemas import (
     CHECK_PROOF_DIAGNOSTICS,
@@ -235,7 +237,7 @@ from elspeth.web.interpretation_state import (
     materialize_state_for_execution,
     refuse_unregistered_stored_decision_reviews,
 )
-from elspeth.web.landscape_access import open_landscape_db
+from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status
 from elspeth.web.plugin_policy.coverage import node_has_capability
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
@@ -1553,6 +1555,15 @@ class ExecutionServiceImpl:
         self._shutdown_events: dict[str, threading.Event] = {}
         self._shutdown_events_lock = threading.Lock()
         self._lease_completion_futures: set[Future[None]] = set()
+        # Runs whose worker reached the engine and then left them to recovery,
+        # by the obligation that still holds their session lease. The worker
+        # adds under ``_shutdown_events_lock``; completion removes.
+        self._left_to_recovery: dict[ExecutionAcquisitionObligation, str] = {}
+        # Both set by the lifespan (``connect_run_recovery``). Without them a
+        # left run waits for the periodic pass, and an audit read that failed
+        # is judged by the run's own audit engine.
+        self._early_recovery_passes: EarlyRecoveryPasses | None = None
+        self._audit_engine: Engine | None = None
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
         # and approval binding never read it (they call the preflight
@@ -2222,6 +2233,16 @@ class ExecutionServiceImpl:
             raise RuntimeError(f"openrouter_catalog_source must be 'live' or 'bundled', got {source!r}")
         self._openrouter_catalog_sha256 = sha256
         self._openrouter_catalog_source = cast(Literal["live", "bundled"], source)
+
+    def connect_run_recovery(self, *, early_passes: EarlyRecoveryPasses, audit_engine: Engine) -> None:
+        """Connect the application's run recovery; called once, from the lifespan.
+
+        ``early_passes`` takes requests for a recovery pass ahead of the
+        periodic one. ``audit_engine`` is an engine of the audit store that
+        the process holds open: it names the driver for judging a failed read.
+        """
+        self._early_recovery_passes = early_passes
+        self._audit_engine = audit_engine
 
     def _call_async(self, coro: Coroutine[Any, Any, T]) -> T:
         """Bridge an async call from the background thread to the main event loop.
@@ -4299,6 +4320,9 @@ class ExecutionServiceImpl:
         run_uuid = UUID(run_id)
         session_operation_context = session_operation_lease.context
         sink_effect_gate_passed = False
+        # ``resume_existing`` is cleared below for a prepared start; the run
+        # has an audit record either way.
+        continues_a_recorded_run = resume_existing
         run_start_permit: RunStartPermitBinding | None = None
         payload_context: RunPayloadContext | None = None
         prepared_start = False
@@ -5700,6 +5724,33 @@ class ExecutionServiceImpl:
                 )
                 return None
             exc_is_signal = isinstance(exc, (KeyboardInterrupt, SystemExit))
+            # A refusal that is recorded as recovery-required below is a
+            # decision about the run, not a failure of it: it keeps its record.
+            refused_for_recovery = durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError))
+            if (
+                (continues_a_recorded_run or landscape_db is not None)
+                and not refused_for_recovery
+                and not self._audit_record_allows_failed(run_id, landscape_db)
+            ):
+                # The audit record does not say this run failed, or could not
+                # be asked. Record nothing and finalize nothing: the recovery
+                # pass carries the audit record's own outcome across, or
+                # continues a run that has none yet.
+                _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=None)
+                slog.warning(
+                    "run_worker_failure_left_to_recovery",
+                    run_id=run_id,
+                    exc_class=type(exc).__name__,
+                    handed_to_engine=handed_to_engine,
+                    operator_action="none; the next recovery pass settles or continues this run",
+                )
+                if handed_to_engine:
+                    # A failure before the engine waits for the periodic pass:
+                    # asking at once would repeat the same setup at once.
+                    self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
+                if exc_is_signal or exc is diagnosed_failure:
+                    raise
+                return None
             failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
             # Before any guarded step below. Signals skip it, as they skip the
             # status write: the event loop is shutting down.
@@ -6027,6 +6078,37 @@ class ExecutionServiceImpl:
                         )
                     )
         return None
+
+    def _audit_record_allows_failed(self, run_id: str, landscape_db: LandscapeDB | None) -> bool:
+        """Whether a worker that failed may record its run as failed in Sessions.
+
+        Only when the audit record says FAILED, or holds no record of the run,
+        so that both records end the same. Any other status belongs to the
+        recovery pass, and so does an audit store that gives no answer. Runs
+        on the pipeline's worker thread, on a connection of its own: the run's
+        engine may be what failed.
+
+        A read that failed for another reason (a damaged store, a refused
+        credential) is not "no answer": the run is recorded as failed, with
+        its own diagnostic, as every other failure is.
+        """
+        try:
+            status = read_audit_run_status(self._settings, run_id)
+        except (DBAPIError, LandscapeRecordError) as unread:
+            engine = self._audit_engine
+            if engine is None and landscape_db is not None:
+                engine = landscape_db.engine
+            unanswered = engine is not None and audit_store_did_not_answer(unread, engine)
+            slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__, unanswered=unanswered)
+            return not unanswered
+        return status is None or status is RunStatus.FAILED
+
+    def _note_left_to_recovery(self, run_id: str, obligation: ExecutionAcquisitionObligation | None) -> None:
+        """Remember, on the worker thread, that this run needs a recovery pass once its lease is released."""
+        if obligation is None:
+            return
+        with self._shutdown_events_lock:
+            self._left_to_recovery[obligation] = run_id
 
     def _admit_run_llm_call(
         self,
@@ -6396,9 +6478,24 @@ class ExecutionServiceImpl:
             _raise_lifecycle_originals([], failures)
         except BaseException as original:
             obligation.record_completion_outcome(original)
+            self._take_left_to_recovery(obligation)
             raise
         else:
             obligation.record_completion_outcome(None)
+            left_run_id = self._take_left_to_recovery(obligation)
+            if left_run_id is not None and self._early_recovery_passes is not None:
+                # On the event loop, with the session lease released: the pass
+                # can take the run at once.
+                self._early_recovery_passes.request(left_run_id)
+
+    def _take_left_to_recovery(self, obligation: ExecutionAcquisitionObligation) -> str | None:
+        """The run this obligation's worker left to recovery, removed from the record; None when it left none."""
+        with self._shutdown_events_lock:
+            if obligation not in self._left_to_recovery:
+                return None
+            left_run_id = self._left_to_recovery[obligation]
+            del self._left_to_recovery[obligation]
+        return left_run_id
 
     async def _close_execution_authority(
         self,

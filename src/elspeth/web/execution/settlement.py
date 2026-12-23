@@ -38,6 +38,7 @@ class RecoverySettlementKind(StrEnum):
     BUILD_CHANGED = "build_changed"
     RUNTIME_CHANGED = "runtime_changed"
     ENGINE_CANNOT_CONTINUE = "engine_cannot_continue"
+    CONTINUATIONS_USED_UP = "continuations_used_up"
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,16 @@ ENGINE_CANNOT_CONTINUE = RecoverySettlement(
         "This run cannot continue from where it stopped, because its saved progress no longer matches the pipeline as it "
         "would now run; run it again."
     ),
+    abandon_running=True,
+)
+
+# Recovery continued the run as often as it may and it still did not end. What
+# stopped it each time is in the operator log, not known here, so the stored
+# reason is the existing ``unknown`` and the text names only what is known.
+CONTINUATIONS_USED_UP = RecoverySettlement(
+    kind=RecoverySettlementKind.CONTINUATIONS_USED_UP,
+    reason=RecoveryRequiredReason.UNKNOWN,
+    message="This run was continued several times but could not finish, so it was stopped; run it again.",
     abandon_running=True,
 )
 

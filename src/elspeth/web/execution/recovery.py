@@ -8,9 +8,10 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, cast
+from uuid import UUID
 
 import structlog
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, func, select
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
@@ -42,6 +43,7 @@ from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
 from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
 from elspeth.web.execution.settlement import (
+    CONTINUATIONS_USED_UP,
     RecoveryDeferralCause,
     RecoverySettlement,
     RunRecoveryDeferred,
@@ -74,6 +76,30 @@ class RecoveryObservation:
     token_usage_entries: tuple[TokenUsageEntry, ...] = ()
     sources_complete: bool | None = None
     admission_prepared: bool = False
+    # The epoch of the run's newest leadership; None when none is recorded.
+    leader_epoch: int | None = None
+
+
+# A run is handed over for continuation only while its leader epoch is below
+# this. The epoch is a count of leaderships, not of continuations: the first
+# leader is 1 (2 after a prepared restart) and every later leadership of any
+# kind adds one, a continuation that is then refused included. Each
+# continuation by the Web is one leadership, so 20 allows about 18 of them.
+# An ordinary run sees a handful at most: one for each server restart, crash
+# or lost session lease while it is in flight. A run that reaches 20 is being
+# handed over again and again without ending, each time repeating the work
+# that was in flight; it is settled so its user can run it again.
+RESUME_LEADER_EPOCH_CEILING = 20
+
+# A continuation whose worker fails before it reaches the engine takes no
+# leadership, so the epoch does not move and the ceiling above never sees it.
+# This bounds those: hand-overs in a row at one leader epoch. Three, because
+# one retry outlives a short fault, a second covers a fault that spans a
+# periodic pass (300 s by default), and a setup that has failed three times
+# with nothing changed in the audit record will fail again. Counted in this
+# process's memory only: a restart starts the count again, and a restart is
+# itself a reason to try once more.
+HANDOVERS_AT_ONE_EPOCH_LIMIT = 3
 
 
 def should_settle_mid_read(observation: RecoveryObservation) -> bool:
@@ -165,6 +191,12 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
             admission_state = conn.execute(
                 select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
             ).scalar_one_or_none()
+            leader_epoch = conn.execute(
+                select(func.max(run_coordination_events_table.c.leader_epoch)).where(
+                    run_coordination_events_table.c.run_id == run_id,
+                    run_coordination_events_table.c.event_type == "leader_acquire",
+                )
+            ).scalar_one()
         admission_prepared = admission_state == "prepared"
         if run.status == RunStatus.RUNNING:
             return RecoveryObservation(
@@ -174,6 +206,7 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
                 entries,
                 sources_complete,
                 admission_prepared=admission_prepared,
+                leader_epoch=leader_epoch,
             )
         if run.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
             return RecoveryObservation(
@@ -183,6 +216,7 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
                 entries,
                 sources_complete,
                 admission_prepared=admission_prepared,
+                leader_epoch=leader_epoch,
             )
         return RecoveryObservation(
             run.status,
@@ -191,6 +225,7 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
             entries,
             sources_complete,
             admission_prepared=admission_prepared,
+            leader_epoch=leader_epoch,
         )
 
 
@@ -466,8 +501,16 @@ class RunRecoveryCoordinator:
         # leaves no engine behind to say which driver's error it was. Without
         # this engine no failure is judged and every one stays an error.
         self._audit_engine = audit_engine
+        # Runs the pass in progress could not decide: a live engine seat, or deferred.
+        self._undecided: set[str] = set()
+        # For each run this process handed over for continuation: the leader
+        # epoch observed at the last hand-over and how many hand-overs in a
+        # row were made at that epoch. A hand-over that reaches the engine
+        # moves the epoch; one whose worker fails before that does not, and
+        # only this count sees it. Kept until the run has ended.
+        self._handed_over: dict[str, tuple[int | None, int]] = {}
 
-    async def recover(self) -> None:
+    async def recover(self) -> frozenset[str]:
         """Visit every recoverable run, then re-raise one failure.
 
         One run's failure, an integrity failure included, must not stop the
@@ -483,8 +526,13 @@ class RunRecoveryCoordinator:
         A run that cannot be decided now (``RunRecoveryDeferred``) is not a
         failure of the pass: nothing lasting was recorded for it, the pass
         goes on, and the next pass looks at the run again.
+
+        Returns the runs this pass could not decide now: deferred, or with an
+        engine seat that is still live.
         """
         candidates = await self._sessions.list_recoverable_run_records()
+        self._undecided = set()
+        await self._forget_handovers_of_ended_runs({str(candidate.id) for candidate in candidates})
         failures: list[tuple[str, Exception]] = []
         for candidate in candidates:
             if str(candidate.id) in self._execution.get_live_run_ids():
@@ -492,6 +540,7 @@ class RunRecoveryCoordinator:
             try:
                 await self._recover_candidate(candidate)
             except RunRecoveryDeferred as deferred:
+                self._undecided.add(str(candidate.id))
                 slog.warning(
                     "run_recovery_deferred",
                     run_id=str(candidate.id),
@@ -517,6 +566,41 @@ class RunRecoveryCoordinator:
                 failed_runs=len(failures),
             )
             raise reraised
+        return frozenset(self._undecided)
+
+    async def _forget_handovers_of_ended_runs(self, candidate_ids: set[str]) -> None:
+        """Drop the hand-over count of every run that has ended, so the counts do not outlive their runs.
+
+        A run missing from the candidates has not always ended: while its
+        worker holds the session lease it is not a candidate either, and its
+        count must survive that. So the run's own stored status decides.
+        """
+        for run_id in tuple(self._handed_over):
+            if run_id in candidate_ids:
+                continue
+            run = await self._sessions.find_run(UUID(run_id))
+            if run is None or run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+                del self._handed_over[run_id]
+
+    def _handovers_at(self, run_id: str, leader_epoch: int | None) -> int:
+        """How many hand-overs in a row this process made for the run at ``leader_epoch``."""
+        if run_id not in self._handed_over:
+            return 0
+        at_epoch, count = self._handed_over[run_id]
+        return count if at_epoch == leader_epoch else 0
+
+    def _continuations_used_up(self, run_id: str, observation: RecoveryObservation) -> bool:
+        """Whether a RUNNING run has been handed over for continuation as often as it may be.
+
+        The ceiling bounds the hand-overs that took the engine seat; the count
+        bounds those that did not.
+        """
+        if observation.leader_epoch is not None and observation.leader_epoch >= RESUME_LEADER_EPOCH_CEILING:
+            return True
+        return self._handovers_at(run_id, observation.leader_epoch) >= HANDOVERS_AT_ONE_EPOCH_LIMIT
+
+    def _count_handover(self, run_id: str, observation: RecoveryObservation) -> None:
+        self._handed_over[run_id] = (observation.leader_epoch, self._handovers_at(run_id, observation.leader_epoch) + 1)
 
     async def _observe(self, run_id: str) -> RecoveryObservation:
         """Observe one run on its own connection; an audit store that gives no answer defers that run."""
@@ -529,9 +613,13 @@ class RunRecoveryCoordinator:
                 passphrase=self._landscape_passphrase,
             )
         except (DBAPIError, LandscapeRecordError) as failure:
-            if self._audit_engine is not None and audit_store_did_not_answer(failure, self._audit_engine):
-                raise RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED) from failure
+            self._defer_if_unanswered(failure)
             raise
+
+    def _defer_if_unanswered(self, failure: DBAPIError | LandscapeRecordError) -> None:
+        """Raise the deferral when ``failure`` is the audit store giving no answer; return otherwise."""
+        if self._audit_engine is not None and audit_store_did_not_answer(failure, self._audit_engine):
+            raise RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED) from failure
 
     async def _rebind(self, run: RunRecord, lease: SessionOperationLease) -> bool:
         try:
@@ -863,6 +951,12 @@ class RunRecoveryCoordinator:
                     operator_action="none; the next recovery pass re-observes this run",
                 )
                 return
+            except (DBAPIError, LandscapeRecordError) as failure:
+                # The audit record is written first. Without its answer the
+                # run is not settled in Sessions; the next pass reads which
+                # way that write went.
+                self._defer_if_unanswered(failure)
+                raise
             abandoned_here = True
             observation = await self._observe(str(run.id))
         try:
@@ -1002,6 +1096,7 @@ class RunRecoveryCoordinator:
             observation = await self._observe(str(run.id))
             await run_sync_in_worker(lease.guard_external_effect)
             if observation.live_leader:
+                self._undecided.add(str(run.id))
                 return
             if run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
                 # Base's branch. Its only writer also writes status ``failed``,
@@ -1103,6 +1198,22 @@ class RunRecoveryCoordinator:
             # assesses admission in that mode, so the verdict precedes
             # admission there. A run refused by any of these checks takes
             # base's route unchanged.
+            if observation.status == RunStatus.RUNNING and self._continuations_used_up(str(run.id), observation):
+                # Every earlier hand-over ended without the audit record
+                # ending. Stop handing the run over: end it in the audit
+                # record first, then in Sessions, and tell its user to run it
+                # again. An audit store that gives no answer defers the run
+                # instead (``_observe``), so nothing is settled without it.
+                slog.warning(
+                    "run_recovery_continuations_used_up",
+                    run_id=str(run.id),
+                    leader_epoch=observation.leader_epoch,
+                    leader_epoch_ceiling=RESUME_LEADER_EPOCH_CEILING,
+                    handovers_at_this_epoch=self._handovers_at(str(run.id), observation.leader_epoch),
+                    handovers_limit=HANDOVERS_AT_ONE_EPOCH_LIMIT,
+                )
+                await self._settle_recovery(run, observation, lease, CONTINUATIONS_USED_UP)
+                return
             transferred = await self._reconcile_or_transfer(
                 run,
                 observation,
@@ -1110,6 +1221,8 @@ class RunRecoveryCoordinator:
                 settle_drift=observation.status is None
                 or (observation.status == RunStatus.RUNNING and observation.sources_complete is True),
             )
+            if transferred and observation.status == RunStatus.RUNNING:
+                self._count_handover(str(run.id), observation)
         finally:
             if not transferred and not obligation.completion_required:
                 await close_execute_lease_before_transfer(lease, primary=sys.exception())

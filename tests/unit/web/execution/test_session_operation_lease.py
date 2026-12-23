@@ -5277,7 +5277,7 @@ def _assert_async_completion_close_owner(owner: ast.ClassDef, helper: ast.AsyncF
     # requires review rather than a syntactically convincing helper reference.
     shapes = {
         "_close_execution_authority": "62563bc01a2af20846053d30bb70583462c71eb3ac76ad49a7cf910bd33859f2",
-        "_finish_execution_authority": "e749535b4ff010c0b4063ce9a3d4f55f15f10633e42f5a09a7b91ff5760a89ec",
+        "_finish_execution_authority": "e6c4f445bf20383517af6fc47907923c20ae99d8d13021326426675e23a7a727",
         "close_execute_lease_before_transfer": "2b58bf6b6eecb7aa94745bc0506939eb778cf4de1cfe95a9ae3fbb28cd13afda",
     }
     assert {node.name: hashlib.sha256(_stable_ast_bytes(node)).hexdigest() for node in (close_function, finish, helper)} == shapes
