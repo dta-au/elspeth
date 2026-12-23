@@ -118,7 +118,9 @@ class _TestSnapshotFactory:
         return self._factory(user_id)
 
 
-async def _seed_output_only_draft(app: FastAPI, service: SessionServiceImpl, session_id: uuid.UUID) -> CompositionStateRecord:
+async def _seed_output_only_draft(
+    app: FastAPI, service: SessionServiceImpl, session_id: uuid.UUID, *, description: str = ""
+) -> CompositionStateRecord:
     """Create an actual prior draft for scenarios that require the ordinary loop.
 
     A ready output makes the topology nonempty while leaving the source absent;
@@ -145,7 +147,7 @@ async def _seed_output_only_draft(app: FastAPI, service: SessionServiceImpl, ses
                 },
                 "on_write_failure": "discard",
             },
-            CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1),
+            CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(description=description), version=1),
             PolicyCatalogView.for_trained_operator(catalog, snapshot),
             plugin_snapshot=snapshot,
             session_operation_context=context,

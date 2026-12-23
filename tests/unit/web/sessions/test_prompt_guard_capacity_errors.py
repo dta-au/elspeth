@@ -29,11 +29,12 @@ from elspeth.web.sessions.composer_operation_errors import project_composer_oper
 from elspeth.web.sessions.composer_operations import ComposerOperationError
 from elspeth.web.sessions.models import quota_provider_attempts_table, session_operation_fences_table, token_usage_ledger_table
 from tests.helpers.composer_operations import message_body, submit_and_settle
+from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer import test_prompt_guard_admission as guard_admission
 from tests.unit.web.composer._helpers import _make_settings
 from tests.unit.web.composer.test_prompt_guard_admission import _checks
 from tests.unit.web.sessions.test_routes import _make_app
-from tests.unit.web.sessions.test_run_composer_turn import _TestSnapshotFactory
+from tests.unit.web.sessions.test_run_composer_turn import _seed_output_only_draft, _TestSnapshotFactory
 
 _LOCAL_DETAIL = "The authoring input is outside the supported prompt guard input envelope. The protected dispatch was not sent."
 _REMOTE_BODY = "unsupported_input REMOTE-RESPONSE-CANARY"
@@ -106,8 +107,7 @@ async def test_actual_guard_refusal_preserves_local_cause_and_remote_fail_closed
         user = "u" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + 1)
     elif case == "document_unit":
         # An indivisible evidence document exceeds one physical call's limit.
-        messages = [{"role": "assistant", "content": "d" * PROMPT_GUARD_MAX_TEXT_CHARACTERS}]
-        assert len(json.dumps(messages[0], separators=(",", ":"))) > PROMPT_GUARD_MAX_TEXT_CHARACTERS
+        messages = [{"role": "assistant", "content": "d" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + 1)}]
     messages.append({"role": "user", "content": user})
 
     with pytest.raises(PromptGuardRefused) as caught:
@@ -173,10 +173,9 @@ async def test_unconfigured_debug_capacity_preserves_complete_model_wire_and_aud
     messages: list[ComposerMessage] = [UserMessage(user)]
     expected_wire = [{"role": "user", "content": user}]
     if case == "document_unit":
-        document = "d" * PROMPT_GUARD_MAX_TEXT_CHARACTERS
+        document = "d" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + 1)
         messages.insert(0, AssistantMessage(document))
         expected_wire.insert(0, {"role": "assistant", "content": document})
-        assert len(json.dumps(expected_wire[0], separators=(",", ":"))) > PROMPT_GUARD_MAX_TEXT_CHARACTERS
     transmitted = []
 
     async def completion(**kwargs):
@@ -222,8 +221,8 @@ async def test_unconfigured_debug_capacity_preserves_complete_model_wire_and_aud
 @pytest.mark.parametrize(
     ("case", "mounted", "mode", "expected_status", "expected_code", "expected_reason", "expected_http_calls"),
     [
-        ("user_unit", True, "debug-when-unconfigured", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
-        ("user_unit", True, "required", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
+        ("stored_text", True, "debug-when-unconfigured", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
+        ("stored_text", True, "required", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
         # One call carries the user prompt with the document. The call that
         # gets a 503 is sent again once with the same payload; a blocked call is not.
         ("unavailable", True, "required", 503, "prompt_guard_unavailable", "service_error", 2),
@@ -274,10 +273,14 @@ async def test_actual_async_authoring_refusal_persists_and_replays_safe_cause(
         create_catalog_service(), app.state.settings, sessions_service=service, session_engine=app.state.session_engine
     )
     app.state.plugin_snapshot_factory = _TestSnapshotFactory(app.state.plugin_snapshot_factory)
-    user = "u" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + 1) if case == "user_unit" else "What can you help me build?"
+    user = "What can you help me build?"
     session = await service.create_session("alice", "Existing capacity session", "local")
+    stored_text = "d" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + 1)
+    if case == "stored_text":
+        await _seed_output_only_draft(app, service, session.id, description=stored_text)
+    current = await service.get_current_state(session.id)
     path = f"/api/sessions/{session.id}/messages"
-    body = message_body(user)
+    body = message_body(user, state_id=current.id if current is not None else None)
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             settled = await submit_and_settle(client, app, path=path, body=body)
@@ -322,7 +325,7 @@ async def test_actual_async_authoring_refusal_persists_and_replays_safe_cause(
         assert check["audit_id"] == public["detail"]["audit_id"]
         assert check["operation_id"] == record.session_operation_id
         assert check["operation_epoch"] == record.session_operation_epoch
-        assert await service.get_current_state(session.id) is None
+        assert await service.get_current_state(session.id) == current
         assert await service.list_composition_proposals(session.id) == []
         with service._engine.connect() as connection:
             assert connection.execute(select(quota_provider_attempts_table)).all() == []
@@ -334,7 +337,7 @@ async def test_actual_async_authoring_refusal_persists_and_replays_safe_cause(
         assert len(requests) == expected_http_calls and sdk_calls == []
         assert len({request.content for request in requests}) <= 1, "a retry resends the same payload"
         serialized = json.dumps(public) + json.dumps(deep_thaw(checks))
-        assert user not in serialized and _REMOTE_BODY not in serialized
+        assert user not in serialized and stored_text not in serialized and _REMOTE_BODY not in serialized
         assert "offline-guard-key" not in serialized and "offline-model-key" not in serialized
     finally:
         service._engine.dispose()
@@ -344,14 +347,14 @@ async def test_actual_async_authoring_refusal_persists_and_replays_safe_cause(
 async def test_unconfigured_debug_async_capacity_dispatches_complete_input_and_replays_once(tmp_path, monkeypatch):
     app, service = _make_app(tmp_path, quota_enabled=True)
     sdk_calls = []
-    user = "u" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + 1)
+    earlier_reply = "d" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + 1)
 
     async def completion(**kwargs):
         rows = await service.get_messages(session.id, limit=None)
         checks = [envelope["check"] for row in rows for envelope in (row.tool_calls or ()) if envelope["_kind"] == "prompt_guard_audit"]
         assert len(checks) == 1
         assert (checks[0]["disposition"], checks[0]["reason"]) == ("debug_bypass", "guard_not_configured")
-        assert any(user in message["content"] for message in kwargs["messages"] if isinstance(message["content"], str))
+        assert any(earlier_reply in message["content"] for message in kwargs["messages"] if isinstance(message["content"], str))
         sdk_calls.append(kwargs)
         return litellm.ModelResponse(
             model=kwargs["model"],
@@ -408,7 +411,11 @@ async def test_unconfigured_debug_async_capacity_dispatches_complete_input_and_r
     app.state.plugin_snapshot_factory = _TestSnapshotFactory(app.state.plugin_snapshot_factory)
     session = await service.create_session("alice", "Existing capacity session", "local")
     path = f"/api/sessions/{session.id}/messages"
-    body = message_body(user)
+    with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
+        await service.add_message(
+            session.id, "assistant", earlier_reply, writer_principal="compose_loop", session_operation_context=context
+        )
+    body = message_body("What can you help me build?")
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             settled = await submit_and_settle(client, app, path=path, body=body)
@@ -430,7 +437,7 @@ async def test_unconfigured_debug_async_capacity_dispatches_complete_input_and_r
         assert record is not None and record.status == "completed"
         rows = await service.get_messages(session.id, limit=None)
         assert [row.id for row in rows] == [row.id for row in before]
-        assert [row.content for row in rows if row.role == "user"] == [user]
+        assert [row.content for row in rows if row.role == "user"] == [body["content"]]
         assert len(sdk_calls) == 1
         checks = [envelope["check"] for row in rows for envelope in (row.tool_calls or ()) if envelope["_kind"] == "prompt_guard_audit"]
         assert len(checks) == 1
@@ -451,6 +458,6 @@ async def test_unconfigured_debug_async_capacity_dispatches_complete_input_and_r
         assert attempts[0].operation_epoch == record.session_operation_epoch
         assert ledger[0].prompt_tokens == 4 and ledger[0].completion_tokens == 3
         assert fence.released_at is not None
-        assert user not in json.dumps(deep_thaw(checks))
+        assert earlier_reply not in json.dumps(deep_thaw(checks))
     finally:
         service._engine.dispose()
