@@ -73,11 +73,16 @@ def test_answers_for_the_recorded_cases(monkeypatch: pytest.MonkeyPatch, kind: s
 @pytest.mark.parametrize("form", ["https://a.example/p{}q", "https://a.example/p{}?a=x%20y", "https://a{}b.example/p", "/p{}"])
 def test_an_unprintable_character_that_stays_hides_nothing(form: str, char: str) -> None:
     url = form.format(char)
-    assert audited_url(url) == AuditedURL(url, False)
+    assert audited_url(url) == AuditedURL(url, withheld=False, rewritten=False)
     more = "&" if "?" in url else "?"
     for hidden in (f"{url}{more}a={char}", f"\n{url}", f"{url}{more}token={_VALUE}"):
         found = audited_url(hidden)
         assert found.hidden and _VALUE not in found.value
+
+
+def test_an_address_that_only_reads_as_one_without_a_character_is_not_kept() -> None:
+    url = f"https\x01://u:{_VALUE}@[a.example/p"
+    assert audited_url(url) == AuditedURL("<redacted-http-url>", withheld=True, rewritten=False)
 
 
 def test_each_sensitive_name_has_its_cases() -> None:
@@ -146,6 +151,12 @@ def test_what_was_hidden_stays_hidden(url: str) -> None:
     former = _former_answer(url)
     found = audited_url(url)
     assert fingerprint_url(url) == found.value
+    if found.value == "<redacted-http-url>":
+        # A name is sensitive only with, or only without, an unprintable character. The whole address is hidden now.
+        assert not url.isprintable()
+        plain = url.partition("#")[0]
+        assert any(audited_url(form).withheld for form in ("".join(filter(str.isprintable, plain)), plain.replace("\n", "\x1f")))
+        return
     if ";" in url and found.hidden and found.value != former:
         # A sensitive name after ";" is hidden now too, and nothing less.
         assert found.value.count("%3Cfingerprint") > former.count("%3Cfingerprint")
@@ -175,7 +186,7 @@ def test_a_semicolon_can_separate_fields(query: str, value: str) -> None:
     before, _, rest = value.partition("F(")
     hidden, _, after = rest.partition(")")
     expected = f"{before}%3Cfingerprint%3A{secret_fingerprint(hidden)}%3E{after}"
-    assert audited_url(f"https://a.example/p?{query}") == AuditedURL(f"https://a.example/p?{expected}", True)
+    assert audited_url(f"https://a.example/p?{query}") == AuditedURL(f"https://a.example/p?{expected}", withheld=True, rewritten=False)
 
 
 @pytest.mark.parametrize(
@@ -185,7 +196,7 @@ def test_a_semicolon_can_separate_fields(query: str, value: str) -> None:
 )
 def test_a_semicolon_with_nothing_hidden_stays(query: str) -> None:
     url = f"https://a.example/p?{query}"
-    assert audited_url(url) == AuditedURL(url, False)
+    assert audited_url(url) == AuditedURL(url, withheld=False, rewritten=False)
 
 
 @given(name=st.sampled_from(_NAMES).flatmap(_spelled), before=st.sampled_from(["", "a=1&", "a=%20&&", "token=x&", "a=1;", "a;b=2;"]))

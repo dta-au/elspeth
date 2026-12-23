@@ -514,14 +514,15 @@ def test_operation_location_host_mismatch_suppresses_get() -> None:
 
 
 @respx.mock
-def test_two_operation_locations_suppress_get() -> None:
+@pytest.mark.parametrize("values", [(OP, OP), (f"{OP}, https://other.example/",), (f"{OP} https://other.example/",)])
+def test_two_operation_locations_suppress_get(values: tuple[str, ...]) -> None:
     transform = _t_for_lro()
     recorder = Mock(spec=ExecutionRepository)
     recorder.record_call = Mock(spec_set=lambda *args, **kwargs: None)
     transform._recorder, transform._run_id, transform._telemetry_emit = recorder, "run-1", lambda _: None
     transform._poll_interval_seconds = 0.0
     submit = respx.post(url__regex=r".*").mock(
-        return_value=httpx.Response(202, headers=[("operation-location", OP), ("operation-location", OP)])
+        return_value=httpx.Response(202, headers=[("operation-location", value) for value in values])
     )
     poll = respx.get(url__regex=r".*").mock(return_value=httpx.Response(500))
     result = transform._process_single_with_state(_row(), "s-two", ctx=make_context(run_id="run-1"), token_id=None)

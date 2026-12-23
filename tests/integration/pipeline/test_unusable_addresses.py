@@ -128,7 +128,7 @@ def test_unusable_redirect_of_a_service_fails_only_its_row(tmp_path: Path, monke
         _assert_only_its_row_fails(pipeline, {host: _IP}, router, calls=calls)
 
 
-@pytest.mark.parametrize("operation", ["a\tb", "a" * 70_000, None], ids=["tab", "length", "two"])
+@pytest.mark.parametrize("operation", ["a\tb", "a\tb#part", "a" * 70_000, None], ids=["tab", "fragment", "length", "two"])
 def test_unusable_address_of_an_operation_fails_only_its_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str | None
 ) -> None:

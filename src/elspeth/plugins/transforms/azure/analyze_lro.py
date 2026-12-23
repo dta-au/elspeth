@@ -60,7 +60,7 @@ from elspeth.contracts.malformed_response import (
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url, safe_http_error_text
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url, names_second_address, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
     HTTPResponseBodyRefused,
@@ -634,7 +634,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         operation_url = resp.headers["operation-location"] if "operation-location" in resp.headers else None
         if not operation_url:
             raise MalformedResponseError("Operation location is required", reason=MalformedResponseReason.LOCATION_MISSING)
-        if len(resp.headers.get_list("operation-location")) > 1:
+        if len(resp.headers.get_list("operation-location")) > 1 or names_second_address(operation_url):
             raise MalformedResponseError("Operation location must be one address", reason=MalformedResponseReason.LOCATION_UNTRUSTED)
         if not operation_url.isascii() or not operation_location_host_matches(operation_url, self._endpoint):
             raise MalformedResponseError("Operation location must match the service", reason=MalformedResponseReason.LOCATION_UNTRUSTED)

@@ -232,6 +232,65 @@ def test_an_operation_address_is_kept_unless_a_part_is_hidden(name: str, value: 
     assert found.fields == ((name, value),) if exact else _CANARY not in repr(found.fields)
 
 
+@pytest.mark.parametrize("name", ["operation-location", "azure-asyncoperation", "location", "content-location"])
+@pytest.mark.parametrize("char", ["\x01", "\x7f", "\t", "\xad"])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "https://svc.example/op/1{}#token=%s",
+        "https://svc.example/op/1?a=b#{}token=%s",
+        "https://svc.example/op/1?my{}key=%s",
+        "https://svc.example/op/1?api_k{}ey=%s",
+        "https://svc.example/op/1?%%6b%%{}65y=%s",
+        "https://svc.example/op/1?a=b{}&api_key=%s",
+        "https://svc.example/op/1?a=b&{}api_key=%s",
+        "https://svc.example/op/1?api_key{}=%s",
+        "https://svc.example/op/1?api_key={}%s",
+        "https://svc.example/op/1?my{}key=x&api_k{}ey=%s",
+        "https://svc.example/op/1?a=b;my{}key=%s",
+        "https://svc.example/op/1?my\tkey=%s&my{}k\tey=x",
+        "https://svc.example/op/1?a=b;my\tkey=%s;my{}k\tey=x",
+        "https{}://u:%s@svc.example/op/1",
+        "https:/{}/u:%s@svc.example/op/1?my{}key=x",
+        "https://{}u:%s@svc.example/op/1",
+        "https://u{}:%s@svc.example/op/1",
+        "https://u:%s{}@svc.example/op/1",
+        "https://u:%s@{}svc.example/op/1",
+    ],
+)
+def test_an_address_is_judged_with_and_without_its_unprintable_characters(form: str, char: str, name: str) -> None:
+    value = (form % _CANARY).replace("{}", char)
+    assert _CANARY not in repr(audited_response_headers([(name, value)]))
+
+
+@pytest.mark.parametrize("name", ["operation-location", "azure-asyncoperation", "location", "content-location"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/last, https://u:%s@other.example/",
+        "/last https://u:%s@other.example/",
+        "/last,\thttps://u:%s@other.example/",
+        "https://svc.example/op/1?a=1, https://other.example/?token=%s",
+        "https://svc.example/op/1 https://other.example/?token=%s",
+        "/last, ht\x01tps://u:%s@other.example/",
+        "/last, https:\x1f//u:%s@other.example/",
+        "/last\x1fhttps://u:%s@other.example/",
+        "/last, https://u:%s@[other.example/",
+    ],
+)
+def test_a_field_with_two_addresses_is_not_kept(name: str, value: str) -> None:
+    found = audited_response_headers([(name, value % _CANARY)])
+    assert not found.exact
+    assert found.fields == ((name, "<redacted-http-url>"),)
+
+
+@pytest.mark.parametrize("name", ["operation-location", "azure-asyncoperation"])
+def test_an_unusable_operation_address_loses_only_its_fragment(name: str) -> None:
+    found = audited_response_headers([(name, "https://svc.example/op/a\tb?x=1\x01#part")])
+    assert found.exact
+    assert found.fields == ((name, "https://svc.example/op/a\tb?x=1\x01"),)
+
+
 def test_links_are_judged_as_one_list_too() -> None:
     values = tuple(f"</{name * 3000}>; rel=next" for name in "ab")
     assert all(audited_response_headers([("link", value)]).exact for value in values)

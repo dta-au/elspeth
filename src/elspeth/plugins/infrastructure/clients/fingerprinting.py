@@ -17,7 +17,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
-from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -80,6 +80,7 @@ _QUERY_REDACTION_SENTINEL_KEY = "__elspeth_query_redacted"
 _QUERY_REDACTION_SENTINEL_VALUE = "too_many_fields"
 _OPERATION_RESPONSE_HEADERS = frozenset({"azure-asyncoperation", "operation-location"})
 _URL_BEARING_RESPONSE_HEADERS = frozenset({"content-location", "location"}) | _OPERATION_RESPONSE_HEADERS
+_HTTP_WHITESPACE = re.compile(r"[ \t\r\n\f\v]+")
 _HTTP_URL_IN_TEXT = re.compile(r"https?://\S+", re.IGNORECASE)
 # Query keys whose value is a navigable capability (a session, an OAuth state,
 # or an opaque continuation handle) rather than a credential word. A URL that
@@ -394,12 +395,12 @@ def audited_response_headers(
             found.append((name, NOT_RETAINED_NON_ASCII_HEADER_VALUE))
             exact = False
         elif is_url_header(name):
-            address = audited_header_url(value, honor_development_mode=honor_development_mode)
-            if address.hidden and name.lower() in _OPERATION_RESPONSE_HEADERS:
-                # A control character makes the address unusable, and replay repeats that. It hides nothing by itself.
-                printable = "".join(filter(str.isprintable, value))
-                if not audited_header_url(printable, honor_development_mode=honor_development_mode).hidden:
-                    address = AuditedURL(value, False)
+            address = (
+                _NO_ADDRESS if names_second_address(value) else audited_header_url(value, honor_development_mode=honor_development_mode)
+            )
+            if address.rewritten and not address.withheld and name.lower() in _OPERATION_RESPONSE_HEADERS:
+                # A control character makes the address unusable, and replay repeats that.
+                address = AuditedURL(value.partition("#")[0], withheld=False, rewritten=False)
             found.append((name, address.value))
             exact = exact and not address.hidden
         else:
@@ -418,9 +419,13 @@ def is_url_header(name: str) -> bool:
 
 
 def names_second_address(reference: str) -> bool:
-    """Whether another absolute address follows after whitespace. A valid URL reference holds no whitespace."""
+    """Whether another absolute address follows after whitespace. A valid URL reference holds no whitespace.
+
+    Some control characters count as whitespace, so the text is read with each as a separator, and without them.
+    """
+    pieces = reference.split()[1:] + [_printable(piece) for piece in _HTTP_WHITESPACE.split(reference.strip())[1:]]
     try:
-        return any(parsed.scheme and parsed.netloc for parsed in map(urlsplit, reference.split()[1:]))
+        return any(parsed.scheme and parsed.netloc for parsed in map(urlsplit, pieces))
     except ValueError:
         # Only the host part of an address can be this malformed.
         return True
@@ -434,7 +439,7 @@ def audited_header_url(value: str, *, honor_development_mode: bool) -> AuditedUR
         # A remote response cannot force raw URL material into audit
         # evidence or mask the transport outcome when fingerprinting
         # configuration/parsing is unavailable.
-        return AuditedURL("<redacted-http-url>", True)
+        return _NO_ADDRESS
 
 
 def is_sensitive_query_param(param_name: str) -> bool:
@@ -505,12 +510,21 @@ class AuditedURL:
     """A URL in the form that the audit record may hold.
 
     With nothing hidden, ``value`` is the given URL byte for byte, without its
-    fragment, which no request contains. Otherwise a part of it was removed or
-    replaced, and it does not lead to the resource.
+    fragment, which no request contains. Otherwise it does not lead to the
+    resource: a part was ``withheld``, because it can hold a credential, or
+    ``rewritten``, because it has an unprintable character.
     """
 
     value: str
-    hidden: bool
+    withheld: bool
+    rewritten: bool
+
+    @property
+    def hidden(self) -> bool:
+        return self.withheld or self.rewritten
+
+
+_NO_ADDRESS = AuditedURL("<redacted-http-url>", withheld=True, rewritten=False)
 
 
 def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
@@ -518,28 +532,74 @@ def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
     return audited_url(url, honor_development_mode=honor_development_mode).value
 
 
-def _query_fields(query: str) -> list[tuple[str, str]]:
-    """The decoded fields. Some servers separate fields with ``;`` too, so a sensitive name after one starts a field."""
+def _query_fields(query: str) -> list[tuple[tuple[int, int], str, str]]:
+    """The decoded fields, each with its place in the query.
+
+    Some servers separate fields with ``;`` too, so a sensitive name after one starts a field.
+    """
     fields = parse_qsl(query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
-    if ";" not in query:
-        return fields
-    found: list[tuple[str, str]] = []
-    for raw, (name, value) in zip(filter(None, query.split("&")), fields, strict=True):
+    found: list[tuple[tuple[int, int], str, str]] = []
+    segments = ((place, raw) for place, raw in enumerate(query.split("&")) if raw)
+    for (place, raw), (name, value) in zip(segments, fields, strict=True):
         parts = raw.split(";")
         named = [
             index for index, part in enumerate(parts) if "=" in part and is_sensitive_query_param(unquote_plus(part.partition("=")[0]))
         ]
         if is_sensitive_query_param(name) or not named:
-            found.append((name, value))
+            found.append(((place, 0), name, value))
             continue
         # The rest belongs to the sensitive value, because a server may read it that way.
-        for part in (parts[: named[0]], parts[named[0] :]):
-            found += parse_qsl(";".join(part), keep_blank_values=True)
+        for start, part in ((0, parts[: named[0]]), (named[0], parts[named[0] :])):
+            found += [((place, start), *field) for field in parse_qsl(";".join(part), keep_blank_values=True)]
     return found
 
 
-def _unprintable(text: str) -> int:
-    return 0 if text.isprintable() else sum(not char.isprintable() for char in text)
+_USERINFO = (-1, 0)
+_WHOLE_QUERY = (-1, 1)
+# The URL parser removes these. Another control character in their place stays.
+_REMOVED_BY_PARSER = str.maketrans("\t\r\n", "\x1f" * 3)
+
+
+def _printable(text: str) -> str:
+    return text if text.isprintable() else "".join(filter(str.isprintable, text))
+
+
+@dataclass(frozen=True, slots=True)
+class _JudgedURL:
+    """The parts of a URL, and the places of those that the record must not hold.
+
+    ``address`` has no userinfo and no fragment. ``fields`` is None when the
+    query is too large to judge field by field. A place is the same with and
+    without unprintable characters, because none of them is a separator.
+    """
+
+    address: SplitResult
+    fields: list[tuple[tuple[int, int], str, str]] | None
+    withheld: frozenset[tuple[int, int]]
+    rewritten: bool
+
+
+def _judge_url(url: str) -> _JudgedURL:
+    parsed = urlsplit(url)
+    # A line break or tab is removed, and a query is written with each control
+    # or format character escaped. In the host or path such a character stays.
+    kept = parsed.netloc + parsed.path
+    rewritten = len(url) - len(_printable(url)) != len(kept) - len(_printable(kept))
+    # urlsplit().netloc includes ``userinfo@`` while hostname/port parsing can
+    # raise for malformed external input.  The last ``@`` is the RFC 3986
+    # authority delimiter, so removing the prefix is both bounded and preserves
+    # the original host/port spelling (including bracketed IPv6 literals).
+    _userinfo, at_sign, safe_netloc = parsed.netloc.rpartition("@")
+    withheld = {_USERINFO} if at_sign else set()
+    parsed = parsed._replace(netloc=safe_netloc)
+    try:
+        fields = _query_fields(parsed.query) if len(parsed.query) <= MAX_AUDIT_QUERY_CHARS else None
+    except ValueError:
+        fields = None
+    if fields is None or _too_many_sensitive_query_params([name for _place, name, _value in fields]):
+        return _JudgedURL(parsed, None, frozenset({*withheld, _WHOLE_QUERY}), rewritten)
+    withheld |= {place for place, name, _value in fields if is_sensitive_query_param(name)}
+    return _JudgedURL(parsed, fields, frozenset(withheld), rewritten)
 
 
 def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
@@ -549,34 +609,27 @@ def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
     audit/output metadata.  Both can carry credentials, so remove them before
     handling the query string.
 
-    ``hidden`` is set where a part is removed or replaced. Query names are
-    compared after decoding, so their spelling makes no difference. A fragment
-    is always left out. It is not a part of the request, so it does not count.
+    Query names are compared after decoding, so their spelling makes no
+    difference. A fragment is always left out. It is not a part of the request,
+    so it does not count. An unprintable character can divide a name or the
+    start of the host, so the URL is judged with and without it. Nothing of the
+    URL is kept if one of these judgements withholds a part that would stay.
     """
     url = url.partition("#")[0]
-    parsed = urlsplit(url)
-    # A line break or tab is removed, and a query is written with each control
-    # or format character escaped. In the host or path such a character stays.
-    hidden = _unprintable(url) != _unprintable(parsed.netloc + parsed.path)
-    # urlsplit().netloc includes ``userinfo@`` while hostname/port parsing can
-    # raise for malformed external input.  The last ``@`` is the RFC 3986
-    # authority delimiter, so removing the prefix is both bounded and preserves
-    # the original host/port spelling (including bracketed IPv6 literals).
-    _userinfo, at_sign, safe_netloc = parsed.netloc.rpartition("@")
-    if at_sign:
-        hidden = True
-    parsed = parsed._replace(netloc=safe_netloc)
+    judged = _judge_url(url)
+    if not url.isprintable():
+        try:
+            forms = [_judge_url(form) for form in (url.translate(_REMOVED_BY_PARSER), _printable(url))]
+        except ValueError:
+            return _NO_ADDRESS
+        if any(form.withheld - judged.withheld for form in forms):
+            return _NO_ADDRESS
+    parsed = judged.address
+    hidden = bool(judged.withheld) or judged.rewritten
+    if judged.fields is None:
+        return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), withheld=True, rewritten=judged.rewritten)
     if not parsed.query:
-        return AuditedURL(urlunsplit(parsed) if hidden else url, hidden)
-    if len(parsed.query) > MAX_AUDIT_QUERY_CHARS:
-        return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), True)
-
-    try:
-        query_pairs = _query_fields(parsed.query)
-    except ValueError:
-        return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), True)
-    if _too_many_sensitive_query_params([name for name, _value in query_pairs]):
-        return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), True)
+        return AuditedURL(urlunsplit(parsed) if hidden else url, withheld=bool(judged.withheld), rewritten=judged.rewritten)
 
     from elspeth.core.security import get_fingerprint_key, secret_fingerprint
 
@@ -589,9 +642,8 @@ def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
         have_key = False
 
     fingerprinted_query: list[tuple[str, str]] = []
-    for k, v in query_pairs:
+    for _place, k, v in judged.fields:
         if is_sensitive_query_param(k):
-            hidden = True
             if allow_raw:
                 continue
             if have_key:
@@ -606,4 +658,5 @@ def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
             )
         fingerprinted_query.append((k, v))
 
-    return AuditedURL(urlunsplit(parsed._replace(query=urlencode(fingerprinted_query))) if hidden else url, hidden)
+    value = urlunsplit(parsed._replace(query=urlencode(fingerprinted_query))) if hidden else url
+    return AuditedURL(value, withheld=bool(judged.withheld), rewritten=judged.rewritten)
