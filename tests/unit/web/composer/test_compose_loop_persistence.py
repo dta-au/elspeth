@@ -3073,13 +3073,9 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
 
     assert len(result.persisted_assistant_tool_calls) == 1
     persisted_call = result.persisted_assistant_tool_calls[0]
-    # The request did not offer the name, so the call is stored as a refused
-    # argument error: its arguments are counted, never kept.
-    assert json.loads(persisted_call["function"]["arguments"]) == {
-        "_redaction_status": "invalid_tool_arguments",
-        "error_class": "ToolArgumentError",
-        "field_count": 1,
-    }
+    # The request did not offer the name, so the stored call has the one
+    # value-free marker in place of its arguments.
+    assert json.loads(persisted_call["function"]["arguments"]) == {"_redaction_status": "tool_not_offered"}
     persisted_content = json.loads(result.persisted_tool_row_content[0])
     assert persisted_content == {
         "_redaction_status": "arg_error",
