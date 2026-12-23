@@ -95,6 +95,7 @@ def engine():
             "alice-show-advanced",
             "alice-flag-derivation",
             "alice-utc",
+            "alice-offset",
         ):
             ensure_test_identity(conn, identity_id=identity_id)
     yield eng
@@ -171,6 +172,19 @@ def test_every_stored_time_is_answered_in_utc(service):
         assert prefs.freeform_intro_dismissed_at == stamp
         assert prefs.tutorial_completed_at == stamp
         assert prefs.updated_at.utcoffset() == timedelta(0)
+
+
+def test_a_time_with_an_offset_is_stored_as_its_utc_instant(service):
+    payload = UpdateComposerPreferencesRequest.model_validate_json(
+        """{"freeform_intro_dismissed_at": "2026-05-15T10:00:00+10:00",
+            "tutorial_completed_at": "2026-05-15T11:00:00+10:00", "tutorial_completed_via": "complete"}"""
+    )
+    answered = asyncio.run(service.update_composer_preferences("alice-offset", payload)).current
+    read = asyncio.run(service.get_composer_preferences("alice-offset"))
+
+    for prefs in (answered, read):
+        assert prefs.freeform_intro_dismissed_at == datetime(2026, 5, 15, 0, 0, tzinfo=UTC)
+        assert prefs.tutorial_completed_at == datetime(2026, 5, 15, 1, 0, tzinfo=UTC)
 
 
 def test_update_persists_and_round_trips(service):
