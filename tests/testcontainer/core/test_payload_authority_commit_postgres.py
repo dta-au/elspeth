@@ -152,8 +152,8 @@ class _Pair:
             )
 
 
-@pytest.fixture
-def pair() -> Iterator[_Pair]:
+@contextmanager
+def disposable_pair() -> Iterator[_Pair]:
     if provisioned_postgres_url() is not None:
         pytest.skip("Physical standby exercise requires its own disposable test container")
     name = f"elspeth-commit-{uuid4().hex}"
@@ -171,6 +171,12 @@ def pair() -> Iterator[_Pair]:
         yield _Pair(name, url)
 
 
+@pytest.fixture
+def pair() -> Iterator[_Pair]:
+    with disposable_pair() as servers:
+        yield servers
+
+
 @contextmanager
 def _scope(db: LandscapeDB, binding: PayloadBinding) -> Iterator[ArbitrationScope]:
     budget = replace(limits(), statement_timeout_ms=_STATEMENT_MS, idle_timeout_ms=10000)
@@ -185,7 +191,7 @@ def _canonical(binding: PayloadBinding) -> Path:
     return path
 
 
-def test_standby_profile_refused_and_locally_confirmed_permit_replicated_once(pair: _Pair, tmp_path: Path) -> None:
+def test_standby_profile_refuses_only_the_permit_and_a_locally_confirmed_permit_is_replicated_once(pair: _Pair, tmp_path: Path) -> None:
     with LandscapeDB.from_url(pair.url) as db:
         binding = provision_payload_root(db, tmp_path / "payload")
         path = _canonical(binding)
@@ -200,13 +206,14 @@ def test_standby_profile_refused_and_locally_confirmed_permit_replicated_once(pa
                         lambda: admin.execute("SELECT state, sync_state FROM pg_stat_replication").fetchall() == [("streaming", "sync")],
                         "Expected one synchronous streaming standby",
                     )
-                with (
-                    pytest.raises(PayloadDurabilityError, match="qualified standby evidence"),
-                    durable_transaction(
-                        db, transaction=scope.transaction, confirm=lambda conn: issuance.confirm_reservation_on(conn, reservation)
-                    ),
+                # An ordinary ledger write is durable on the primary. The removal permit is not granted.
+                with durable_transaction(
+                    db, transaction=scope.transaction, confirm=lambda conn: issuance.confirm_reservation_on(conn, reservation)
                 ):
-                    pytest.fail("Synchronous route entered the deciding body")
+                    pass
+                with pytest.raises(PayloadDurabilityError, match="Payload removal is refused") as refused:
+                    owner.issue(reservation, issuance_id="refused")
+                assert not isinstance(refused.value, PayloadCommitUnknown) and owner.unconfirmed is None
             finally:
                 pair.standby_required(False)
             permit = owner.issue(reservation, issuance_id="positive")
@@ -248,10 +255,10 @@ def _interrupt(pair: _Pair, pid: int, *, disconnect: bool) -> None:
 
 @contextmanager
 def _interrupt_commit(db: LandscapeDB, pair: _Pair, *, disconnect: bool) -> Iterator[None]:
-    """Change the actual server route after the last route check, before COMMIT.
+    """Name a standby after the last check of the settings, before COMMIT.
 
-    A route already requiring synchronous acknowledgement must fail before
-    the body. The narrow settings race exercises a real post-dispatch loss.
+    A removal permit must fail before the body once a standby is named. The
+    narrow settings race exercises a real loss after the commit was sent.
     """
     notices: list[str | None] = []
     lost: list[bool] = []
@@ -309,19 +316,28 @@ def test_postgresql_authority_commit_cancel_never_unlinks(pair: _Pair, tmp_path:
             pair.replicate()
             pair.pause()
             with patch.object(os, "unlink", wraps=os.unlink) as unlink:
-                with _interrupt_commit(db, pair, disconnect=disconnect), pytest.raises(PayloadCommitUnknown) as unknown:
-                    if phase == "DELETING":
-                        with durable_transaction(
+                if phase == "DELETING":
+                    # The reservation permits nothing. Its commit is durable on the
+                    # primary, and the interrupted standby wait is not reported.
+                    with (
+                        _interrupt_commit(db, pair, disconnect=disconnect),
+                        durable_transaction(
                             db, transaction=scope.transaction, confirm=lambda conn: issuance.confirm_reservation_on(conn, reservation)
-                        ) as conn:
-                            reservation = issuance.reserve_on(conn, binding, owner.epoch, member, planner_id="planner", revision=1)
-                            assert (
-                                conn.execute(work.update().where(work.c.work_id == member.work_id).values(state="ADMITTED")).rowcount == 1
-                            )
-                    else:
+                        ) as conn,
+                    ):
+                        reservation = issuance.reserve_on(conn, binding, owner.epoch, member, planner_id="planner", revision=1)
+                        assert conn.execute(work.update().where(work.c.work_id == member.work_id).values(state="ADMITTED")).rowcount == 1
+                    pair.standby_required(True)
+                    try:
+                        with pytest.raises(PayloadDurabilityError, match="Payload removal is refused"):
+                            owner.issue(reservation, issuance_id="refused")
+                    finally:
+                        pair.standby_required(False)
+                else:
+                    with _interrupt_commit(db, pair, disconnect=disconnect), pytest.raises(PayloadCommitUnknown) as unknown:
                         owner.issue(reservation, issuance_id="pending")
-                assert isinstance(unknown.value.__cause__, PayloadDurabilityError)
-                assert "qualified standby evidence" in str(unknown.value.__cause__)
+                    assert isinstance(unknown.value.__cause__, PayloadDurabilityError)
+                    assert "Payload removal is refused" in str(unknown.value.__cause__)
                 # Even a fresh transaction can see an exact local result for a
                 # commit which the surviving standby never received.
                 pending = owner.unconfirmed

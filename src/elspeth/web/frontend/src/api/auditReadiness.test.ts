@@ -4,6 +4,7 @@ import {
   fetchAuditReadinessExplain,
 } from "./auditReadiness";
 import { useAuthStore } from "../stores/authStore";
+import { signThisPageIn } from "@/test/signedInPage";
 
 const SESSION_ID = "00000000-0000-0000-0000-000000000001";
 const READY_READINESS = {
@@ -47,10 +48,8 @@ describe("auditReadiness API client", () => {
   });
 
   it("fetchAuditReadiness GETs the right URL with auth header", async () => {
-    // Pre-seed a token so authHeaders() emits the Authorization header. Without
-    // this, getToken() returns null and the assertion below would fail because
-    // the test environment has no persistent localStorage state.
-    localStorage.setItem("auth_token", "test-token-xyz");
+    // Without a signed-in page, authHeaders() emits no Authorization header.
+    signThisPageIn("test-token-xyz");
     try {
       const body = {
         session_id: SESSION_ID,
@@ -87,7 +86,7 @@ describe("auditReadiness API client", () => {
       expect(url).toBe(`/api/sessions/${SESSION_ID}/audit-readiness`);
       expect(init?.method).toBe("GET");
       // Verify the Authorization header propagated. authHeaders() puts the
-      // bearer token here when getToken() returns a non-null string.
+      // bearer token here when the page is signed in.
       const headers = init?.headers as Record<string, string> | undefined;
       expect(headers?.Authorization).toBe("Bearer test-token-xyz");
     } finally {
