@@ -15,7 +15,7 @@ from elspeth.cli import app
 
 
 def assert_a_diverted_row_carries_the_true_start_time(root: Path, database_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    (root / "in.csv").write_text("name\ncaf\u00e9\n", encoding="utf-8")
+    (root / "in.csv").write_text("name\nanna\ncaf\u00e9\n", encoding="utf-8")
     settings = root / "settings.yaml"
     settings.write_text(
         f"""
@@ -37,6 +37,7 @@ sinks:
     on_write_failure: discard
     options: {{path: {root / "bad.csv"}, schema: {{mode: observed}}}}
 landscape:
+  backend: {database_url.split(":")[0].split("+")[0]}
   url: {database_url}
 payload_store:
   base_path: {root / "payloads"}
