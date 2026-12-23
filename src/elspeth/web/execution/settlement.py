@@ -16,6 +16,7 @@ class RecoveryDeferralCause(StrEnum):
 
     AUDIT_STORE_UNANSWERED = "audit_store_unanswered"
     FILE_STORE_UNANSWERED = "file_store_unanswered"
+    SESSION_LEASE_LOST = "session_lease_lost"
 
 
 class RunRecoveryDeferred(Exception):

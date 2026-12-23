@@ -545,6 +545,32 @@ def file_store_did_not_answer(failure: BaseException) -> bool:
     return isinstance(failure, OSError) and not isinstance(failure, (FileNotFoundError, WORKER_ADMISSION_REFUSED))
 
 
+# The lease of a pass ended while it worked on one run: its time ran out, or
+# another process took the session. The other reasons say that the stored fence
+# is not there or is not what this process wrote, and stay failures.
+_LEASE_LOST = frozenset(
+    {FenceLossReason.LEASE_EXPIRED, FenceLossReason.STALE_EPOCH, FenceLossReason.RELEASED, FenceLossReason.OWNER_INACTIVE}
+)
+
+
+def recovery_deferral_cause(failure: BaseException) -> RecoveryDeferralCause | None:
+    """Why ``failure`` only puts its one run off to the next pass; ``None`` when it is a failure of the pass.
+
+    A group puts the run off when every member does, and is a lost lease when
+    one of them is.
+    """
+    if isinstance(failure, RunRecoveryDeferred):
+        return failure.cause
+    if isinstance(failure, SessionOperationFenceLost):
+        return RecoveryDeferralCause.SESSION_LEASE_LOST if failure.reason in _LEASE_LOST else None
+    if isinstance(failure, BaseExceptionGroup):
+        causes = [recovery_deferral_cause(member) for member in failure.exceptions]
+        if None in causes:
+            return None
+        return RecoveryDeferralCause.SESSION_LEASE_LOST if RecoveryDeferralCause.SESSION_LEASE_LOST in causes else causes[0]
+    return RecoveryDeferralCause.FILE_STORE_UNANSWERED if file_store_did_not_answer(failure) else None
+
+
 def is_retryable_recovery_failure(failure: BaseException) -> bool:
     """The one retry classification for recovery passes.
 
@@ -632,10 +658,11 @@ class RunRecoveryCoordinator:
         does as any other: it settles a run whose audit record has ended,
         carries out a cancel, and ends a run whose continuations are used up.
 
-        A run that cannot be decided now (``RunRecoveryDeferred``) is not a
-        failure of the pass: nothing lasting was recorded for it, the pass
-        goes on, and the next pass looks at the run again. So is a run whose
-        files are in a store that gives no answer.
+        A run that cannot be decided now is not a failure of the pass
+        (``recovery_deferral_cause``): its audit store or its file store gives
+        no answer, or this pass lost its session lease while it worked on the
+        run. What was written stands, the pass goes on, and the next pass looks
+        at the run again.
 
         Returns the runs this pass could not decide now: deferred, or with an
         engine seat that is still live.
@@ -653,11 +680,10 @@ class RunRecoveryCoordinator:
                 continue
             try:
                 await self._recover_candidate(candidate, early=early)
-            except RunRecoveryDeferred as deferred:
-                put_off[str(candidate.id)] = deferred.cause
             except Exception as failure:
-                if file_store_did_not_answer(failure):
-                    put_off[str(candidate.id)] = RecoveryDeferralCause.FILE_STORE_UNANSWERED
+                cause = recovery_deferral_cause(failure)
+                if cause is not None:
+                    put_off[str(candidate.id)] = cause
                     continue
                 failures.append((str(candidate.id), failure))
                 slog.error(
@@ -690,7 +716,7 @@ class RunRecoveryCoordinator:
                     "run_recovery_deferred",
                     run_id=run_id,
                     cause=cause.value,
-                    operator_action="restore the store if it stays away; each recovery pass looks at this run again",
+                    operator_action="none at first, each recovery pass looks at this run again; a cause that stays needs a repair",
                 )
         for run_id in self._put_off.keys() - put_off.keys():
             slog.info("run_recovery_no_longer_deferred", run_id=run_id, cause=self._put_off[run_id].value)

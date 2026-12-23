@@ -9,24 +9,19 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi import FastAPI
 from sqlalchemy import select
 from structlog.testing import capture_logs
 
-from elspeth.web import app as app_module
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.contracts import RunSagaState
-from elspeth.web.process_watchdog_codec import RecoveryReason
 from elspeth.web.sessions.models import output_storage_reservations_table
-from elspeth.web.sessions.protocol import RunRecord
-from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
-from tests.helpers.recovered_run_app import admit_runs, ended, lose_workers, recovery_app, request, retained_path
+from tests.helpers.recovered_run_app import admit_runs, ended, lose_workers, retained_path
+from tests.helpers.recovery_passes import RecoveryPasses, serving, still_waits, wait_log
 
 _ABSENT = 0
 _NO_ANSWER = [
@@ -72,53 +67,6 @@ class _Store:
             self._elsewhere.rename(self._folder)
 
 
-class _Passes:
-    """Recovery passes, made often and counted."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.done = 0
-        periodic, one_pass = app_module._periodic_orphan_cleanup, app_module.RunRecoveryCoordinator.recover
-
-        async def often(*args: Any, interval_seconds: float, **kwargs: Any) -> None:
-            await periodic(*args, interval_seconds=0.1, **kwargs)  # type: ignore[arg-type]
-
-        async def counted(coordinator: Any, *args: Any, **kwargs: Any) -> Any:
-            result = await one_pass(coordinator, *args, **kwargs)
-            self.done += 1
-            return result
-
-        monkeypatch.setattr(app_module, "_periodic_orphan_cleanup", often)
-        monkeypatch.setattr(app_module.RunRecoveryCoordinator, "recover", counted)
-
-    async def more_than_a_sweep_forgives(self, app: FastAPI) -> None:
-        """Wait for more passes than the sweep forgives failures in a row, on a server that stays up."""
-        watchdog = app.state.process_watchdog
-        assert isinstance(watchdog, OwnedTestProcessWatchdog)
-        until = self.done + app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 2
-        async with asyncio.timeout(60):
-            while self.done < until:
-                assert RecoveryReason.REQUIRED_WORKER_LOST not in watchdog.reasons, "the sweep ended and took the server with it"
-                await asyncio.sleep(0.05)
-
-
-@asynccontextmanager
-async def _serving(data_dir: Path) -> AsyncIterator[FastAPI]:
-    app = recovery_app(data_dir)
-    async with app.router.lifespan_context(app):
-        yield app
-
-
-def _deferrals(logs: list[Any], run: RunRecord) -> list[tuple[str, str]]:
-    return [(entry["event"], entry["cause"]) for entry in logs if "deferred" in entry["event"] and entry["run_id"] == str(run.id)]
-
-
-async def _waits(app: FastAPI, run: RunRecord) -> None:
-    held = await app.state.session_service.get_run(run.id)
-    assert held.status == "pending" and held.saga_state is not RunSagaState.RECOVERY_REQUIRED and held.error is None
-    shown = await request(app, "GET", f"/api/runs/{run.id}")
-    assert shown.status_code == 200 and shown.json()["error"] is None
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("when", ["at-the-start", "in-the-sweep"])
 @pytest.mark.parametrize("code", _NO_ANSWER)
@@ -126,34 +74,34 @@ async def test_a_run_waits_for_the_store_of_its_kept_input_and_then_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, when: str
 ) -> None:
     workers_are_back: Callable[[], None] = lose_workers(monkeypatch)
-    async with _serving(tmp_path) as first:
+    async with serving(tmp_path) as first:
         waiting, healthy = await admit_runs(first, tmp_path, 2)
         kept = await retained_path(first, waiting)
     store = _Store(monkeypatch, kept.parent, kept, code)
-    passes = _Passes(monkeypatch)
+    passes = RecoveryPasses(monkeypatch)
     if when == "at-the-start":
         workers_are_back()
         store.leave()
     with capture_logs() as logs:
-        async with _serving(tmp_path) as second:
+        async with serving(tmp_path) as second:
             if when == "in-the-sweep":
                 # The start handed both runs to workers that are lost; the sweep finds them again.
                 store.leave()
                 workers_are_back()
             await passes.more_than_a_sweep_forgives(second)
-            await _waits(second, waiting)
+            await still_waits(second, waiting)
             if code == _ABSENT:
                 # Both kept inputs are in the folder that is away.
-                await _waits(second, healthy)
+                await still_waits(second, healthy)
             else:
                 assert (await ended(second, healthy)).status == "completed"
-            assert _deferrals(logs, waiting) == [("run_recovery_deferred", "file_store_unanswered")]
+            assert wait_log(logs, waiting) == [("run_recovery_deferred", "file_store_unanswered")]
 
             store.come_back()
             assert (await ended(second, waiting)).status == "completed"
             assert (await ended(second, healthy)).status == "completed"
             await passes.more_than_a_sweep_forgives(second)
-    assert _deferrals(logs, waiting) == [
+    assert wait_log(logs, waiting) == [
         ("run_recovery_deferred", "file_store_unanswered"),
         ("run_recovery_no_longer_deferred", "file_store_unanswered"),
     ]
@@ -166,11 +114,11 @@ async def test_a_completed_run_is_closed_when_the_store_of_its_output_answers(
 ) -> None:
     """The store leaves between the last row and the closing step, for the run's own worker and for recovery alike."""
     workers_are_back = lose_workers(monkeypatch)
-    async with _serving(tmp_path) as first:
+    async with serving(tmp_path) as first:
         (run,) = await admit_runs(first, tmp_path, 1)
     output = tmp_path / "outputs" / str(run.session_id) / "output.csv"
     store = _Store(monkeypatch, tmp_path / "outputs", output, code)
-    passes = _Passes(monkeypatch)
+    passes = RecoveryPasses(monkeypatch)
     finalize = BlobServiceImpl.finalize_run_output_blobs
     closings = 0
 
@@ -184,7 +132,7 @@ async def test_a_completed_run_is_closed_when_the_store_of_its_output_answers(
     monkeypatch.setattr(BlobServiceImpl, "finalize_run_output_blobs", closing)
 
     workers_are_back()
-    async with _serving(tmp_path) as second:
+    async with serving(tmp_path) as second:
 
         def counted_bytes() -> int:
             reserved = output_storage_reservations_table

@@ -12,7 +12,9 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.execution.recovery import RecoveryObservation, project_terminal
+from elspeth.web.execution.settlement import RecoveryDeferralCause, RunRecoveryDeferred
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -728,6 +730,40 @@ def test_only_an_error_of_the_file_store_itself_is_no_answer_of_it(make_failure,
     from elspeth.web.execution.recovery import file_store_did_not_answer
 
     assert file_store_did_not_answer(make_failure()) is no_answer
+
+
+def _lost(reason=FenceLossReason.LEASE_EXPIRED):
+    return SessionOperationFenceLost(reason)
+
+
+@pytest.mark.parametrize(
+    ("make_failure", "cause"),
+    [
+        pytest.param(_lost, "session_lease_lost", id="expired"),
+        pytest.param(lambda: _lost(FenceLossReason.STALE_EPOCH), "session_lease_lost", id="taken-by-another"),
+        pytest.param(lambda: _lost(FenceLossReason.RELEASED), "session_lease_lost", id="released"),
+        pytest.param(lambda: _lost(FenceLossReason.OWNER_INACTIVE), "session_lease_lost", id="owner-inactive"),
+        pytest.param(lambda: _lost(FenceLossReason.MISSING), None, id="fence-missing"),
+        pytest.param(lambda: _lost(FenceLossReason.TOKEN_MISMATCH), None, id="fence-not-ours"),
+        pytest.param(_stale_file, "file_store_unanswered", id="file-store"),
+        pytest.param(lambda: RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED), "audit_store_unanswered", id="audit-store"),
+        pytest.param(lambda: ExceptionGroup("visit and close", [_lost(), _lost()]), "session_lease_lost", id="group-of-lost"),
+        pytest.param(
+            lambda: ExceptionGroup("visit and close", [_stale_file(), ExceptionGroup("close", [_lost()])]),
+            "session_lease_lost",
+            id="lost-after-the-file-store",
+        ),
+        pytest.param(lambda: ExceptionGroup("files", [_stale_file(), _stale_file()]), "file_store_unanswered", id="group-of-files"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_lost(), RuntimeError("x")]), None, id="lost-with-a-failure"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_lost(), _operational_error()]), None, id="lost-with-the-database"),
+        pytest.param(_operational_error, None, id="database"),
+        pytest.param(lambda: AuditIntegrityError("corrupt"), None, id="audit-integrity"),
+    ],
+)
+def test_what_puts_one_run_off_and_what_fails_the_pass(make_failure, cause):
+    from elspeth.web.execution.recovery import recovery_deferral_cause
+
+    assert recovery_deferral_cause(make_failure()) == cause
 
 
 @pytest.mark.parametrize(
