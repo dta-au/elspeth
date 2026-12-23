@@ -17,6 +17,8 @@ Covers all spec-required scenarios:
 from __future__ import annotations
 
 import json
+import socket
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -38,6 +40,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseClientError,
     DataverseHeaderRefusal,
     DataverseLimiterRefusal,
+    DataverseNotConnected,
     DataversePageResponse,
     _validate_domain_allowlist,
     dataverse_request_headers,
@@ -1207,6 +1210,77 @@ class TestConnectionErrors:
             client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
         assert exc_info.value.retryable is True
 
+    @pytest.mark.parametrize("status", [302, 400])
+    @pytest.mark.parametrize("last", ["https://u:canary-value@c.example/", "https://c.example/?token=canary-value"])
+    @pytest.mark.parametrize("first", ["https://b.example/x", "https://b.example/x#part"])
+    def test_each_field_is_judged_by_itself(
+        self, client: DataverseClient, transport: MockTransport, first: str, last: str, status: int
+    ) -> None:
+        transport.add_response(httpx.Response(status, headers=[("location", first), ("location", last)]))
+        with pytest.raises(DataverseClientError) as exc_info:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert "canary-value" not in repr((str(exc_info.value), vars(exc_info.value)))
+        assert ("https://b.example/x, https://" in str(exc_info.value)) is (status == 302)
+
+    @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError])
+    def test_error_text_has_the_recorded_address(self, client: DataverseClient, error: type[httpx.TransportError]) -> None:
+        def fail(_: httpx.Request) -> httpx.Response:
+            raise error("line b'x: https://u:canary-value@c.example/a'")
+
+        client._client.close()
+        client._client = httpx.Client(transport=httpx.MockTransport(fail), timeout=30.0)
+
+        with pytest.raises(DataverseClientError) as exc_info:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert "https://c.example/a" in str(exc_info.value) and "canary-value" not in str(exc_info.value)
+
+    @pytest.mark.parametrize("peer", ["none", "no_tls", "closes_after_the_request"])
+    def test_only_a_write_that_never_had_a_connection_is_reported_as_unsent(
+        self, client: DataverseClient, monkeypatch: pytest.MonkeyPatch, peer: str
+    ) -> None:
+        """The real transport against a real socket, so that httpx itself names the failure."""
+        received: list[bytes] = []
+        listener = socket.create_server(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+        def answer() -> None:
+            connection, _ = listener.accept()
+            with connection:
+                received.append(connection.recv(65536))
+
+        server = threading.Thread(target=answer, daemon=True)
+        if peer == "none":
+            listener.close()
+        else:
+            server.start()
+        scheme = "https" if peer == "no_tls" else "http"
+        monkeypatch.setattr(client, "_validate_url_ssrf", lambda _url: _make_ssrf_safe(f"{scheme}://127.0.0.1:{port}/contacts"))
+        client._client.close()
+        client._client = deadline_bound_client(timeout=5.0)
+        try:
+            with member_call_timing() as measurements, pytest.raises(DataverseClientError) as raised:
+                client.upsert(f"{ENV_URL}/api/data/v9.2/contacts", {"name": "the value"})
+        finally:
+            client._client.close()
+            if peer != "none":
+                server.join(timeout=5.0)
+                listener.close()
+
+        may_have_left = peer == "closes_after_the_request"
+        assert isinstance(raised.value, DataverseNotConnected) is not may_have_left
+        assert measurements.total.nothing_was_sent is not may_have_left
+        assert (measurements.total.unsent, measurements.total.statuses) == ((0, (None,)) if may_have_left else (1, ()))
+        assert (b"PATCH /contacts" in b"".join(received)) is may_have_left
+
+    def test_a_write_refused_by_its_last_check_is_reported_as_unsent(self, client: DataverseClient, transport: MockTransport) -> None:
+        def refuse() -> None:
+            raise RuntimeError("the lease is lost")
+
+        with member_call_timing() as measurements, pytest.raises(RuntimeError, match="lease is lost"):
+            client.upsert(f"{ENV_URL}/api/data/v9.2/contacts", {}, before_send=refuse)
+        assert transport.requests == []
+        assert measurements.total == MemberCallTiming(unsent=1)
+
 
 # ---------------------------------------------------------------------------
 # Upsert (PATCH)
@@ -1304,7 +1378,8 @@ class TestAuthHeaders:
                         {"Authorization": "Bearer fake-token-123", **dataverse_request_headers()}
                     )
                 assert transport.requests == []
-                assert measurements.total == MemberCallTiming(limiter_wait_ms=250.0)
+                # The token failed before the send. The transport's own refusal is stored as such and is not counted.
+                assert measurements.total == MemberCallTiming(limiter_wait_ms=250.0, unsent=int(phase == "credential"))
 
     @pytest.mark.parametrize("token", ["fake-token-123", "two words"])
     def test_bearer_token_in_headers(

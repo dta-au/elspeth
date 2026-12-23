@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, select
+from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts.payload_admission import ClaimRequest, SealedAttempt, VerifiedMember
 from elspeth.contracts.payload_identity import (
@@ -32,6 +33,7 @@ from elspeth.core.payload_ledger.attempts import claim_on, seal_on
 from elspeth.core.payload_ledger.authority import reserve_holder_on
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
+from tests.helpers.payload_pins import issue_source_pin_on
 
 X = "a" * 64
 Y = "b" * 64
@@ -206,7 +208,7 @@ class PinCases:
         member = PinMember(X, 1, sealed.attempt_id)
 
         def issue(conn: Connection, selected: PinMember, *, pin_id: str = "inherit") -> UsePin:
-            return pins.issue_source_pin_on(
+            return issue_source_pin_on(
                 conn,
                 binding,
                 source=source.holder,
@@ -235,7 +237,8 @@ class PinCases:
             )
         with ledger_db.write_connection() as conn:
             for other in (replace(member, incarnation=2), replace(member, attempt_id=uuid4().hex)):
-                with pytest.raises(PayloadLedgerError):
+                # A payload that was never acquired: the database refuses the row.
+                with pytest.raises(IntegrityError):
                     issue(conn, other)
             with conn.begin_nested() as savepoint:
                 _freeze(conn, binding, member.sha256, member.incarnation)

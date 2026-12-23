@@ -36,7 +36,8 @@ def test_ledger_ownership_covers_writers_and_relays_only(graph: _Graph) -> None:
     } - gate._PAYLOAD_PROVISIONING_WRITERS
     assert writers and writers <= proven, ledger_ownership_problems(units, dml)
     assert (_P + "closure.py", "_discover") in proven
-    assert (_P + "publication.py", "publish_staging_on") in proven
+    assert (_P + "publication.py", "store_staged_rows_on") in proven
+    assert (_P + "publication.py", "publish_staging_on") not in proven
     assert (_P + "inline.py", "_register_on") in proven
     assert (_P + "inline.py", "_settle") not in proven
     assert (_P + "retirement.py", "_mark") not in proven
@@ -98,8 +99,8 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ("publication", "require_authority_on(conn, binding, authority)", "require_authority_on(other, binding, authority)"),
         (
             "publication",
-            "from elspeth.core.payload_ledger.authority import require_authority_on",
-            "from foreign import require_authority_on",
+            "from elspeth.core.payload_ledger.authority import _require_writer, require_authority_on",
+            "from foreign import _require_writer, require_authority_on",
         ),
         (
             "store",

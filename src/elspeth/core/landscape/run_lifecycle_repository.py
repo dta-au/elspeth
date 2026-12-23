@@ -93,7 +93,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger.admission import admit_run_on, matches_admission_on, run_header_publication_keys
 from elspeth.core.payload_ledger.admission_check import check_admission
 from elspeth.core.payload_ledger.durability import durable_transaction
-from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_staging, publish_staging_on
+from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_staging, publish_staging_on, store_staged_rows_on
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -521,6 +521,14 @@ class RunLifecycleRepository:
             # Everything that grows with the payloads and cannot change any more is checked before the writer opens.
             checked = check_admission(self._db, payload_admission, permit=run_start_permit)
             with durable_transaction(self._db, confirm=confirm) as conn:
+                if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
+                    store_staged_rows_on(
+                        conn,
+                        payload_admission.binding,
+                        payload_admission.staging,
+                        publication,
+                        source_pin=payload_admission.source_pin,
+                    )
                 with admit_run_on(
                     conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit, checked=checked
                 ) as admitted:

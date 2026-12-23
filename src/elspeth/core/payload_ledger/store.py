@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import batched
@@ -73,6 +73,8 @@ class LedgerStore:
     limits: ArbitrationLimits = field(kw_only=True)
     reopen_policy: ReopenPolicy = field(kw_only=True)
     max_members: int = field(kw_only=True)
+    # An acquisition that brings no bytes may name more members.
+    adopt_members: int = field(default=1, kw_only=True)
     prepared_permit: RunStartPermitBinding | None = field(default=None, kw_only=True)
     window_seconds: float = field(default=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, kw_only=True)
     open_operation_id: str | None = field(default=None, kw_only=True)
@@ -86,6 +88,8 @@ class LedgerStore:
             or not isinstance(self.reopen_policy, ReopenPolicy)
             or type(self.max_members) is not int
             or self.max_members < 1
+            or type(self.adopt_members) is not int
+            or self.adopt_members < 1
         ):
             raise PayloadLedgerError("Expected a bound payload writer and explicit acquisition limits")
         if type(self.window_seconds) not in (int, float) or not 0 < self.window_seconds < math.inf:
@@ -197,6 +201,10 @@ class LedgerStore:
     def _matches(self, conn: Connection, attempt: PendingAttempt | SealedAttempt) -> bool:
         return attempt.authority == self.authority and matches_attempt_on(conn, self.binding, attempt) and self._current_on(conn)
 
+    @property
+    def _most_members(self) -> int:
+        return max(self.max_members, self.adopt_members)
+
     def acquire(self, content: bytes, *, deadline: float, deferred: bool = False) -> SealedAttempt:
         return self.acquire_many(supplied=(content,), adopt=(), deadline=deadline, deferred=deferred)
 
@@ -216,7 +224,9 @@ class LedgerStore:
         removal works. The time until ``deadline`` then starts again.
         """
         require_no_active_transaction(self.db.engine)
-        if type(supplied) is not tuple or type(adopt) is not tuple or not 1 <= len(supplied) + len(adopt) <= self.max_members:
+        if type(supplied) is not tuple or type(adopt) is not tuple:
+            raise PayloadAttemptError("Expected a nonempty bounded payload acquisition")
+        if not 1 <= len(supplied) + len(adopt) <= (self.max_members if supplied else self._most_members):
             raise PayloadAttemptError("Expected a nonempty bounded payload acquisition")
         contents: dict[str, bytes | None] = {}
         for key in adopt:
@@ -236,6 +246,20 @@ class LedgerStore:
                 # The refusal came before the claim, so nothing is held while waiting.
                 removals.wait_for_removal(self, tuple(contents), period=budget)
             deadline = monotonic() + budget
+
+    def acquire_each(self, pages: Iterable[Mapping[str, bytes]], *, deadline: Callable[[], float]) -> dict[str, SealedAttempt]:
+        """Acquire each payload as a deferred attempt of its own, with the ledger read and the directories synced for many at once.
+
+        The caller acquires a payload that the answer leaves out with ``acquire``.
+        """
+        require_no_active_transaction(self.db.engine)
+        return inline.stage_each(self, map(self._own_digests, pages), deadline=deadline)
+
+    @staticmethod
+    def _own_digests(contents: Mapping[str, bytes]) -> Mapping[str, bytes]:
+        if any(type(payload) is not bytes or hashlib.sha256(payload).hexdigest() != key for key, payload in contents.items()):
+            raise PayloadAttemptError("Expected immutable payload bytes under their own digests")
+        return contents
 
     def _acquire(self, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> SealedAttempt:
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())
@@ -403,15 +427,15 @@ class LedgerStore:
             confirm=committed,
         )
 
-    def _check_hold(self, sealed: SealedAttempt) -> None:
-        self.check_holds((sealed,))
+    def _check_hold(self, sealed: SealedAttempt, *, staged_file_only: bool = False) -> None:
+        self.check_holds((sealed,), staged_file_only=staged_file_only)
 
-    def check_holds(self, seals: Collection[SealedAttempt]) -> None:
+    def check_holds(self, seals: Collection[SealedAttempt], *, staged_file_only: bool = False) -> None:
         """Prove that every one of these seals is live now, with one read for a page of them."""
         distinct = {sealed.attempt_id: sealed for sealed in seals}
         if any(distinct[sealed.attempt_id] != sealed or sealed.authority != self.authority for sealed in seals):
             raise PayloadAttemptError("No matching live payload seal")
-        recorded = [sealed for sealed in distinct.values() if not inline.check_hold(self, sealed)]
+        recorded = [sealed for sealed in distinct.values() if not inline.check_hold(self, sealed, staged_file_only=staged_file_only)]
         for page in batched(recorded, _HOLD_PAGE, strict=False):
             with self.db.read_only_connection() as conn:
                 if not matches_attempts_on(conn, self.binding, page) or not self._current_on(conn):
@@ -434,7 +458,7 @@ class LedgerStore:
         require_no_active_transaction(self.db.engine)
         if liveness._active.get():
             raise NestedAcquisitionError("held read inside a payload acquisition")
-        if not isinstance(sealed, SealedAttempt) or len(sealed.members) > self.max_members or type(sha256) is not str:
+        if not isinstance(sealed, SealedAttempt) or len(sealed.members) > self._most_members or type(sha256) is not str:
             raise PayloadAttemptError("Expected a bounded sealed payload attempt")
         member = next((item for item in sealed.members if item.sha256 == sha256), None)
         if member is None:

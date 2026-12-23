@@ -130,6 +130,7 @@ _ROUTES = frozenset(
         "_install",
         "publish_on",
         "publish_staging_on",
+        "store_staged_rows_on",
         "cleanup_temp",
         "open_epoch_on",
         "issue_on",

@@ -74,8 +74,9 @@ from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformErrorReason
+    from elspeth.contracts.coordination import WorkerMembershipToken
     from elspeth.contracts.evidence_fields_complete import CompleteFields
-    from elspeth.contracts.schema_contract import PipelineRow
+    from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.engine.batch_adapter import SharedBatchAdapter
 
 
@@ -194,6 +195,11 @@ def _no_bound_member(token: TokenInfo, reason: str) -> tuple[GroupLossSpec, ...]
     return ()
 
 
+# Contracts of one node that a worker remembers as recorded. Rows with ever
+# different field sets go past it: their further contracts are recorded again.
+_MAX_RECORDED_CONTRACTS = 64
+
+
 class TransformExecutor:
     """Executes transforms with audit recording.
 
@@ -272,6 +278,8 @@ class TransformExecutor:
         # of the transform's config, fixed once construction finishes, so the
         # preflight pays only the predicate's membership legs per row.
         self._spelling_surfaces: dict[str, _NodeSpellingSurface] = {}
+        # The output contracts this worker has recorded for each node of its run.
+        self._recorded_contracts: dict[tuple[WorkerMembershipToken, str], set[SchemaContract]] = {}
         # The build's declared-input proof, and each node's verified entry,
         # resolved on the node's first row (a pure function of the build).
         self._declared_input_proof = declared_input_proof
@@ -810,15 +818,29 @@ class TransformExecutor:
             output_contract = result.rows[0].contract
 
         if output_contract is not None and output_contract is not token.row_data.contract:
-            if self._data_flow is None:
-                raise OrchestrationInvariantError("TransformExecutor.data_flow is None but contract evolution requires DataFlowRepository")
-            self._data_flow.update_node_output_contract(
-                member_token=ctx.require_member_token(),
-                node_id=node_id,
-                contract=output_contract,
-            )
+            self._record_output_contract(ctx.require_member_token(), node_id, output_contract)
 
         return output_data
+
+    def _record_output_contract(self, member_token: WorkerMembershipToken, node_id: str, contract: SchemaContract) -> None:
+        """Fold an emitted contract into the node's record, once for each contract that this worker emits there.
+
+        The record only grows by such folds, whichever worker makes them, and
+        folding a contract a second time changes nothing. So what this worker
+        has recorded need not be recorded again for every row. Only its own
+        record counts: a worker that joined the run and emits another contract
+        meets the record with its own first emission and is refused there if
+        the types differ. A worker that is no longer a member of the run is
+        refused by the completion of the node state, which follows at once.
+        """
+        if self._data_flow is None:
+            raise OrchestrationInvariantError("TransformExecutor.data_flow is None but contract evolution requires DataFlowRepository")
+        recorded = self._recorded_contracts.setdefault((member_token, node_id), set())
+        if contract in recorded:
+            return
+        self._data_flow.update_node_output_contract(member_token=member_token, node_id=node_id, contract=contract)
+        if len(recorded) < _MAX_RECORDED_CONTRACTS:
+            recorded.add(contract)
 
     def execute_transform(
         self,

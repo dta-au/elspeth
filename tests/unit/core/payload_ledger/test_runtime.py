@@ -41,11 +41,12 @@ from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
 from elspeth.core.payload_ledger.permit import stage_for_permit
-from elspeth.core.payload_ledger.pins import issue_source_pin_on, release_pin_on, require_source_pin_on
+from elspeth.core.payload_ledger.pins import release_pin_on, require_source_pin_page_on
 from elspeth.core.payload_ledger.publication import prepare_staging, publish_staging_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadRequest, RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import leader_token_for, make_factory, register_test_node
+from tests.helpers.payload_pins import header_rows_on, issue_source_pin_on
 from tests.unit.core.payload_ledger.test_admission import _PERMIT, _RUN, _header, _seat
 
 _DATA = b"runtime payload"
@@ -70,29 +71,25 @@ def promoted(context: RunPayloadContext, *, permit: RunStartPermitBinding | None
     db, admission, associations = context.db, context.admission, context.associations
     source = admission.source_pin
     checked = check_admission(db, admission, permit=permit)
+    publication_id, operation_id = run_header_publication_keys(admission.staging.reservation_id)
+    publication = prepare_staging(
+        admission.binding,
+        admission.staging,
+        publication_id=publication_id,
+        operation_id=operation_id,
+        owner_table="runs",
+        owner_key=context.run_id,
+        seals=admission.sealed,
+        associations=associations,
+    )
     with (
         db.write_connection() as conn,
+        header_rows_on(conn, admission, publication),
         admit_run_on(conn, run_id=context.run_id, admission=admission, permit=permit, checked=checked) as created,
     ):
         _header(conn, created, permit=permit, run_id=context.run_id, replay_from_run_id=None if source is None else source.holder.holder_id)
         token = _seat(conn, RunCoordinationRepository(db.engine), run_id=context.run_id)
-        publication_id, operation_id = run_header_publication_keys(admission.staging.reservation_id)
-        publish_staging_on(
-            conn,
-            admission.binding,
-            admission.staging,
-            admission=created,
-            publication=prepare_staging(
-                admission.binding,
-                admission.staging,
-                publication_id=publication_id,
-                operation_id=operation_id,
-                owner_table="runs",
-                owner_key=context.run_id,
-                seals=admission.sealed,
-                associations=associations,
-            ),
-        )
+        publish_staging_on(conn, admission.binding, admission.staging, admission=created, publication=publication)
     return token
 
 
@@ -336,10 +333,11 @@ class RuntimeCases:
                 owner_id=target.store.authority.reservation_id,
                 duration=timedelta(minutes=1),
             )
-        with patch.object(runtime, "require_source_pin_on", wraps=require_source_pin_on) as full_check:
+        with patch.object(runtime, "require_source_pin_page_on", wraps=require_source_pin_page_on) as checks:
             copy = target.inherit(pin)
+            # The pages of the pin are complete: here one page with its one member.
+            assert [check.kwargs["page"] for check in checks.call_args_list] == [pin.members]
             assert copy.store.retrieve(_KEY) == _DATA
-            full_check.assert_called_once()
         assert copy is not target
         assert copy.store.retrieve(_KEY) == _DATA
         assert copy.admission.source_pin == pin

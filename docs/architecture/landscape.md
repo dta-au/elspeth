@@ -163,7 +163,12 @@ RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
   outcome evidence. Failsink members retain the exact primary effect that
   produced them.
 - `sink_effect_attempts` records inspect, commit, and reconcile intent before
-  the adapter call, then records returned, response-lost, or error state.
+  the adapter call, then records returned, response-lost, or error state. The
+  evidence of a response-lost attempt can name a cause: `result_refused` (the
+  returned result was refused, with the type of the refusal), `error_answers`
+  (every request of the write got an HTTP error answer, with the ordered list
+  of statuses) or `not_sent` (the client reported that no part of the request
+  left). Without a cause, no answer is on record.
 - `audit_export_snapshots` and `sink_effect_export_snapshots` bind a sealed
   export snapshot to the effect that publishes it.
 

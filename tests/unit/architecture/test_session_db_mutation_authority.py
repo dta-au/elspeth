@@ -3151,7 +3151,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="record_token_usage_on_connection",
         table="token_usage_ledger",
         operation="insert",
-        fingerprint="4ef5987a855f75de",
+        fingerprint="2faad7e40ef7977d",
         ordinal=1,
         authority="QuotaAuthority",
         connection_escape=False,
@@ -6332,6 +6332,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         # p5-db-chroma (2026-11-15): 921 -> 915, POSITION ONLY (same -6 shift).
         connection_escape=True,
+    ),
+    # Asks the output's own target database whether the target table exists. It
+    # reads the catalogue of that database, never Sessions, and writes nothing.
+    WriterIdentity(
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink._target_table_exists",
+        "<sessions-write-connection>",
+        "write_connection",
+        "6696683ff53c685d",
+        1,
+        None,
     ),
     WriterIdentity(
         "src/elspeth/plugins/sinks/database_sink.py",
@@ -22194,7 +22205,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 66
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 67
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

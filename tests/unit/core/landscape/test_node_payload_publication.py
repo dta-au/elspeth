@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import event as sql_event
@@ -20,6 +21,7 @@ from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_member_transaction
@@ -37,7 +39,7 @@ from elspeth.core.payload_ledger.member import for_member
 from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
-from tests.fixtures.landscape import make_factory
+from tests.fixtures.landscape import make_factory, make_recorder_with_run, register_test_node
 from tests.unit.core.landscape.test_quarantine_ingest import _Harness, _ingest
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 
@@ -422,6 +424,51 @@ class NodePublicationCases:
             assert conn.scalar(select(node_states_table.c.status)) == NodeStateStatus.OPEN
         assert run.roles() == []
 
+    @pytest.mark.parametrize("node", ["blob", "plain"])
+    @pytest.mark.parametrize("remembered", [False, True])
+    def test_a_closed_state_is_refused_by_name(self, run: _Run, node: str, remembered: bool) -> None:
+        """Whether or not the node is read before the transaction, the transaction names the closed state."""
+        state = run.begin(node)
+        ref = run.fresh().store(b"fetch result")
+        reason: TransformSuccessReason = {"action": "enriched", "metadata": {"fetch_payload_hash": ref, "fetch_request_hash": "0" * 64}}
+
+        def complete() -> None:
+            run.factory.execution.complete_node_state(
+                state,
+                NodeStateStatus.COMPLETED,
+                member_token=run.leader.membership,
+                duration_ms=1.0,
+                output_data={},
+                success_reason=reason,
+            )
+
+        complete()
+        before = run.roles()
+        if remembered:
+            run.factory.execution.node_states._fetches_in_run = (run.store.run_id, False)
+        with pytest.raises(
+            LandscapeRecordError, match=f"Cannot complete node state {state}: current status 'completed' is already terminal"
+        ):
+            complete()
+        assert run.roles() == before
+
+    def test_a_run_taken_for_one_without_fetches_still_never_completes_a_fetch_without_evidence(self, run: _Run) -> None:
+        state = run.begin("blob")
+        ref = run.fresh().store(b"fetch result")
+        run.factory.execution.node_states._fetches_in_run = (run.store.run_id, False)
+        with pytest.raises(AuditIntegrityError, match="lacks its exact prepared fetch evidence"):
+            run.factory.execution.complete_node_state(
+                state,
+                NodeStateStatus.COMPLETED,
+                member_token=run.leader.membership,
+                duration_ms=1.0,
+                output_data={},
+                success_reason={"action": "enriched", "metadata": {"fetch_payload_hash": ref}},
+            )
+        with run.store.db.read_only_connection() as conn:
+            assert conn.scalar(select(node_states_table.c.status)) == NodeStateStatus.OPEN
+        assert run.roles() == []
+
     def test_wrong_writer_is_refused_before_it_can_materialize_reason(self, run: _Run, tmp_path: Path) -> None:
         state = run.begin("gate")
         raw = FilesystemPayloadStore(tmp_path / "unbound")
@@ -436,3 +483,36 @@ class NodePublicationCases:
 
 class TestNodePublication(NodePublicationCases):
     """SQLite owner and publication atomicity."""
+
+
+@pytest.mark.parametrize("fetches", (False, True), ids=("without_fetch_nodes", "with_a_fetch_node"))
+def test_a_run_is_asked_for_its_fetch_nodes_once(fetches: bool) -> None:
+    setup = make_recorder_with_run()
+    if fetches:
+        register_test_node(setup.factory.data_flow, setup.run_id, "blob", plugin_name="blob_fetch")
+    states = setup.factory.execution.node_states
+    with patch.object(states._ops, "execute_fetchone", wraps=states._ops.execute_fetchone) as reads:
+        for index in range(3):
+            setup.factory.data_flow.create_row_with_token(
+                setup.source_node_id,
+                index,
+                {"x": index},
+                row_id=f"row-{index}",
+                token_id=f"token-{index}",
+                source_row_index=index,
+                ingest_sequence=index,
+                coordination_token=setup.coordination_token,
+            )
+            member = setup.coordination_token.membership
+            state = setup.factory.execution.begin_node_state(f"token-{index}", setup.source_node_id, 0, {"x": index}, member_token=member)
+            reads.reset_mock()
+            setup.factory.execution.complete_node_state(
+                state.state_id,
+                NodeStateStatus.COMPLETED,
+                member_token=member,
+                duration_ms=1.0,
+                output_data={},
+                success_reason={"action": "enriched"},
+            )
+            # In a run with such a node, each completion also reads its own state and node.
+            assert reads.call_count == (index == 0) + fetches

@@ -29,6 +29,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
+from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast
@@ -139,7 +140,7 @@ from elspeth.web.coordination.approval_authority import (
 )
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.quota_authority import TokenUsageEntry
+from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
 from elspeth.web.execution._validation_materialization import (
@@ -1168,7 +1169,9 @@ _RUN_RESULT_STATUS_TO_SESSION_STATUS: dict[RunStatus, SessionRunStatus] = {
 }
 
 
-def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str) -> tuple[TokenUsageEntry, ...]:
+def _run_token_usage_entries(
+    landscape_db: LandscapeDB, *, landscape_run_id: str, call_id: str | None = None
+) -> tuple[TokenUsageEntry, ...]:
     """The run's LLM calls in creation order, as token-ledger entries (Task I1 run adapter).
 
     Reads the Landscape ``calls`` token columns (epoch 40): ``call_type='llm'``
@@ -1178,7 +1181,13 @@ def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str
     returned model use node configuration, then plugin name. Missing usage stays
     unknown even for errors: a dispatched timeout may already have been billed.
     Call identity and creation time preserve replay and UTC-day attribution.
+
+    With ``call_id`` only that call is read, so settling a call as it returns
+    costs the same however many calls the run has already made.
     """
+    wanted = [calls_table.c.call_type == CallType.LLM.value]
+    if call_id is not None:
+        wanted.append(calls_table.c.call_id == call_id)
     measures = (
         calls_table.c.call_id,
         calls_table.c.created_at,
@@ -1200,7 +1209,7 @@ def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str
                     and_(nodes_table.c.node_id == node_states_table.c.node_id, nodes_table.c.run_id == node_states_table.c.run_id),
                 )
             )
-            .where(node_states_table.c.run_id == landscape_run_id, calls_table.c.call_type == CallType.LLM.value)
+            .where(node_states_table.c.run_id == landscape_run_id, *wanted)
         ).all()
         operation_calls = conn.execute(
             select(*measures)
@@ -1210,7 +1219,7 @@ def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str
                     and_(nodes_table.c.node_id == operations_table.c.node_id, nodes_table.c.run_id == operations_table.c.run_id),
                 )
             )
-            .where(operations_table.c.run_id == landscape_run_id, calls_table.c.call_type == CallType.LLM.value)
+            .where(operations_table.c.run_id == landscape_run_id, *wanted)
         ).all()
     entries: list[TokenUsageEntry] = []
     for row in sorted([*state_calls, *operation_calls], key=lambda call: (call.created_at, call.call_id)):
@@ -6075,10 +6084,8 @@ class ExecutionServiceImpl:
     ) -> None:
         """Settle one pending attempt using its committed Landscape outcome."""
         session_operation_lease.guard_external_effect()
-        entries = tuple(
-            entry for entry in _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id) if entry.call_id == call_id
-        )
-        if len(entries) != 1:
+        entries = _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id, call_id=call_id)
+        if len(entries) != 1 or entries[0].call_id != call_id:
             raise AuditIntegrityError(f"Run {run_uuid} provider outcome must identify exactly one durable LLM call")
         self._session_service.settle_run_provider_attempt_sync(
             session_operation_context=session_operation_lease.context,
@@ -6094,21 +6101,36 @@ class ExecutionServiceImpl:
         landscape_db: LandscapeDB | None,
         landscape_run_id: str,
     ) -> None:
-        """Charge the run's LLM calls to the run owner's token ledger under the run's EXECUTE authority (R14)."""
+        """Charge the run's LLM calls to the run owner's token ledger under the run's EXECUTE authority (R14).
+
+        One bridged call finds the calls that are not settled yet: one read of
+        the run's ledger rows, whose time grows slowly and evenly with the
+        number of calls. One more bridged call charges each page, so the time a
+        page waits and holds the session lock does not grow with the run.
+        """
         if landscape_db is None:
             return
         entries = _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id)
         if not entries:
             return
         session_operation_lease.guard_external_effect()
-        self._call_async(
-            self._session_service.record_token_usage(
+        unsettled = self._call_async(
+            self._session_service.unsettled_run_token_usage(
                 session_operation_context=session_operation_lease.context,
-                source="run",
                 run_id=run_uuid,
                 entries=entries,
             )
         )
+        for page in batched(unsettled, RUN_TOKEN_USAGE_PAGE, strict=False):
+            session_operation_lease.guard_external_effect()
+            self._call_async(
+                self._session_service.record_token_usage(
+                    session_operation_context=session_operation_lease.context,
+                    source="run",
+                    run_id=run_uuid,
+                    entries=page,
+                )
+            )
 
     def _persist_failed_run_status(
         self,

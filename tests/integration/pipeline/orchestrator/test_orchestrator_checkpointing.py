@@ -54,7 +54,7 @@ class TestOrchestratorCheckpointing:
         assert orchestrator._checkpoints._checkpoint_config == config
 
     def test_maybe_checkpoint_creates_on_every_row(self, landscape_db: LandscapeDB, payload_store) -> None:
-        """_maybe_checkpoint creates checkpoint when frequency=every_row."""
+        """frequency=every_row makes one checkpoint for the one output write."""
 
         from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
         from elspeth.core.checkpoint import CheckpointManager
@@ -94,10 +94,10 @@ class TestOrchestratorCheckpointing:
         assert result.status == "completed"
         assert result.rows_processed == 3
 
-        assert len(checkpoint_calls) == 4, f"Expected 4 checkpoint calls (run-start baseline + one per row), got {len(checkpoint_calls)}"
+        assert [call["kwargs"]["draft"].sequence_number for call in checkpoint_calls] == [0, 1]  # run start, first row of the write
 
     def test_maybe_checkpoint_respects_interval(self, landscape_db: LandscapeDB, payload_store) -> None:
-        """_maybe_checkpoint only creates checkpoint every N rows."""
+        """frequency=every_n makes the checkpoint where the write first reaches a multiple of N rows."""
         from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
         from elspeth.core.checkpoint import CheckpointManager
         from elspeth.core.config import CheckpointSettings
@@ -136,7 +136,7 @@ class TestOrchestratorCheckpointing:
         assert result.status == "completed"
         assert result.rows_processed == 7
 
-        assert len(checkpoint_calls) == 3, f"Expected 3 checkpoint calls (run-start baseline + rows 3 and 6), got {len(checkpoint_calls)}"
+        assert [call["kwargs"]["draft"].sequence_number for call in checkpoint_calls] == [0, 3]  # run start, not row 6 of the same write
 
     def test_checkpoint_deleted_on_successful_completion(self, landscape_db: LandscapeDB, payload_store) -> None:
         """Checkpoints are deleted when run completes successfully."""
@@ -217,14 +217,10 @@ class TestOrchestratorCheckpointing:
 
         remaining_checkpoints = checkpoint_mgr.get_checkpoints(run_id)
 
-        # Rows are processed sequentially: row 1 (odd→good) succeeds and creates
-        # a checkpoint before row 2 (even→bad) crashes at FailingSink.
-        # F1/D4: +1 for the sequence-0 run-start baseline, preserved on failure
-        # alongside the per-row checkpoints.
+        # The good output is written and makes its checkpoint before the bad
+        # one crashes. The run-start baseline is preserved beside it.
         assert len(good_sink.results) >= 1, "At least one odd-valued row should reach good_sink before bad_sink crashes"
-        assert len(remaining_checkpoints) == len(good_sink.results) + 1, (
-            f"Expected run-start baseline + {len(good_sink.results)} checkpoints for written rows, got {len(remaining_checkpoints)}"
-        )
+        assert sorted(checkpoint.sequence_number for checkpoint in remaining_checkpoints) == [0, 1]
 
     def test_checkpoint_disabled_skips_checkpoint_creation(self, landscape_db: LandscapeDB, payload_store) -> None:
         """No checkpoints created when checkpointing is disabled."""

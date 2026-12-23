@@ -430,6 +430,45 @@ class TestMergeTypeConflictProperties:
         with pytest.raises(ContractMergeError):
             recorded.merge_for_node_evolution(emitted)
 
+    @given(data=st.data())
+    @settings(max_examples=300)
+    def test_node_evolution_by_a_contract_already_recorded_changes_nothing(self, data: st.DataObject) -> None:
+        """Property: whatever was folded in since, one emission counts once.
+
+        A worker therefore records each contract of a node once
+        (``TransformExecutor._record_output_contract``) and not for every row.
+        """
+        pool = {"a": int, "b": str, "c": float, "d": object}
+        spellings = st.sampled_from(["a", "b", "c", "d", "A", "B"])
+        emissions = [
+            SchemaContract(
+                mode=data.draw(modes),
+                fields=tuple(
+                    FieldContract(
+                        name,
+                        original,
+                        pool[name],
+                        data.draw(st.booleans()),
+                        data.draw(st.sampled_from(["declared", "inferred"])),
+                        data.draw(st.booleans()),
+                    )
+                    for name, original in zip(
+                        names, data.draw(st.lists(spellings, min_size=len(names), max_size=len(names), unique=True)), strict=True
+                    )
+                ),
+                locked=data.draw(st.booleans()),
+            )
+            for names in data.draw(st.lists(st.lists(st.sampled_from(sorted(pool)), unique=True), min_size=1, max_size=4))
+        ]
+        # As the writer does: an equal contract is kept, any other is folded in.
+        record = emissions[0]
+        for emission in emissions[1:]:
+            if record.version_hash() != emission.version_hash():
+                record = record.merge_for_node_evolution(emission)
+        for emission in emissions:
+            if record.version_hash() != emission.version_hash():
+                assert record.merge_for_node_evolution(emission).version_hash() == record.version_hash()
+
     @given(
         name=normalized_names,
         ptype=allowed_types,
