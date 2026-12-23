@@ -694,6 +694,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   minutes. A step that goes on after such a release ends, and the message gives the reason and the command to repeat.
 - `purge` also releases the hold on a source run that a replay or verify left behind when its process was ended.
   `purge --dry-run` names how many such holds are due.
+- Replay and verify accept a run in which a row was taken up again after an interruption, for example a run that was
+  killed and resumed. They repeat the attempts that decided the row, and leave out those that the interruption cut
+  off. Each start of a run asks its model services for a short reply before the first row; the reply to the last start
+  is the one that is repeated. Earlier releases ended with exit code 4 on such a run and said that the row had no request.
+- When a repeated row needs more attempts than the recorded one had, the error of replay and verify gives both
+  numbers. It said that the state of the row was missing or ambiguous.
 - Before a replay or verify starts, its stored payloads are checked in pages of 100 and no longer one by one.
 - The start of a run checks its payloads and prepares their records before it takes the write lock of the audit database,
   so other writers wait for less time.
