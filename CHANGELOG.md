@@ -673,6 +673,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `purge` also releases the hold on a source run that a replay or verify left behind when its process was ended.
   `purge --dry-run` names how many such holds are due.
 - Before a replay or verify starts, its stored payloads are checked in pages of 100 and no longer one by one.
+- The start of a run checks its payloads and prepares their records before it takes the write lock of the audit database,
+  so other writers wait for less time.
 - When a payload write meets another writer, the one-second limit on checking
   the payload file again starts at the first repeat, so the time of the first
   check does not count against it.

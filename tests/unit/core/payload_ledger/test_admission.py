@@ -1,13 +1,15 @@
 """A RUN is bound when its repository creates the header, permit and seat."""
 
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, event, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import PoolProxiedConnection
 
@@ -22,11 +24,13 @@ from elspeth.contracts.payload_admission import (
     VerifiedMember,
 )
 from elspeth.contracts.payload_identity import (
+    PayloadAssociation,
     PayloadAuthorityError,
     PayloadBinding,
     PayloadHolderKind,
     PayloadLedgerError,
     PayloadPinError,
+    PayloadPublicationError,
     PayloadRunMode,
 )
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
@@ -37,6 +41,7 @@ from elspeth.core.landscape.run_coordination_repository import RunCoordinationRe
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
 from elspeth.core.landscape.schema import (
     PayloadAttemptState,
+    PayloadDigestState,
     PayloadHolderState,
     payload_attempts_table,
     payload_holders_table,
@@ -46,14 +51,19 @@ from elspeth.core.landscape.schema import (
     runs_table,
 )
 from elspeth.core.payload_ledger import admission as admission_module
+from elspeth.core.payload_ledger import admission_check as check_module
+from elspeth.core.payload_ledger import attempts as attempts_module
 from elspeth.core.payload_ledger import authority as authority_module
 from elspeth.core.payload_ledger import pins as pin_module
 from elspeth.core.payload_ledger.admission import RunAdmissionResult, admit_run_on, resolve_run_authority_on
+from elspeth.core.payload_ledger.admission_check import check_admission
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
-from elspeth.core.payload_ledger.authority import permit_stage_identity, reserve_holder_on
+from elspeth.core.payload_ledger.authority import permit_stage_identity, reserve_holder_on, retire_staging_on
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
+from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_staging, publish_staging_on
+from elspeth.core.payload_ledger.transitions import DigestVersion, transition_digest
 
 _RUN = "admission"
 _PERMIT = RunStartPermitBinding(_RUN, "issued", 3, "a" * 64)
@@ -270,6 +280,9 @@ class AdmissionCases:
         request = _reserve(ledger_db, tmp_path)
         seal = _seal(ledger_db, request, "a", "b")
         altered = replace(seal.members[1], byte_receipt="changed")
+        for manifest in ((), (replace(seal, members=seal.members[:1]),), (replace(seal, members=(seal.members[0], altered)),)):
+            with pytest.raises(PayloadLedgerError):
+                check_admission(ledger_db, replace(request, sealed=manifest), permit=None)
         with ledger_db.write_connection() as conn:
             for manifest in ((), (replace(seal, members=seal.members[:1]),), (replace(seal, members=(seal.members[0], altered)),)):
                 with (
@@ -296,6 +309,8 @@ class AdmissionCases:
         with ledger_db.write_connection() as conn:
             adopted = seal_on(conn, request.binding, pending, verified=(borrowed,))
         staged = replace(request, sealed=(original, adopted))
+        with pytest.raises(PayloadAdmissionError, match="Borrowed"):
+            check_admission(ledger_db, staged, permit=None)
         with (
             ledger_db.write_connection() as conn,
             pytest.raises(PayloadAdmissionError),
@@ -303,12 +318,154 @@ class AdmissionCases:
         ):
             pytest.fail("unattributed borrowing reached admission")
 
+    @pytest.mark.parametrize(
+        "change",
+        ["none", "freeze", "discrepancy", "unfinished", "added", "receipt", "released", "other-admission", "other-permit"],
+    )
+    def test_what_changes_after_the_check_is_refused_by_the_writer(self, ledger_db: LandscapeDB, tmp_path: Path, change: str) -> None:
+        """The writer does not read the selection again. It sees everything that another writer can have changed since."""
+        from tests.unit.core.payload_ledger.test_attempts import _quarantine
+        from tests.unit.core.payload_ledger.test_pins import _freeze
+
+        request = _reserve(ledger_db, tmp_path)
+        seals = tuple(_seal(ledger_db, request, *keys) for keys in ("ab", "cd", "e"))
+        request = replace(request, sealed=seals)
+        checked = check_admission(ledger_db, request, permit=None)
+        assert checked is not None
+        admission, permit, member = request, None, seals[1].members[0]
+        if change == "added":
+            _seal(ledger_db, request, "f")
+        elif change == "other-admission":
+            admission = replace(request)
+        elif change == "other-permit":
+            permit = _PERMIT
+        else:
+            with ledger_db.write_connection() as conn:
+                if change == "freeze":
+                    _freeze(conn, request.binding, member.sha256, member.incarnation)
+                elif change == "discrepancy":
+                    _quarantine(conn, request.binding, member.sha256)
+                elif change == "unfinished":
+                    claim_on(conn, request.binding, request.staging, attempt_id=uuid4().hex, members=(ClaimRequest("f" * 64, True),))
+                elif change == "receipt":
+                    version = DigestVersion(PayloadDigestState.ACTIVE, member.incarnation)
+                    transition_digest(
+                        conn,
+                        request.binding,
+                        sha256=member.sha256,
+                        expected=version,
+                        state=PayloadDigestState.ACTIVE,
+                        byte_receipt="changed",
+                        protection_hint=1,
+                        operation_id="repair",
+                        actor_id="repair",
+                    )
+                elif change == "released":
+                    retire_staging_on(conn, request.binding, request.staging, retirement_id="released")
+        with (
+            pytest.raises(PayloadLedgerError) if change != "none" else nullcontext(),
+            ledger_db.write_connection() as conn,
+            admit_run_on(conn, run_id=_RUN, admission=admission, permit=permit, checked=checked) as created,
+        ):
+            assert change == "none", "a changed selection reached header creation"
+            _header(conn, created, permit=None)
+            _seat(conn, RunCoordinationRepository(ledger_db.engine))
+        with ledger_db.read_only_connection() as conn:
+            assert len(conn.execute(select(runs_table)).all()) == (1 if change == "none" else 0)
+
+    def test_the_writer_of_the_header_does_not_grow_with_the_payloads(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Nobody else can write while it runs. Pages of two show that it has no statement for each page."""
+        for module in (attempts_module, check_module):
+            monkeypatch.setattr(module, "_PAGE", 2)
+        counted: list[int] = []
+        for run, keys in (("few", "ab"), ("many", "0123456789abcdef")):
+            request = _reserve(ledger_db, tmp_path, run_id=run)
+            seals = tuple(_seal(ledger_db, request, key) for key in keys)
+            request = replace(request, sealed=seals)
+            publication = prepare_staging(
+                request.binding,
+                request.staging,
+                publication_id=f"{run}-publication",
+                operation_id="inputs",
+                owner_table="runs",
+                owner_key=run,
+                seals=seals,
+                associations=tuple(PayloadAssociation(f"input_{key}", key * 64, True) for key in keys),
+            )
+            checked = check_admission(ledger_db, request, permit=None)
+            short = replace(publication, rows=replace(publication.rows, fields=publication.rows.fields[1:]))
+            with (
+                pytest.raises(PayloadPublicationError, match="Incomplete"),
+                ledger_db.write_connection() as conn,
+                admit_run_on(conn, run_id=run, admission=request, permit=None, checked=checked) as created,
+            ):
+                _header(conn, created, permit=None, run_id=run)
+                _seat(conn, RunCoordinationRepository(ledger_db.engine), run_id=run)
+                publish_staging_on(conn, request.binding, request.staging, admission=created, publication=short)
+            statements: list[str] = []
+
+            def record(*arguments: Any, into: list[str] = statements) -> None:
+                into.append(arguments[2])
+
+            event.listen(ledger_db.engine, "before_cursor_execute", record)
+            try:
+                with (
+                    ledger_db.write_connection() as conn,
+                    admit_run_on(conn, run_id=run, admission=request, permit=None, checked=checked) as created,
+                ):
+                    _header(conn, created, permit=None, run_id=run)
+                    _seat(conn, RunCoordinationRepository(ledger_db.engine), run_id=run)
+                    publish_staging_on(conn, request.binding, request.staging, admission=created, publication=publication)
+            finally:
+                event.remove(ledger_db.engine, "before_cursor_execute", record)
+            counted.append(len(statements))
+            with ledger_db.read_only_connection() as conn:
+                assert matches_publication_on(conn, publication.receipt)
+        assert counted[0] == counted[1]
+
+    def test_a_payload_in_two_attempts_does_not_look_like_a_change(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(check_module, "_RECHECKED_DIGESTS", 2)
+        request = _reserve(ledger_db, tmp_path)
+        request = replace(request, sealed=tuple(_seal(ledger_db, request, *keys) for keys in ("abc", "bcd", "c")))
+        checked = check_admission(ledger_db, request, permit=None)
+        assert checked is not None
+        assert [expected.members for expected in checked.ranges] == [3, 4]
+        with (
+            ledger_db.write_connection() as conn,
+            admit_run_on(conn, run_id=_RUN, admission=request, permit=None, checked=checked) as created,
+        ):
+            _header(conn, created, permit=None)
+            _seat(conn, RunCoordinationRepository(ledger_db.engine))
+        # A decided admission has nothing left to check.
+        assert check_admission(ledger_db, request, permit=None) is None
+
+    def test_a_check_longer_than_the_reservation_renews_it(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(check_module, "_PAGE", 1)
+        monkeypatch.setattr(check_module, "_PAGES_PER_RENEWAL", 2)
+        request = _reserve(ledger_db, tmp_path)
+        request = replace(request, sealed=tuple(_seal(ledger_db, request, key) for key in "abcde"))
+        renewed: list[RunPayloadAdmission] = []
+        renew = check_module.renew_preparation_on
+
+        def counted(conn: Connection, admission: RunPayloadAdmission) -> None:
+            renewed.append(admission)
+            renew(conn, admission)
+
+        monkeypatch.setattr(check_module, "renew_preparation_on", counted)
+        assert check_admission(ledger_db, request, permit=None) is not None
+        assert renewed == [request] * 2
+
     def test_source_pin_covers_exact_adoptions_through_header_commit(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from elspeth.contracts.payload_identity import PayloadAssociation, PinMember
+        from elspeth.contracts.payload_identity import PinMember
         from elspeth.core.payload_ledger.pins import issue_source_pin_on, release_pin_on
-        from elspeth.core.payload_ledger.publication import publish_staging_on
 
         source = _reserve(ledger_db, tmp_path, run_id="origin")
         seal = _seal(ledger_db, source, "a", "b")
@@ -322,13 +479,16 @@ class AdmissionCases:
                 source.binding,
                 source.staging,
                 admission=created,
-                publication_id="origin-publication",
-                operation_id="origin-inputs",
-                owner_table="runs",
-                owner_key="origin",
-                seals=(seal,),
-                associations=tuple(PayloadAssociation("input", m.sha256, True) for m in seal.members),
-                source_load=None,
+                publication=prepare_staging(
+                    source.binding,
+                    source.staging,
+                    publication_id="origin-publication",
+                    operation_id="origin-inputs",
+                    owner_table="runs",
+                    owner_key="origin",
+                    seals=(seal,),
+                    associations=tuple(PayloadAssociation("input", m.sha256, True) for m in seal.members),
+                ),
             )
 
         target = _reserve(ledger_db, tmp_path)

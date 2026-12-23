@@ -162,7 +162,11 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ),
         ("inline", "conn.execute(\n        attempts.insert(),", "other.execute(\n        attempts.insert(),"),
         ("inline", "durability import POSTGRES_DURABILITY_COLUMNS,", "foreign import POSTGRES_DURABILITY_COLUMNS,"),
-        ("landscape/run_lifecycle_repository", "with admit_run_on(conn,", "with admit_run_on(other,"),
+        (
+            "landscape/run_lifecycle_repository",
+            "with admit_run_on(\n                    conn,",
+            "with admit_run_on(\n                    other,",
+        ),
         ("landscape/data_flow/tokens", "self.publication.publish_on(conn)", "self.publication.publish_on(other)"),
         ("landscape/scheduler/payloads", "prepared.publish_on(conn)", "prepared.publish_on(other)"),
         (

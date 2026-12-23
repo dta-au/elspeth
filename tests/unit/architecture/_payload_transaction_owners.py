@@ -133,7 +133,8 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "protection.refresh_hints_on": ("transitions.transition_digest",),
     "publication._connect_on": (),
     "publication._publish_on": ("publication._write_on",),
-    "publication._write_on": ("publication._connect_on",),
+    "publication._write_on": ("publication._write_staged_on", "publication._connect_on"),
+    "publication._write_staged_on": (),
     "publication.publish_on": ("publication._publish_on",),
     "publication.publish_receipt_page_on": ("publication._publish_on",),
     "publication.publish_staging_on": ("publication._publish_on",),
@@ -241,8 +242,8 @@ _PAGED = {
     "pins._release": "7fdbd06ca4e868ea7dfa1e10",
     "protection.refresh_hints_on": "24089a9a929765e013b25f78",
     "publication._connect_on": "f534e01f8fab85627db10a5c",
-    "publication._publish_on": "48161542648b733404bb16d4",
-    "publication._write_on": "0f9fe3d5fb355c12e449f30c",
+    "publication._publish_on": "ed5818410ac807b5f64da9d7",
+    "publication._write_on": "a742db11c2e2b5242cf373da",
     "runtime.publish_page_on": "f03e1611cd88e0a115222865",
     "runtime.require_prior_page_on": "099edcaf7c80549b807c4be1",
     "retirement._record_ownership": "3144db6e14d9dcc99eaac4d9",
@@ -260,7 +261,7 @@ _UNCALLED = {
 # Higher-order factories, before-binding callbacks, and authorization on
 # the existing business transaction are part of the same decision.
 _CALLBACKS = {
-    "admission.admit_run_on": "65c0e477260946944aafd738",
+    "admission.admit_run_on": "928b6730f0c82915d2b8de7c",
     _BRIDGE: "3e6a7a81871020f6090a048b",
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
@@ -299,7 +300,8 @@ _CALLBACKS = {
 # context and its store, which open those transactions, are pinned as a whole
 # among the callback sources of the finalization gate.
 _RENEWALS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "admission._check_manifest": ("dccf0dfcb3f6c7dc14736b09", ("authority.renew_staging_on", "authority.renew_staging_on")),
+    "admission.renew_preparation_on": ("7fe02e4e5c041bd51ca8ab75", ("authority.renew_staging_on",)),
+    "admission._check_manifest": ("2f63f3c97a52d58783471795", ("authority.renew_staging_on", "authority.renew_staging_on")),
     "inheritance._members_on": ("17fc61d22e590af328e9c38e", ("authority.renew_staging_on",)),
     "pins._require_share_use": ("19ac37fa1ed6aa1a09a6de07", ("pins._renew_live_pin",)),
     "pins.require_source_pin_on": ("9638140ac4a71552cb8c8c3f", ("pins._renew_live_pin",)),

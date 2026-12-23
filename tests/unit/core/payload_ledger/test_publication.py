@@ -49,6 +49,7 @@ from elspeth.core.payload_ledger.publication import (
     matches_publication_on,
     neighbors_on,
     prepare_receipt,
+    prepare_staging,
     provenance_on,
     publish_on,
     publish_receipt_page_on,
@@ -400,13 +401,16 @@ class PublicationCases:
                 admission.binding,
                 admission.staging,
                 admission=result,
-                publication_id="initial",
-                operation_id="load",
-                owner_table="rows",
-                owner_key="initial-1",
-                seals=(staged,),
-                associations=fields,
-                source_load=None,
+                publication=prepare_staging(
+                    admission.binding,
+                    admission.staging,
+                    publication_id="initial",
+                    operation_id="load",
+                    owner_table="rows",
+                    owner_key="initial-1",
+                    seals=(staged,),
+                    associations=fields,
+                ),
             )
         with ledger_db.write_connection() as conn:
             assert matches_publication_on(conn, receipt)
@@ -416,13 +420,16 @@ class PublicationCases:
                     admission.binding,
                     admission.staging,
                     admission=result,
-                    publication_id="late",
-                    operation_id="late",
-                    owner_table="rows",
-                    owner_key="initial-2",
-                    seals=(staged,),
-                    associations=fields,
-                    source_load=None,
+                    publication=prepare_staging(
+                        admission.binding,
+                        admission.staging,
+                        publication_id="late",
+                        operation_id="late",
+                        owner_table="rows",
+                        owner_key="initial-2",
+                        seals=(staged,),
+                        associations=fields,
+                    ),
                 )
 
     @pytest.mark.usefixtures("skip_writes")

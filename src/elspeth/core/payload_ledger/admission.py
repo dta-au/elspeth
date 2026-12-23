@@ -40,7 +40,7 @@ from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
-from elspeth.core.payload_ledger.attempts import require_seals_on
+from elspeth.core.payload_ledger.attempts import count_publishable_on, require_seals_on
 from elspeth.core.payload_ledger.authority import (
     PREPARATION_RELEASED,
     lock_run_admission_on,
@@ -56,6 +56,11 @@ _SCOPE = "elspeth_run_payload_admission"
 def run_header_publication_keys(reservation_id: str) -> tuple[str, str]:
     """Return the publication and operation IDs of this reservation's RUN header."""
     return stable_hash(("run-header", reservation_id)), f"run-header:{reservation_id}"
+
+
+def _selected(seals: tuple[SealedAttempt, ...], admitted: tuple[SealedAttempt, ...]) -> bool:
+    known = {seal.attempt_id: seal for seal in admitted}
+    return all(seal.attempt_id in known and known[seal.attempt_id] == seal for seal in seals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +89,8 @@ class RunAdmissionResult:
             or scope.admission.binding != binding
             or scope.admission.staging != authority
             or type(seals) is not tuple
-            or any(not isinstance(seal, SealedAttempt) or seal not in scope.admission.sealed for seal in seals)
+            or any(not isinstance(seal, SealedAttempt) for seal in seals)
+            or not _selected(seals, scope.admission.sealed)
         ):
             raise PayloadAdmissionError("Publication requires the exact creating RUN transaction and seals")
         _check_header(conn, authority.holder.holder_id, self, scope.permit, scope.admission)
@@ -187,6 +193,98 @@ def _check_header(
             raise PayloadAdmissionError("New RUN requires its first leader and active membership")
 
 
+@dataclass(frozen=True, slots=True)
+class DigestRange:
+    """How many sealed members a selection has up to one digest, from the range before it."""
+
+    last: str
+    members: int
+
+
+@dataclass(frozen=True, slots=True)
+class CheckedManifest:
+    """A staged selection that was compared with its records before the writer of the header opened."""
+
+    admission: RunPayloadAdmission
+    permit: RunStartPermitBinding | None
+    fingerprint: str
+    ranges: tuple[DigestRange, ...]
+
+
+def require_same_attempts_on(conn: Connection, admission: RunPayloadAdmission) -> None:
+    """Every surviving staging attempt must be sealed and selected, and every selected one must survive."""
+    keys = {s.attempt_id for s in admission.sealed}
+    a, holder = attempts.c, admission.staging.holder
+    live = select(a.attempt_id, a.state).where(
+        a.kind == PayloadHolderKind.RUN,
+        a.holder_id == holder.holder_id,
+        a.generation == holder.generation,
+        a.state.in_((PayloadAttemptState.PENDING, PayloadAttemptState.SEALED)),
+    )
+    with conn.execute(live).yield_per(100) as rows:
+        for row in rows:
+            if row.state != PayloadAttemptState.SEALED or row.attempt_id not in keys:
+                raise PayloadAdmissionError("Incomplete staged RUN manifest")
+            keys.remove(row.attempt_id)
+    if keys:
+        raise PayloadAdmissionError("Missing staged RUN attempt")
+
+
+def require_exact_borrowing_on(conn: Connection, admission: RunPayloadAdmission) -> None:
+    """A member that the run did not supply itself must come from its source pin, and the pin from nowhere else."""
+    pin = admission.source_pin
+    if not admission.sealed and pin is None:
+        return
+    a, acquired, holder = attempts.c, acquisitions.c, admission.staging.holder
+    borrowed = (
+        select(acquired.sha256, acquired.incarnation)
+        .join(attempts, a.attempt_id == acquired.attempt_id)
+        .where(
+            a.kind == PayloadHolderKind.RUN,
+            a.holder_id == holder.holder_id,
+            a.generation == holder.generation,
+            a.state == PayloadAttemptState.SEALED,
+            acquired.supplied.is_(False),
+        )
+    )
+    expected = set() if pin is None else {(member.sha256, member.incarnation) for member in pin.members}
+    with conn.execute(borrowed).yield_per(100) as rows:
+        if {(row.sha256, row.incarnation) for row in rows} != expected:
+            raise PayloadAdmissionError("Borrowed RUN members require their exact current source pin")
+
+
+def renew_preparation_on(conn: Connection, admission: RunPayloadAdmission) -> None:
+    """Require the reservation and the source pin of a staged RUN, and start their time again."""
+    from elspeth.core.payload_ledger.pins import lock_source_and_target_on, require_source_pin_page_on
+
+    stage, pin = admission.staging, admission.source_pin
+    if pin is not None:
+        lock_source_and_target_on(conn, admission.binding, pin, target=stage.holder)
+    renew_staging_on(conn, admission.binding, stage)
+    if pin is not None:
+        # The recorded manifest hash covers the other members.
+        require_source_pin_page_on(conn, admission.binding, pin, owner_id=stage.reservation_id, page=pin.members[:1])
+
+
+def _require_unchanged(conn: Connection, checked: CheckedManifest) -> None:
+    """Lock what was checked before this writer opened, and require that nobody has changed it since.
+
+    The records of a sealed attempt do not change. So the writer does not
+    compare them again while others wait for it. It checks the attempts and
+    everything that a purge or a found discrepancy can change.
+    """
+    admission = checked.admission
+    renew_preparation_on(conn, admission)
+    require_same_attempts_on(conn, admission)
+    after = None
+    for expected in checked.ranges:
+        if count_publishable_on(conn, admission.binding, admission.staging.holder, after=after, last=expected.last) != expected.members:
+            # The complete check names the reason.
+            _check_manifest(conn, admission)
+            raise PayloadAdmissionError("The staged RUN changed during its admission")
+        after = expected.last
+
+
 def _check_manifest(conn: Connection, admission: RunPayloadAdmission) -> None:
     """Every surviving staging attempt must be sealed and independently covered.
 
@@ -200,43 +298,20 @@ def _check_manifest(conn: Connection, admission: RunPayloadAdmission) -> None:
         from elspeth.core.payload_ledger.pins import require_source_pin_on, require_source_pin_page_on
 
         require_source_pin_on(conn, admission.binding, pin, owner_id=stage.reservation_id)
-    keys = {s.attempt_id for s in admission.sealed}
-    a = attempts.c
-    identity = (
-        a.kind == PayloadHolderKind.RUN,
-        a.holder_id == stage.holder.holder_id,
-        a.generation == stage.holder.generation,
-    )
-    live = select(a.attempt_id, a.state).where(*identity, a.state.in_((PayloadAttemptState.PENDING, PayloadAttemptState.SEALED)))
-    with conn.execute(live).yield_per(100) as rows:
-        for row in rows:
-            if row.state != PayloadAttemptState.SEALED or row.attempt_id not in keys:
-                raise PayloadAdmissionError("Incomplete staged RUN manifest")
-            keys.remove(row.attempt_id)
-    if keys:
-        raise PayloadAdmissionError("Missing staged RUN attempt")
+    require_same_attempts_on(conn, admission)
     for page in batched(admission.sealed, 100, strict=False):
         require_seals_on(conn, admission.binding, stage, page)
         renew_staging_on(conn, admission.binding, stage)
         if pin is not None:
             require_source_pin_page_on(conn, admission.binding, pin, owner_id=stage.reservation_id, page=pin.members[:1])
-    if admission.sealed or pin is not None:
-        acquired = acquisitions.c
-        borrowed = (
-            select(acquired.sha256, acquired.incarnation)
-            .join(attempts, a.attempt_id == acquired.attempt_id)
-            .where(*identity, a.state == PayloadAttemptState.SEALED, acquired.supplied.is_(False))
-        )
-        expected = set() if pin is None else {(member.sha256, member.incarnation) for member in pin.members}
-        with conn.execute(borrowed).yield_per(100) as rows:
-            if {(row.sha256, row.incarnation) for row in rows} != expected:
-                raise PayloadAdmissionError("Borrowed RUN members require their exact current source pin")
+    require_exact_borrowing_on(conn, admission)
 
 
 def _promote(conn: Connection, admission: RunPayloadAdmission) -> None:
-    _check_manifest(conn, admission)
-    # The check holds the locks of both holders until the caller commits, so
-    # no purge can release the reservation or the source pin from here on.
+    # The check at the start of this admission holds the locks of both
+    # holders and of every digest until the caller commits, so no other
+    # writer can have changed them. This writer must not have added work.
+    require_same_attempts_on(conn, admission)
     stage = admission.staging
     h = holders.c
     changed = conn.execute(
@@ -270,8 +345,13 @@ def admit_run_on(
     run_id: str,
     admission: RunPayloadAdmission | AuditOnlyAdmission,
     permit: RunStartPermitBinding | None,
+    checked: CheckedManifest | None = None,
 ) -> Iterator[RunAdmissionResult]:
-    """Create on a dedicated outer writer, or observe the exact prior decision."""
+    """Create on a dedicated outer writer, or observe the exact prior decision.
+
+    ``checked`` is the comparison of this admission with its records from
+    before the writer opened. Without it the writer compares all of them.
+    """
     tx = _writer(conn)
     if conn.in_nested_transaction() or _SCOPE in conn.info:
         raise PayloadAdmissionError("RUN admission requires a dedicated outer transaction")
@@ -279,6 +359,8 @@ def admit_run_on(
         raise PayloadAdmissionError("Invalid run identity")
     if permit is not None and (type(permit) is not RunStartPermitBinding or permit.run_id != run_id):
         raise PayloadAdmissionError("Permit belongs to another RUN")
+    if checked is not None and (type(checked) is not CheckedManifest or checked.admission is not admission or checked.permit != permit):
+        raise PayloadAdmissionError("The checked manifest belongs to another admission")
 
     if isinstance(admission, RunPayloadAdmission):
         stage = admission.staging
@@ -309,12 +391,16 @@ def admit_run_on(
             raise PayloadAdmissionError("Staging request does not match the reserved RUN")
         recheck_payload_binding(conn, admission.binding)
         existing = conn.scalar(select(runs.c.run_id).where(runs.c.run_id == run_id)) is not None
-        result = RunAdmissionResult(admission.mode, stage.holder.generation, admission.fingerprint(permit), existing)
+        result = RunAdmissionResult(
+            admission.mode, stage.holder.generation, admission.fingerprint(permit) if checked is None else checked.fingerprint, existing
+        )
         if not existing:
             if row.state != PayloadHolderState.STAGING:
                 released = row.state == PayloadHolderState.RETIRED and stage.expire_unadmitted
                 raise PayloadAdmissionError(PREPARATION_RELEASED if released else "Expected a current staging reservation")
-            if admission.mode is PayloadRunMode.RUNNABLE:
+            if checked is not None:
+                _require_unchanged(conn, checked)
+            elif admission.mode is PayloadRunMode.RUNNABLE:
                 _check_manifest(conn, admission)
         elif admission.mode is PayloadRunMode.CANCELLED:
             if row.state != PayloadHolderState.RETIRED or row.retirement_id != admission.cancellation_id:

@@ -718,8 +718,9 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # tables the two-phase claim and seal write. The write set is unchanged.
 # record_group_losses marks a loss adopted once its claim has told the closer.
 # A source pin and a RUN reservation move their end while their owner makes progress:
-# pins._renew_live_pin and authority.renew_staging_on, one update each.
-_EXPECTED_DML_COUNT = 265
+# pins._renew_live_pin and authority.renew_staging_on, one update each. A staged header
+# writes its prepared associations and obligations in publication._write_staged_on.
+_EXPECTED_DML_COUNT = 267
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -869,7 +870,7 @@ _EXPECTED_DML_COUNT = 265
 # The publication insert writes one page of members in one statement: the fingerprint of
 # publication._write_on moves a47a619ce88571e1 -> f23d981adc719bdc. Measured by the gate's
 # scanner against an archive of the base: one moved, 257 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "f296a8d098c5d20284a4faedffa2f0bc20f1da4591f5262fbbc091f15fed399f"
+_EXPECTED_DML_INVENTORY_SHA256 = "883777f670e83ce9a8ad9bf112c09b7674f82920e337bfa9df7d77b27f230b96"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1271,9 +1272,10 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f
 # Returning reserved payloads adds eight payload helper edges (closure: _save and
 # _unassign_seed, issuance: _return_member) and replaces three.
 # The checks that also move an end call the two renewals: three edges to _renew_live_pin
-# (whole pin, page, share use) and six to renew_staging_on (manifest twice, borrowed members,
-# source pin twice, store). None departed.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 267
+# (whole pin, page, share use) and seven to renew_staging_on (manifest twice, borrowed members,
+# source pin twice, store, preparation page). _write_on -> _write_staged_on is the last arrival;
+# _publish_on -> _write_on moves cd0fbca9c150fabe -> cd8f67d6fd2aad5d. None departed.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 269
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1311,7 +1313,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 267
 # publication.write_publications_on passes a page to _write_on. Measured by the gate's
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "9ae17bf57cc15d162b1abe5fef60160b6329048dbc0359691ebad3de54a11c27"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "7841b85e59d44d5fd74b4e9fd9604117c1e90d3edb4d846b5f6b693806578aaf"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -15776,7 +15778,7 @@ def _payload_mismatch_read(node: ast.Call, resolver: _Resolver) -> bool:
     if (
         ast.unparse(node) != "conn.execute(self.query.add_columns(*columns).limit(1))"
         or hashlib.sha256(_registry_executable_ast(unit.source).encode()).hexdigest()
-        != "f8ffe6d2d8cfcace6c7656b8fbf2db83889f0c97b614888621cf284b6038ab19"
+        != "99d3eb269e8f7351420a6c1d2622d2e0a8ba7a5ac89c62aa40b7bca1e300fcb8"
         or stable_ast_dump(unit.tree) != stable_ast_dump(ast.parse(unit.source))
     ):
         return False
@@ -19632,9 +19634,9 @@ _FINALIZATION_PAYLOAD_MODULES = {
     **_PAYLOAD_CONTRACTS,
     # Exact active-owner promotion (or fully retired, cancelled staging),
     # verified publication seals, and same-seat prior-epoch invalidation.
-    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "dc2963e521558b2af58b9cb3628068326ae1b010bc37a5cc316385e2d4a9367f",
+    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "26b9c1d8d00b13ea7a8d18d6561b38d7e7dd95483e4e464a653452312a6930c6",
     f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "1917bad68dd8cbc5c4673f2f5cf159211f593b457a4f10f658d6b47d9f4e6066",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "07de653e0c5f8809cd96ad8b8c19516f5a26880817e5cbeafd5db7fde56dd6d6",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "7a590a5ba587a0961abc044fc439936ca2d5b208929a13ab90f0f75065a8a7ed",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -20169,7 +20171,7 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
     if isinstance(payload_admission, RunPayloadAdmission) and (not cancelled):
         stage = payload_admission.staging
         publication_id, operation_id = run_header_publication_keys(stage.reservation_id)
-        publication = prepare_receipt(payload_admission.binding, stage, publication_id=publication_id, operation_id=operation_id, owner_table='runs', owner_key=run.run_id, seals=payload_admission.sealed, associations=payload_associations, source_load=None)
+        publication = prepare_staging(payload_admission.binding, stage, publication_id=publication_id, operation_id=operation_id, owner_table='runs', owner_key=run.run_id, seals=payload_admission.sealed, associations=payload_associations)
 
     def observe(conn: Connection) -> Run | None:
         current = self._observe_header_on(conn, run.run_id, run_start_permit, config_hash=config_hash, rate_limit_policy_json=run.rate_limit_policy_json, canonical_version=canonical_version, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs)
@@ -20178,17 +20180,18 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
         return current
 
     def confirm(conn: Connection) -> bool:
-        return matches_admission_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit) and observe(conn) is not None and (publication is None or matches_publication_on(conn, publication))
+        return matches_admission_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit) and observe(conn) is not None and (publication is None or matches_publication_on(conn, publication.receipt))
     worker_id = leader_worker_id or mint_worker_id(run.run_id)
     coordination = self._coordination_repo
     try:
+        checked = check_admission(self._db, payload_admission, permit=run_start_permit)
         with durable_transaction(self._db, confirm=confirm) as conn:
-            with admit_run_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit) as admitted:
+            with admit_run_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit, checked=checked) as admitted:
                 if admitted.existing:
                     if isinstance(payload_admission, AuditOnlyAdmission):
                         raise LandscapeRecordError('begin_run — audit record already exists')
                     existing = observe(conn)
-                    if existing is None or (publication is not None and (not matches_publication_on(conn, publication))):
+                    if existing is None or (publication is not None and (not matches_publication_on(conn, publication.receipt))):
                         raise AuditIntegrityError('RUN retry changed staged payload evidence')
                     return existing
                 conn.execute(runs_table.insert().values(run_id=run.run_id, started_at=run.started_at, config_hash=run.config_hash, settings_json=run.settings_json, rate_limit_policy_json=run.rate_limit_policy_json, canonical_version=run.canonical_version, status=run.status.value, payload_mode=admitted.mode, payload_generation=admitted.generation, payload_admission_hash=admitted.admission_hash, completed_at=run.completed_at, run_mode=run.run_mode.value, replay_from_run_id=run.replay_from_run_id, reproducibility_grade=run.reproducibility_grade, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, llm_call_count=run.llm_call_count, seeded_from_cache=False, cache_key=None, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source))
@@ -20205,7 +20208,7 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
                 else:
                     leader_token = coordination.register_run_leader_on(conn, run_id=run.run_id, worker_id=worker_id, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, entry_point='run')
                 if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
-                    publish_staging_on(conn, payload_admission.binding, payload_admission.staging, admission=admitted, publication_id=publication.publication_id, operation_id=publication.operation_id, owner_table=publication.owner_table, owner_key=publication.owner_key, seals=payload_admission.sealed, associations=publication.associations, source_load=None)
+                    publish_staging_on(conn, payload_admission.binding, payload_admission.staging, admission=admitted, publication=publication)
             if not cancelled:
                 coordination._finalize_leader_registration_on(conn, token=leader_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
     except PayloadAdmissionError:
@@ -20335,7 +20338,8 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
         "run_header_publication_keys": "elspeth.core.payload_ledger.admission.run_header_publication_keys",
         "PayloadAssociation": "elspeth.contracts.payload_identity.PayloadAssociation",
         "matches_publication_on": "elspeth.core.payload_ledger.publication.matches_publication_on",
-        "prepare_receipt": "elspeth.core.payload_ledger.publication.prepare_receipt",
+        "check_admission": "elspeth.core.payload_ledger.admission_check.check_admission",
+        "prepare_staging": "elspeth.core.payload_ledger.publication.prepare_staging",
         "publish_staging_on": "elspeth.core.payload_ledger.publication.publish_staging_on",
         "durable_transaction": "elspeth.core.payload_ledger.durability.durable_transaction",
         "Run": "elspeth.contracts.Run",
@@ -21502,14 +21506,16 @@ def test_finalization_refuses_coordination_graph_mutants(finalization_source_uni
         ("with durable_transaction(self._db, confirm=confirm) as conn:", "with foreign_transaction() as conn:"),
         ("_AUDIT_ONLY: Final = AuditOnlyAdmission()", "_AUDIT_ONLY: Final = other"),
         ("run_header_publication_keys(stage.reservation_id)", "run_header_publication_keys(other)"),
-        ("with admit_run_on(conn,", "with admit_run_on(other_conn,"),
+        ("with admit_run_on(\n                    conn,", "with admit_run_on(\n                    other_conn,"),
+        ("run_start_permit, checked=checked", "run_start_permit, checked=foreign"),
+        ("check_admission(self._db, payload_admission,", "check_admission(self._db, other,"),
         ("coordination.register_cancelled_run_on(conn, run_id=run.run_id)", "coordination.register_cancelled_run_on(conn, run_id=foreign)"),
         ("                if not cancelled:\n", "                if True:\n"),
         ("if row.payloads_purged_at is not None:", "if False:"),
         ("payload_generation=admitted.generation", "payload_generation=None"),
         ("if admitted.existing:", "if False:"),
         ("publish_staging_on(\n                            conn,", "publish_staging_on(\n                            foreign,"),
-        ("matches_publication_on(conn, publication)", "True"),
+        ("matches_publication_on(conn, publication.receipt)", "True"),
         ("from elspeth.core.payload_ledger.admission import", "from foreign import"),
         ("from elspeth.contracts.payload_admission import", "from foreign import"),
         ("from elspeth.contracts.payload_identity import", "from foreign import"),

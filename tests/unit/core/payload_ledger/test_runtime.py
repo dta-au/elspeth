@@ -34,6 +34,7 @@ from elspeth.core.landscape.run_start_admission import RunStartAdmissionReposito
 from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, payload_holders_table, runs_table
 from elspeth.core.payload_ledger import files, inline, runtime
 from elspeth.core.payload_ledger.admission import admit_run_on, run_header_publication_keys
+from elspeth.core.payload_ledger.admission_check import check_admission
 from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
@@ -41,7 +42,7 @@ from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_
 from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
 from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.core.payload_ledger.pins import issue_source_pin_on, release_pin_on, require_source_pin_on
-from elspeth.core.payload_ledger.publication import publish_staging_on
+from elspeth.core.payload_ledger.publication import prepare_staging, publish_staging_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadRequest, RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import leader_token_for, make_factory, register_test_node
@@ -68,7 +69,11 @@ def staged(db: LandscapeDB, tmp_path: Path, *, run_id: str = _RUN, permit: RunSt
 def promoted(context: RunPayloadContext, *, permit: RunStartPermitBinding | None = None) -> CoordinationToken:
     db, admission, associations = context.db, context.admission, context.associations
     source = admission.source_pin
-    with db.write_connection() as conn, admit_run_on(conn, run_id=context.run_id, admission=admission, permit=permit) as created:
+    checked = check_admission(db, admission, permit=permit)
+    with (
+        db.write_connection() as conn,
+        admit_run_on(conn, run_id=context.run_id, admission=admission, permit=permit, checked=checked) as created,
+    ):
         _header(conn, created, permit=permit, run_id=context.run_id, replay_from_run_id=None if source is None else source.holder.holder_id)
         token = _seat(conn, RunCoordinationRepository(db.engine), run_id=context.run_id)
         publication_id, operation_id = run_header_publication_keys(admission.staging.reservation_id)
@@ -77,13 +82,16 @@ def promoted(context: RunPayloadContext, *, permit: RunStartPermitBinding | None
             admission.binding,
             admission.staging,
             admission=created,
-            publication_id=publication_id,
-            operation_id=operation_id,
-            owner_table="runs",
-            owner_key=context.run_id,
-            seals=admission.sealed,
-            associations=associations,
-            source_load=None,
+            publication=prepare_staging(
+                admission.binding,
+                admission.staging,
+                publication_id=publication_id,
+                operation_id=operation_id,
+                owner_table="runs",
+                owner_key=context.run_id,
+                seals=admission.sealed,
+                associations=associations,
+            ),
         )
     return token
 

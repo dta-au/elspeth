@@ -704,7 +704,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunLifecycleRepository.begin_run",
             "route",
-            "publish_staging_on(conn, payload_admission.binding, payload_admission.staging, admission=admitted, publication_id=publication.publication_id, operation_id=publication.operation_id, owner_table=publication.owner_table, owner_key=publication.owner_key, seals=payload_admission.sealed, associations=publication.associations, source_load=None)",
+            "publish_staging_on(conn, payload_admission.binding, payload_admission.staging, admission=admitted, publication=publication)",
         ),
     ),
     "core/landscape/scheduler/queue.py": (
