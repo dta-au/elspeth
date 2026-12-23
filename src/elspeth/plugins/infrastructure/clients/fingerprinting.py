@@ -431,31 +431,56 @@ def fingerprint_params(
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class AuditedURL:
+    """A URL in the form that the audit record may hold.
+
+    With nothing hidden, ``value`` is the given URL byte for byte. Otherwise a
+    part of it was removed or replaced, and it does not lead to the resource.
+    """
+
+    value: str
+    hidden: bool
+
+
 def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
-    """Return a persistence-safe URL with sensitive query values fingerprinted.
+    """Return a persistence-safe URL with sensitive query values fingerprinted."""
+    return audited_url(url, honor_development_mode=honor_development_mode).value
+
+
+def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
+    """Hide what the audit record must not hold, and say whether there was anything.
 
     Userinfo and fragments are never required to identify an HTTP resource in
     audit/output metadata.  Both can carry credentials, so remove them before
     handling the query string.
+
+    ``hidden`` is set where a part is removed or replaced. Query names are
+    compared after decoding, so their spelling makes no difference.
     """
     parsed = urlsplit(url)
+    # A control or format character must not reach a page or a log line. The
+    # URL is then written anew, which removes or escapes it.
+    hidden = not url.isprintable()
     # urlsplit().netloc includes ``userinfo@`` while hostname/port parsing can
     # raise for malformed external input.  The last ``@`` is the RFC 3986
     # authority delimiter, so removing the prefix is both bounded and preserves
     # the original host/port spelling (including bracketed IPv6 literals).
-    safe_netloc = parsed.netloc.rsplit("@", 1)[-1]
+    _userinfo, at_sign, safe_netloc = parsed.netloc.rpartition("@")
+    if at_sign or parsed.fragment:
+        hidden = True
     parsed = parsed._replace(netloc=safe_netloc, fragment="")
     if not parsed.query:
-        return urlunsplit(parsed)
+        return AuditedURL(urlunsplit(parsed) if hidden else url, hidden)
     if len(parsed.query) > MAX_AUDIT_QUERY_CHARS:
-        return urlunsplit(parsed._replace(query=_query_redaction_sentinel_string()))
+        return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), True)
 
     try:
         query_pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
     except ValueError:
-        return urlunsplit(parsed._replace(query=_query_redaction_sentinel_string()))
+        return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), True)
     if _too_many_sensitive_query_params([name for name, _value in query_pairs]):
-        return urlunsplit(parsed._replace(query=_query_redaction_sentinel_string()))
+        return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), True)
 
     from elspeth.core.security import get_fingerprint_key, secret_fingerprint
 
@@ -470,6 +495,7 @@ def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
     fingerprinted_query: list[tuple[str, str]] = []
     for k, v in query_pairs:
         if is_sensitive_query_param(k):
+            hidden = True
             if allow_raw:
                 continue
             if have_key:
@@ -484,4 +510,4 @@ def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
             )
         fingerprinted_query.append((k, v))
 
-    return urlunsplit(parsed._replace(query=urlencode(fingerprinted_query)))
+    return AuditedURL(urlunsplit(parsed._replace(query=urlencode(fingerprinted_query))) if hidden else url, hidden)

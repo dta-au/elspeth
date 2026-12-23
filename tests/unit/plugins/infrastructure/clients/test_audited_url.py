@@ -1,0 +1,150 @@
+"""What the audit record may hold of a URL.
+
+``audited_url_cases.jsonl`` holds the answers from before the function kept a
+URL byte for byte. A hidden case has to give the same text for ever.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, quote, unquote_plus, urlencode, urlsplit, urlunsplit
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+import tests.fixtures
+from elspeth.contracts.errors import FrameworkBugError
+from elspeth.core.security import secret_fingerprint
+from elspeth.plugins.infrastructure.clients.fingerprinting import (
+    MAX_AUDIT_QUERY_CHARS,
+    MAX_AUDIT_QUERY_FIELDS,
+    MAX_AUDIT_QUERY_FINGERPRINTS,
+    SENSITIVE_HEADERS_EXACT,
+    SENSITIVE_QUERY_PARAM_WORDS,
+    audited_url,
+    fingerprint_url,
+    is_sensitive_query_param,
+)
+
+_KEY = "test-key-for-fingerprinting"
+_CASES = [json.loads(line) for line in Path(tests.fixtures.__path__[0], "audited_url_cases.jsonl").read_text().splitlines()]
+_NAMES = sorted(SENSITIVE_QUERY_PARAM_WORDS | SENSITIVE_HEADERS_EXACT)
+_VALUE = "raw-value-7"
+
+
+@pytest.fixture(autouse=True)
+def _with_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", _KEY)
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+
+
+def _set_mode(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    if mode == "no_key":
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
+    if mode in ("raw", "strict"):
+        monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+
+
+@pytest.mark.parametrize("mode", ["key", "raw", "strict", "no_key"])
+@pytest.mark.parametrize("kind", ["hidden", "control", "shown"])
+def test_answers_for_the_recorded_cases(monkeypatch: pytest.MonkeyPatch, kind: str, mode: str) -> None:
+    _set_mode(monkeypatch, mode)
+    cases = [case for case in _CASES if case["kind"] == kind and mode in case]
+    assert len(cases) >= {"hidden": 71, "control": 11, "shown": 25}[kind]
+    for case in cases:
+        expected = {"value": case["url"]} if kind == "shown" else case[mode]
+        answer: dict[str, Any]
+        try:
+            found = audited_url(case["url"], honor_development_mode=mode != "strict")
+        except FrameworkBugError as error:
+            answer = {"error": "FrameworkBugError", "text": str(error)}
+        else:
+            answer = {"value": found.value}
+            assert found.hidden is (kind != "shown"), case["name"]
+        assert answer == expected, case["name"]
+
+
+def test_each_sensitive_name_has_its_cases() -> None:
+    hidden = {case["name"] for case in _CASES if case["kind"] == "hidden"}
+    for form in (
+        "plain",
+        "part-escaped",
+        "escaped",
+        "escaped-lower",
+        "upper",
+        "twice",
+        "second-of-equal",
+        "empty-value",
+        "after-empty-pair",
+    ):
+        assert {f"{form}-{name}" for name in _NAMES} <= hidden
+
+
+def _former_answer(url: str, *, hide: bool = True) -> str:
+    """The former function; without ``hide`` it only writes the query anew."""
+    parsed = urlsplit(url)
+    if hide:
+        parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], fragment="")
+    redacted = urlunsplit(parsed._replace(query="__elspeth_query_redacted=too_many_fields"))
+    if not parsed.query:
+        return urlunsplit(parsed)
+    if hide and len(parsed.query) > MAX_AUDIT_QUERY_CHARS:
+        return redacted
+    try:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS if hide else None)
+    except ValueError:
+        return redacted
+    if hide and sum(is_sensitive_query_param(name) for name, _value in pairs) > MAX_AUDIT_QUERY_FINGERPRINTS:
+        return redacted
+    written = [
+        (name, f"<fingerprint:{secret_fingerprint(value)}>" if hide and is_sensitive_query_param(name) else value) for name, value in pairs
+    ]
+    return urlunsplit(parsed._replace(query=urlencode(written)))
+
+
+@st.composite
+def _spelled(draw: st.DrawFn, text: str) -> str:
+    """The text with any of its characters escaped, in either case of the digits."""
+    written = ""
+    for char in text:
+        form = draw(st.sampled_from(["plain", "upper", "escaped", "escaped-lower"]))
+        written += {"plain": char, "upper": char.upper(), "escaped": f"%{ord(char):02X}", "escaped-lower": f"%{ord(char):02x}"}[form]
+    return written
+
+
+@st.composite
+def _urls(draw: st.DrawFn) -> str:
+    names = st.sampled_from([*_NAMES, "a", "q", "author", "cursor", ""]).flatmap(_spelled)
+    values = st.one_of(st.just(_VALUE), st.sampled_from(["", "1", "x+y", "x%20y", "10:30,11", "%ff", "é", "\u202e", "\n"]))
+    pairs = draw(st.lists(st.tuples(names, st.sampled_from(["=", "", "%3D", "=="]), values), max_size=5))
+    query = "".join(draw(st.sampled_from(["&", "&&", ";", "&+", "&my_"])) + "".join(pair) for pair in pairs)
+    user = draw(st.sampled_from(["", "", "", "@", f"user:{_VALUE}@", f"{_VALUE}@b@"]))
+    fragment = draw(st.sampled_from(["", "", "#", f"#{_VALUE}", f"#token={_VALUE}"]))
+    path = draw(st.sampled_from(["", "/", "/p", "/%7Euser/a%20b"]))
+    return f"https://{user}a.example{path}{draw(st.sampled_from(['', '?', '?a=1']))}{query}{fragment}"
+
+
+@given(url=_urls())
+@settings(max_examples=1500, deadline=None)
+def test_what_was_hidden_stays_hidden(url: str) -> None:
+    former = _former_answer(url)
+    found = audited_url(url)
+    assert fingerprint_url(url) == found.value
+    if former != _former_answer(url, hide=False):
+        assert found.hidden
+    if found.hidden:
+        assert found.value == former
+    else:
+        assert found.value == url
+
+
+@given(name=st.sampled_from(_NAMES).flatmap(_spelled), before=st.sampled_from(["", "a=1&", "a=%20&&", "token=x&"]))
+@settings(max_examples=500, deadline=None)
+def test_the_value_of_a_sensitive_name_is_nowhere_in_the_answer(name: str, before: str) -> None:
+    for value in (_VALUE, quote(_VALUE, safe="").replace("-", "%2d")):
+        found = audited_url(f"https://a.example/p?{before}{name}={value}")
+        assert found.hidden
+        assert _VALUE not in unquote_plus(unquote_plus(found.value))

@@ -83,7 +83,11 @@ from elspeth.plugins.infrastructure.clients.deadline import (
     deadline_bound_client,
     http_deadline_scope,
 )
-from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE, assess_links
+from elspeth.plugins.infrastructure.clients.fingerprinting import (
+    NOT_RETAINED_NON_ASCII_HEADER_VALUE,
+    assess_links,
+    audited_url,
+)
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     filter_response_headers as _filter_response_headers,
 )
@@ -1262,7 +1266,7 @@ class AuditedHTTPClient(AuditedClientBase):
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has invalid body encoding") from exc
         if body_size is not None and len(body) != body_size:
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has inconsistent body size")
-        if _fingerprint_url(recorded_url) != recorded_url:
+        if audited_url(recorded_url).hidden:
             raise AuditIntegrityError(f"HTTP replay call {evidence.source_call_id} has unsafe transport URL")
         request = httpx.Request(method, recorded_url, headers=request_headers)
         response = httpx.Response(status_code, headers=headers, content=body, request=request)
@@ -1604,7 +1608,7 @@ class AuditedHTTPClient(AuditedClientBase):
         if type(logical_url) is not str:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} lacks logical URL")
         validate_allowed_http_origin(logical_url, allowed_origins)
-        if _fingerprint_url(logical_url) != logical_url:
+        if audited_url(logical_url).hidden:
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has unsafe logical URL")
         # A failed chain has no final response. The parent retained the
         # initial redirect, with each completed hop archived independently.
@@ -1852,9 +1856,9 @@ class AuditedHTTPClient(AuditedClientBase):
             # reconstructed exactly for replay without that URL.
             return None
         try:
-            if _fingerprint_url(request_url) != request_url:
+            if audited_url(request_url).hidden:
                 return None
-            if logical_url is not None and _fingerprint_url(logical_url) != logical_url:
+            if logical_url is not None and audited_url(logical_url).hidden:
                 return None
         except (ValueError, UnicodeError, contract_errors.FrameworkBugError):
             return None

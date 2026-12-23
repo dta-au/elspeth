@@ -327,6 +327,9 @@ or an image.
   [OTLP exporter headers](docs/guides/telemetry.md#otlp-exporter), use gRPC
   text metadata names. Remove `-bin` entries and resolve duplicates that
   differ only in case.
+- **Expect addresses as given.** `fetch_url_final` and recorded request
+  addresses keep the query as given: `?q=a%20b` is no longer written as
+  `?q=a+b`.
 - **Check URLs in input rows.** `web_scrape` and `blob_fetch` now reject
   malformed `url_field` values before DNS and route the row through
   `on_error` with cause `malformed_url`. Use `/` between path segments,
@@ -795,6 +798,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- Replay goes on past an address such as `?q=a%20b`, `?t=10:30` or `?last`. The record and `fetch_url_final` now keep the
+  address as given; they used to write its query anew.
 - A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
   cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
   again.

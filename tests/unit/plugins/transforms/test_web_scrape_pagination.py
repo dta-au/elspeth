@@ -22,7 +22,7 @@ from hypothesis import strategies as st
 from elspeth.contracts import CallStatus, CallType, NodeType, TransformResult
 from elspeth.contracts.audit import Call
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
@@ -561,7 +561,8 @@ def test_css_query_spelling_live_and_replay(query: str) -> None:
             target = respx.get(f"https://{_IP}:443{raw}").respond(200, headers=headers, text="done")
             live, recorded = _scrape_run(source, RunMode.LIVE, data=data, transform=_transform("next_link_css"))
             assert target.calls.last.request.url.raw_path == raw.encode()
-        expected_audit = fingerprinting.fingerprint_url("https://example.com" + raw)
+        # The record keeps the spelling of the wire request.
+        expected_audit = "https://example.com" + raw
         assert live.status == "success"
         first, last = live.success_reason["metadata"]["pagination_pages"]
         assert first["selected_next_url"] == last["request_url"] == expected_audit
@@ -569,12 +570,6 @@ def test_css_query_spelling_live_and_replay(query: str) -> None:
             patch("socket.getaddrinfo", side_effect=AssertionError("replay DNS")),
             patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay HTTP")),
         ):
-            if query != "?q=a+b":
-                assert expected_audit != "https://example.com" + raw
-                # A changed audit spelling cannot stand in for the wire request.
-                with pytest.raises(AuditIntegrityError, match="lacks transport"):
-                    _scrape_run(source, RunMode.REPLAY, data=data, transform=_transform("next_link_css"))
-                return
             replayed, restored = _scrape_run(source, RunMode.REPLAY, data=data, transform=_transform("next_link_css"))
     assert [call.source_call_id for call in restored] == [call.call_id for call in recorded]
     assert replayed.status == "success"
