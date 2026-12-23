@@ -261,7 +261,9 @@ def test_extract_content_produces_string(html: str, format: str):
     # This is a weak assertion but catches catastrophic failures
 
 
-@given(text(alphabet=characters(blacklist_characters="<>&"), min_size=10, max_size=100))
+# Lone surrogates (category Cs) are left out because fetched text never holds one: decoding is
+# strict for every supported charset, and the HTML parser turns a reference to one into U+FFFD.
+@given(text(alphabet=characters(blacklist_categories=("Cs",), blacklist_characters="<>&"), min_size=10, max_size=100))
 @example(content="000000000\x00")
 @example(content="alpha\x00\x00beta")
 def test_extract_content_text_no_html_tags(content: str):
