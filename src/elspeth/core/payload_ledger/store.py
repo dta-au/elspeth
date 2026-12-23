@@ -48,7 +48,7 @@ from elspeth.core.landscape.transaction_ownership import require_no_active_trans
 from elspeth.core.payload_ledger import discrepancy, files, inline, liveness, removals
 from elspeth.core.payload_ledger.admission import resolve_run_authority_on
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, _transaction, arbitrate
-from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, matches_attempts_on, seal_on
+from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, matches_attempts_on, matches_reads_on, seal_on
 from elspeth.core.payload_ledger.authority import (
     PREPARATION_RELEASED,
     member_current_on,
@@ -431,16 +431,34 @@ class LedgerStore:
         self.check_holds((sealed,), staged_file_only=staged_file_only)
 
     def check_holds(self, seals: Collection[SealedAttempt], *, staged_file_only: bool = False) -> None:
-        """Prove that every one of these seals is live now, with one read for a page of them."""
+        """Prove that every one of these seals is live now with all its members, with one read for a page of them."""
+        recorded = self._recorded(seals, staged_file_only=staged_file_only)
+        for page in batched(recorded.values(), _HOLD_PAGE, strict=False):
+            with self.db.read_only_connection() as conn:
+                self._require_live_on(conn, matches_attempts_on(conn, self.binding, page))
+
+    def check_reads(self, reads: Mapping[str, SealedAttempt]) -> None:
+        """Prove that payloads that were read are held now, each named with its seal, with one read for a page of them."""
+        recorded = self._recorded(reads.values())
+        for page in batched(((key, sealed) for key, sealed in reads.items() if sealed.attempt_id in recorded), _HOLD_PAGE, strict=False):
+            with self.db.read_only_connection() as conn:
+                self._require_live_on(conn, matches_reads_on(conn, self.binding, dict(page)))
+
+    def _recorded(self, seals: Collection[SealedAttempt], *, staged_file_only: bool = False) -> dict[str, SealedAttempt]:
+        """The distinct seals that only their records can prove. A staged one proves itself here."""
         distinct = {sealed.attempt_id: sealed for sealed in seals}
         if any(distinct[sealed.attempt_id] != sealed or sealed.authority != self.authority for sealed in seals):
             raise PayloadAttemptError("No matching live payload seal")
-        recorded = [sealed for sealed in distinct.values() if not inline.check_hold(self, sealed, staged_file_only=staged_file_only)]
-        for page in batched(recorded, _HOLD_PAGE, strict=False):
-            with self.db.read_only_connection() as conn:
-                if not matches_attempts_on(conn, self.binding, page) or not self._current_on(conn):
-                    released = preparation_released_on(conn, self.authority)
-                    raise PayloadAttemptError(PREPARATION_RELEASED if released else "No matching live payload seal")
+        return {
+            attempt_id: sealed
+            for attempt_id, sealed in distinct.items()
+            if not inline.check_hold(self, sealed, staged_file_only=staged_file_only)
+        }
+
+    def _require_live_on(self, conn: Connection, matched: bool) -> None:
+        if not matched or not self._current_on(conn):
+            released = preparation_released_on(conn, self.authority)
+            raise PayloadAttemptError(PREPARATION_RELEASED if released else "No matching live payload seal")
 
     def read_held(self, sealed: SealedAttempt, sha256: str, *, max_bytes: int | None = None, checked_later: bool = False) -> bytes | None:
         """Read under an independently confirmed hold. Never acquire a file lock here.
@@ -450,10 +468,11 @@ class LedgerStore:
         and no removal can have touched the file. The bytes are also compared
         with the digest and the sealed receipt. A read that fails is judged
         only after the same check, so content that was given up between two
-        steps ends with that reason and never as a miss.
+        steps ends with that reason and never as a miss. The check looks at
+        the records of the member that was read, not at those of the others.
 
         ``checked_later`` leaves the check of a read that succeeded to the
-        caller, which makes it once for a page of reads with ``check_holds``.
+        caller, which makes it once for a page of reads with ``check_reads``.
         """
         require_no_active_transaction(self.db.engine)
         if liveness._active.get():
@@ -466,15 +485,15 @@ class LedgerStore:
         try:
             content = files.read_held(self.binding, member, policy=self.reopen_policy, max_bytes=max_bytes)
         except (files.MissingPayloadError, files.PayloadUnavailableError) as exc:
-            self._check_hold(sealed)
+            self.check_reads({sha256: sealed})
             if exc.observation is not None and inline.protect(self, sealed):
                 self._record_miss(sealed, exc.observation)
             raise
         except IntegrityError:
-            self._check_hold(sealed)
+            self.check_reads({sha256: sealed})
             raise
         if not checked_later:
-            self._check_hold(sealed)
+            self.check_reads({sha256: sealed})
         return content
 
     def _record_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation) -> None:

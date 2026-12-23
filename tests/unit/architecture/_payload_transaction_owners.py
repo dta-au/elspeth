@@ -276,7 +276,7 @@ _CALLBACKS = {
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
     "attempts._member_evidence_on": "d7a2ce94a06d6b0933ecd40e",
-    "attempts._attempts_evidence_on": "7159adfae5bfe56437575d05",
+    "attempts._attempts_evidence_on": "370aa6bc558f7ce042cf3e52",
     "attempts.require_seals_on": "11b8410f9a454f6b5bd19da4",
     # The rows of a pin and of a run header, packed outside the transaction. The owner of each table inserts and counts them.
     "bulk_rows.pack_rows": "7d20d7a987d14f9f0e2ff142",

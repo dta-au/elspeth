@@ -595,7 +595,7 @@ class RunPayloadStore:
     def _check_reads(self, reads: Mapping[str, SealedAttempt], *, held: bool = False) -> None:
         """Prove that content which was read is still held. ``held`` says that the ledger has checked the seals."""
         if not held:
-            self._ledger.check_holds(reads.values())
+            self._ledger.check_reads(reads)
         pin = self._source_pin
         members = () if pin is None else tuple(member for key in sorted(reads) if (member := _pinned(pin, key)) is not None)
         if pin is None or not members:

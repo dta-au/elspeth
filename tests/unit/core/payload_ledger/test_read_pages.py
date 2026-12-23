@@ -13,14 +13,19 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import Connection, event
+from sqlalchemy import Connection, and_, event
 
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts import RunStatus
 from elspeth.contracts.payload_admission import SealedAttempt
-from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadLedgerError, UsePin
+from elspeth.contracts.payload_identity import PayloadAttemptError, PayloadAuthorityError, PayloadBinding, PayloadLedgerError, UsePin
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.schema import payload_acquisition_quarantines_table as quarantine_links
+from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
+from elspeth.core.landscape.schema import payload_claims_table as claims
+from elspeth.core.landscape.schema import payload_digests_table as digests
+from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
 from elspeth.core.payload_ledger import cleanup, files
 from elspeth.core.payload_ledger.arbitration import LockMode, arbitrate
 from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED
@@ -28,7 +33,9 @@ from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadSto
 from tests.fixtures.landscape import make_factory
 from tests.unit.core.payload_ledger.test_adoption_time import _begin, _clean, _Clock, _completed, clock, ledger_db
 from tests.unit.core.payload_ledger.test_arbitration import limits
+from tests.unit.core.payload_ledger.test_attempts import _quarantine
 from tests.unit.core.payload_ledger.test_executor import _cutoff, _pass
+from tests.unit.core.payload_ledger.test_inline import _drop_triggers
 from tests.unit.core.payload_ledger.test_runtime import promoted
 
 __all__ = ["clock", "ledger_db"]
@@ -36,8 +43,8 @@ __all__ = ["clock", "ledger_db"]
 type _Adopted = tuple[RunPayloadContext, UsePin]
 
 
-def _adopted(db: LandscapeDB, path: Path) -> _Adopted:
-    _completed(db, path, grade=Grade.ATTRIBUTABLE_ONLY)
+def _adopted(db: LandscapeDB, path: Path, *, payloads: int = 40) -> _Adopted:
+    _completed(db, path, payloads=payloads, grade=Grade.ATTRIBUTABLE_ONLY)
     context, pin = _begin(db, path)
     return context.inherit(pin), pin
 
@@ -54,6 +61,40 @@ def _statements(db: LandscapeDB) -> Iterator[Counter[str]]:
         yield seen
     finally:
         event.remove(db.engine, "before_cursor_execute", count)
+
+
+def _records_read(db: LandscapeDB, act: Callable[[], object]) -> tuple[int, int]:
+    """How many statements ``act`` sends, and how many records its queries return."""
+    sent: list[tuple[str, Any]] = []
+
+    def note(conn: Connection, cursor: object, statement: str, parameters: Any, context: object, many: bool) -> None:
+        sent.append((statement, parameters))
+
+    event.listen(db.engine, "before_cursor_execute", note)
+    try:
+        act()
+    finally:
+        event.remove(db.engine, "before_cursor_execute", note)
+    # Some of these queries lock what they read, which needs a transaction that may write.
+    with db.write_connection() as conn:
+        return len(sent), sum(len(conn.exec_driver_sql(query, values).all()) for query, values in sent if query.startswith("SELECT"))
+
+
+def _damage(conn: Connection, binding: PayloadBinding, seal: SealedAttempt, key: str, records: str) -> None:
+    def of(table: Any) -> Any:
+        return and_(table.c.attempt_id == seal.attempt_id, table.c.sha256 == key)
+
+    if records == "claim":
+        conn.execute(claims.update().where(of(claims)).values(protection_ended_by="ended"))
+    elif records == "acquisition":
+        conn.execute(acquisitions.update().where(of(acquisitions)).values(protection_ended_by="ended"))
+    elif records == "receipt":
+        conn.execute(digests.update().where(digests.c.sha256 == key).values(byte_receipt="another"))
+    elif records == "discrepancy":
+        link = {"original_event_id": _quarantine(conn, binding, key), "namespace": binding.namespace, "sha256": key}
+        conn.execute(quarantine_links.insert().values(attempt_id=seal.attempt_id, **link))
+    else:
+        conn.execute(manifest.insert().values(attempt_id=seal.attempt_id, sha256="f" * 64, supplied=False))
 
 
 @contextmanager
@@ -216,6 +257,53 @@ class ReadPageCases:
             unknown[index] = _seal_of(seals[index], "0" * 32)
             with pytest.raises(PayloadLedgerError):
                 store._ledger.check_holds(unknown)
+
+    @pytest.mark.parametrize("promote", [False, True], ids=["staged", "running"])
+    def test_a_read_costs_the_same_whatever_the_size_of_its_seal(self, ledger_db: LandscapeDB, tmp_path: Path, promote: bool) -> None:
+        adopted, _ = _adopted(ledger_db, tmp_path, payloads=4 + 8 + 16 + 32 + 50)
+        store = adopted.activate(token=promoted(adopted)) if promote else adopted.store
+        seals = {len(seal.members): seal for seal in store._receipts.by_digest.values()}
+        assert {4, 50} <= set(seals)
+
+        def read(size: int, reads: int) -> tuple[int, int]:
+            keys = [member.sha256 for member in seals[size].members[-reads:]]
+
+            def act() -> None:
+                with store.reading_page() if reads > 1 else nullcontext():
+                    assert [sha256(store.retrieve(key)).hexdigest() for key in keys] == keys
+
+            return _records_read(ledger_db, act)
+
+        for reads in (1, 4):
+            assert read(50, reads) == read(4, reads)
+
+    @pytest.mark.parametrize("records", ["claim", "acquisition", "receipt", "discrepancy", "manifest"])
+    def test_a_read_is_refused_for_damage_of_its_own_member(self, ledger_db: LandscapeDB, tmp_path: Path, records: str) -> None:
+        adopted, _ = _adopted(ledger_db, tmp_path)
+        ledger = adopted.store._ledger
+        seal = max(adopted.store._receipts.by_digest.values(), key=lambda candidate: len(candidate.members))
+        damaged, sound = seal.members[0].sha256, seal.members[1].sha256
+        for table in (claims, acquisitions, digests, manifest, quarantine_links):
+            _drop_triggers(ledger_db, table)
+        for key in (damaged, sound):
+            assert ledger.read_held(seal, key) is not None
+        with ledger_db.write_connection() as conn:
+            _damage(conn, ledger.binding, seal, damaged, records)
+        for refused in (
+            lambda: ledger.read_held(seal, damaged),
+            lambda: ledger.check_reads({sound: seal, damaged: seal}),
+            lambda: ledger.check_holds([seal]),
+        ):
+            with pytest.raises(PayloadAttemptError, match="No matching live payload seal"):
+                refused()
+        if records == "manifest":
+            # The attempt has another number of members now, and every read of it answers for that.
+            with pytest.raises(PayloadAttemptError, match="No matching live payload seal"):
+                ledger.read_held(seal, sound)
+            return
+        # A read answers for what was read. The check of the whole seal above found the other member.
+        assert ledger.read_held(seal, sound) is not None
+        ledger.check_reads({sound: seal})
 
     def test_a_failed_page_leaves_the_next_read_with_its_own_check(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         adopted, pin = _adopted(ledger_db, tmp_path)

@@ -11801,7 +11801,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "RunPayloadStore",
             # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
             # writer is asked for its file before a publication; the owner's transaction asks the ledger.
-            "86f96573dd23894dd2fab9cd248e3ee2eb225b9919bf1a87d96b7908bad9a61f",
+            "2c0fb430f2becb8c369ac347bde1f1ccf5de5b7267079af64254cab0788391f1",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -23251,7 +23251,11 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.check_holds"): (
         "read_only_connection",
-        "772ef0c6137ab4aa02685f15e21910f72740ee256d80e3a6965b3e07908e1c3b",
+        "220f6b843dabb47ba95bae5a26733bb4233f5179a16a828153d20df8d49413fe",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.check_reads"): (
+        "read_only_connection",
+        "9720e49f9d80b36ea97662b16b4d6ab6ef55206125cfe6e0603c6e70aea3b858",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
         "_transaction",
@@ -23259,7 +23263,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_reads"): (
         "_transaction",
-        "1e5414ef050de2f2395dbea4b105a50f8c886e6e753f14ecd216eee65dbe5f83",
+        "29750274c7cfbd81d3da864b2808d1ad7ec1cd714049a2154ea893b37de04a0a",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_pin"): (
         "_transaction",
