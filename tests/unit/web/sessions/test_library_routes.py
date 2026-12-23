@@ -20,6 +20,7 @@ from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.library_authority import RepositoryLibraryAuthority
+from elspeth.web.coordination.repository import SessionOperationRecordDamagedError
 from elspeth.web.sessions.models import (
     composition_states_table,
     identities_table,
@@ -34,6 +35,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.integration.web.conftest import _seed_session_with_state
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_explicit_failure_choices import _ordinary_failure_yaml
+from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
 
 
 @dataclass
@@ -235,6 +237,12 @@ def test_publish_waits_for_a_live_state_writer_instead_of_snapshotting_stale_hea
     finally:
         service.session_operation_authority.release(writer)
     assert (refused.status_code, refused.json()["detail"]["error_type"]) == (409, "session_operation_conflict")
+    # A lease record that cannot be read is no writer at work: the route leaves the damage to the application's
+    # own answer for it (this application registers none), and nothing is published.
+    other = _seed_session_with_state(client, user_id="alice")
+    damage_the_record(client.app.state.session_engine, str(other))
+    with pytest.raises(SessionOperationRecordDamagedError):
+        client.post(f"/api/sessions/{other}/library/publish", json={"title": "from a damaged session"})
     assert events == []
     assert client.get("/api/library", params={"view": "mine"}).json()["entries"] == []
     published = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "fresh candidate"})

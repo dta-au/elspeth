@@ -244,6 +244,7 @@ def _released_by_the_pass_of(service: SessionServiceImpl, **given: Any) -> int:
         "held": frozenset(),
         "live_run_ids": frozenset(),
         "row_is_left": lambda _session_id, _error: False,
+        "row_stays": lambda _session_id: None,
     }
     request.update(given)
     named = request["held"]

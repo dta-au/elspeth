@@ -29,7 +29,11 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web import async_workers
 from elspeth.web.coordination.lifecycle import _LEASE_END_CLOCK_SLACK_SECONDS, release_ended_run_leases
-from elspeth.web.coordination.repository import SessionOperationConflictError, _SessionOperationAuthorityRepository
+from elspeth.web.coordination.repository import (
+    SessionOperationConflictError,
+    SessionOperationRecordDamagedError,
+    _SessionOperationAuthorityRepository,
+)
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.service import close_execute_lease_before_transfer
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
@@ -645,21 +649,25 @@ async def test_a_close_whose_lease_ran_out_before_it_is_a_lost_lease_and_no_more
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("statement", ["start", "close"])
+@pytest.mark.parametrize("fault", [RuntimeError, TypeError, ValueError])
 async def test_an_error_that_is_not_the_stores_answer_is_recorded_as_before_and_leaves_no_entry(
-    store: _Store, execution_fixture: ExecutionTestCustody, statement: str
+    store: _Store, execution_fixture: ExecutionTestCustody, statement: str, fault: type[Exception]
 ) -> None:
-    """Only what the store said to the statement can be given up. This process's own fault is never looked away."""
-    own_fault = RuntimeError("not an answer of the store")
+    """Only what the store said to the statement can be given up. This process's own fault is never looked away.
+
+    A ``TypeError`` or ``ValueError`` of our own code is no damaged record: only the read of the lease row types one.
+    """
+    own_fault = fault("not an answer of the store")
     store.refusal = lambda: own_fault
     async with _registry(execution_fixture) as registry:
         if statement == "start":
             store.refused["acquire"] = 1
-            with pytest.raises(RuntimeError) as raised:
+            with pytest.raises(fault) as raised:
                 await _start(execution_fixture, registry, store)
         else:
             lease = await _start(execution_fixture, registry, store)
             store.refused["release"] = 1
-            with pytest.raises(RuntimeError) as raised:
+            with pytest.raises(fault) as raised:
                 await lease.close()
         await _the_loop_has_run()
         assert raised.value is own_fault
@@ -809,24 +817,26 @@ def _left_lines(logs: list[Any]) -> list[tuple[str, str, str]]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(ended_run_leases.DAMAGED_DEADLINES))
 async def test_the_pass_leaves_a_row_the_store_answers_with_an_error_releases_the_others_and_says_so_once(
-    store: _Store, execution_fixture: ExecutionTestCustody
+    store: _Store, execution_fixture: ExecutionTestCustody, damage: str
 ) -> None:
     """A damaged record holds its own session only: the pass leaves it, names it once, and is no failure of the server."""
+    cause = ended_run_leases.DAMAGED_DEADLINES[damage][1]
     async with _registry(execution_fixture) as registry:
         damaged, other, third = (_ended_run_lease_in_a_session_of_its_own(store) for _ in range(3))
-        ended_run_leases.damage_the_deadline(store.engine, damaged)
+        ended_run_leases.damage_the_record(store.engine, damaged, damage)
         with capture_logs() as logs:
             try:
                 released = await _pass_releases(registry, store)
-            except ValueError as error:
+            except (ValueError, TypeError, OperationalError) as error:
                 pytest.fail(
                     f"one damaged row ended the pass: {error!r}; released beside it: {[_is_released(store, other), _is_released(store, third)]}"
                 )
             assert released == 2
             # The damage is still there at the next pass.
             assert await _pass_releases(registry, store) == 0
-        assert _left_lines(logs) == [("error", damaged, "ValueError")]
+        assert _left_lines(logs) == [("error", damaged, cause)]
         assert [_is_released(store, session_id) for session_id in (damaged, other, third)] == [False, True, True]
         assert registry.ended_run_lease_was_left(damaged) and not registry.ended_run_lease_was_left(other)
         assert registry._failures == [] and not _recovery_requested(registry)
@@ -865,6 +875,147 @@ async def test_the_pass_leaves_a_row_the_store_answers_with_an_error_releases_th
 
 
 @pytest.mark.asyncio
+async def test_a_row_the_pass_had_to_leave_is_known_until_it_is_seen_released_and_is_said_once(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    """The pass's own start may take the lapsed row for the length of a lease. A pass that then has nothing to leave forgets nothing."""
+    async with _registry(execution_fixture) as registry:
+        refused = _ended_run_lease_in_a_session_of_its_own(store)
+        ended_run_leases._refuse_the_release_of(store.engine, refused, how="refused")
+        with capture_logs() as logs:
+            assert await _pass_releases(registry, store) == 0
+            # Taken again by this server: an unreleased run lease that has not run out, which no pass has to leave.
+            ended_run_leases._hold(store.engine, refused, owner=_OWNER, ran_out=False)
+            assert await _pass_releases(registry, store) == 0
+            assert registry.ended_run_lease_was_left(refused)
+            # It ran out, and its release is refused as before.
+            ended_run_leases._hold(store.engine, refused, owner=_OWNER)
+            assert await _pass_releases(registry, store) == 0
+        assert _left_lines(logs) == [("error", refused, "IntegrityError")]
+        assert registry.ended_run_lease_was_left(refused)
+
+        # The row is no run lease of this server any more: the session is forgotten, and a later refusal is said again.
+        ended_run_leases._hold(store.engine, refused, owner=_OWNER, kind=SessionOperationKind.COMPOSE)
+        assert await _pass_releases(registry, store) == 0
+        assert not registry.ended_run_lease_was_left(refused)
+        ended_run_leases._hold(store.engine, refused, owner=_OWNER)
+        with capture_logs() as logs:
+            assert await _pass_releases(registry, store) == 0
+        assert _left_lines(logs) == [("error", refused, "IntegrityError")]
+        assert registry._failures == [] and not _recovery_requested(registry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "own_fault", [TypeError("our own"), ValueError("our own"), RuntimeError("our own")], ids=lambda fault: type(fault).__name__
+)
+async def test_a_fault_of_this_process_at_one_row_ends_the_pass_and_is_not_taken_for_that_rows_damage(
+    store: _Store, execution_fixture: ExecutionTestCustody, own_fault: Exception
+) -> None:
+    """Only the store's word about a row leaves the row. A fault of our own code is never looked away as one session's damage."""
+    async with _registry(execution_fixture) as registry:
+        session_id = _ended_run_lease_in_a_session_of_its_own(store)
+        actual = store.authority._locked_transaction
+
+        @contextmanager
+        def faulty(locked_session_id: str) -> Iterator[Connection]:
+            if locked_session_id == session_id:
+                raise own_fault
+            with actual(locked_session_id) as connection:
+                yield connection
+
+        store.authority._locked_transaction = faulty
+        try:
+            with capture_logs() as logs, pytest.raises(type(own_fault)) as raised:
+                await _pass_releases(registry, store)
+        finally:
+            store.authority._locked_transaction = actual
+        assert raised.value is own_fault
+        assert _left_lines(logs) == [] and not registry.ended_run_lease_was_left(session_id)
+        assert not _is_released(store, session_id)
+
+
+def _damaged_record_lines(logs: list[Any]) -> list[tuple[str, str, str]]:
+    lines = [entry for entry in logs if entry["event"] == "session_operation.lease_record_damaged"]
+    assert all(entry["operator_action"] and "operation_id" not in entry for entry in lines)
+    return [(entry["log_level"], entry["session_id"], entry["error_type"]) for entry in lines]
+
+
+async def _a_start_in_another_session_is_served(
+    custody: ExecutionTestCustody, registry: ExecutionLeaseReleaseRegistry, store: _Store
+) -> None:
+    other = ended_run_leases._session(store.engine)
+    served = await custody.acquire(registry, store.authority, session_id=UUID(other), owner_instance_id=_OWNER, lease_seconds=30)
+    await served.close()
+    assert str(served.disposition) == "released"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(ended_run_leases.DAMAGED_RECORDS))
+async def test_a_start_in_a_session_whose_lease_record_cannot_be_read_fails_alone_and_at_once(
+    store: _Store, execution_fixture: ExecutionTestCustody, damage: str
+) -> None:
+    """Nobody holds that session, so nothing is waited for: one try, the damage as the answer, said once, and the server goes on."""
+    cause = ended_run_leases.DAMAGED_RECORDS[damage][1]
+    async with _registry(execution_fixture) as registry:
+        ended_run_leases.damage_the_record(store.engine, str(store.session_id), damage)
+        with capture_logs() as logs:
+            for _ in range(2):
+                began = time.monotonic()
+                try:
+                    await _start(execution_fixture, registry, store)
+                except SessionOperationRecordDamagedError as refused:
+                    assert refused.error_type == cause
+                except BaseException as error:
+                    await _the_loop_has_run()
+                    pytest.fail(
+                        f"the start ended with {[type(leaf).__name__ for leaf in execution_custody._leaves(error)]}; "
+                        f"recovery requested: {_recovery_requested(registry)}"
+                    )
+                else:
+                    pytest.fail("a start was served although the session's lease record cannot be read")
+                # The bounded wait of a start is for a statement without an answer. This one was answered.
+                assert time.monotonic() - began < 2.0
+                await _the_loop_has_run()
+        assert store.tries["acquire"] == 2, "a start was sent again for a record that is damaged"
+        assert _damaged_record_lines(logs) == [("warning", str(store.session_id), cause)]
+        assert registry._failures == [] and not _recovery_requested(registry)
+        registry.observe_ready()
+        assert not registry.has_pending_physical_owners()
+        await _a_start_in_another_session_is_served(execution_fixture, registry, store)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(ended_run_leases.DAMAGED_RECORDS))
+async def test_a_close_in_a_session_whose_lease_record_cannot_be_read_gives_up_that_lease_only(
+    store: _Store, execution_fixture: ExecutionTestCustody, damage: str
+) -> None:
+    """The record was damaged under a lease. Its close releases nothing, says so once, and is no failure of the server."""
+    cause = ended_run_leases.DAMAGED_RECORDS[damage][1]
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store)
+        ended_run_leases.damage_the_record(store.engine, str(store.session_id), damage)
+        with capture_logs() as logs:
+            began = time.monotonic()
+            try:
+                await lease.close()
+            except BaseException as error:
+                await _the_loop_has_run()
+                pytest.fail(
+                    f"the close ended with {[type(leaf).__name__ for leaf in execution_custody._leaves(error)]}; "
+                    f"recovery requested: {_recovery_requested(registry)}"
+                )
+            assert time.monotonic() - began < 2.0
+            await _the_loop_has_run()
+        assert store.tries["release"] == 1, "a release was sent again for a record that is damaged"
+        assert str(lease.disposition) == "given_up"
+        assert _damaged_record_lines(logs) == [("warning", str(store.session_id), cause)]
+        assert registry._failures == [] and not _recovery_requested(registry)
+        assert not registry.has_pending_physical_owners()
+        await _a_start_in_another_session_is_served(execution_fixture, registry, store)
+
+
+@pytest.mark.asyncio
 async def test_a_whole_recovery_pass_goes_on_to_its_candidates_past_a_row_the_store_answers_with_an_error(
     store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -873,7 +1024,7 @@ async def test_a_whole_recovery_pass_goes_on_to_its_candidates_past_a_row_the_st
 
     async with _registry(execution_fixture) as registry:
         damaged, other = (_ended_run_lease_in_a_session_of_its_own(store) for _ in range(2))
-        ended_run_leases.damage_the_deadline(store.engine, damaged)
+        ended_run_leases.damage_the_record(store.engine, damaged)
 
         class Sessions(recovery_coordinator._Candidates):
             session_operation_authority = store.authority
@@ -905,6 +1056,47 @@ async def test_a_whole_recovery_pass_goes_on_to_its_candidates_past_a_row_the_st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(ended_run_leases.DAMAGED_RECORDS))
+async def test_the_pass_passes_over_a_waiting_run_whose_sessions_lease_record_cannot_be_read_and_says_so_once(
+    store: _Store, execution_fixture: ExecutionTestCustody, damage: str
+) -> None:
+    """The pass takes a candidate's lease itself, with its own function: a damaged record there is that run's alone, at start-up and later."""
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    cause = ended_run_leases.DAMAGED_RECORDS[damage][1]
+    async with _registry(execution_fixture) as registry:
+        ended_run_leases.damage_the_record(store.engine, str(store.session_id), damage)
+
+        class Sessions(recovery_coordinator._Candidates):
+            session_operation_authority = store.authority
+            session_operation_owner_instance_id = _OWNER
+            session_operation_lease_seconds = 30
+
+        class Execution(recovery_coordinator._LiveRuns):
+            execution_lease_release_registry = registry
+
+        waiting = SimpleNamespace(id=uuid4(), session_id=store.session_id)
+        coordinator = RunRecoveryCoordinator(Sessions([waiting]), Execution(), None, landscape_url="sqlite://", create_tables=False)
+        with capture_logs() as logs:
+            for early in (True, False):
+                try:
+                    await coordinator._recover_candidate(waiting, early=early)
+                except BaseException as error:
+                    await _the_loop_has_run()
+                    pytest.fail(
+                        f"the candidate ended the pass with {[type(leaf).__name__ for leaf in execution_custody._leaves(error)]}; "
+                        f"recovery requested: {_recovery_requested(registry)}"
+                    )
+                await _the_loop_has_run()
+        assert store.tries["acquire"] == 2
+        assert _damaged_record_lines(logs) == [("warning", str(store.session_id), cause)]
+        assert registry._failures == [] and not _recovery_requested(registry)
+        registry.observe_ready()
+        assert not registry.has_pending_physical_owners()
+        await _a_start_in_another_session_is_served(execution_fixture, registry, store)
+
+
+@pytest.mark.asyncio
 async def test_the_pass_takes_only_the_applications_own_registry_and_authority(
     store: _Store, execution_fixture: ExecutionTestCustody
 ) -> None:
@@ -928,10 +1120,13 @@ async def test_the_service_keeps_from_the_pass_what_its_own_process_still_holds(
         return service.release_ended_run_leases(store.authority, owner_instance_id=_OWNER)
 
     lease = await _start(execution_fixture, registry, store, lease_seconds=1)
-    # Nothing runs on the loop while the lease runs out, its renewal included.
-    time.sleep(1.3)
-    assert await step() == 0
-    await close_execute_lease_before_transfer(lease)
+    try:
+        # Nothing runs on the loop while the lease runs out, its renewal included.
+        time.sleep(1.3)
+        assert await step() == 0
+    finally:
+        # Closed whatever the step did: an open lease would keep the fixture's cleanup waiting.
+        await close_execute_lease_before_transfer(lease)
     await _the_loop_has_run()
     assert str(lease.disposition) == "lost" and not registry.has_pending_physical_owners()
     held = store.fence()

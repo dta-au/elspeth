@@ -463,31 +463,40 @@ async def release_ended_run_leases(
     that had the same instance id are released the same way.
 
     A store that gives no answer ends the pass as it ends any other pass; the
-    next one tries again. A row whose lock, read or release the store answers
-    with an error is that session's damage alone: the row is left, the others
-    are released, and the pass goes on. Such a session is logged once for each
-    cause and remembered, so its user is told of the damage.
+    next one tries again. A row that cannot be read, and a row whose lock or
+    release the store answers with an error, is that session's damage alone:
+    the row is left, the others are released, and the pass goes on. Such a
+    session is logged once for each cause and remembered, so its user is told
+    of the damage, until a pass finds the row released or no run lease of
+    this server any more. An error of this process's own code ends the pass
+    like any other fault.
     """
-    from elspeth.web.coordination.repository import _SessionOperationAuthorityRepository
+    from elspeth.web.coordination.repository import SessionOperationRecordDamagedError, _SessionOperationAuthorityRepository
 
     if type(registry) is not ExecutionLeaseReleaseRegistry or not isinstance(authority, _SessionOperationAuthorityRepository):
         raise contract_errors.AuditIntegrityError("ended run leases lack the application's own registry and authority")
     left: dict[str, str] = {}
 
     def row_is_left(session_id: str, error: Exception) -> bool:
-        if leaves_the_lease_unproved(error):
+        if isinstance(error, SessionOperationRecordDamagedError):
+            left[session_id] = error.error_type
+            return True
+        # An answer of the store, or the release that changed nothing. Anything else is this process's own fault.
+        if leaves_the_lease_unproved(error) or not isinstance(error, (SQLAlchemyError, contract_errors.AuditIntegrityError)):
             return False
         left[session_id] = type(error).__name__
         return True
 
+    stays: set[str] = set()
     released = await run_sync_in_worker(
         authority.release_ended_run_leases,
         owner_instance_id=owner_instance_id,
         held=registry.open_operations,
         live_run_ids=live_run_ids,
         row_is_left=row_is_left,
+        row_stays=stays.add,
     )
-    for session_id, error_type in registry.ended_run_leases_left(left).items():
+    for session_id, error_type in registry.ended_run_leases_left(left, stays).items():
         slog.error(
             "session_operation.ended_run_lease_left",
             operation_kind=SessionOperationKind.EXECUTE.value,
@@ -587,6 +596,12 @@ def _only_this_lease_is_given_up(look: _StoreLook, errors: Iterable[BaseExceptio
         exc_class=look.unanswered_by,
     )
     return False
+
+
+def _is_record_damage(error: BaseException) -> bool:
+    from elspeth.web.coordination.repository import SessionOperationRecordDamagedError
+
+    return isinstance(error, SessionOperationRecordDamagedError)
 
 
 def _report_given_up(
@@ -1792,13 +1807,18 @@ class SessionOperationLease:
                 error.reason for error in decided if isinstance(error, SessionOperationFenceLost) and error.reason in _GONE_LEASE_REASONS
             ]
             gone = decidable_alone and len(gone_reasons) == len(decided)
+            # A record that cannot be read was read: the store answered, and the answer is about this session alone.
+            damaged = decidable_alone and all(_is_record_damage(error) for error in decided)
             look = _LOOK_DECIDES_NOTHING
-            if decidable_alone and not gone:
+            if decidable_alone and not gone and not damaged:
                 look = await _look_at_the_store(obligation, cancellations)
-            given_up = gone or _only_this_lease_is_given_up(look, decided)
+            given_up = gone or damaged or _only_this_lease_is_given_up(look, decided)
             if release_unmade:
                 obligation.registry.settle_close(obligation, given_up=given_up)
-            if gone:
+            if damaged:
+                # The record was reported where it was read.
+                pass
+            elif gone:
                 slog.warning(
                     "session_operation.execution_lease_gone_at_close",
                     operation_kind=SessionOperationKind.EXECUTE.value,

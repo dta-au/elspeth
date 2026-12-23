@@ -51,7 +51,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.coordination.websocket_ticket_authority import RepositorySessionWebsocketTicketAuthority
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.accounting import load_run_accounting_for_settings
@@ -1107,6 +1107,9 @@ def create_execution_router() -> APIRouter:
                 request.app.state.execution_lease_release_registry,
                 session_id=session_id,
             )
+        except SessionOperationRecordDamagedError:
+            # Nobody holds the session: there is nothing to try again for.
+            raise
         except SessionOperationConflictError:
             # The owner may have admitted our run between the read and claim.
             replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
