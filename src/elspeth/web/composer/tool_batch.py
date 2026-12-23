@@ -1464,14 +1464,16 @@ async def run_tool_batch(
             )
             error_category: ToolArgumentErrorCategory
             if canonicalization_failed is None:
-                err_msg = f"Tool '{tool_name}' arguments must be a JSON object, got {type(decoded_arguments).__name__}."
-                error_payload = {"error": err_msg}
                 not_object = ToolArgumentError(
                     argument=f"{tool_name} arguments",
                     expected="an object conforming to the declared argument schema",
                     actual_type="invalid_schema",
                     category=ToolArgumentErrorCategory.WIRE_NOT_OBJECT,
                     code="wire_not_object",
+                )
+                error_payload = argument_refusal_body(
+                    code=not_object.code,
+                    error=f"Tool '{tool_name}' arguments must be a JSON object, got {type(decoded_arguments).__name__}.",
                 )
                 error_class = type(not_object).__name__
                 error_category = not_object.category

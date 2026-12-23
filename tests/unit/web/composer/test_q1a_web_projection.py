@@ -239,32 +239,33 @@ async def test_canonicalization_refusal_precedes_schema(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", list(ToolContractDialect))
-@pytest.mark.parametrize(
-    ("raw", "error_class", "category", "message"),
-    [
-        ("{", "JSONDecodeError", ToolArgumentErrorCategory.WIRE_JSON_INVALID, "Invalid JSON in arguments: "),
-        (
-            "[]",
-            "ToolArgumentError",
-            ToolArgumentErrorCategory.WIRE_NOT_OBJECT,
-            "Tool 'list_sources' arguments must be a JSON object, got list.",
-        ),
-    ],
-)
 async def test_web_framing_still_returns_feedback_before_another_provider_call(
-    fake_composer_service: ComposerServiceImpl,
-    result_session_id: str,
-    dialect: ToolContractDialect,
-    raw: str,
-    error_class: str,
-    category: ToolArgumentErrorCategory,
-    message: str,
+    fake_composer_service: ComposerServiceImpl, result_session_id: str, dialect: ToolContractDialect
 ) -> None:
     fake_composer_service._planner_dialect = dialect
-    llm = _raw_call_llm(name="list_sources", raw_arguments=raw)
+    llm = _raw_call_llm(name="list_sources", raw_arguments="{")
     turn = await _run_schema_turn(fake_composer_service, result_session_id, llm)
     (sent,) = llm.tool_messages
     body = json.loads(sent["content"])
     assert tuple(body) == ("error",)
-    assert body["error"].startswith(message)
-    _check_refusal(fake_composer_service, result_session_id, turn, llm, body, category, error_class)
+    assert body["error"].startswith("Invalid JSON in arguments: ")
+    category = ToolArgumentErrorCategory.WIRE_JSON_INVALID
+    _check_refusal(fake_composer_service, result_session_id, turn, llm, body, category, "JSONDecodeError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", list(ToolContractDialect))
+@pytest.mark.parametrize("name", ["list_sources", "set_metadata"])
+@pytest.mark.parametrize(("raw", "kind"), [("[]", "list"), ('"PRIVATE"', "str"), ("null", "NoneType")])
+async def test_arguments_that_are_no_object_get_the_common_refusal(
+    fake_composer_service: ComposerServiceImpl, result_session_id: str, dialect: ToolContractDialect, name: str, raw: str, kind: str
+) -> None:
+    fake_composer_service._planner_dialect = dialect
+    llm = _raw_call_llm(name=name, raw_arguments=raw)
+    turn = await _run_schema_turn(fake_composer_service, result_session_id, llm)
+    body: dict[str, object] = {
+        "success": False,
+        "error_code": "wire_not_object",
+        "error": f"Tool '{name}' arguments must be a JSON object, got {kind}.",
+    }
+    _check_refusal(fake_composer_service, result_session_id, turn, llm, body, ToolArgumentErrorCategory.WIRE_NOT_OBJECT)

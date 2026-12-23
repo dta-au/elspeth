@@ -142,7 +142,9 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
     assert refused.strict_sent is fixed.strict_sent
     assert refused.wire_conformant is (False if raw == "[]" else None)
     arguments: dict[str, object]
+    refusal: dict[str, object] = {}
     if raw == "[]":
+        refusal = {"success": False, "error_code": "wire_not_object"}
         category = ToolArgumentErrorCategory.WIRE_NOT_OBJECT
         error_class = "ToolArgumentError"
         error = f"Tool '{name}' arguments must be a JSON object, got list."
@@ -159,14 +161,15 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
         arguments = {"_redaction_status": "invalid_tool_arguments", "error_class": error_class}
     assert refused.error_category is category and refused.error_class == error_class
     assert refused.arguments_canonical == canonical_json(arguments)
-    assert refused.result_canonical == canonical_json({"error": error})
+    body = {**refusal, "error": error}
+    assert refused.result_canonical == canonical_json(body)
     (assistant,) = [message for message in retry["messages"] if message["role"] == "assistant"]
     (replay,) = assistant["tool_calls"]
     assert replay["id"] == "bad" and replay["function"]["name"] == name
     expected_replay = [] if raw == "[]" else {"_redaction_status": "invalid_tool_arguments", "error_class": error_class}
     assert json.loads(replay["function"]["arguments"]) == expected_replay
     (feedback,) = [message for message in retry["messages"] if message["role"] == "tool"]
-    assert feedback == {"role": "tool", "tool_call_id": "bad", "content": json.dumps({"error": error})}
+    assert feedback == {"role": "tool", "tool_call_id": "bad", "content": json.dumps(body)}
     first, second = _persisted_tool_responses(composer, sid)
     assert (first["tool_call_id"], second["tool_call_id"]) == ("bad", "fixed")
     visible = json.loads(first["result_canonical"])
