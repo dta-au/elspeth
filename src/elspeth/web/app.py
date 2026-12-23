@@ -66,7 +66,6 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 )
 from elspeth.web.application_finalizers import ApplicationFinalizerOwner
 from elspeth.web.async_workers import (
-    WORKER_ADMISSION_REFUSED,
     AsyncWorkerAdmissionTimeoutError,
     configure_required_executor_recovery,
     required_generation_unavailable,
@@ -470,7 +469,7 @@ async def _reconcile_pending_landscape_runs(
 _ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES = 5
 """Consecutive transient-failure bound for the periodic orphan sweeper.
 
-One or two ``OperationalError`` sweeps are DB contention and retry cleanly;
+One or two sweeps without an answer from the store are contention and retry cleanly;
 this many in a row means the fault is standing, so the sweeper stops
 presuming transience and re-raises — terminating the task so the stored
 failure surfaces at lifespan shutdown instead of being absorbed every
@@ -483,7 +482,9 @@ interval forever."""
 _EARLY_PASS_RETRY_SECONDS = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS + 5.0
 
 
-async def _early_recovery_passes_until(due: float, coordinator: RunRecoveryCoordinator, early_passes: EarlyRecoveryPasses) -> None:
+async def _early_recovery_passes_until(
+    due: float, coordinator: RunRecoveryCoordinator, early_passes: EarlyRecoveryPasses, *, session_engine: Engine
+) -> None:
     """Make the recovery passes that are asked for, until the loop's clock reaches ``due``.
 
     A run an early pass could not decide gets one more early pass, after
@@ -509,8 +510,8 @@ async def _early_recovery_passes_until(due: float, coordinator: RunRecoveryCoord
             del retry_at[run_id]
         try:
             undecided = await coordinator.recover(early=True)
-        except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as failure:
-            if not is_retryable_recovery_failure(failure):
+        except Exception as failure:
+            if not is_retryable_recovery_failure(failure, session_engine):
                 raise
             slog.warning("early_recovery_pass_failed", exc_class=type(failure).__name__)
             undecided = named
@@ -523,6 +524,7 @@ async def _periodic_orphan_cleanup(
     execution_service: ExecutionServiceImpl,
     telemetry: _SessionsTelemetry,
     *,
+    session_engine: Engine,
     interval_seconds: int,
     max_age_seconds: int,
     landscape_url: str | None = None,
@@ -546,7 +548,9 @@ async def _periodic_orphan_cleanup(
         if recovery_coordinator is None or early_passes is None:
             await asyncio.sleep(interval_seconds)
         else:
-            await _early_recovery_passes_until(asyncio.get_running_loop().time() + interval_seconds, recovery_coordinator, early_passes)
+            await _early_recovery_passes_until(
+                asyncio.get_running_loop().time() + interval_seconds, recovery_coordinator, early_passes, session_engine=session_engine
+            )
         cancelled = 0
         live_run_ids: frozenset[str] = frozenset()
         archive_cap_original: OSError | None = None
@@ -589,11 +593,12 @@ async def _periodic_orphan_cleanup(
                     create_tables=create_tables,
                 )
             consecutive_failures = 0
-        except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as cleanup_exc:
-            if cleanup_exc is archive_cap_original or not is_retryable_recovery_failure(cleanup_exc):
+        except Exception as cleanup_exc:
+            if cleanup_exc is archive_cap_original or not is_retryable_recovery_failure(cleanup_exc, session_engine):
                 raise
-            # OperationalError and refused shared-pool admissions are retried
-            # up to the same consecutive-failure bound. Other failures
+            # A session store that gave no answer and refused shared-pool
+            # admissions are retried up to the same consecutive-failure bound.
+            # Other failures
             # propagate, terminating the task so the fault surfaces at
             # lifespan shutdown (the outer
             # contextlib.suppress narrows to CancelledError only) —
@@ -1278,6 +1283,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             # The audit database this process holds open for its lifetime:
             # its engine names the driver for judging a failed observation.
             audit_engine=share_grants.db.engine,
+            session_engine=app.state.session_engine,
         )
         early_passes = EarlyRecoveryPasses()
         execution_service.connect_run_recovery(
@@ -1298,6 +1304,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
                 session_service,
                 execution_service,
                 app.state.sessions_telemetry,
+                session_engine=app.state.session_engine,
                 interval_seconds=settings.orphan_run_check_interval_seconds,
                 max_age_seconds=settings.orphan_run_max_age_seconds,
                 landscape_url=landscape_url,

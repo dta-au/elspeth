@@ -22,7 +22,7 @@ from weakref import WeakKeyDictionary
 from sqlalchemy import Connection, create_engine, event, text
 from sqlalchemy.engine import URL, Dialect, Engine
 from sqlalchemy.engine.reflection import Inspector
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateIndex
 
@@ -371,6 +371,19 @@ def sqlite_result_code(exc: sqlite3.Error) -> int:
     """The SQLite result code, or SQLITE_OK for an error that Python's own checks raised without one."""
     attributes = vars(exc)
     return int(attributes["sqlite_errorcode"]) if "sqlite_errorcode" in attributes else sqlite3.SQLITE_OK
+
+
+#: Result codes for a file that could not be read or opened at this moment, for example because the storage under it is away.
+SQLITE_STORAGE_AWAY = frozenset({sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN})
+
+
+def sqlite_storage_is_away(exc: DBAPIError, engine: Engine) -> bool:
+    """Whether SQLite could not reach its file. By the driver's result code; other databases have none."""
+    return (
+        engine.dialect.name == "sqlite"
+        and isinstance(exc.orig, sqlite3.Error)
+        and sqlite_result_code(exc.orig) & 0xFF in SQLITE_STORAGE_AWAY
+    )
 
 
 def sqlite_standing_wait(engine: Engine) -> Callable[[], int] | None:

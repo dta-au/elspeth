@@ -34,6 +34,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import run_coordination_table
+from elspeth.core.landscape.schema import runs_table as landscape_runs_table
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.passthrough import PassThrough
@@ -55,6 +56,7 @@ from elspeth.web.sessions.models import (
     token_usage_ledger_table,
 )
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.helpers.recovered_run_app import pass_often
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.integration.web.test_execute_terminal_write_held import _SCHEMA, TEST_CSV, _bounded, _HeldRun, _run_with_a_held_write
 from tests.integration.web.test_run_outcome_follows_the_audit_record import (
@@ -242,6 +244,54 @@ async def test_a_live_run_is_stopped_in_order_and_continued_by_the_next_server(
             assert await _offered_downloads(run, app) == [run.output_file.read_bytes()]
             assert _output_ids(run.output_file)[: len(written)] == written
             assert sorted(_output_ids(run.output_file)) == ["1", "2", "3"]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_stopped_run_with_a_damaged_resume_record_waits_for_the_repair_and_then_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
+) -> None:
+    """The next server sets it aside, ends nothing and tells of it once; its finished rows stay as they are."""
+    async with _run_with_a_held_write(
+        tmp_path / "data", monkeypatch, hold="progress event", deployment=deployment, snapshot_for_resume=True
+    ) as run:
+        await _stop_the_server(run)
+        assert _in_order(run) == _STOPPED_IN_ORDER
+        written = run.output_file.read_bytes()
+
+        def store_release(value: str) -> str:
+            with LandscapeDB.from_url(str(run.settings.landscape_url), create_tables=False) as db, db.engine.begin() as conn:
+                of_the_run = landscape_runs_table.c.run_id == run.run_id
+                before = conn.execute(select(landscape_runs_table.c.runtime_val_manifest_json).where(of_the_run)).scalar_one()
+                conn.execute(update(landscape_runs_table).where(of_the_run).values(runtime_val_manifest_json=value))
+            return str(before)
+
+        passes = 0
+        recover = recovery.RunRecoveryCoordinator.recover
+
+        async def counted(self: recovery.RunRecoveryCoordinator, *, early: bool = False) -> frozenset[str]:
+            nonlocal passes
+            undecided = await recover(self, early=early)
+            passes += 1
+            return undecided
+
+        monkeypatch.setattr(recovery.RunRecoveryCoordinator, "recover", counted)
+        pass_often(monkeypatch)
+        as_written = store_release('{"x": 1}')
+        with structlog.testing.capture_logs() as logs:
+            async with _next_server(run.settings, deployment) as app:
+                engine = app.state.session_engine
+                await run.until(lambda: passes > 3)
+                assert _stored(engine, run.run_id) == ("running", [])
+                assert run.audit_status() == "interrupted"
+                assert app.state.execution_service.get_damaged_run_ids() == {run.run_id}
+                assert run.output_file.read_bytes() == written
+
+                store_release(as_written)
+                await run.until(lambda: _stored(engine, run.run_id)[1] != [])
+                assert _stored(engine, run.run_id) == ("completed", ["completed"])
+                assert sorted(_output_ids(run.output_file)) == ["1", "2", "3"]
+        assert [entry["run_id"] for entry in logs if entry["event"] == "run_recovery_record_damaged"] == [run.run_id]
 
 
 @pytest.mark.integration

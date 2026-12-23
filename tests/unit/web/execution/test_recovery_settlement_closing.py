@@ -1948,6 +1948,40 @@ async def test_only_a_pass_that_decides_a_waiting_run_ends_its_logged_wait(
     assert world.coordinator._on_hold == ({str(world.run_id): left} if case not in _DECIDED else {})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", list(RecoveryDeferralCause))
+async def test_a_run_on_hold_is_on_the_one_list_with_its_cause_until_a_pass_finishes_with_it(
+    world_factory, monkeypatch: pytest.MonkeyPatch, cause: RecoveryDeferralCause
+) -> None:
+    """Every cause takes the same way: logged once when it begins, kept while it lasts, logged once when it is over."""
+    from structlog.testing import capture_logs
+
+    failed = cause is RecoveryDeferralCause.VISIT_FAILED
+    failure = OSError("no answer") if failed else RunRecoveryDeferred(cause)
+    world = await world_factory(status="running", finalize_fails=False)
+    run = await world.sessions.get_run(world.run_id)
+    monkeypatch.setattr(
+        world.sessions, "list_recoverable_run_records", AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(run,))
+    )
+    visit = AsyncMock(spec=world.coordinator._recover_candidate, side_effect=[failure, failure, None])
+    monkeypatch.setattr(world.coordinator, "_recover_candidate", visit)
+    listed = []
+
+    with capture_logs() as logs:
+        for _ in range(3):
+            await world.coordinator.recover()
+            listed.append(dict(world.coordinator._on_hold))
+
+    hold = RunOnHold(cause, error_type="OSError" if failed else None)
+    assert listed == [{str(world.run_id): hold}, {str(world.run_id): hold}, {}]
+    assert [entry["event"] for entry in logs] == (
+        ["run_recovery_candidate_failed", "run_recovery_candidate_no_longer_fails"]
+        if failed
+        else ["run_recovery_deferred", "run_recovery_no_longer_deferred"]
+    )
+    assert {entry["run_id"] for entry in logs} == {str(world.run_id)}
+
+
 # Each cross-thread wait in the worker tests ends here, above the execution
 # service's 60 s loop-bridge give-up, so a lost wake-up fails the test instead of
 # holding it forever. It does not bound the execution fixture's teardown joins.

@@ -27,6 +27,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.session_store_errors import sqlite_engine
 from tests.unit.web.coordination.test_membership_authority import _identity
 from tests.unit.web.execution.test_session_operation_lease import _eventually
 
@@ -69,6 +70,7 @@ def _sweep(sessions: SessionServiceImpl, recover: Any) -> asyncio.Task[None]:
             sessions,
             execution,
             build_sessions_telemetry(),
+            session_engine=sqlite_engine(),
             interval_seconds=0,
             max_age_seconds=3600,
             recovery_coordinator=coordinator,

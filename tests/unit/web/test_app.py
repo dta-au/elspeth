@@ -99,6 +99,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.readiness_deadlines import raise_readiness_deadlines
+from tests.helpers.session_store_errors import busy_store, sqlite_engine
 from tests.helpers.timeline import Timeline
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
@@ -3348,7 +3349,12 @@ class TestPeriodicOrphanCleanup:
         with capture_logs() as logs, pytest.raises(OSError):
             await asyncio.wait_for(
                 _periodic_orphan_cleanup(
-                    sessions, _RecordingExecutionService(), build_sessions_telemetry(), interval_seconds=0, max_age_seconds=900
+                    sessions,
+                    _RecordingExecutionService(),
+                    build_sessions_telemetry(),
+                    session_engine=sqlite_engine(),
+                    interval_seconds=0,
+                    max_age_seconds=900,
                 ),
                 timeout=5,
             )
@@ -3401,7 +3407,9 @@ class TestPeriodicOrphanCleanup:
 
         telemetry = build_sessions_telemetry()
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=900)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=900
+            )
         )
         try:
             await asyncio.wait_for(called.wait(), timeout=5.0)
@@ -3432,7 +3440,9 @@ class TestPeriodicOrphanCleanup:
         telemetry = build_sessions_telemetry()
 
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=900)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=900
+            )
         )
         try:
             await asyncio.wait_for(cleanup_called.wait(), timeout=5.0)
@@ -3479,7 +3489,7 @@ class TestPeriodicOrphanCleanup:
         async def cancel_side_effect(**_: object) -> int:
             call_count["n"] += 1
             if call_count["n"] == 1:
-                raise OperationalError("SELECT * FROM runs", {}, Exception("db unavailable"))
+                raise busy_store()
             recovered.set()
             return 2
 
@@ -3489,7 +3499,9 @@ class TestPeriodicOrphanCleanup:
         with capture_logs() as cap_logs:
             telemetry = build_sessions_telemetry()
             task = asyncio.create_task(
-                _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+                _periodic_orphan_cleanup(
+                    session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+                )
             )
             try:
                 await asyncio.wait_for(recovered.wait(), timeout=5.0)
@@ -3556,6 +3568,7 @@ class TestPeriodicOrphanCleanup:
                     _RecordSessionService(),  # type: ignore[arg-type]
                     _RecordingExecutionService(),
                     telemetry,
+                    session_engine=sqlite_engine(),
                     interval_seconds=0,
                     max_age_seconds=3600,
                     landscape_url="postgresql://runtime@db/landscape",
@@ -3577,7 +3590,9 @@ class TestPeriodicOrphanCleanup:
 
         telemetry = build_sessions_telemetry()
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=10, max_age_seconds=3600)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=10, max_age_seconds=3600
+            )
         )
         await asyncio.sleep(0.01)
         task.cancel()
@@ -3613,7 +3628,9 @@ class TestPeriodicOrphanCleanup:
         with capture_logs() as cap_logs:
             telemetry = build_sessions_telemetry()
             task = asyncio.create_task(
-                _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+                _periodic_orphan_cleanup(
+                    session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+                )
             )
             # Task must terminate on its own with the AttributeError.
             # ``asyncio.wait_for`` provides the deterministic wait: if the
@@ -3653,7 +3670,9 @@ class TestPeriodicOrphanCleanup:
 
         telemetry = build_sessions_telemetry()
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+            )
         )
         await asyncio.wait_for(cleanup_called.wait(), timeout=5.0)
         task.cancel()
@@ -3677,7 +3696,7 @@ class TestPeriodicOrphanCleanup:
         logged every interval forever."""
 
         async def always_fail(**_: object) -> int:
-            raise OperationalError("SELECT * FROM runs", {}, Exception("db unavailable"))
+            raise busy_store()
 
         session_service = _RecordingSessionService(cancel_side_effect=always_fail)
         execution_service = _RecordingExecutionService()
@@ -3685,7 +3704,9 @@ class TestPeriodicOrphanCleanup:
         with capture_logs() as cap_logs:
             telemetry = build_sessions_telemetry()
             task = asyncio.create_task(
-                _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+                _periodic_orphan_cleanup(
+                    session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+                )
             )
             with pytest.raises(OperationalError):
                 await asyncio.wait_for(task, timeout=5.0)
@@ -3717,7 +3738,7 @@ class TestPeriodicOrphanCleanup:
         async def fail_recover_fail_recover(**_: object) -> int:
             call_count["n"] += 1
             if call_count["n"] <= bound - 1 or call_count["n"] == bound + 1:
-                raise OperationalError("stmt", {}, Exception("db unavailable"))
+                raise busy_store()
             if call_count["n"] >= bound + 2:
                 second_recovery.set()
             return 0
@@ -3727,7 +3748,9 @@ class TestPeriodicOrphanCleanup:
 
         telemetry = build_sessions_telemetry()
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+            )
         )
         try:
             await asyncio.wait_for(second_recovery.wait(), timeout=5.0)
@@ -3759,7 +3782,9 @@ class TestPeriodicOrphanCleanup:
         with capture_logs() as cap_logs:
             telemetry = build_sessions_telemetry()
             task = asyncio.create_task(
-                _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+                _periodic_orphan_cleanup(
+                    session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+                )
             )
             with pytest.raises(type(standing_exc)):
                 await asyncio.wait_for(task, timeout=5.0)

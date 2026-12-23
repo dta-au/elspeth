@@ -17,7 +17,7 @@ from uuid import UUID
 import structlog
 from opentelemetry import metrics
 from sqlalchemy import Connection, Engine, select
-from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.enums import RunStatus
@@ -44,7 +44,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
-from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED, run_sync_in_worker
+from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobQuotaExceededError, BlobStateError
 from elspeth.web.coordination.contracts import (
     CancellationSource,
@@ -54,7 +54,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationFenceLost,
     SessionOperationKind,
 )
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave_no_answer
 from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.accounting import load_run_accounting_from_db
@@ -696,20 +696,17 @@ def project_settlement(
     )
 
 
-def is_retryable_recovery_failure(failure: BaseException) -> bool:
-    """The one retry classification for recovery passes.
+def is_retryable_recovery_failure(failure: BaseException, session_engine: Engine) -> bool:
+    """The one retry classification for recovery passes: whether the session store gave no answer.
 
-    The periodic sweeper retries exactly these failures of a whole pass: an
-    OperationalError, a refused shared-pool admission, or an ExceptionGroup
-    made only of refused admissions. Anything else cannot be fixed by retrying
-    the next interval. A failure at one run never reaches it.
+    The periodic sweeper retries exactly these failures of a whole pass, a
+    group only when every member is one. Anything else is an answer, which
+    asking again at the next interval cannot change. A failure at one run
+    never reaches the sweeper.
     """
-    if isinstance(failure, (OperationalError, WORKER_ADMISSION_REFUSED)):
-        return True
-    if isinstance(failure, ExceptionGroup):
-        _refusals, other = failure.split(WORKER_ADMISSION_REFUSED)
-        return other is None
-    return False
+    if isinstance(failure, BaseExceptionGroup):
+        return all(is_retryable_recovery_failure(member, session_engine) for member in failure.exceptions)
+    return store_gave_no_answer(failure, session_engine)
 
 
 @dataclass(frozen=True)
@@ -744,6 +741,7 @@ class RunRecoveryCoordinator:
         create_tables: bool,
         landscape_passphrase: str | None = None,
         audit_engine: Engine | None = None,
+        session_engine: Engine | None = None,
     ) -> None:
         self._sessions = session_service
         self._execution = execution_service
@@ -756,6 +754,8 @@ class RunRecoveryCoordinator:
         # leaves no engine behind to say which driver's error it was. Without
         # this engine no failure is judged and every one stays an error.
         self._audit_engine = audit_engine
+        # The session store's engine, for the same question about a visit that failed there.
+        self._session_engine = session_engine
         # The answer of the pass in progress: the runs that it could not decide and that an early look can help.
         self._undecided_now: set[str] = set()
         # The runs that the pass in progress left without a full look, so what is remembered about them stays.
@@ -873,7 +873,7 @@ class RunRecoveryCoordinator:
             if isinstance(failure, RunRecoveryDeferred)
             else RunOnHold(RecoveryDeferralCause.VISIT_FAILED, error_type=type(failure).__name__)
         )
-        if isinstance(failure, RunRecoveryDeferred) or is_retryable_recovery_failure(failure):
+        if isinstance(failure, RunRecoveryDeferred) or self._a_later_try_can_outlive(failure):
             self._undecided_now.add(run_id)
         self._found_on_hold[run_id] = hold
         logged = self._on_hold.get(run_id)
@@ -892,6 +892,9 @@ class RunRecoveryCoordinator:
             )
         else:
             slog.warning("run_recovery_deferred", run_id=run_id, cause=hold.cause.value, operator_action=_DEFERRAL_ACTIONS[hold.cause])
+
+    def _a_later_try_can_outlive(self, failure: Exception) -> bool:
+        return self._session_engine is not None and is_retryable_recovery_failure(failure, self._session_engine)
 
     def _log_hold_ended(self, run_id: str, hold: RunOnHold) -> None:
         if hold.cause is RecoveryDeferralCause.VISIT_FAILED:

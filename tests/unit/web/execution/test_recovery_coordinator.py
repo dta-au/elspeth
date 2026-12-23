@@ -1,6 +1,7 @@
 """Terminal handoff preserves engine truth and atomically commits its event."""
 
 import asyncio
+import sqlite3
 from uuid import UUID, uuid4
 
 import pytest
@@ -21,6 +22,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.session_store_errors import busy_store, refused, sqlite_engine, undecodable_text
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
@@ -766,7 +768,7 @@ async def test_a_first_step_that_the_store_does_not_answer_ends_the_pass_with_th
     coordinator = RunRecoveryCoordinator(Sessions(()), execution, None, landscape_url="sqlite://", create_tables=False)
     with pytest.raises(OperationalError) as raised:
         await coordinator.recover()
-    assert is_retryable_recovery_failure(raised.value) and steps == []
+    assert is_retryable_recovery_failure(raised.value, sqlite_engine()) and steps == []
 
     execution.answers = True
     await coordinator.recover()
@@ -774,9 +776,7 @@ async def test_a_first_step_that_the_store_does_not_answer_ends_the_pass_with_th
 
 
 def _operational_error():
-    from sqlalchemy.exc import OperationalError
-
-    return OperationalError("UPDATE runs", {}, Exception("database is locked"))
+    return busy_store()
 
 
 def _refused_admission():
@@ -792,7 +792,7 @@ def _refused_admission():
         pytest.param(_refused_admission, True, id="refused-admission"),
         pytest.param(lambda: ExceptionGroup("refusals", [_refused_admission(), _refused_admission()]), True, id="group-of-refusals"),
         pytest.param(lambda: ExceptionGroup("mixed", [_refused_admission(), RuntimeError("x")]), False, id="group-with-other"),
-        pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), False, id="group-of-operational"),
+        pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), True, id="group-of-operational"),
         pytest.param(
             lambda: ExceptionGroup("outer", [ExceptionGroup("inner", [_refused_admission()]), _refused_admission()]),
             True,
@@ -803,6 +803,13 @@ def _refused_admission():
             False,
             id="nested-mixed-group",
         ),
+        pytest.param(lambda: BaseExceptionGroup("g", [busy_store(), _refused_admission()]), True, id="group-of-no-answers"),
+        pytest.param(lambda: BaseExceptionGroup("g", [busy_store(), asyncio.CancelledError()]), False, id="group-with-a-cancel"),
+        pytest.param(lambda: refused(sqlite3.SQLITE_IOERR, "disk I/O error"), True, id="storage-away-read"),
+        pytest.param(lambda: refused(sqlite3.SQLITE_CANTOPEN, "unable to open database file"), True, id="storage-away-open"),
+        pytest.param(lambda: refused(sqlite3.SQLITE_FULL, "database or disk is full"), False, id="full"),
+        pytest.param(lambda: refused(sqlite3.SQLITE_ERROR, "no such table: runs"), False, id="no-such-table"),
+        pytest.param(undecodable_text, False, id="text-that-is-not-utf-8"),
         pytest.param(lambda: AuditIntegrityError("corrupt"), False, id="audit-integrity"),
         pytest.param(lambda: RuntimeError("restore failed"), False, id="runtime"),
     ],
@@ -810,7 +817,7 @@ def _refused_admission():
 def test_retryable_recovery_failure_is_the_periodic_sweepers_classification(make_failure, retryable):
     from elspeth.web.execution.recovery import is_retryable_recovery_failure
 
-    assert is_retryable_recovery_failure(make_failure()) is retryable
+    assert is_retryable_recovery_failure(make_failure(), sqlite_engine()) is retryable
 
 
 class _UnknownFailure(Exception):

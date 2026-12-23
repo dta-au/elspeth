@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Literal
@@ -13,7 +12,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError
-from elspeth.core.landscape.database import LandscapeDB, sqlite_result_code
+from elspeth.core.landscape.database import LandscapeDB, sqlite_storage_is_away
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.arbitration import transient_reason
@@ -86,10 +85,6 @@ def read_audit_run_status(settings: WebSettings, run_id: str) -> RunStatus | Non
     return None if run is None else run.status
 
 
-#: The file could not be read or opened at this moment, for example because the storage under it is away.
-_SQLITE_STORAGE_AWAY = frozenset({sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN})
-
-
 def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:
     """Whether ``failure`` is the audit store giving no answer, as opposed to an answer that refuses.
 
@@ -110,11 +105,7 @@ def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:
     cause = failure.__cause__ if isinstance(failure, LandscapeRecordError) else failure
     if not isinstance(cause, DBAPIError):
         return False
-    if (
-        engine.dialect.name == "sqlite"
-        and isinstance(cause.orig, sqlite3.Error)
-        and sqlite_result_code(cause.orig) & 0xFF in _SQLITE_STORAGE_AWAY
-    ):
+    if sqlite_storage_is_away(cause, engine):
         return True
     reason = transient_reason(cause, engine)
     return reason is not None and reason != "statement_timeout"

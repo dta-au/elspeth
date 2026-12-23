@@ -737,6 +737,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   recovering, and recovers that run in a later pass. Before, the server could
   stop. If its recovery task ever ends by itself, the server now logs
   `recovery_task_cancelled` and stops; before, it went on without recovery.
+- A web server waits for a session database whose file cannot be read or opened
+  for a moment, as it waits for a busy one. A row of one run that cannot be read
+  sets only that run aside.
 - An interrupted run whose recorded release or latest checkpoint fails its
   checks is now reported once as a damaged run (`run_recovery_record_damaged`).
   Only its own session waits, and the run continues by itself when the record is

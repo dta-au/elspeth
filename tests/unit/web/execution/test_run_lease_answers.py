@@ -40,6 +40,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_session_operation_fence
+from tests.helpers.session_store_errors import busy_store
 from tests.unit.web.conftest import _make_session
 from tests.unit.web.coordination import test_ended_run_leases as ended_run_leases
 from tests.unit.web.execution import test_recovery_coordinator as recovery_coordinator
@@ -68,7 +69,7 @@ def _lease_statement(opened_by: FrameType | None) -> str | None:
 
 
 def _no_answer() -> OperationalError:
-    return OperationalError("session_operation_fences", {}, sqlite3.OperationalError("database is locked"))
+    return busy_store()
 
 
 class _Store:
@@ -1394,7 +1395,7 @@ async def test_a_visit_that_failed_and_whose_close_is_given_up_raises_the_visits
         except BaseException as raised:
             await _the_loop_has_run()
             assert raised is visit_error, f"the close put its own error beside the visit's: {raised!r}"
-            assert is_retryable_recovery_failure(raised)
+            assert is_retryable_recovery_failure(raised, store.engine)
         assert registry._failures == [] and not _recovery_requested(registry)
         assert str(lease.disposition) == "given_up"
         assert not registry.has_pending_physical_owners()
@@ -1443,4 +1444,4 @@ async def test_a_visit_and_its_close_that_both_get_no_answer_are_put_off_by_the_
     from elspeth.web.execution.recovery import is_retryable_recovery_failure
 
     _visit_error, raised, _entries_left, _recorded = await _a_visit_and_its_close_that_no_statement_answers(store, execution_fixture)
-    assert is_retryable_recovery_failure(raised), "a visit and its close that both got no answer are not put off"
+    assert is_retryable_recovery_failure(raised, store.engine), "a visit and its close that both got no answer are not put off"

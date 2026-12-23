@@ -47,6 +47,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.session_store_errors import sqlite_engine
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
@@ -265,11 +266,11 @@ async def test_the_second_early_look_at_an_undecided_run_outlives_the_periodic_p
     coordinator.recover = AsyncMock(spec=RunRecoveryCoordinator.recover, return_value=frozenset({"run"}))
 
     early_passes.request("run")
-    await app_module._early_recovery_passes_until(loop.time() + 0.1, coordinator, early_passes)
+    await app_module._early_recovery_passes_until(loop.time() + 0.1, coordinator, early_passes, session_engine=sqlite_engine())
     assert coordinator.recover.await_count == 1
 
     # The periodic pass is due here; the time between it and the next one goes on where the last one stopped.
-    await app_module._early_recovery_passes_until(loop.time() + 1.0, coordinator, early_passes)
+    await app_module._early_recovery_passes_until(loop.time() + 1.0, coordinator, early_passes, session_engine=sqlite_engine())
     assert coordinator.recover.await_count == 2, "one more look, and only one"
     assert all(call.kwargs == {"early": True} for call in coordinator.recover.await_args_list)
 
@@ -283,7 +284,7 @@ async def test_the_pass_at_start_up_is_followed_by_one_more_and_only_one() -> No
     coordinator.recover = AsyncMock(spec=RunRecoveryCoordinator.recover, return_value=frozenset({"run"}))
     early_passes.retry_at[None] = loop.time() + 0.2
 
-    await app_module._early_recovery_passes_until(loop.time() + 1.0, coordinator, early_passes)
+    await app_module._early_recovery_passes_until(loop.time() + 1.0, coordinator, early_passes, session_engine=sqlite_engine())
 
     assert [call.kwargs for call in coordinator.recover.await_args_list] == [{"early": True}]
     assert early_passes.retry_at == {}
@@ -312,6 +313,7 @@ async def _run_periodic_passes(
             sessions,
             execution,
             build_sessions_telemetry(),
+            session_engine=sqlite_engine(),
             interval_seconds=0,
             max_age_seconds=900,
             recovery_coordinator=coordinator,

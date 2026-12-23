@@ -25,6 +25,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import ComposerOwnedSettlementFailure
+from elspeth.core.landscape.database import sqlite_storage_is_away
 from elspeth.core.payload_ledger.arbitration import transient_reason
 from elspeth.web.async_workers import (
     WORKER_ADMISSION_REFUSED,
@@ -179,9 +180,10 @@ def store_gave_no_answer(error: BaseException, engine: Engine) -> bool:
     """Whether a failed sessions-store statement got no answer at all, by the driver's own result code.
 
     Narrower than :func:`leaves_the_lease_unproved`, for a caller whose tries no
-    lease bounds: a store that is busy, unreachable or gone for a while gives no
-    answer, and a caller may wait for it as long as it takes. A missing table,
-    a read-only or full store and a damaged file are answers. The codes are
+    lease bounds: a store that is busy, unreachable or gone for a while, its
+    storage included, gives no answer, and a caller may wait for it as long as
+    it takes. A missing table, a read-only or full store, a damaged file and a
+    stored value that the driver cannot read are answers. The codes are
     those the audit store's writers already wait on, read in the one place that
     names them; its statement limit is no part of this store.
     """
@@ -189,6 +191,8 @@ def store_gave_no_answer(error: BaseException, engine: Engine) -> bool:
         return True
     if not isinstance(error, DBAPIError):
         return False
+    if sqlite_storage_is_away(error, engine):
+        return True
     reason = transient_reason(error, engine)
     return reason is not None and reason != "statement_timeout"
 
