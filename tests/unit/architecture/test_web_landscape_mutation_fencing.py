@@ -871,8 +871,9 @@ _EXPECTED_DML_COUNT = 265
 # scanner against an archive of the base: one moved, 257 remain, write set unchanged.
 # SinkEffectLifecycle.reopen_plan clears an unpublished plan inside one leader fence: two
 # updates arrive, sink_effects and sink_effect_members. Measured by the gate's scanner
-# against the base tree: 257 -> 259, no departures, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "e0ff037be2b6ab03205b6c398f431cbd05c8855d0b9f96519b24b164b0db8ccd"
+# against the base tree: 257 -> 259, no departures, write set unchanged. With the six inserts
+# of the inline payload registration the merged tree has 265.
+_EXPECTED_DML_INVENTORY_SHA256 = "bcffbcfcd6ee719b44e306890320840c6c5ed8d88eca2a2636ddf62c29033f4e"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -11031,9 +11032,9 @@ _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
     "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
-    "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
-    "SinkEffectReservation": "618ed68134033fd1a3c5c903463610d3697581745c95ef9db62b692b078098ac",
-    "SinkEffectCoordinator": "2c98673e47270c1d11c29112bae536726c470993a36c98a3c5a052bd08208794",
+    "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
+    "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
+    "SinkEffectCoordinator": "2a27ff703e4743f6c56312e935caeed0d80f1d4ef6ccc69369f19678207e8ed0",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11687,7 +11688,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
         no_fault_hook_callers.add((caller_path, id(calls[0])))
     inline_requests = set()
     sink_unit = indexed.get("src/elspeth/engine/executors/sink.py")
-    for method_name, sink_name in (("_write_primary_effect", "sink"), ("_publish_fallback_effect", "failsink")):
+    # Rows refused before their output are recorded without it, so its headers are not bound for them.
+    for method_name, sink_name, only_for in (
+        ("_write_primary_effect", "sink", "refusals is None and "),
+        ("_publish_fallback_effect", "failsink", ""),
+    ):
         method = _reserve_node_at(sink_unit, "SinkExecutor." + method_name) if sink_unit is not None else None
         calls = (
             []
@@ -11715,7 +11720,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         constructor = calls[0].func.value
         header_binders = [ast.unparse(keyword.value) for keyword in constructor.keywords if keyword.arg == "bind_original_headers"]
         if any(keyword.arg is None for keyword in constructor.keywords) or header_binders != [
-            f"{sink_name}.bind_original_header_contract if ctx.run_mode is RunMode.LIVE and {sink_name}.needs_resume_field_resolution else None"
+            f"{sink_name}.bind_original_header_contract "
+            f"if {only_for}ctx.run_mode is RunMode.LIVE and {sink_name}.needs_resume_field_resolution else None"
         ]:
             return ["sink-effect original-header supplier changed " + method_name], {}
         inline_requests.add((sink_unit.path, id(calls[0].args[0])))

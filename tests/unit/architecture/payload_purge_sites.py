@@ -1665,6 +1665,9 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("cleanup_stale_local_effect_building_files", "filesystem", "path.unlink(missing_ok=True)"),
         ("_remove_exact_staging", "filesystem", "path.unlink(missing_ok=True)"),
         ("prepare_local_effect", "filesystem", "target.parent.mkdir(parents=True, exist_ok=True)"),
+        # The staging file of an earlier plan of this same effect: its name carries the effect's own id, so no other effect,
+        # no user and no payload store owns it, and only the holder of the effect's lease prepares it.
+        ("prepare_local_effect", "filesystem", "leftover.unlink(missing_ok=True)"),
         ("prepare_local_effect", "filesystem", "tempfile.mkstemp(prefix=f'.{staging.name}.', suffix='.building', dir=target.parent)"),
         ("prepare_local_effect", "filesystem", "os.replace(building, staging)"),
         ("prepare_local_effect", "filesystem", "building.unlink(missing_ok=True)"),
@@ -1694,6 +1697,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("AzureBlobSink._serialize_csv", "filesystem", "output.truncate(0)"),
     ),
     "plugins/sinks/csv_sink.py": (
+        # Opened for reading only: the output file whose text gets further columns in the staging file. Nothing is removed.
+        ("_widened_records", "filesystem", "target.open(encoding=encoding, newline='')"),
         ("CSVSink.validate_output_target", "filesystem", "open(self._path, encoding=self._encoding, newline='')"),
         ("CSVSink.prepare_effect", "filesystem", "target.open(encoding=self._encoding, newline='')"),
     ),
@@ -2779,7 +2784,6 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
         "stream_id",
         "run_id",
         "sink_node_id",
-        "role",
         "requested_target_hash",
         "resolved_target",
         "tail_effect_id",
