@@ -696,8 +696,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
-- With a prompt guard, a chat message near 10,000 characters, or a shorter one with
-  many quotes and line breaks, no longer stops the later messages of its session.
+- With a prompt guard, a quote or line break in a chat message now counts as one character
+  in later turns too. It counted as more there, which could stop every later message.
 - A run interrupted by the loss of its server continues when the next server
   has the same installation on another host. The kernel release and the name of
   the host no longer count as a change of the runtime. Another Python version,
