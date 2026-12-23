@@ -15,6 +15,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import Table, delete, insert, select, update
@@ -39,6 +40,7 @@ from elspeth.core.landscape.schema import (
     rows_table,
     scheduler_events_table,
     token_outcomes_table,
+    token_parents_table,
     token_work_items_table,
     tokens_table,
 )
@@ -391,6 +393,7 @@ _OTHER_ERROR = "id: another message"
         (token_work_items_table, {"pending_error_message": _OTHER_ERROR}, "contradicts itself"),
         (token_work_items_table, {"node_id": "source"}, "contradicts itself"),
         (token_work_items_table, {"join_group_id": "join-1"}, "contradicts itself"),
+        (tokens_table, {"step_in_pipeline": 3}, "contradicts itself"),
         (
             token_work_items_table,
             {"pending_error_message": _OTHER_ERROR, "pending_error_hash": compute_error_hash(_OTHER_ERROR)},
@@ -408,6 +411,12 @@ _OTHER_ERROR = "id: another message"
         (node_states_table, {"input_hash": "0" * 64}, "input_hash"),
         (node_states_table, {"attempt": 1}, "attempt"),
         (node_states_table, {"duration_ms": 5.0}, "duration_ms"),
+        (node_states_table, {"output_hash": "0" * 64}, "output_hash"),
+        (node_states_table, {"step_index": 1}, "step_index"),
+        (node_states_table, {"context_before_json": "{}"}, "context_before_json"),
+        (node_states_table, {"context_after_json": "{}"}, "context_after_json"),
+        (node_states_table, {"resume_checkpoint_id": "checkpoint-1"}, "resume_checkpoint_id"),
+        (node_states_table, {"completed_at": datetime(2030, 1, 1, tzinfo=UTC)}, "completed_at"),
         (rows_table, {"source_data_hash": "0" * 64}, "input_hash"),
         (routing_events_table, {"mode": RoutingMode.MOVE.value}, "routing_events"),
     ],
@@ -416,6 +425,7 @@ _OTHER_ERROR = "id: another message"
         "item_message",
         "item_node",
         "item_join_group",
+        "token_step",
         "item_message_and_hash",
         "item_decision",
         "item_gate_decision",
@@ -423,6 +433,12 @@ _OTHER_ERROR = "id: another message"
         "state_input",
         "state_attempt",
         "state_duration",
+        "state_output",
+        "state_step",
+        "state_context_before",
+        "state_context_after",
+        "state_checkpoint",
+        "state_completed_at",
         "row_hash",
         "event_mode",
     ],
@@ -505,11 +521,30 @@ def test_reconciliation_never_recreates_the_source_state_of_a_rejected_row(harne
         _reconcile(harness)
 
 
-def test_reconciliation_refuses_a_second_source_state_of_a_rejected_row(harness: _Harness) -> None:
+def test_reconciliation_refuses_a_rejected_row_whose_token_has_a_parent(harness: _Harness) -> None:
+    child, parent = _hold_rejected_row(harness), _hold_accepted_row(harness)
+    with harness.db.engine.begin() as conn:
+        run_id = conn.execute(select(tokens_table.c.run_id).where(tokens_table.c.token_id == child)).scalar_one()
+        conn.execute(insert(token_parents_table).values(token_id=child, parent_token_id=parent, run_id=run_id, ordinal=0))
+    with pytest.raises(AuditIntegrityError, match="contradicts itself"):
+        _reconcile(harness)
+
+
+def test_reconciliation_refuses_a_second_divert_event_of_a_rejected_row(harness: _Harness) -> None:
+    _hold_rejected_row(harness)
+    with harness.db.engine.begin() as conn:
+        event = dict(conn.execute(select(routing_events_table)).mappings().one())
+        conn.execute(insert(routing_events_table).values(**(event | {"event_id": "second", "ordinal": 1})))
+    with pytest.raises(AuditIntegrityError, match="routing_events"):
+        _reconcile(harness)
+
+
+@pytest.mark.parametrize("place", [{}, {"node_id": "sink_bad"}, {"step_index": 1}], ids=["same", "other_node", "other_step"])
+def test_reconciliation_refuses_a_second_source_state_of_a_rejected_row(harness: _Harness, place: dict[str, object]) -> None:
     _hold_rejected_row(harness)
     with harness.db.engine.begin() as conn:
         state = dict(conn.execute(select(node_states_table)).mappings().one())
-        conn.execute(insert(node_states_table).values(**(state | {"state_id": "second", "attempt": 1})))
+        conn.execute(insert(node_states_table).values(**(state | {"state_id": "second", "attempt": 1} | place)))
     with pytest.raises(AuditIntegrityError, match="found 2 step-0/source-node states"):
         _reconcile(harness)
 

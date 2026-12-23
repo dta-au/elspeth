@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
@@ -131,14 +131,17 @@ class SourceCompletionReconciler:
         The decision kind says so. The schema ties that kind to its outcome,
         path and reference; a record that is incomplete, still names a node to
         run, or whose error hash is not the hash of its message is conflicting
-        evidence. Every other item, whatever it is held for, answers for a row
-        its source completed.
+        evidence, and so is a token with a parent or a step: a rejected row is
+        the token its source created. Every other item, whatever it is held
+        for, answers for a row its source completed.
         """
         if witness["pending_decision_kind"] != PendingDecisionKind.SOURCE_QUARANTINE.value:
             return False
         if (
             not witness["_pending_sink_bundle_complete"]
             or witness["node_id"] is not None
+            or witness["step_in_pipeline"] is not None
+            or witness["_has_parent"]
             or witness["pending_error_hash"] != compute_error_hash(str(witness["pending_error_message"]))
         ):
             raise AuditIntegrityError(
@@ -171,6 +174,14 @@ class SourceCompletionReconciler:
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="reconcile_source_completions_from_scheduler",
         ) as conn:
+            has_parent = (
+                select(token_parents_table.c.token_id)
+                .where(
+                    token_parents_table.c.token_id == token_work_items_table.c.token_id,
+                    token_parents_table.c.run_id == run_id,
+                )
+                .exists()
+            )
             witnesses = (
                 conn.execute(
                     select(
@@ -191,6 +202,8 @@ class SourceCompletionReconciler:
                         token_work_items_table.c.pending_decision_kind,
                         token_work_items_table.c.pending_decision_ref,
                         pending_sink_bundle_clause().label("_pending_sink_bundle_complete"),
+                        tokens_table.c.step_in_pipeline,
+                        has_parent.label("_has_parent"),
                         rows_table.c.source_node_id,
                         rows_table.c.source_data_hash,
                         rows_table.c.ingest_sequence.label("row_ingest_sequence"),
@@ -208,13 +221,10 @@ class SourceCompletionReconciler:
                     .where(
                         token_work_items_table.c.run_id == run_id,
                         token_work_items_table.c.status == TokenWorkStatus.LEASED.value,
-                        tokens_table.c.step_in_pipeline.is_(None),
-                        ~select(token_parents_table.c.token_id)
-                        .where(
-                            token_parents_table.c.token_id == token_work_items_table.c.token_id,
-                            token_parents_table.c.run_id == run_id,
-                        )
-                        .exists(),
+                        or_(
+                            token_work_items_table.c.pending_decision_kind == PendingDecisionKind.SOURCE_QUARANTINE.value,
+                            and_(tokens_table.c.step_in_pipeline.is_(None), ~has_parent),
+                        ),
                     )
                 )
                 .mappings()
