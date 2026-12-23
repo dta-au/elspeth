@@ -16,8 +16,10 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 54 and Sessions epoch 84. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 54 links each failed row
+requires Landscape epoch 55 and Sessions epoch 84. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 55 lets the
+end of a payload pin and of a run's reservation move later while its owner makes
+progress. Epoch 54 links each failed row
 awaiting sink delivery to the decision that routed it there. Recovery checks
 that decision against the original scheduler event before claiming the row.
 Epoch 53 introduced the payload ledger and bound a payload store to its

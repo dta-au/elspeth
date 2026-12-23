@@ -73,7 +73,7 @@ def assert_managed_purge_recovery(landscape_url: str, tmp_path: Path, monkeypatc
         assert states["live"] == PayloadAttemptState.PENDING
         assert case.store.retrieve(shared) == b"shared"
         if mode == "--dry-run":
-            assert "Expired staging yes" in result.output
+            assert "Expired staging yes, invalidated attempts no, expired source pins 0." in result.output
             assert stages["expired"] == PayloadHolderState.STAGING
             assert states["expired"] == PayloadAttemptState.PENDING
             assert case.store.retrieve(orphan) == b"orphan"

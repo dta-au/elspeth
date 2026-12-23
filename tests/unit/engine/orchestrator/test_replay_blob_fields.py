@@ -34,7 +34,9 @@ def test_replay_blob_fields_include_textract_llm_images_and_web_multipart() -> N
         graph.add_edge(source, plugin, label="continue")
     factory = SimpleNamespace(
         query=SimpleNamespace(
-            iter_rows_for_run=lambda _: [[SimpleNamespace(row_id=key, source_node_id=key, source_row_index=0) for key in rows]],
+            iter_rows_for_run=lambda _: [
+                [SimpleNamespace(row_id=key, source_node_id=key, source_row_index=0, source_data_ref=None) for key in rows]
+            ],
             get_row_data=lambda key: RowDataResult(state=RowDataState.AVAILABLE, data=rows[key]),
             get_all_tokens_for_run=lambda _: [],
             get_all_node_states_for_run=lambda _: [],

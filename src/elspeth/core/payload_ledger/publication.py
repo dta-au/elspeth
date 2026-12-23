@@ -7,7 +7,7 @@ scanning every past operation that reported the same directed link.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import batched
@@ -25,9 +25,11 @@ from elspeth.contracts.payload_identity import (
     PayloadHolderKind,
     PayloadPublicationError,
     PayloadRunMode,
+    UsePin,
     _digest,
     _text,
 )
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import (
     PayloadClaimState,
     PayloadDeclarationKind,
@@ -49,11 +51,14 @@ from elspeth.core.landscape.schema import payload_retirements_table as retiremen
 from elspeth.core.landscape.schema import payload_topology_table as topology
 from elspeth.core.payload_ledger.admission import RunAdmissionResult
 from elspeth.core.payload_ledger.attempts import require_seals_on
-from elspeth.core.payload_ledger.authority import require_authority_on
+from elspeth.core.payload_ledger.authority import _require_writer, require_authority_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
+from elspeth.core.payload_ledger.bulk_rows import PackedRows, SharedValue, pack_rows, unpack
 
 _PAGE = 100
 PUBLICATION_RECEIPT_PAGE_SIZE = 100
+# Rows of recorded evidence that one statement compares.
+_COMPARED_ROWS = 1000
 # Even when the driver's default is higher, an individual SQLite connection
 # can have the traditional 999-variable limit. Each obligation binds all columns.
 _OBLIGATION_BATCH = min(_PAGE, 999 // len(obligations.c))
@@ -232,6 +237,19 @@ def require_derived_receipt(
         raise PayloadPublicationError("Unexpected RUN publication receipt")
 
 
+class _HeaderRow(TypedDict):
+    publication_id: str
+    namespace: str
+    kind: PayloadHolderKind
+    holder_id: str
+    generation: int
+    operation_id: str
+    owner_table: str
+    owner_key: str
+    manifest_hash: str
+    member_count: int
+
+
 class _ObligationRow(TypedDict):
     publication_id: str
     namespace: str
@@ -353,16 +371,20 @@ def _project(receipt: PublicationReceipt) -> _Projection:
             )
             if left != right:
                 pairs.add((min(left, right), max(left, right)))
-    declaration: _DeclarationRow = {
-        "publication_id": publication_id,
+    return _Projection(members, fields, _declaration(receipt, edge_count=len(links)), links, pairs)
+
+
+def _declaration(receipt: PublicationReceipt, *, edge_count: int) -> _DeclarationRow:
+    source = receipt.source_load
+    return {
+        "publication_id": receipt.publication_id,
         "operation_id": receipt.operation_id,
         "kind": PayloadDeclarationKind.PLAIN if source is None else PayloadDeclarationKind.SOURCE_LOAD,
         "metadata_sha256": None if source is None else source.metadata_sha256,
         "snapshot_child_sha256": None if source is None else source.snapshot_child_sha256,
         "classification_input_sha256": None if source is None else source.classification_input_sha256,
-        "edge_count": len(links),
+        "edge_count": edge_count,
     }
-    return _Projection(members, fields, declaration, links, pairs)
 
 
 def _same_rows(
@@ -373,20 +395,51 @@ def _same_rows(
     return len(observed) == len(expected) and {frozenset(r.items()) for r in observed} == {frozenset(r.items()) for r in expected}
 
 
-def _same_header(row: RowMapping | None, receipt: PublicationReceipt) -> bool:
-    return (
-        row is not None
-        and row["publication_id"] == receipt.publication_id
-        and row["namespace"] == receipt.namespace
-        and row["kind"] == receipt.holder.kind
-        and row["holder_id"] == receipt.holder.holder_id
-        and row["generation"] == receipt.holder.generation
-        and row["operation_id"] == receipt.operation_id
-        and row["owner_table"] == receipt.owner_table
-        and row["owner_key"] == receipt.owner_key
-        and row["manifest_hash"] == receipt.manifest_hash
-        and row["member_count"] == len(receipt.obligations)
+def _digest_ranges[T: (_ObligationRow, _AssociationRow)](expected: list[T]) -> Iterator[tuple[str | None, str | None, list[T]]]:
+    """Split expected rows into adjacent digest ranges, so that no statement grows with the publication.
+
+    A range is open at its start and closed at its end. The first has no
+    start and the last no end, so an unexpected row falls into one of them.
+    All rows of one digest stay together.
+    """
+    if len(expected) <= _COMPARED_ROWS:
+        yield None, None, expected
+        return
+    ordered = sorted(expected, key=lambda row: row["sha256"])
+    start, after = 0, None
+    while start < len(ordered):
+        end = min(start + _COMPARED_ROWS, len(ordered))
+        while end < len(ordered) and ordered[end]["sha256"] == ordered[end - 1]["sha256"]:
+            end += 1
+        last = ordered[end - 1]["sha256"]
+        yield after, last if end < len(ordered) else None, ordered[start:end]
+        start, after = end, last
+
+
+def _within(digest: ColumnElement[str], after: str | None, last: str | None) -> tuple[ColumnElement[bool], ...]:
+    return tuple(
+        bound for bound in (None if after is None else digest > after, None if last is None else digest <= last) if bound is not None
     )
+
+
+def _header(receipt: PublicationReceipt) -> _HeaderRow:
+    """The stored row of this publication, except for its time."""
+    return {
+        "publication_id": receipt.publication_id,
+        "namespace": receipt.namespace,
+        "kind": receipt.holder.kind,
+        "holder_id": receipt.holder.holder_id,
+        "generation": receipt.holder.generation,
+        "operation_id": receipt.operation_id,
+        "owner_table": receipt.owner_table,
+        "owner_key": receipt.owner_key,
+        "manifest_hash": receipt.manifest_hash,
+        "member_count": len(receipt.obligations),
+    }
+
+
+def _same_header(row: RowMapping | None, header: _HeaderRow) -> bool:
+    return row is not None and all(row[name] == value for name, value in header.items())
 
 
 @dataclass(frozen=True, slots=True)
@@ -522,7 +575,7 @@ def matches_publication_page_on(conn: Connection, receipts: tuple[PublicationRec
     recorded = {
         row["publication_id"]: row for row in conn.execute(select(publications).where(publications.c.publication_id.in_(keys))).mappings()
     }
-    if len(recorded) != len(keys) or any(not _same_header(recorded[receipt.publication_id], receipt) for receipt in receipts):
+    if len(recorded) != len(keys) or any(not _same_header(recorded[receipt.publication_id], _header(receipt)) for receipt in receipts):
         return False
     projected = tuple(_project(receipt) for receipt in receipts)
     if not _same_rows(
@@ -530,22 +583,16 @@ def matches_publication_page_on(conn: Connection, receipts: tuple[PublicationRec
         [rows.declaration for rows in projected],
     ):
         return False
-    members = [member for rows in projected for member in rows.members]
-    if not _same_rows(
-        conn.execute(select(obligations).where(obligations.c.publication_id.in_(keys)).limit(len(members) + 1)).mappings().all(),
-        members,
-    ):
-        return False
-    if (
-        members
-        and conn.scalar(select(obligations.c.sha256).where(obligations.c.publication_id.in_(keys), ~_matching_claim()).limit(1)) is not None
-    ):
-        return False
-    fields = [field for rows in projected for field in rows.fields]
-    if not _same_rows(
-        conn.execute(select(columns).where(columns.c.publication_id.in_(keys)).limit(len(fields) + 1)).mappings().all(), fields
-    ):
-        return False
+    for after, last, members in _digest_ranges([member for rows in projected for member in rows.members]):
+        held = (obligations.c.publication_id.in_(keys), *_within(obligations.c.sha256, after, last))
+        if not _same_rows(conn.execute(select(obligations).where(*held).limit(len(members) + 1)).mappings().all(), members):
+            return False
+        if members and conn.scalar(select(obligations.c.sha256).where(*held, ~_matching_claim()).limit(1)) is not None:
+            return False
+    for after, last, fields in _digest_ranges([field for rows in projected for field in rows.fields]):
+        named = (columns.c.publication_id.in_(keys), *_within(columns.c.sha256, after, last))
+        if not _same_rows(conn.execute(select(columns).where(*named).limit(len(fields) + 1)).mappings().all(), fields):
+            return False
     links = [link for rows in projected for link in rows.links]
     if not _same_rows(conn.execute(select(edges).where(edges.c.publication_id.in_(keys)).limit(len(links) + 1)).mappings().all(), links):
         return False
@@ -596,40 +643,114 @@ def require_prior_publication_page_on(conn: Connection, receipts: tuple[Publicat
         raise PayloadPublicationDiscrepancy("Payload does not match the prior publication")
 
 
+@dataclass(frozen=True, slots=True)
+class StagedPublication:
+    """The publication of a run header with all of its rows, packed before the writer of the header opens."""
+
+    receipt: PublicationReceipt
+    seals: tuple[SealedAttempt, ...]
+    header: _HeaderRow
+    obligations: PackedRows
+    associations: PackedRows
+
+
+def prepare_staging(
+    binding: PayloadBinding,
+    authority: PayloadAuthority,
+    *,
+    publication_id: str,
+    operation_id: str,
+    owner_table: str,
+    owner_key: str,
+    seals: tuple[SealedAttempt, ...],
+    associations: tuple[PayloadAssociation, ...],
+) -> StagedPublication:
+    receipt = prepare_receipt(
+        binding,
+        authority,
+        publication_id=publication_id,
+        operation_id=operation_id,
+        owner_table=owner_table,
+        owner_key=owner_key,
+        seals=seals,
+        associations=associations,
+        source_load=None,
+    )
+    holder = receipt.holder
+    shared = (SharedValue("publication_id", receipt.publication_id), SharedValue("namespace", receipt.namespace))
+    owner = (SharedValue("kind", holder.kind), SharedValue("holder_id", holder.holder_id), SharedValue("generation", holder.generation))
+    versions = {m.sha256: m.incarnation for m in receipt.obligations}
+    return StagedPublication(
+        receipt,
+        seals,
+        _header(receipt),
+        pack_rows(
+            shared + owner,
+            ("sha256", "incarnation", "attempt_id", "critical"),
+            ((m.sha256, m.incarnation, m.attempt_id, m.critical) for m in receipt.obligations),
+        ),
+        pack_rows(
+            shared,
+            ("field_name", "sha256", "incarnation", "critical"),
+            ((a.field_name, a.sha256, versions[a.sha256], a.critical) for a in receipt.associations),
+        ),
+    )
+
+
+def _insert_headers_on(conn: Connection, headers: Sequence[_HeaderRow], now: datetime) -> None:
+    """Insert each publication, and compare the stored row."""
+    # SQLite returns stored UTC timestamps without a timezone.
+    stamp = now.replace(tzinfo=None) if conn.dialect.name == "sqlite" else now
+    for page in batched(headers, _PUBLICATION_BATCH, strict=False):
+        stored = {
+            row["publication_id"]: row
+            for row in conn.execute(
+                publications.insert().returning(publications), [{**header, "published_at": now} for header in page]
+            ).mappings()
+        }
+        if len(stored) != len(page):
+            raise PayloadPublicationError("Expected one exact payload publication")
+        for header in page:
+            row = stored.get(header["publication_id"])
+            if row is None or not _same_header(row, header) or row["published_at"] != stamp:
+                raise PayloadPublicationError("Expected one exact payload publication")
+
+
+def _insert_declarations_on(conn: Connection, rows: Iterable[_DeclarationRow]) -> None:
+    for page in batched(rows, _PAGE, strict=False):
+        declared = conn.execute(declarations.insert().returning(declarations), list(page)).mappings().all()
+        if not _same_rows(declared, page):
+            raise PayloadPublicationError("Incomplete payload declaration evidence")
+
+
+def _write_staged_on(conn: Connection, publication: StagedPublication, now: datetime) -> None:
+    """Insert the publication of a run header, whose rows are as many as the run takes over.
+
+    They were packed before the writer opened. The new rows are counted here. The
+    leader compares each of them with the receipt when it activates the run,
+    outside this writer.
+    """
+    _insert_headers_on(conn, (publication.header,), now)
+    members, fields = publication.obligations, publication.associations
+    inserted = 0
+    for rows in unpack(conn.dialect, obligations, members):
+        statement = obligations.insert().from_select(members.columns, rows)
+        inserted += conn.execute(statement.execution_options(preserve_rowcount=True)).rowcount
+    if inserted != members.count:
+        raise PayloadPublicationError("Incomplete payload obligations of a RUN header")
+    inserted = 0
+    for rows in unpack(conn.dialect, columns, fields):
+        statement = columns.insert().from_select(fields.columns, rows)
+        inserted += conn.execute(statement.execution_options(preserve_rowcount=True)).rowcount
+    if inserted != fields.count:
+        raise PayloadPublicationError("Incomplete payload associations of a RUN header")
+    _insert_declarations_on(conn, (_declaration(publication.receipt, edge_count=0),))
+
+
 def _write_on(conn: Connection, receipts: Sequence[PublicationReceipt], now: datetime) -> None:
     """Insert a page of distinct publications. Every stored row is compared with the receipt it came from."""
     projected = [_project(receipt) for receipt in receipts]
-    # SQLite returns stored UTC timestamps without a timezone.
-    stamp = now.replace(tzinfo=None) if conn.dialect.name == "sqlite" else now
-    for page in batched(zip(receipts, projected, strict=True), _PUBLICATION_BATCH, strict=False):
-        headers = {
-            header["publication_id"]: header
-            for header in conn.execute(
-                publications.insert().returning(publications),
-                [
-                    {
-                        "publication_id": receipt.publication_id,
-                        "namespace": receipt.namespace,
-                        "kind": receipt.holder.kind,
-                        "holder_id": receipt.holder.holder_id,
-                        "generation": receipt.holder.generation,
-                        "operation_id": receipt.operation_id,
-                        "owner_table": receipt.owner_table,
-                        "owner_key": receipt.owner_key,
-                        "manifest_hash": receipt.manifest_hash,
-                        "member_count": len(rows.members),
-                        "published_at": now,
-                    }
-                    for receipt, rows in page
-                ],
-            ).mappings()
-        }
-        if len(headers) != len(page):
-            raise PayloadPublicationError("Expected one exact payload publication")
-        for receipt, _ in page:
-            header = headers.get(receipt.publication_id)
-            if header is None or not _same_header(header, receipt) or header["published_at"] != stamp:
-                raise PayloadPublicationError("Expected one exact payload publication")
+    _insert_headers_on(conn, [_header(receipt) for receipt in receipts], now)
     for member_page in batched((member for rows in projected for member in rows.members), _OBLIGATION_BATCH, strict=False):
         admitted = conn.execute(obligations.insert().returning(obligations), list(member_page)).mappings().all()
         if not _same_rows(admitted, member_page):
@@ -638,10 +759,7 @@ def _write_on(conn: Connection, receipts: Sequence[PublicationReceipt], now: dat
         associated = conn.execute(columns.insert().returning(columns), list(field_page)).mappings().all()
         if not _same_rows(associated, field_page):
             raise PayloadPublicationError("Incomplete payload association evidence")
-    for declaration_page in batched((rows.declaration for rows in projected), _PAGE, strict=False):
-        declared = conn.execute(declarations.insert().returning(declarations), list(declaration_page)).mappings().all()
-        if not _same_rows(declared, declaration_page):
-            raise PayloadPublicationError("Incomplete payload declaration evidence")
+    _insert_declarations_on(conn, (rows.declaration for rows in projected))
     for receipt, rows in zip(receipts, projected, strict=True):
         if rows.links:
             # Check older independent witnesses before adding this operation's
@@ -703,8 +821,6 @@ def _publish_on(
     binding: PayloadBinding,
     authority: PayloadAuthority,
     page: Sequence[tuple[PublicationReceipt, tuple[SealedAttempt, ...]]],
-    *,
-    admission: RunAdmissionResult | None,
 ) -> None:
     """Publish a page of distinct operations of one holder. Each keeps its own publication and evidence."""
     receipts = {receipt.publication_id: receipt for receipt, _ in page}
@@ -718,8 +834,6 @@ def _publish_on(
     ):
         raise PayloadPublicationError("Expected a bounded page of distinct publications")
     seals = tuple({seal.attempt_id: seal for _, held in page for seal in held}.values())
-    if admission is not None:
-        admission.require_staging_on(conn, binding, authority, seals)
     if seals:
         # Exact coverage includes every field and both endpoints. The seal
         # check locks the active incarnations and checks freeze and issuance
@@ -727,8 +841,7 @@ def _publish_on(
         now = require_seals_on(conn, binding, authority, seals)
     else:
         now = require_authority_on(conn, binding, authority)
-    if admission is None:
-        _require_active_on(conn, binding.namespace, holder, now)
+    _require_active_on(conn, binding.namespace, holder, now)
     request = and_(
         publications.c.kind == holder.kind,
         publications.c.holder_id == holder.holder_id,
@@ -782,7 +895,7 @@ def publish_on(
     )
     if expected_receipt is not None and receipt != expected_receipt:
         raise PayloadPublicationError("Unexpected RUN publication receipt")
-    _publish_on(conn, binding, authority, ((receipt, seals),), admission=None)
+    _publish_on(conn, binding, authority, ((receipt, seals),))
     return receipt
 
 
@@ -795,39 +908,70 @@ def publish_receipt_page_on(
     """Publish a bounded page of one active RUN's operations beside their owning DML, with the checks of :func:`publish_on`."""
     for receipt, seals in page:
         require_derived_receipt(receipt, binding, authority, seals)
-    _publish_on(conn, binding, authority, page, admission=None)
+    _publish_on(conn, binding, authority, page)
+
+
+def store_staged_rows_on(
+    conn: Connection, binding: PayloadBinding, authority: PayloadAuthority, publication: StagedPublication, *, source_pin: UsePin | None
+) -> None:
+    """Store the rows of a RUN header before its admission takes the lock that every payload writer needs.
+
+    A replay publishes every payload of its source, and PostgreSQL lets others
+    write payloads until the admission locks the namespace. The source and the
+    reservation are locked first, in the order of the admission. The admission
+    then decides under all locks whether each payload is still held. Nobody
+    sees these rows before the commit of the header.
+
+    A RUN that was admitted before, or whose reservation has ended, gets no
+    rows here. Its admission says so.
+    """
+    from elspeth.core.payload_ledger.pins import lock_source_and_target_on
+
+    holder, h, p = authority.holder, holders.c, publications.c
+    if not isinstance(publication, StagedPublication) or publication.receipt.holder != holder:
+        raise PayloadPublicationError("Expected the prepared publication of this reservation")
+    _require_writer(conn, binding)
+    if source_pin is not None:
+        lock_source_and_target_on(conn, binding, source_pin, target=holder)
+    state = conn.scalar(
+        select(h.state)
+        .where(
+            h.namespace == binding.namespace,
+            h.kind == holder.kind,
+            h.holder_id == holder.holder_id,
+            h.generation == holder.generation,
+            h.reservation_id == authority.reservation_id,
+        )
+        .with_for_update()
+    )
+    if state != PayloadHolderState.STAGING:
+        return
+    earlier = or_(
+        p.publication_id == publication.receipt.publication_id,
+        and_(p.kind == holder.kind, p.holder_id == holder.holder_id, p.generation == holder.generation),
+    )
+    if conn.scalar(select(p.publication_id).where(earlier).limit(1)) is not None:
+        raise PayloadPublicationDiscrepancy("Conflicting publication identity or prior evidence")
+    with conn.begin_nested():
+        _write_staged_on(conn, publication, read_landscape_decision_time(conn))
 
 
 def publish_staging_on(
-    conn: Connection,
-    binding: PayloadBinding,
-    authority: PayloadAuthority,
-    *,
-    admission: RunAdmissionResult,
-    publication_id: str,
-    operation_id: str,
-    owner_table: str,
-    owner_key: str,
-    seals: tuple[SealedAttempt, ...],
-    associations: tuple[PayloadAssociation, ...],
-    source_load: SourceLoadDeclaration | None,
+    conn: Connection, binding: PayloadBinding, authority: PayloadAuthority, *, admission: RunAdmissionResult, publication: StagedPublication
 ) -> PublicationReceipt:
-    """Publish staging evidence only inside the same RUN admission and header transaction."""
-    if not isinstance(admission, RunAdmissionResult):
-        raise PayloadPublicationError("Expected the current RUN admission")
-    receipt = prepare_receipt(
-        binding,
-        authority,
-        publication_id=publication_id,
-        operation_id=operation_id,
-        owner_table=owner_table,
-        owner_key=owner_key,
-        seals=seals,
-        associations=associations,
-        source_load=source_load,
+    """Accept the stored rows of a RUN header only inside its admission, which has checked every seal under its locks."""
+    if not isinstance(admission, RunAdmissionResult) or not isinstance(publication, StagedPublication):
+        raise PayloadPublicationError("Expected the current RUN admission and its prepared publication")
+    admission.require_staging_on(conn, binding, authority, publication.seals)
+    p, holder = publications.c, authority.holder
+    stored = (
+        conn.execute(select(publications).where(p.kind == holder.kind, p.holder_id == holder.holder_id, p.generation == holder.generation))
+        .mappings()
+        .all()
     )
-    _publish_on(conn, binding, authority, ((receipt, seals),), admission=admission)
-    return receipt
+    if len(stored) != 1 or not _same_header(stored[0], publication.header):
+        raise PayloadPublicationError("Expected the stored rows of this RUN header and no others")
+    return publication.receipt
 
 
 def _witnesses_on(

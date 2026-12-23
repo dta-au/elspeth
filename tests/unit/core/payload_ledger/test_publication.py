@@ -49,12 +49,14 @@ from elspeth.core.payload_ledger.publication import (
     matches_publication_on,
     neighbors_on,
     prepare_receipt,
+    prepare_staging,
     provenance_on,
     publish_on,
     publish_receipt_page_on,
     publish_staging_on,
 )
 from tests.fixtures.landscape import record_statement_binds
+from tests.helpers.payload_pins import header_rows_on
 from tests.unit.core.payload_ledger.test_admission import _RUN, _header, _reserve, _seal, _seat
 
 CHILD = "1" * 64
@@ -390,24 +392,34 @@ class PublicationCases:
         fields = (PayloadAssociation("raw_ref", CHILD, True),)
         with ledger_db.write_connection() as conn, pytest.raises(PayloadPublicationError):
             writer.publish(conn, (staged,), fields)
-        with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=admission, permit=None) as result:
+        initial = prepare_staging(
+            admission.binding,
+            admission.staging,
+            publication_id="initial",
+            operation_id="load",
+            owner_table="rows",
+            owner_key="initial-1",
+            seals=(staged,),
+            associations=fields,
+        )
+        with (
+            ledger_db.write_connection() as conn,
+            header_rows_on(conn, admission, initial),
+            admit_run_on(conn, run_id=_RUN, admission=admission, permit=None) as result,
+        ):
             _header(conn, result, permit=None)
             _seat(conn, coordinator)
             with pytest.raises(PayloadPublicationError):
                 writer.publish(conn, (staged,), fields)
-            receipt = publish_staging_on(
-                conn,
-                admission.binding,
-                admission.staging,
-                admission=result,
-                publication_id="initial",
-                operation_id="load",
-                owner_table="rows",
-                owner_key="initial-1",
-                seals=(staged,),
-                associations=fields,
-                source_load=None,
-            )
+            with pytest.raises(PayloadPublicationError, match="stored rows"):
+                publish_staging_on(
+                    conn,
+                    admission.binding,
+                    admission.staging,
+                    admission=result,
+                    publication=replace(initial, header={**initial.header, "owner_key": "other"}),
+                )
+            receipt = publish_staging_on(conn, admission.binding, admission.staging, admission=result, publication=initial)
         with ledger_db.write_connection() as conn:
             assert matches_publication_on(conn, receipt)
             with pytest.raises(PayloadLedgerError):
@@ -416,13 +428,16 @@ class PublicationCases:
                     admission.binding,
                     admission.staging,
                     admission=result,
-                    publication_id="late",
-                    operation_id="late",
-                    owner_table="rows",
-                    owner_key="initial-2",
-                    seals=(staged,),
-                    associations=fields,
-                    source_load=None,
+                    publication=prepare_staging(
+                        admission.binding,
+                        admission.staging,
+                        publication_id="late",
+                        operation_id="late",
+                        owner_table="rows",
+                        owner_key="initial-2",
+                        seals=(staged,),
+                        associations=fields,
+                    ),
                 )
 
     @pytest.mark.usefixtures("skip_writes")

@@ -77,6 +77,13 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+# A purge only releases what a start of the command line holds. A Web start is cancelled by its permit.
+PREPARATION_RELEASED = (
+    "The run was not started: its preparation stood still, and a purge gave up the stored content that it held. "
+    "No run was recorded. Repeat the same elspeth run command."
+)
+
+
 def _staging_authority(
     row: Row[Any], key: HolderKey, *, owner_id: str, request_id: str, expires_at: datetime, permit: RunStartPermitBinding | None
 ) -> PayloadAuthority:
@@ -88,7 +95,7 @@ def _staging_authority(
         or row.request_id != request_id
         or _utc(row.reserved_until) != expires_at
         or row.expires_at is None
-        or _utc(row.expires_at) != expires_at
+        or _utc(row.expires_at) < expires_at
     ):
         raise PayloadAuthorityError("Payload reservation does not match the staging request")
     return PayloadAuthority(key, owner_id, None, reservation_id=row.reservation_id, staging_permit=permit)
@@ -146,8 +153,6 @@ def reserve_holder_on(
             ):
                 raise PayloadAuthorityError("A RUN with a header cannot reserve another generation")
             now = read_landscape_decision_time(conn)
-            if expires_at <= now:
-                raise PayloadAuthorityError("Staging deadline has passed")
             if previous is not None:
                 if previous.namespace != binding.namespace:
                     raise PayloadAuthorityError("Payload holder belongs to another namespace")
@@ -156,6 +161,8 @@ def reserve_holder_on(
                     return _staging_authority(previous, key, owner_id=owner_id, request_id=request_id, expires_at=expires_at, permit=permit)
                 if conn.scalar(select(holders.c.generation).where(*identity, holders.c.request_id == request_id)) is not None:
                     raise PayloadAuthorityError("Cannot reuse a retired payload reservation")
+            if expires_at <= now:
+                raise PayloadAuthorityError("Staging deadline has passed")
             key = HolderKey(kind, holder_id, 1 if previous is None else previous.generation + 1)
             reservation_id = uuid4().hex
             created = conn.execute(
@@ -366,12 +373,74 @@ def _lock_holder(conn: Connection, binding: PayloadBinding, authority: PayloadAu
 
 def require_authority_on(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> datetime:
     """Recheck authority and return the locked clock sample for the decision's writes."""
+    return _require_current(conn, binding, authority)[1]
+
+
+def preparation_released_on(conn: Connection, authority: PayloadAuthority) -> bool:
+    """Say whether a start that never became a RUN has lost its reservation, so that the user reads the reason."""
+    if not authority.expire_unadmitted:
+        return False
+    h, key = payload_holders_table.c, authority.holder
+    return (
+        conn.scalar(
+            select(h.state).where(
+                h.kind == key.kind,
+                h.holder_id == key.holder_id,
+                h.generation == key.generation,
+                h.reservation_id == authority.reservation_id,
+            )
+        )
+        == PayloadHolderState.RETIRED
+    )
+
+
+def renew_staging_on(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> None:
+    """Recheck a reservation, and start the time of a staged RUN again in the transaction of its progress.
+
+    The end says from when a purge MAY release the hold, not when the owner
+    must stop. The owner moves the end later for as long as the reservation
+    is staged, also after the end has passed. The purge reads the end again
+    under the same lock of the holder, so the later of the two sees what the
+    earlier one decided. ``reserved_until`` keeps the end that was requested.
+    """
+    row, now = _require_current(conn, binding, authority)
+    key = authority.holder
+    if row.state != PayloadHolderState.STAGING or key.kind is not PayloadHolderKind.RUN:
+        return
+    end = now + (_utc(row.reserved_until) - _utc(row.created_at))
+    if end <= _utc(row.expires_at):
+        return
+    h = payload_holders_table.c
+    renewed = conn.execute(
+        payload_holders_table.update()
+        .where(
+            h.kind == key.kind,
+            h.holder_id == key.holder_id,
+            h.generation == key.generation,
+            h.namespace == binding.namespace,
+            h.reservation_id == authority.reservation_id,
+            h.owner_id == authority.worker_id,
+            h.state == PayloadHolderState.STAGING,
+            h.expires_at == row.expires_at,
+        )
+        .values(expires_at=end)
+    )
+    if renewed.rowcount != 1:
+        raise PayloadAuthorityError("Expected exactly one renewed RUN reservation")
+
+
+def _require_current(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> tuple[Row[Any], datetime]:
     row = _lock_holder(conn, binding, authority)
     now = read_landscape_decision_time(conn)
     if row.state == PayloadHolderState.ACTIVE and authority.holder.kind is PayloadHolderKind.RUN:
         if not authority.active_run or row.expires_at is not None:
             raise PayloadAuthorityError("Active run requires its current leader or member")
-        return now
+        return row, now
+    if authority.holder.kind is PayloadHolderKind.RUN and not authority.active_run and row.owner_id == authority.worker_id:
+        if row.state == PayloadHolderState.STAGING:
+            return row, now
+        if authority.expire_unadmitted:
+            raise PayloadAuthorityError(PREPARATION_RELEASED)
     if (
         row.state not in (PayloadHolderState.STAGING, PayloadHolderState.ACTIVE)
         or authority.active_run
@@ -380,7 +449,7 @@ def require_authority_on(conn: Connection, binding: PayloadBinding, authority: P
         or _utc(row.expires_at) <= now
     ):
         raise PayloadAuthorityError("Payload holder is expired, retired or owned by another worker")
-    return now
+    return row, now
 
 
 def retire_staging_on(
@@ -394,8 +463,8 @@ def retire_staging_on(
 ) -> None:
     """Cancel or expire one staging generation and its attempts atomically.
 
-    A deadline blocks publication but does not retire anything. Even an
-    expired reservation needs this exact disposition before reuse.
+    The end of a reservation retires nothing by itself. Even an expired
+    reservation needs this exact disposition before reuse.
     """
     from elspeth.core.payload_ledger.attempts import require_holder_attempt_dispositions_on, retire_holder_attempts_on
 

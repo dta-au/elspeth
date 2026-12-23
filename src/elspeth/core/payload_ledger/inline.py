@@ -1319,8 +1319,8 @@ def check_hold(store: LedgerStore, sealed: SealedAttempt, *, staged_file_only: b
     """Prove an inline seal outside a transaction with one read. False leaves a two-phase seal to its own check.
 
     With ``staged_file_only`` a seal that no row backs yet is asked for its file alone, which needs no statement.
-    That is the only question after a read of its bytes. It is enough before a publication as well: the owner's
-    transaction asks for the writer, the digest rows and the file again, under its locks.
+    That is enough before a publication only: the owner's transaction asks for the writer, the digest rows and the
+    file again, under its locks. After a read of the bytes nothing asks again, so that check is the whole one.
     """
     entry = store.staging.find(sealed.attempt_id)
     if entry is None:
