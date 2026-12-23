@@ -130,6 +130,7 @@ from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.required_executor import assert_owned_executor_fixture_settled
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
@@ -1138,8 +1139,10 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
     ):
         owned = deep_freeze(arguments)
         assert tool_registry.resolve_tool_effects(name, owned).domains
-        summary = build_tool_proposal_summary(tool_name=name, arguments=owned, redacted_arguments={"blob_id": "safe-file"})
-        assert "SECRET_SENTINEL_RAW" not in repr(summary)
+        summary = build_tool_proposal_summary(
+            tool_name=name, arguments=owned, redacted_arguments=stand_in_redacted({"blob_id": "safe-file"})
+        )
+        assert "SECRET_SENTINEL_RAW" not in repr((summary, summary.redacted_arguments.value))
     run.assert_not_called()
     with engine.connect() as conn:
         assert conn.execute(select(blobs_table)).all() == rows_before

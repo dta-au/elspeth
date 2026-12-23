@@ -53,6 +53,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.web.composer._response_json import FrozenResponseJSON
 from elspeth.web.composer.advisor_output import AdvisorAbandonmentResponse
+from elspeth.web.composer.call_arguments import TurnCallArguments
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ComposerResult
 from elspeth.web.composer.provider_errors import ProviderRequestFailure
@@ -387,8 +388,8 @@ class _DispatchOutcome:
     # Tool outcomes (already deep-frozen by _ToolOutcome.__post_init__)
     tool_outcomes: tuple[_ToolOutcome, ...]
 
-    # Per-tool decoded arguments, by tool_call.id (used by P4 redaction)
-    decoded_args_by_call_id: Mapping[str, Mapping[str, Any]]
+    # What the turn keeps of each call's arguments, by tool_call.id (used by P4 redaction)
+    decoded_args_by_call_id: Mapping[str, TurnCallArguments]
     private_authorings: tuple[PrivateToolAuthoring, ...]
     private_invocations: tuple[ComposerToolInvocation, ...]
 
@@ -430,8 +431,8 @@ class _DispatchOutcome:
     pre_state_id: str | None
 
     def __post_init__(self) -> None:
-        # decoded_args_by_call_id is dict[str, dict[str, Any]] at
-        # construction time; deep-freeze into MappingProxyType[str, MappingProxyType].
+        # The records in decoded_args_by_call_id hold their own content frozen;
+        # only the mapping itself is a plain dict at construction time.
         # tool_outcomes is a tuple of _ToolOutcome — already frozen by its
         # own __post_init__; freeze_fields is identity-preserving.
         freeze_fields(self, "decoded_args_by_call_id", "tool_outcomes")

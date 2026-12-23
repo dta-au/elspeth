@@ -17,6 +17,7 @@ from pydantic import JsonValue
 from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import audit
+from elspeth.web.composer.call_arguments import CustodySafeArguments, UndecodedCallText
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools import _dispatch
@@ -75,13 +76,17 @@ def admitted_capture(operation: AdmittedOperation) -> AdmissionCapture:
 
 
 def begin_dispatch(
-    tool_call_id: str, tool_name: str, arguments: Mapping[str, Any], *, version_before: int, actor: str, **options: Any
+    tool_call_id: str, tool_name: str, arguments: Mapping[str, Any] | str, *, version_before: int, actor: str, **options: Any
 ) -> audit.DispatchAudit:
-    """Open the audit envelope of a call that a dispatcher has already admitted."""
+    """Open the audit envelope of a call that a dispatcher has already admitted.
+
+    Text stands for a call that was never decoded.
+    """
     if "admission" not in options:
         operation = stand_in_admission(tool_name, UUID(int=0))
         options["admission"] = admitted_capture(replace(operation, scope=replace(operation.scope, version=version_before)))
-    return audit.begin_dispatch(tool_call_id, tool_name, arguments, version_before=version_before, actor=actor, **options)
+    recorded = UndecodedCallText(arguments) if isinstance(arguments, str) else CustodySafeArguments.of_call(tool_name, arguments)
+    return audit.begin_dispatch(tool_call_id, tool_name, recorded, version_before=version_before, actor=actor, **options)
 
 
 def admit_stand_in(admission: AdmissionCapture) -> None:

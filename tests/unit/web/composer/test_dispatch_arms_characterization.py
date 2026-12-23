@@ -102,6 +102,7 @@ from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErr
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.tools._common import normalize_tool_result_validation
@@ -158,9 +159,8 @@ def test_server_rewrite_keeps_set_pipeline_wrapped_in_provider_transcript() -> N
         call_index=0,
         tool_name="set_pipeline",
         tool_call_id="call_pipeline",
-        arguments=semantic_arguments,
+        arguments=CustodySafeArguments.of_call("set_pipeline", semantic_arguments),
         dialect=ToolContractDialect.NONE,
-        semantic=True,
     )
     assert messages[0] is active.message and active.message.tool_calls
     encoded = active.message.tool_calls[0].arguments

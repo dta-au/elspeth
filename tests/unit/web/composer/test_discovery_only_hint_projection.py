@@ -356,7 +356,7 @@ async def test_abandonment_tool_call_and_function_require_exact_dicts(abandonmen
 
 @pytest.mark.asyncio
 async def test_abandonment_tool_name_and_arguments_require_exact_text(abandonment_review, tool_call_replays):
-    from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS
+    from elspeth.web.composer.call_arguments import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS
 
     detached = lower_for_provider(tool_call_replays).messages
     functions = [call["function"] for row in detached for call in row["tool_calls"]]

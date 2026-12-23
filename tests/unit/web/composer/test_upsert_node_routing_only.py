@@ -61,6 +61,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context
@@ -846,10 +847,13 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
 
 def test_the_approval_card_names_the_rewire_not_a_replacement() -> None:
     arguments = {"id": "classify", "node_type": "transform", "input": "scraped", "on_error": "errors", "routing_only": True}
-    summary = build_tool_proposal_summary(tool_name="upsert_node", arguments=arguments, redacted_arguments=arguments)
+    summary = build_tool_proposal_summary(tool_name="upsert_node", arguments=arguments, redacted_arguments=stand_in_redacted(arguments))
     assert summary.summary == 'Rewire node "classify": input "scraped", on_error "errors".'
     whole = {**arguments, "routing_only": False, "plugin": "llm", "options": {}}
-    assert "Rewire" not in build_tool_proposal_summary(tool_name="upsert_node", arguments=whole, redacted_arguments=whole).summary
+    assert (
+        "Rewire"
+        not in build_tool_proposal_summary(tool_name="upsert_node", arguments=whole, redacted_arguments=stand_in_redacted(whole)).summary
+    )
 
 
 def test_a_plain_upsert_without_options_points_at_routing_only() -> None:

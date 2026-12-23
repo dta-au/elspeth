@@ -92,6 +92,7 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -2247,12 +2248,14 @@ def test_07_proposal_summary_text(kind: str) -> None:
             "user_term": "cool",
             "llm_draft": "Visually appealing.",
         },
-        redacted_arguments={
-            "affected_node_id": "rate_node",
-            "kind": kind,
-            "user_term": "cool",
-            "llm_draft": "Visually appealing.",
-        },
+        redacted_arguments=stand_in_redacted(
+            {
+                "affected_node_id": "rate_node",
+                "kind": kind,
+                "user_term": "cool",
+                "llm_draft": "Visually appealing.",
+            }
+        ),
     )
     assert summary.summary == "Surface an interpretation draft for user review."
     assert "cool" not in summary.summary

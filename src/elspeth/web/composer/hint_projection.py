@@ -15,6 +15,7 @@ from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
+from elspeth.web.composer.call_arguments import UNKNOWN_TOOL_REDACTION_STATUS
 from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS
 from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError as CorruptDiscoveryResultError
 from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES, validate_hint_requirements
@@ -27,7 +28,6 @@ from elspeth.web.composer.stored_tool_invocation import (
     project_tool_invocation_listing,
     read_recorded_variant,
 )
-from elspeth.web.composer.tool_error_payloads import UNKNOWN_TOOL_REDACTION_STATUS
 from elspeth.web.composer.tools._generation_responses import PLUGIN_ASSISTANCE_RESPONSE_CONTRACT
 from elspeth.web.composer.tools._generation_schema_response import read_plugin_schema_wire
 from elspeth.web.composer.tools._registry import response_contract_for, should_augment_with_plugin_schemas

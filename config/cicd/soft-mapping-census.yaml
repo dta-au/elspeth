@@ -733,7 +733,7 @@ files:
     Mapping[str, object]: 1
     dict[str, Any]: 8
   src/elspeth/web/composer/_compose_loop_carriers.py:
-    Mapping[str, Any]: 3
+    Mapping[str, Any]: 2
   src/elspeth/web/composer/_producer_resolver.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/_schema_response_grammar.py:
@@ -757,16 +757,19 @@ files:
     Mapping[str, Any]: 3
     dict[str, Any]: 6
   src/elspeth/web/composer/audit.py:
-    Mapping[str, Any]: 8
+    Mapping[str, Any]: 5
     dict[str, Any]: 1
     dict[str, object]: 5
   src/elspeth/web/composer/audit_storage.py:
-    dict[str, object]: 5
+    dict[str, object]: 2
   src/elspeth/web/composer/authority_hashing.py:
     Mapping[str, Any]: 4
   src/elspeth/web/composer/boot_probe.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 3
+  src/elspeth/web/composer/call_arguments.py:
+    Mapping[str, Any]: 5
+    dict[str, Any]: 1
   src/elspeth/web/composer/capability_skill.py:
     Mapping[str, Any]: 8
   src/elspeth/web/composer/composition_completion.py:
@@ -814,7 +817,7 @@ files:
     Mapping[str, object]: 1
     dict[str, Any]: 2
   src/elspeth/web/composer/proposals.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 1
   src/elspeth/web/composer/protocol.py:
     Mapping[str, Any]: 2
     Mapping[str, object]: 1
@@ -833,12 +836,12 @@ files:
     Mapping[str, object]: 1
     boundary: 1
     dict[str, Any]: 18
-    dict[str, object]: 6
+    dict[str, object]: 5
   src/elspeth/web/composer/reviewed_source_authority.py:
     Mapping[str, Any]: 1
     boundary: 2
   src/elspeth/web/composer/service.py:
-    Mapping[str, Any]: 3
+    Mapping[str, Any]: 2
     Mapping[str, object]: 1
     dict[str, Any]: 6
     dict[str, object]: 1
@@ -856,8 +859,8 @@ files:
     dict[str, Any]: 1
     dict[str, object]: 1
   src/elspeth/web/composer/tool_batch.py:
-    Mapping[str, Any]: 8
-    dict[str, Any]: 3
+    Mapping[str, Any]: 4
+    dict[str, Any]: 2
   src/elspeth/web/composer/tools/_common.py:
     Mapping[str, Any]: 41
     Mapping[str, object]: 5
@@ -912,8 +915,7 @@ files:
     boundary: 1
     dict[str, Any]: 23
   src/elspeth/web/composer/turn_audit.py:
-    Mapping[str, Any]: 3
-    dict[str, Any]: 1
+    Mapping[str, Any]: 2
   src/elspeth/web/composer/turn_effects.py:
     Mapping[str, Any]: 2
   src/elspeth/web/composer/tutorial_models.py:
@@ -1058,10 +1060,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 730
+  Mapping[str, Any]: 722
   Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 861
-  dict[str, object]: 386
-  soft: 2306
+  dict[str, Any]: 860
+  dict[str, object]: 382
+  soft: 2293

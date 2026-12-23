@@ -50,6 +50,7 @@ from elspeth.web.composer.audit_storage import (
     redacted_tool_invocation_content_and_record,
 )
 from elspeth.web.composer.availability import ComposerAvailability
+from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.composer_preflight import ComposerPreflight
 from elspeth.web.composer.context_budget import ContextBudgetPolicy, escaped_bytes
@@ -101,7 +102,6 @@ from elspeth.web.composer.protocol import (
 )
 from elspeth.web.composer.provider_config import LLM_API_MAX_ATTEMPTS, LLM_API_RETRY_BASE_DELAY_SECONDS
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
-from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
@@ -659,7 +659,7 @@ class PlanningApplication:
                 raw_assistant_content="",
             )
         arguments = cast(dict[str, Any], deep_thaw(plan.proposal.pipeline))
-        redacted_arguments = redact_tool_call_arguments(
+        redacted_arguments = RedactedToolArguments.of_call(
             "set_pipeline",
             arguments,
             telemetry=NoopRedactionTelemetry(),
@@ -747,7 +747,7 @@ class PlanningApplication:
                         summary=summary.summary,
                         rationale=summary.rationale,
                         affects=summary.affects,
-                        arguments_redacted_json=summary.arguments_redacted_json,
+                        arguments_redacted_json=summary.redacted_arguments.value,
                         actor=f"composer-web:user:{user_id}" if user_id is not None else "composer-web:anonymous",
                         composer_model_identifier=plan.model_identifier,
                         composer_model_version=plan.model_version,
@@ -775,7 +775,7 @@ class PlanningApplication:
                 raise deferred
         else:
             required_work.validate_context(session_operation_context)
-            redacted_pipeline_arguments = RedactedPipelineArguments(summary.arguments_redacted_json)
+            redacted_pipeline_arguments = RedactedPipelineArguments(summary.redacted_arguments.value)
             creation_sql, creation_projection = required_work.reserve_pair(
                 RequiredWorkSource.PROPOSAL_CREATION_SQL,
                 RequiredWorkSource.PROPOSAL_CREATION_PROJECTION,

@@ -105,6 +105,7 @@ from elspeth.web.composer.audit import (
 )
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads, require_bounded_text
+from elspeth.web.composer.call_arguments import CustodySafeArguments, InvalidCallArguments, RefusedCallArguments, RefusedWireArguments
 from elspeth.web.composer.capability_skill import (
     PLANNER_DISCOVERY_TOOL_NAMES,
     PLANNER_RECOVERY_TOOL_NAMES,
@@ -231,8 +232,8 @@ from elspeth.web.composer.state import (
     route_destination_facts,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
-from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, argument_refusal_body
-from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, ToolOffer, refused_call_arguments
+from elspeth.web.composer.tool_error_payloads import argument_refusal_body
+from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, ToolOffer
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIAS_SET,
     COMPONENTS_WITHHELD_KEY,
@@ -2245,9 +2246,7 @@ def _assistant_tool_calls_message(
                 ToolCallRecord(
                     id=call.call_id,
                     name=call.name,
-                    arguments=canonical_json(
-                        {"_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, "error_class": "ToolArgumentError"}
-                    )
+                    arguments=canonical_json(InvalidCallArguments(error_class="ToolArgumentError").to_wire())
                     if call.wire_error is not None
                     else call.raw_arguments,
                 )
@@ -5481,11 +5480,11 @@ async def _plan_pipeline_inner(
                 call.call_id,
                 call.name,
                 (
-                    refused_call_arguments()
+                    RefusedCallArguments()
                     if not offer.admits(call.name)
-                    else {"_invalid_wire_arguments": True, "field_count": len(call.arguments)}
+                    else RefusedWireArguments(len(call.arguments))
                     if call.wire_error is not None
-                    else call.arguments
+                    else CustodySafeArguments.of_call(call.name, call.arguments)
                 ),
                 version_before=current_state.version,
                 actor=originating_message.user_id or "pipeline-planner",

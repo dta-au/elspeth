@@ -899,3 +899,74 @@ reasons:
     count: 1
     reason: >-
       _snapshot passes an in-process tuple of ComposerHint instances from PluginSchemaInfo or PluginSchemaSnapshot.
+  - file: src/elspeth/web/composer/turn_audit.py
+    context: persist_turn_audit
+    position: annassign:decoded_args
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Not typed yet. What the turn kept of one call, as plain JSON on its way to the
+      redaction step, which returns a type of its own. No key is read here.
+  - file: src/elspeth/web/composer/call_arguments.py
+    context: _HeldArguments
+    position: annassign:value
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Holds one frozen JSON object. The tool's own schema decides the keys, and the
+      class serves every tool. The type of the holder says which preparation ran.
+  - file: src/elspeth/web/composer/call_arguments.py
+    context: _HeldArguments.__init__
+    position: param:seal
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Compared by identity with the module's own seal, so any other value is refused.
+  - file: src/elspeth/web/composer/call_arguments.py
+    context: _HeldArguments.__init__
+    position: param:value
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Only the named constructors get past the seal. The value is the field described
+      above, before it is frozen.
+  - file: src/elspeth/web/composer/call_arguments.py
+    context: _HeldArguments.to_wire
+    position: return
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The JSON object as it is written to an audit row, the transcript or a chat
+      message. The tool's own schema decides the keys, and the class serves every tool.
+  - file: src/elspeth/web/composer/call_arguments.py
+    context: CustodySafeArguments.of_call
+    position: param:arguments
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The step that takes inline content out of what the model sent, also when that is
+      malformed. What it returns is typed.
+  - file: src/elspeth/web/composer/call_arguments.py
+    context: RedactedToolArguments.of_call
+    position: param:arguments
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The step that applies the redaction manifest to the arguments of any tool. What it
+      returns is typed.
+  - file: src/elspeth/web/composer/call_arguments.py
+    context: RecordedArguments.of_checked_record
+    position: param:value
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The step that takes the object of a stored audit record after its hashes were
+      checked. What it returns is typed.

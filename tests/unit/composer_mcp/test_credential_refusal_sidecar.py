@@ -57,10 +57,10 @@ async def test_dispatch_credential_refusal_sidecar_omits_credential_and_keeps_fo
     assert refusal_row["error_category"] == "credential_material"
     assert refusal_row["error_class"] == "CredentialMaterialRefused"
     assert refusal_row["error_message"] == CREDENTIAL_REFUSAL_ERROR_MESSAGE
-    projection = tool_error_payloads.arg_error_arguments_projection(
+    projection = tool_error_payloads.arg_error_arguments(
         error_class="CredentialMaterialRefused",
         field_count=1,
-    )
+    ).to_wire()
     # The row's own error_class names the exception; the stored projection carries
     # only the redacted marker, because this class is outside the closed set.
     assert json.loads(refusal_row["arguments_canonical"]) == {
@@ -80,11 +80,11 @@ async def test_dispatch_credential_refusal_sidecar_omits_credential_and_keeps_fo
     verify_events_sidecar_integrity(sidecar)
 
 
-def test_arg_error_arguments_projection_exact_dict() -> None:
-    assert tool_error_payloads.arg_error_arguments_projection(
+def test_arg_error_arguments_exact_wire() -> None:
+    assert tool_error_payloads.arg_error_arguments(
         error_class="CredentialMaterialRefused",
         field_count=2,
-    ) == {
+    ).to_wire() == {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "<redacted-arg-error-class>",
         "field_count": 2,

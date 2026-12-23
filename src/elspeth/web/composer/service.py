@@ -91,6 +91,7 @@ from elspeth.web.composer.application_policy import PluginPolicyContextFactory
 from elspeth.web.composer.audit import BufferingRecorder, ComposerToolCancellation, ComposerToolFailure
 from elspeth.web.composer.availability import ComposerAvailability as ComposerAvailability  # re-export; genuine home is availability.py
 from elspeth.web.composer.availability import compute_availability
+from elspeth.web.composer.call_arguments import TurnCallArguments
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.composer_preflight import ComposerPreflight
 from elspeth.web.composer.composition_completion import (
@@ -2121,7 +2122,7 @@ class ComposerServiceImpl:
         self,
         *,
         tool_outcomes: tuple[_ToolOutcome, ...],
-        decoded_args_by_call_id: Mapping[str, Mapping[str, Any]],
+        decoded_args_by_call_id: Mapping[str, TurnCallArguments],
         private_authorings: tuple[PrivateToolAuthoring, ...],
         private_invocations: tuple[ComposerToolInvocation, ...],
         assistant_message: _AdmittedAssistantMessage,

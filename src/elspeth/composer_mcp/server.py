@@ -71,7 +71,7 @@ from elspeth.web.composer.redaction import redact_source_storage_path, safe_arg_
 from elspeth.web.composer.state import CompositionState, EdgeContractDict, PipelineMetadata, ValidationEntryDict
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_error_payloads import (
-    arg_error_arguments_projection,
+    arg_error_arguments,
     arg_error_payload,
     argument_refusal_body,
 )
@@ -768,7 +768,7 @@ def create_server(
             canonicalization_failed: TypeError | ValueError | None = None
         except (ValueError, TypeError) as canon_exc:
             # Store only the argument-error class and top-level field count.
-            projection = arg_error_arguments_projection(error_class=type(canon_exc).__name__, field_count=len(arguments))
+            projection = arg_error_arguments(error_class=type(canon_exc).__name__, field_count=len(arguments)).to_wire()
             arguments_canonical = canonical_json(projection)
             arguments_hash = stable_hash(projection)
             canonicalization_failed = canon_exc
@@ -785,7 +785,7 @@ def create_server(
 
         def _store_value_free_arguments(error_class: str) -> None:
             nonlocal arguments_canonical, arguments_hash
-            projection = arg_error_arguments_projection(error_class=error_class, field_count=len(arguments))
+            projection = arg_error_arguments(error_class=error_class, field_count=len(arguments)).to_wire()
             arguments_canonical = canonical_json(projection)
             arguments_hash = stable_hash(projection)
 

@@ -10,6 +10,7 @@ from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessag
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 
@@ -59,9 +60,8 @@ def test_restore_received_arguments_updates_immediate_storage() -> None:
             call_index=1,
             tool_name="set_metadata",
             tool_call_id="second",
-            arguments=arguments,
+            arguments=CustodySafeArguments.of_call("set_metadata", arguments),
             dialect=ToolContractDialect.NONE,
-            semantic=True,
         )
         assert owner.current_tool_strings("second", "set_metadata") == ('{"patch":{}}', expected, None, None)
         assert messages[0] is active.message

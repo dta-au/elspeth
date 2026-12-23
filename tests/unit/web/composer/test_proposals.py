@@ -16,6 +16,7 @@ from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, ASYNC_TOOL_E
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolKind
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.sessions import _SESSION_AWARE_TOOL_HANDLERS
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, execute_tool
 
 
@@ -59,11 +60,13 @@ def test_set_pipeline_summary_is_plain_language() -> None:
     summary = build_tool_proposal_summary(
         tool_name="set_pipeline",
         arguments=_pipeline_arguments(),
-        redacted_arguments={
-            "source": {"plugin": "csv", "options": {}},
-            "nodes": [{"id": "classify_severity", "plugin": "llm_classifier"}],
-            "outputs": [{"name": "out", "plugin": "json"}],
-        },
+        redacted_arguments=stand_in_redacted(
+            {
+                "source": {"plugin": "csv", "options": {}},
+                "nodes": [{"id": "classify_severity", "plugin": "llm_classifier"}],
+                "outputs": [{"name": "out", "plugin": "json"}],
+            }
+        ),
     )
 
     assert summary.summary == "Replace the pipeline with 1 input, 1 processing node, and 1 output."
@@ -86,12 +89,12 @@ def test_change_substring_summary_refuses_an_unrecognized_target(target: object)
     redacted = {**arguments, "edits": [{"old": "<inline-blob:1-bytes>", "replacement": "<inline-blob:1-bytes>"}]}
 
     with pytest.raises(ToolArgumentError) as caught:
-        build_tool_proposal_summary(tool_name="change_substring", arguments=arguments, redacted_arguments=redacted)
+        build_tool_proposal_summary(tool_name="change_substring", arguments=arguments, redacted_arguments=stand_in_redacted(redacted))
     assert caught.value.code == "model_validation"
 
     admitted = {**arguments, "target": {"kind": "node_option", "node_id": "n", "option": "prompt_template"}}
     summary = build_tool_proposal_summary(
-        tool_name="change_substring", arguments=admitted, redacted_arguments={**redacted, "target": admitted["target"]}
+        tool_name="change_substring", arguments=admitted, redacted_arguments=stand_in_redacted({**redacted, "target": admitted["target"]})
     )
     assert summary.summary == 'Edit prompt text on node "n" — 1 exact edit.'
     assert summary.affects == ("graph", "validation", "yaml", "interpretation")
@@ -146,7 +149,7 @@ def test_effect_authority_matches_shipped_and_async_tools() -> None:
 @pytest.mark.parametrize("frozen", [False, True])
 def test_summary_uses_prospective_effects(name: str, arguments: dict[str, Any], expected: tuple[str, ...], frozen: bool) -> None:
     owned: Mapping[str, Any] = deep_freeze(arguments) if frozen else arguments
-    summary = build_tool_proposal_summary(tool_name=name, arguments=owned, redacted_arguments={})
+    summary = build_tool_proposal_summary(tool_name=name, arguments=owned, redacted_arguments=stand_in_redacted({}))
     assert summary.affects == expected
 
 
@@ -164,7 +167,9 @@ def test_set_pipeline_effects_use_admitted_custody(custody: str, frozen: bool) -
     SetPipelineArgumentsModel.model_validate(owned)
     expected = ("graph", "validation", "yaml", "blob_store") if custody == "inline_blob" else ("graph", "validation", "yaml")
     assert tuple(domain.value for domain in resolve_tool_effects("set_pipeline", owned).domains) == expected
-    assert build_tool_proposal_summary(tool_name="set_pipeline", arguments=owned, redacted_arguments={}).affects == expected
+    assert (
+        build_tool_proposal_summary(tool_name="set_pipeline", arguments=owned, redacted_arguments=stand_in_redacted({})).affects == expected
+    )
 
 
 @pytest.mark.parametrize("frozen", [False, True])
@@ -174,7 +179,7 @@ def test_set_pipeline_projections_reject_invalid_complete_input(invalid: str, fr
     arguments = _pipeline_arguments()
     SetPipelineArgumentsModel.model_validate(arguments)
     assert tuple(domain.value for domain in resolve_tool_effects("set_pipeline", arguments).domains) == ("graph", "validation", "yaml")
-    assert build_tool_proposal_summary(tool_name="set_pipeline", arguments=arguments, redacted_arguments={}).summary == (
+    assert build_tool_proposal_summary(tool_name="set_pipeline", arguments=arguments, redacted_arguments=stand_in_redacted({})).summary == (
         "Replace the pipeline with 1 input, 1 processing node, and 1 output."
     )
     malformed = deepcopy(arguments)
@@ -199,7 +204,7 @@ def test_set_pipeline_projections_reject_invalid_complete_input(invalid: str, fr
         if surface == "effects":
             resolve_tool_effects("set_pipeline", owned)
         else:
-            build_tool_proposal_summary(tool_name="set_pipeline", arguments=owned, redacted_arguments={})
+            build_tool_proposal_summary(tool_name="set_pipeline", arguments=owned, redacted_arguments=stand_in_redacted({}))
     assert caught.value.argument == "set_pipeline arguments"
     assert "PRIVATE_MALFORMED_SOURCE" not in str(caught.value)
     # JSON-type repair guidance only for a type fault. The missing, both and
@@ -262,7 +267,7 @@ def test_unknown_tool_rejects_summary_and_effect_lookup() -> None:
     with pytest.raises(AssertionError, match="Unknown composer tool"):
         resolve_tool_effects("unknown", {})
     with pytest.raises(AssertionError, match="Unknown composer tool"):
-        build_tool_proposal_summary(tool_name="unknown", arguments={}, redacted_arguments={})
+        build_tool_proposal_summary(tool_name="unknown", arguments={}, redacted_arguments=stand_in_redacted({}))
 
 
 def test_effect_resolution_rejects_corrupted_owned_kind() -> None:
@@ -298,7 +303,7 @@ def test_named_inputs_and_mixed_processing_nodes() -> None:
         }
     )
     SetPipelineArgumentsModel.model_validate(arguments)
-    summary = build_tool_proposal_summary(tool_name="set_pipeline", arguments=arguments, redacted_arguments={})
+    summary = build_tool_proposal_summary(tool_name="set_pipeline", arguments=arguments, redacted_arguments=stand_in_redacted({}))
     assert summary.summary == "Replace the pipeline with 2 inputs, 3 processing nodes, and 2 outputs."
 
 
@@ -316,14 +321,16 @@ def test_labels_only_use_redacted_arguments(name: str, key: str, expected: str) 
     summary = build_tool_proposal_summary(
         tool_name=name,
         arguments={key: "SECRET_SENTINEL_RAW", "content": "SECRET_SENTINEL_RAW"},
-        redacted_arguments={key: "safe-label"},
+        redacted_arguments=stand_in_redacted({key: "safe-label"}),
     )
     assert summary.summary == expected
-    assert "SECRET_SENTINEL_RAW" not in repr(summary)
+    assert "SECRET_SENTINEL_RAW" not in repr((summary, summary.redacted_arguments.value))
 
 
 def test_redacted_blob_identifier_uses_generic_file_label() -> None:
-    summary = build_tool_proposal_summary(tool_name="delete_blob", arguments={}, redacted_arguments={"blob_id": "<redacted>"})
+    summary = build_tool_proposal_summary(
+        tool_name="delete_blob", arguments={}, redacted_arguments=stand_in_redacted({"blob_id": "<redacted>"})
+    )
     assert summary.summary == "Delete a session file."
 
 
@@ -331,7 +338,7 @@ def test_patch_node_options_summary_names_target_node() -> None:
     summary = build_tool_proposal_summary(
         tool_name="patch_node_options",
         arguments={"node_id": "classify_severity", "patch": {"model": "claude-haiku-4-5"}},
-        redacted_arguments={"node_id": "classify_severity", "patch": {"model": "claude-haiku-4-5"}},
+        redacted_arguments=stand_in_redacted({"node_id": "classify_severity", "patch": {"model": "claude-haiku-4-5"}}),
     )
 
     assert summary.summary == 'Update options for node "classify_severity".'

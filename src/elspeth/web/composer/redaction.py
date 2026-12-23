@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Final, Literal, TypeAliasType, Union, get_args, get_origin
+from typing import Annotated, Any, Final, Literal, TypeAliasType, TypedDict, Union, get_args, get_origin
 
 from pydantic import (
     AfterValidator,
@@ -416,12 +416,20 @@ def redact_arg_error_response(
     return projection
 
 
+class FailureResponseProjection(TypedDict):
+    """The value-free result stored for a call that ended without a usable result."""
+
+    _redaction_status: Literal["cancelled", "plugin_crash", "failure"]
+    error_class: str | None
+    error_message: str | None
+
+
 def redact_failure_response(
     *,
     status: str,
     error_class: str | None,
     error_message: str | None,
-) -> dict[str, object]:
+) -> FailureResponseProjection:
     """Return one status-specific, value-free failure persistence projection."""
     if status == "cancelled":
         return {

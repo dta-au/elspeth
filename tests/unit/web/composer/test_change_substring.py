@@ -279,17 +279,17 @@ def test_both_exact_edit_fragments_are_length_only_in_audit_arguments() -> None:
 
 def test_effects_and_proposal_summary_expose_only_target_and_count() -> None:
     assert "change_substring" in _MUTATION_TOOL_NAMES
+    from elspeth.web.composer.call_arguments import RedactedToolArguments
     from elspeth.web.composer.proposals import build_tool_proposal_summary
-    from elspeth.web.composer.redaction import redact_tool_call_arguments
     from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
     from elspeth.web.composer.tools._registry import resolve_tool_effects
     from elspeth.web.composer.tools.declarations import EffectDomain
 
     args = _edit("Classify", "PRIVATE-OLD", "PRIVATE-NEW")
-    redacted = redact_tool_call_arguments("change_substring", args, telemetry=NoopRedactionTelemetry())
+    redacted = RedactedToolArguments.of_call("change_substring", args, telemetry=NoopRedactionTelemetry())
     summary = build_tool_proposal_summary(tool_name="change_substring", arguments=args, redacted_arguments=redacted)
     assert "code_themes" in summary.summary and "1 exact edit" in summary.summary
-    assert "PRIVATE" not in repr(summary)
+    assert "PRIVATE" not in repr((summary, summary.redacted_arguments.value))
     assert set(resolve_tool_effects("change_substring", args).domains) == {
         EffectDomain.GRAPH,
         EffectDomain.VALIDATION,

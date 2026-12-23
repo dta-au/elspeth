@@ -79,6 +79,17 @@ from elspeth.web.composer.bounded_json import (
     _validate_decoded_json,
     bounded_json_loads,
 )
+from elspeth.web.composer.call_arguments import (
+    CustodySafeArguments,
+    DispatchArguments,
+    InvalidCallArguments,
+    NonObjectCallArguments,
+    RedactedToolArguments,
+    RefusedCallArguments,
+    TranscriptArguments,
+    TurnCallArguments,
+    UndecodedCallText,
+)
 from elspeth.web.composer.composer_preflight import ComposerPreflight
 from elspeth.web.composer.discovery_cache import (
     CachedDiscoveryPayload as _CachedDiscoveryPayload,
@@ -145,13 +156,12 @@ from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_error_payloads import (
-    INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-    argument_refusal_body,
-)
-from elspeth.web.composer.tool_error_payloads import (
     arg_error_payload as _arg_error_payload,
 )
-from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_ERROR, refused_call_arguments
+from elspeth.web.composer.tool_error_payloads import (
+    argument_refusal_body,
+)
+from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_ERROR
 from elspeth.web.composer.tools import (
     RuntimePreflight,
     ToolContext,
@@ -656,9 +666,8 @@ def _replace_llm_tool_call_arguments(
     call_index: int,
     tool_name: str,
     tool_call_id: str,
-    arguments: Mapping[str, Any],
+    arguments: TranscriptArguments,
     dialect: ToolContractDialect,
-    semantic: bool,
 ) -> _BatchAssistant:
     """Replace the active assistant call with custody-safe arguments.
 
@@ -668,29 +677,27 @@ def _replace_llm_tool_call_arguments(
     ``arguments`` are always the flat internal shape; set_pipeline is
     re-enveloped only while serializing the provider transcript.
 
-    ``semantic`` says whether ``arguments`` are the tool's semantic arguments
-    (encoded back to the wire form of ``dialect`` through
-    ``encode_semantic_arguments``) or a redaction sentinel, which keeps the
-    plain ``{"pipeline": ...}`` wrap. In S1 both give the same bytes, because
-    set_pipeline is non-strict on every dialect.
+    Custody-safe and redacted arguments are the tool's semantic arguments and
+    go back to the wire form of ``dialect`` through
+    ``encode_semantic_arguments``. A record of refused arguments keeps the
+    plain ``{"pipeline": ...}`` wrap.
 
     The transcript keeps the model's key order: map order in ``sources``,
     ``row_union.branches`` and ``coalesce.branches`` is semantic, so a sorted
     re-serialisation would show the model an order it never authored.
     """
-    provider_arguments: Mapping[str, Any]
     if tool_name != "set_pipeline":
-        provider_arguments = arguments
-    elif semantic:
-        provider_arguments = encode_semantic_arguments(tool_name, dialect, arguments)
+        encoded = json.dumps(arguments.to_wire(), separators=(",", ":"))
+    elif isinstance(arguments, (CustodySafeArguments, RedactedToolArguments)):
+        encoded = json.dumps(encode_semantic_arguments(tool_name, dialect, arguments.value), separators=(",", ":"))
     else:
-        provider_arguments = {"pipeline": arguments}
+        encoded = json.dumps({"pipeline": arguments.to_wire()}, separators=(",", ":"))
     return active.edit_call(
         llm_messages,
         call_index=call_index,
         tool_call_id=tool_call_id,
         tool_name=tool_name,
-        encoded=json.dumps(provider_arguments, separators=(",", ":")),
+        encoded=encoded,
     )
 
 
@@ -1160,13 +1167,13 @@ async def run_tool_batch(
     credential_refusal: CredentialMaterialRefused | None = None
     advisor_compose_timeout: Literal["pre_call", "in_flight"] | None = None
     pre_state_id: str | None = current_state_id
-    decoded_args_by_call_id: dict[str, dict[str, Any]] = {}
+    decoded_args_by_call_id: dict[str, TurnCallArguments] = {}
     private_authorings_by_call: dict[str, PrivateToolAuthoring] = {}
     proposals_this_turn = 0
     mutation_success_observed = False
     refused_resources: set[Resource] = set()
     promises_by_call: dict[str, frozenset[Resource]] = {}
-    from elspeth.web.composer.redaction import MANIFEST, redact_tool_call_arguments, safe_arg_error_class
+    from elspeth.web.composer.redaction import MANIFEST, safe_arg_error_class
 
     approval_containment_refusal = (
         await _approval_containment_refusal(
@@ -1245,7 +1252,7 @@ async def run_tool_batch(
             # other calls of this response keep their own rules.
             offer_refusal = offer.refusal()
             offer_payload = offer.refusal_payload()
-            refused_arguments = refused_call_arguments()
+            refused_arguments = RefusedCallArguments()
             ctx.redaction_telemetry.unknown_tool_redacted()
             decoded_args_by_call_id[tool_call.id] = refused_arguments
             active = _replace_llm_tool_call_arguments(
@@ -1256,7 +1263,6 @@ async def run_tool_batch(
                 tool_call_id=tool_call.id,
                 arguments=refused_arguments,
                 dialect=ctx.tool_contract_dialect,
-                semantic=False,
             )
             audit = begin_dispatch(
                 tool_call.id,
@@ -1310,7 +1316,7 @@ async def run_tool_batch(
             audit = begin_dispatch(
                 tool_call.id,
                 tool_name,
-                tool_call.function.arguments,
+                UndecodedCallText(tool_call.function.arguments),
                 version_before=state.version,
                 actor=actor,
                 strict_sent=call_wire_facts.strict_sent,
@@ -1356,11 +1362,8 @@ async def run_tool_batch(
             # wasn't valid JSON. ``error_message`` is class-name only
             # because ``str(exc)`` for JSONDecodeError can echo column
             # offsets that reference the un-truncated raw bytes.
-            audit_arguments: Mapping[str, Any] | str = tool_call.function.arguments
-            replay_arguments = {
-                "_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-                "error_class": type(exc).__name__,
-            }
+            received: DispatchArguments = UndecodedCallText(tool_call.function.arguments)
+            replay_arguments = InvalidCallArguments(error_class=type(exc).__name__)
             # Keep the original malformed wire bytes in the audit record
             # for ordinary JSON decode failures, but send a valid JSON
             # placeholder in the next provider request. The gateway's
@@ -1373,16 +1376,15 @@ async def run_tool_batch(
                 tool_call_id=tool_call.id,
                 arguments=replay_arguments,
                 dialect=ctx.tool_contract_dialect,
-                semantic=False,
             )
             if isinstance(exc, JsonBoundaryError):
-                audit_arguments = replay_arguments
-                decoded_args_by_call_id[tool_call.id] = dict(replay_arguments)
+                received = replay_arguments
+                decoded_args_by_call_id[tool_call.id] = replay_arguments
             # No arguments were decoded, so wire_conformant stays None.
             audit = begin_dispatch(
                 tool_call.id,
                 tool_name,
-                audit_arguments,
+                received,
                 version_before=state.version,
                 actor=actor,
                 strict_sent=call_wire_facts.strict_sent,
@@ -1456,7 +1458,7 @@ async def run_tool_batch(
             audit, canonicalization_failed = begin_dispatch_or_arg_error(
                 tool_call.id,
                 tool_name,
-                {"_decoded_non_object": decoded_arguments},
+                NonObjectCallArguments(decoded_arguments),
                 version_before=state.version,
                 actor=actor,
                 strict_sent=call_wire_facts.strict_sent,
@@ -1528,25 +1530,21 @@ async def run_tool_batch(
                     turn_has_discovery = True
                 else:
                     turn_has_mutation = True
-                audit_arguments = {
-                    "_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-                    "error_class": type(envelope_rejection).__name__,
-                }
-                decoded_args_by_call_id[tool_call.id] = dict(audit_arguments)
+                refused_envelope = InvalidCallArguments(error_class=type(envelope_rejection).__name__)
+                decoded_args_by_call_id[tool_call.id] = refused_envelope
                 active = _replace_llm_tool_call_arguments(
                     llm_messages,
                     active=active,
                     call_index=call_index,
                     tool_name=tool_call.function.name,
                     tool_call_id=tool_call.id,
-                    arguments=audit_arguments,
+                    arguments=refused_envelope,
                     dialect=ctx.tool_contract_dialect,
-                    semantic=False,
                 )
                 audit = begin_dispatch(
                     tool_call.id,
                     tool_name,
-                    audit_arguments,
+                    refused_envelope,
                     version_before=state.version,
                     actor=actor,
                     strict_sent=call_wire_facts.strict_sent,
@@ -1602,10 +1600,7 @@ async def run_tool_batch(
             authority_arguments_canonical=private_authority_canonical,
         )
         recorder.record_private_tool_authoring(private_authorings_by_call[tool_call.id])
-        if tool_name == "set_pipeline":
-            audit_arguments = cast(dict[str, Any], inline_custody_audit_projection(arguments))
-        else:
-            audit_arguments = arguments
+        audit_arguments = CustodySafeArguments.of_call(tool_name, arguments)
         decoded_args_by_call_id[tool_call.id] = audit_arguments
         promises_by_call[tool_call.id] = promised_resources(tool_name, arguments)
 
@@ -1623,7 +1618,7 @@ async def run_tool_batch(
             strict_sent=call_wire_facts.strict_sent,
             wire_conformant=call_wire_facts.wire_conformant,
         )
-        if audit_arguments is not arguments:
+        if tool_name == "set_pipeline":
             active = _replace_llm_tool_call_arguments(
                 llm_messages,
                 active=active,
@@ -1632,7 +1627,6 @@ async def run_tool_batch(
                 tool_call_id=tool_call.id,
                 arguments=audit_arguments,
                 dialect=ctx.tool_contract_dialect,
-                semantic=True,
             )
         if canonicalization_failed is not None:
             if is_discovery_tool(tool_name):
@@ -1950,11 +1944,11 @@ async def run_tool_batch(
                         runtime_preflight=last_runtime_preflight,
                     )
                 if finalization.changed:
-                    audit_arguments = cast(dict[str, Any], inline_custody_audit_projection(arguments))
+                    audit_arguments = CustodySafeArguments.of_call(tool_name, arguments)
                     audit = rebind_dispatch_arguments(audit, audit_arguments)
                     decoded_args_by_call_id[tool_call.id] = audit_arguments
-                    transcript_arguments = (
-                        redact_tool_call_arguments(tool_name, arguments, telemetry=ctx.redaction_telemetry)
+                    transcript_arguments: TranscriptArguments = (
+                        RedactedToolArguments.of_call(tool_name, arguments, telemetry=ctx.redaction_telemetry)
                         if candidate.prepared_inline_blob is not None or candidate.prepared_prompt_blobs
                         else audit_arguments
                     )
@@ -1966,7 +1960,6 @@ async def run_tool_batch(
                         tool_call_id=tool_call.id,
                         arguments=transcript_arguments,
                         dialect=ctx.tool_contract_dialect,
-                        semantic=True,
                     )
                     interpretation_requirements_are_internal = True
                 if (
@@ -2017,9 +2010,9 @@ async def run_tool_batch(
             # request with HTTP 500 (session 100dc5cb… 2026-05-14:
             # frontend rendered a generic ApiError as a bare
             # "retry" button with no diagnostic).
-            redacted_arguments: Mapping[str, Any] | None
+            redacted_arguments: RedactedToolArguments | None
             try:
-                redacted_arguments = redact_tool_call_arguments(
+                redacted_arguments = RedactedToolArguments.of_call(
                     tool_name,
                     arguments,
                     telemetry=ctx.redaction_telemetry,
@@ -2072,10 +2065,10 @@ async def run_tool_batch(
                         candidate_context = finalization.context
                         candidate = finalization.candidate
                         if finalization.changed:
-                            audit_arguments = cast(dict[str, Any], inline_custody_audit_projection(arguments))
+                            audit_arguments = CustodySafeArguments.of_call(tool_name, arguments)
                             audit = rebind_dispatch_arguments(audit, audit_arguments)
                             decoded_args_by_call_id[tool_call.id] = audit_arguments
-                            redacted_arguments = redact_tool_call_arguments(
+                            redacted_arguments = RedactedToolArguments.of_call(
                                 tool_name,
                                 arguments,
                                 telemetry=ctx.redaction_telemetry,
@@ -2090,7 +2083,6 @@ async def run_tool_batch(
                                 if candidate.prepared_inline_blob is not None or candidate.prepared_prompt_blobs
                                 else audit_arguments,
                                 dialect=ctx.tool_contract_dialect,
-                                semantic=True,
                             )
                             interpretation_requirements_are_internal = True
                         candidate_result = candidate.result
@@ -2156,10 +2148,10 @@ async def run_tool_batch(
                                 authority_arguments_canonical=custody.authority_arguments_canonical,
                                 authority_arguments_hash=custody.arguments_digest.value,
                             )
-                            decoded_args_by_call_id[tool_call.id] = arguments
+                            decoded_args_by_call_id[tool_call.id] = CustodySafeArguments.of_custody(custody)
                             # Authority retains the exact review draft. Only its
                             # redacted projection belongs in provider history.
-                            redacted_arguments = redact_tool_call_arguments(
+                            redacted_arguments = RedactedToolArguments.of_call(
                                 tool_name,
                                 arguments,
                                 telemetry=ctx.redaction_telemetry,
@@ -2172,7 +2164,6 @@ async def run_tool_batch(
                                 tool_call_id=tool_call.id,
                                 arguments=redacted_arguments,
                                 dialect=ctx.tool_contract_dialect,
-                                semantic=True,
                             )
                             safe_candidate_context = replace(
                                 candidate_context,
@@ -2476,7 +2467,7 @@ async def run_tool_batch(
                                 summary=proposal_summary.summary,
                                 rationale=proposal_summary.rationale,
                                 affects=proposal_summary.affects,
-                                arguments_redacted_json=proposal_summary.arguments_redacted_json,
+                                arguments_redacted_json=proposal_summary.redacted_arguments.value,
                                 actor=f"composer-web:user:{user_id}" if user_id is not None else "composer-web:anonymous",
                                 user_message_id=UUID(user_message_id) if user_message_id is not None else None,
                                 composer_model_identifier=ctx.provenance.model_identifier,
@@ -2501,7 +2492,7 @@ async def run_tool_batch(
                                 rationale=proposal_summary.rationale,
                                 affects=proposal_summary.affects,
                                 arguments_json=arguments,
-                                arguments_redacted_json=proposal_summary.arguments_redacted_json,
+                                arguments_redacted_json=proposal_summary.redacted_arguments.value,
                                 base_state_id=UUID(current_state_id) if current_state_id is not None else None,
                                 admission=capture.operation,
                                 actor=f"composer-web:user:{user_id}" if user_id is not None else "composer-web:anonymous",

@@ -459,7 +459,7 @@ def test_unknown_tool_arguments_redaction_increments_telemetry() -> None:
     telemetry = NoopRedactionTelemetry()
     projected = unknown_tool_arguments_redaction(telemetry=telemetry)
 
-    assert canonical_json(projected).encode("utf-8") == b'{"_redaction_status":"unknown_tool"}'
+    assert canonical_json(projected.to_wire()).encode("utf-8") == b'{"_redaction_status":"unknown_tool"}'
     assert telemetry.unknown_tool_redacted_count == 1
 
 

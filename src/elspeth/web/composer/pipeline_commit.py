@@ -38,6 +38,7 @@ from elspeth.web.composer.authority_hashing import (
     restore_composer_authority_payload,
 )
 from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_proposal import (
     AbsentBase,
     PresentBase,
@@ -656,7 +657,7 @@ async def prepare_pipeline_proposal_commit(
     audit = begin_dispatch(
         authority.row.tool_call_id,
         "set_pipeline",
-        pipeline_arguments,
+        CustodySafeArguments.of_stored_proposal(authority),
         version_before=current_state.version,
         actor=actor,
         admission=execution,

@@ -850,6 +850,9 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._dispatch_session_aware_tool:arguments"
   - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._build_session_aware_kwargs:arguments"
   - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._build_session_aware_kwargs:return"
+  # The JSON object of a typed form of tool-call arguments, as it is written
+  # out. The tool's own schema decides its keys.
+  - "src/elspeth/web/composer/call_arguments.py:_HeldArguments.to_wire:return"
   # ``_apply_openrouter_app_identity`` mutates the LiteLLM ``acompletion``
   # kwargs in place to brand OpenRouter-routed composer calls as ELSPETH. The
   # kwargs are LiteLLM's open-ended completion surface (``acompletion(**kwargs:
