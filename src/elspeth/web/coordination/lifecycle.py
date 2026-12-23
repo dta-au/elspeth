@@ -444,26 +444,45 @@ def _settle_unmade_release_as_failed(obligation: ExecutionAcquisitionObligation,
             obligation.registry.record_failure(failure)
 
 
-async def _the_store_can_be_read(obligation: ExecutionAcquisitionObligation, cancellations: list[asyncio.CancelledError]) -> bool:
+@dataclass(frozen=True, slots=True)
+class _StoreLook:
+    """What one look at the session store came to."""
+
+    # The read returned: the store works, and whatever a lease statement met hits that lease alone.
+    answered: bool
+    # The class name of what the read ended with when it got no answer either; None when it was
+    # answered, was not made, or ended in another way.
+    unanswered_by: str | None = None
+
+
+_LOOK_ANSWERED = _StoreLook(answered=True)
+_LOOK_DECIDES_NOTHING = _StoreLook(answered=False)
+
+
+async def _look_at_the_store(obligation: ExecutionAcquisitionObligation, cancellations: list[asyncio.CancelledError]) -> _StoreLook:
     """One look at the session store, after a run's own lease statement ended without a usable answer.
 
     It decides whether only that lease is given up or the failure is recorded: the
     class or text of the statement's error never decides that alone. The look
     is a plain read of the session's lease row on a lease-upkeep worker, which
-    has connections of its own and waits for no writer. ``True`` only when that
-    read returned. A stopping server does not look.
+    has connections of its own and waits for no writer. It is answered only
+    when that read returned, and unanswered when the store gave the read no
+    answer either. A stopping server does not look.
     """
     registry = obligation.registry
     if registry.recovery.instance_draining.is_set():
-        return False
+        return _LOOK_DECIDES_NOTHING
     authority = obligation.authority
     reader = authority.lease_upkeep_authority if authority.lease_upkeep_authority is not None else authority
     try:
         holder = await run_lease_upkeep_in_worker(reader.unreleased_holder, obligation.session_id)
     except asyncio.CancelledError as cancellation:
         _retain_cancellation(cancellations, cancellation)
-        return False
+        return _LOOK_DECIDES_NOTHING
     except (SQLAlchemyError, WORKER_ADMISSION_REFUSED, RequiredGenerationUnavailable) as unanswered:
+        if leaves_the_lease_unproved(unanswered):
+            return _StoreLook(answered=False, unanswered_by=type(unanswered).__name__)
+        # The read was answered, and the answer is no row to read from.
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
         # database URL.
         slog.warning(
@@ -471,11 +490,11 @@ async def _the_store_can_be_read(obligation: ExecutionAcquisitionObligation, can
             operation_kind=SessionOperationKind.EXECUTE.value,
             exc_class=type(unanswered).__name__,
         )
-        return False
+        return _LOOK_DECIDES_NOTHING
     except Exception as own_fault:
         # Not the store's answer: a fault of this process, recorded like any other.
         registry.record_failure(own_fault)
-        return False
+        return _LOOK_DECIDES_NOTHING
     context = obligation.context
     ours = (
         (obligation.identity.operation_id, obligation.identity.lease_token)
@@ -485,10 +504,43 @@ async def _the_store_can_be_read(obligation: ExecutionAcquisitionObligation, can
     if holder is not None and (holder.operation_id, holder.lease_token) == ours and not authority.expired_lease_frees_the_session:
         # The row is still this server's and only this server's end frees it.
         registry.note_given_up_session(obligation.session_id)
-    return True
+    return _LOOK_ANSWERED
 
 
-def _report_given_up(obligation: ExecutionAcquisitionObligation, *, at: Literal["start", "close"], error: BaseException) -> None:
+def _only_this_lease_is_given_up(obligation: ExecutionAcquisitionObligation, look: _StoreLook, errors: Iterable[BaseException]) -> bool:
+    """Whether a lease whose own statements ended with ``errors`` is given up by itself, after the look at the store.
+
+    A store that answered the look works: whatever its statements met hits this
+    lease alone. A store that answers neither the statements nor the look is
+    away, and an outage decides nothing: the lease runs out by itself, the
+    server goes on, and whoever comes next finds the row as the store has it.
+    Whose the row is could then not be read, so where only this server's end
+    frees it the session is remembered unseen; the next start that succeeds
+    there takes the note away. A statement that was answered beside a look
+    that was not stays a failure: nothing says that only this lease is hit.
+    """
+    if look.answered:
+        return True
+    if look.unanswered_by is None:
+        return False
+    if all(
+        leaves_the_lease_unproved(error) or (isinstance(error, SessionOperationFenceLost) and error.reason in _GONE_LEASE_REASONS)
+        for error in errors
+    ):
+        if not obligation.authority.expired_lease_frees_the_session:
+            obligation.registry.note_given_up_session(obligation.session_id)
+        return True
+    slog.warning(
+        "session_operation.store_look_unanswered",
+        operation_kind=SessionOperationKind.EXECUTE.value,
+        exc_class=look.unanswered_by,
+    )
+    return False
+
+
+def _report_given_up(
+    obligation: ExecutionAcquisitionObligation, *, at: Literal["start", "close"], error: BaseException, look: _StoreLook
+) -> None:
     unreported = obligation.registry.take_given_up_report(time.monotonic(), every_seconds=_GIVEN_UP_REPORT_SECONDS)
     if unreported:
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
@@ -498,7 +550,12 @@ def _report_given_up(obligation: ExecutionAcquisitionObligation, *, at: Literal[
             at=at,
             exc_class=type(error).__name__,
             given_up_since_last_report=unreported,
-            operator_action="check the session store: it can be read, but a run's lease statement got no usable answer",
+            look="answered" if look.answered else "unanswered",
+            operator_action=(
+                "check the session store: it can be read, but a run's lease statement got no usable answer"
+                if look.answered
+                else "check the session store: neither a run's lease statement nor a read of its lease row got an answer"
+            ),
         )
 
 
@@ -851,14 +908,13 @@ class SessionOperationLease:
             if acquisition.decision_pending:
                 # The statement ended with an error of its own. One look at the
                 # store says whether only this start is given up.
-                given_up = (
-                    outcome.error is acquisition.statement_error
-                    and not cancellations
-                    and await _the_store_can_be_read(obligation, cancellations)
-                )
+                look = _LOOK_DECIDES_NOTHING
+                if outcome.error is acquisition.statement_error and not cancellations:
+                    look = await _look_at_the_store(obligation, cancellations)
+                given_up = _only_this_lease_is_given_up(obligation, look, (outcome.error,))
                 obligation.registry.settle_start(obligation, given_up=given_up)
                 if given_up:
-                    _report_given_up(obligation, at="start", error=outcome.error)
+                    _report_given_up(obligation, at="start", error=outcome.error, look=look)
             _raise_lifecycle_originals(cancellations, [outcome.error])
             raise contract_errors.AuditIntegrityError("Raised EXECUTE outcome escaped original projection")
         context = outcome.value
@@ -1685,7 +1741,10 @@ class SessionOperationLease:
                 error.reason for error in decided if isinstance(error, SessionOperationFenceLost) and error.reason in _GONE_LEASE_REASONS
             ]
             gone = decidable_alone and len(gone_reasons) == len(decided)
-            given_up = gone or (decidable_alone and await _the_store_can_be_read(obligation, cancellations))
+            look = _LOOK_DECIDES_NOTHING
+            if decidable_alone and not gone:
+                look = await _look_at_the_store(obligation, cancellations)
+            given_up = gone or _only_this_lease_is_given_up(obligation, look, decided)
             if release_unmade:
                 obligation.registry.settle_close(obligation, given_up=given_up)
             if gone:
@@ -1698,7 +1757,7 @@ class SessionOperationLease:
                     reasons=sorted({reason.value for reason in gone_reasons}),
                 )
             elif given_up:
-                _report_given_up(obligation, at="close", error=decided[0])
+                _report_given_up(obligation, at="close", error=decided[0], look=look)
             else:
                 for error in (*undecidable, *decided):
                     if all(error is not earlier for earlier in failures):

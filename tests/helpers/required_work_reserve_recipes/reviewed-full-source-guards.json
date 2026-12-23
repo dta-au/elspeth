@@ -9,7 +9,7 @@
   },
   "src/elspeth/web/coordination/lifecycle.py": {
     "protected_exports": [],
-    "sha256": "d38a1ecb5ec28cfa5ddef2f1021f39978a72d4299945e8e73247e14aec13675c"
+    "sha256": "d42c201af72c304a7250278da0af36d9678b529de4ebc56cbc7c17a91dba25fc"
   },
   "src/elspeth/web/execution_lease_cleanup.py": {
     "protected_exports": [],

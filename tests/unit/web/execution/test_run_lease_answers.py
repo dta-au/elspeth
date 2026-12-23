@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Connection, event, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
@@ -281,21 +281,30 @@ async def test_a_start_nobody_answers_while_the_store_can_be_read_gives_up_that_
 
 
 @pytest.mark.asyncio
-async def test_a_start_that_no_statement_answers_is_recorded_and_leaves_no_entry(
-    store: _Store, execution_fixture: ExecutionTestCustody
-) -> None:
+async def test_a_start_that_no_statement_answers_gives_up_that_start_only(store: _Store, execution_fixture: ExecutionTestCustody) -> None:
+    """The store is away: neither the start's statement nor the look that follows it gets an answer."""
     async with _registry(execution_fixture) as registry:
         store.answers_nobody = True
-        with pytest.raises(OperationalError) as raised:
-            await _start(execution_fixture, registry, store, lease_seconds=3)
-        await _the_loop_has_run()
-        store.answers_nobody = False
+        try:
+            with capture_logs() as logs, pytest.raises(OperationalError) as raised:
+                await _start(execution_fixture, registry, store, lease_seconds=3)
+            await _the_loop_has_run()
+        finally:
+            store.answers_nobody = False
+        recorded = list(registry._failures)
+        _witness_all(execution_fixture, registry)
         assert raised.value in store.planted
-        assert [failure for failure in registry._failures if failure is raised.value] == [raised.value]
-        assert _recovery_requested(registry)
-        execution_fixture.witness_cleanup_original(raised.value)
-        # The entry has left the registry with its failure recorded.
+        assert store.tries["acquire"] > 1
+        assert recorded == []
+        assert not _recovery_requested(registry)
         assert not registry.has_pending_physical_owners()
+        assert _reports_of_the_store(logs) == [("session_operation.execution_lease_given_up", "error", "start", "unanswered")]
+        # On SQLite a row that was written frees the session when it runs out: nothing is remembered.
+        assert not registry.session_was_given_up(store.session_id)
+        # The store answers again: the next start in the same session is served.
+        lease = await _start(execution_fixture, registry, store)
+        await lease.close()
+        assert str(lease.disposition) == "released"
 
 
 # ---- the close ----------------------------------------------------------------------------------
@@ -375,35 +384,182 @@ async def test_a_close_nobody_answers_while_the_store_can_be_read_gives_up_that_
 
 
 @pytest.mark.asyncio
-async def test_a_close_that_no_statement_answers_is_recorded_and_leaves_no_entry(
-    store: _Store, execution_fixture: ExecutionTestCustody
-) -> None:
+async def test_a_close_that_no_statement_answers_gives_up_that_lease_only(store: _Store, execution_fixture: ExecutionTestCustody) -> None:
+    """The store is away until after the lease's end: neither the release nor the look that follows it gets an answer."""
     async with _registry(execution_fixture) as registry:
         lease = await _start(execution_fixture, registry, store, lease_seconds=3)
         store.answers_nobody = True
-        with pytest.raises(BaseException) as raised:
-            await lease.close()
-        await _the_loop_has_run()
-        store.answers_nobody = False
-        planted = [failure for failure in registry._failures if failure in store.planted]
-        assert planted, registry._failures
-        assert _recovery_requested(registry)
-        for failure in registry._failures:
-            for leaf in execution_custody._leaves(failure):
-                execution_fixture.witness_cleanup_original(leaf)
-        assert str(lease.disposition) == "unknown"
-        # The entry has left the registry with its failure recorded.
+        try:
+            with capture_logs() as logs:
+                try:
+                    await lease.close()
+                except BaseException as error:
+                    await _the_loop_has_run()
+                    _witness_all(execution_fixture, registry)
+                    pytest.fail(f"the close raised ({type(error).__name__}); recovery requested: {_recovery_requested(registry)}")
+            await _the_loop_has_run()
+        finally:
+            store.answers_nobody = False
+        assert store.tries["release"] > 1
+        assert registry._failures == [] and not _recovery_requested(registry)
+        assert str(lease.disposition) == "given_up"
         assert not registry.has_pending_physical_owners()
-        del raised
+        assert _reports_of_the_store(logs) == [("session_operation.execution_lease_given_up", "error", "close", "unanswered")]
+        # Nothing was released: the row is this lease's until it runs out, and on SQLite it then frees the session.
+        fence = store.fence()
+        assert fence["released_at"] is None and fence["operation_id"] == lease.context.fence.operation_id
+        assert not registry.session_was_given_up(store.session_id)
+        # The store answers again and the lease has run out: the next start in the same session is served.
+        await asyncio.sleep(1.2)
+        again = await _start(execution_fixture, registry, store)
+        await again.close()
+        assert str(again.disposition) == "released"
 
 
-def _plant_a_look_nobody_answers(monkeypatch: pytest.MonkeyPatch) -> list[UUID]:
-    """Any look at the store after a lease statement gets no answer; the list names the sessions looked at."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statement", ["start", "close"])
+async def test_a_lease_given_up_without_an_answer_where_only_the_servers_end_frees_its_row_is_remembered_until_a_start_succeeds(
+    store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    """The store's rule is planted, as PostgreSQL has it. Whose the row is could not be read, so the session is remembered unseen."""
+    monkeypatch.setattr(SQLiteLocalSessionOperationAuthority, "expired_lease_frees_the_session", property(lambda _self: False))
+    async with _registry(execution_fixture) as registry:
+        lease = None if statement == "start" else await _start(execution_fixture, registry, store, lease_seconds=3)
+        store.answers_nobody = True
+        try:
+            if lease is None:
+                with pytest.raises(OperationalError):
+                    await _start(execution_fixture, registry, store, lease_seconds=3)
+            else:
+                try:
+                    await lease.close()
+                except BaseException as error:
+                    await _the_loop_has_run()
+                    _witness_all(execution_fixture, registry)
+                    pytest.fail(f"the close raised ({type(error).__name__}); recovery requested: {_recovery_requested(registry)}")
+            await _the_loop_has_run()
+        finally:
+            store.answers_nobody = False
+        recorded = list(registry._failures)
+        _witness_all(execution_fixture, registry)
+        assert recorded == []
+        assert not _recovery_requested(registry)
+        assert registry.session_was_given_up(store.session_id)
+        assert not registry.session_was_given_up(uuid4())
+        # Once this server holds the session again, the note is gone.
+        await asyncio.sleep(1.2)
+        again = await _start(execution_fixture, registry, store)
+        assert not registry.session_was_given_up(store.session_id)
+        await again.close()
+
+
+def _damage() -> ProgrammingError:
+    return ProgrammingError("session_operation_fences", {}, sqlite3.OperationalError("no such column: lease_token"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statement", ["start", "close"])
+async def test_an_answer_that_is_damage_beside_a_look_nobody_answers_is_recorded_as_before(
+    store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    """The statement was answered, and the answer is damage. A look without an answer can not say that only this lease is hit."""
+    looked_at = _plant_a_look_nobody_answers(monkeypatch)
+    store.refusal = _damage
+    async with _registry(execution_fixture) as registry:
+        if statement == "start":
+            store.refused["acquire"] = 1
+            with pytest.raises(ProgrammingError) as raised:
+                await _start(execution_fixture, registry, store)
+        else:
+            lease = await _start(execution_fixture, registry, store)
+            store.refused["release"] = 1
+            with pytest.raises(ProgrammingError) as raised:
+                await lease.close()
+        await _the_loop_has_run()
+        assert raised.value in store.planted
+        assert store.tries["acquire" if statement == "start" else "release"] == 1
+        assert looked_at == [store.session_id]
+        assert [failure for failure in registry._failures if failure is raised.value] == [raised.value]
+        assert _recovery_requested(registry)
+        _witness_all(execution_fixture, registry)
+        assert not registry.has_pending_physical_owners()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statement", ["start", "close"])
+async def test_a_look_that_is_answered_with_damage_is_recorded_as_before(
+    store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    """The statement got no answer, and the look was answered: with damage. That is no store that is merely away."""
+    looked_at = _plant_a_look_nobody_answers(monkeypatch, answer=_damage)
+    store.refusal = _no_answer
+    async with _registry(execution_fixture) as registry:
+        with capture_logs() as logs:
+            if statement == "start":
+                store.refused["acquire"] = 10**6
+                with pytest.raises(OperationalError) as raised:
+                    await _start(execution_fixture, registry, store, lease_seconds=3)
+            else:
+                lease = await _start(execution_fixture, registry, store, lease_seconds=3)
+                store.refused["release"] = 10**6
+                with pytest.raises(OperationalError) as raised:
+                    await lease.close()
+        store.refused.update(acquire=0, release=0)
+        await _the_loop_has_run()
+        assert raised.value in store.planted
+        assert looked_at == [store.session_id]
+        assert [failure for failure in registry._failures if failure is raised.value] == [raised.value]
+        assert _recovery_requested(registry)
+        assert [report[:2] for report in _reports_of_the_store(logs)] == [("session_operation.store_look_unanswered", "warning")]
+        _witness_all(execution_fixture, registry)
+        assert not registry.has_pending_physical_owners()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statement", ["start", "close"])
+async def test_an_answer_that_is_damage_while_the_store_can_be_read_gives_up_that_lease_only(
+    store: _Store, execution_fixture: ExecutionTestCustody, statement: str
+) -> None:
+    """Control of the case above: with a look that is answered, the same damage hits this lease alone, as before."""
+    store.refusal = _damage
+    async with _registry(execution_fixture) as registry:
+        with capture_logs() as logs:
+            if statement == "start":
+                store.refused["acquire"] = 1
+                with pytest.raises(ProgrammingError):
+                    await _start(execution_fixture, registry, store)
+            else:
+                lease = await _start(execution_fixture, registry, store)
+                store.refused["release"] = 1
+                await lease.close()
+                assert str(lease.disposition) == "given_up"
+        await _the_loop_has_run()
+        assert registry._failures == [] and not _recovery_requested(registry)
+        assert not registry.has_pending_physical_owners()
+        assert [report[:3] for report in _reports_of_the_store(logs)] == [
+            ("session_operation.execution_lease_given_up", "error", statement)
+        ]
+
+
+def _reports_of_the_store(logs: list[Any]) -> list[tuple[str, str, str, str]]:
+    """Every line about a given-up lease or a look without an answer: event, level, at which statement, what the look got."""
+    return [
+        (entry["event"], entry["log_level"], entry.get("at", ""), entry.get("look", ""))
+        for entry in logs
+        if entry["event"] in {"session_operation.execution_lease_given_up", "session_operation.store_look_unanswered"}
+    ]
+
+
+def _plant_a_look_nobody_answers(monkeypatch: pytest.MonkeyPatch, answer: Callable[[], Exception] = _no_answer) -> list[UUID]:
+    """Any look at the store after a lease statement gets no answer; the list names the sessions looked at.
+
+    With ``answer`` the look ends with that error instead.
+    """
     looked_at: list[UUID] = []
 
     def look(_self: object, session_id: UUID) -> None:
         looked_at.append(session_id)
-        raise _no_answer()
+        raise answer()
 
     monkeypatch.setattr(_SessionOperationAuthorityRepository, "unreleased_holder", look, raising=False)
     return looked_at
@@ -892,8 +1048,8 @@ async def test_a_visit_that_failed_and_whose_close_is_given_up_raises_the_visits
 
 async def _a_visit_and_its_close_that_no_statement_answers(
     store: _Store, custody: ExecutionTestCustody
-) -> tuple[BaseException, BaseException, bool]:
-    """The visit's error, what its close raised beside it, and whether the registry still holds the entry."""
+) -> tuple[BaseException, BaseException, bool, list[BaseException]]:
+    """The visit's error, what its close raised, whether the registry still holds the entry, and what it recorded."""
     from elspeth.web.execution.service import close_execute_lease_before_transfer
 
     async with _registry(custody) as registry:
@@ -901,33 +1057,36 @@ async def _a_visit_and_its_close_that_no_statement_answers(
         store.answers_nobody = True
         visit_error = _no_answer()
         try:
+            # As the visit does it: the close runs while the visit's error is on its way out.
             with pytest.raises(BaseException) as raised:
-                await close_execute_lease_before_transfer(lease, primary=visit_error)
+                try:
+                    raise visit_error
+                finally:
+                    await close_execute_lease_before_transfer(lease, primary=visit_error)
             await _the_loop_has_run()
         finally:
             store.answers_nobody = False
+        recorded = list(registry._failures)
         _witness_all(custody, registry)
-        return visit_error, raised.value, registry.has_pending_physical_owners()
+        return visit_error, raised.value, registry.has_pending_physical_owners(), recorded
 
 
 @pytest.mark.asyncio
-async def test_a_visit_and_its_close_that_no_statement_answers_raise_both_errors_and_leave_no_entry(
+async def test_a_visit_and_its_close_that_no_statement_answers_raise_the_visits_own_error_only(
     store: _Store, execution_fixture: ExecutionTestCustody
 ) -> None:
-    """The look at the store gets no answer either, so the close is a recorded failure and its entry leaves the registry."""
-    visit_error, raised, entries_left = await _a_visit_and_its_close_that_no_statement_answers(store, execution_fixture)
-    leaves = execution_custody._leaves(raised)
-    assert visit_error in leaves and len(leaves) == 2
-    assert all(type(leaf) is OperationalError for leaf in leaves)
+    """The look at the store gets no answer either: the lease is given up, and the close puts no error beside the visit's."""
+    visit_error, raised, entries_left, recorded = await _a_visit_and_its_close_that_no_statement_answers(store, execution_fixture)
+    assert raised is visit_error, f"the close put its own error beside the visit's: {raised!r}"
+    assert recorded == []
     assert not entries_left
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="needs the recovery pass's rule for a group of errors, which another branch brings")
 async def test_a_visit_and_its_close_that_both_get_no_answer_are_put_off_by_the_recovery_pass(
     store: _Store, execution_fixture: ExecutionTestCustody
 ) -> None:
     from elspeth.web.execution.recovery import is_retryable_recovery_failure
 
-    _visit_error, raised, _entries_left = await _a_visit_and_its_close_that_no_statement_answers(store, execution_fixture)
+    _visit_error, raised, _entries_left, _recorded = await _a_visit_and_its_close_that_no_statement_answers(store, execution_fixture)
     assert is_retryable_recovery_failure(raised), "a visit and its close that both got no answer are not put off"
