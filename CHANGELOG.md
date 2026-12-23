@@ -327,9 +327,12 @@ or an image.
   [OTLP exporter headers](docs/guides/telemetry.md#otlp-exporter), use gRPC
   text metadata names. Remove `-bin` entries and resolve duplicates that
   differ only in case.
-- **Expect addresses as given.** `fetch_url_final` and recorded request
-  addresses keep the query as given: `?q=a%20b` is no longer written as
-  `?q=a+b`.
+- **Expect addresses as given.** The record of a request and the recorded
+  `Location` and `Content-Location` headers keep an address as given, without
+  its fragment. The query is no longer written anew: `?q=a%20b` does not become
+  `?q=a+b`, and an unescaped `:`, `,` or `;`, a name without `=`, an empty `?`
+  and `&&` stay. An upper-case scheme stays too. `fetch_url_final` has the query
+  as given.
 - **Check URLs in input rows.** `web_scrape` and `blob_fetch` now reject
   malformed `url_field` values before DNS and route the row through
   `on_error` with cause `malformed_url`. Use `/` between path segments,
