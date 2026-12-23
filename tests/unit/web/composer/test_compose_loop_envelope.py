@@ -168,7 +168,11 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # keeping the 302 B headroom: a source rebind checks the options it keeps
 # against the new file (the skill's rebind paragraph, and one sentence in the
 # set_source_from_blob description). The turn count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 305_324
+# Rebaselined 2026-12-23 by the measured growth of the largest turn (+85 B,
+# 305,256 -> 305,341), keeping the 68 B headroom: the expression reference is
+# also named for LLM result_checks, in its tool description (+66 B) and in the
+# planner's prompt (+19 B). The turn count is unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 305_409
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;
