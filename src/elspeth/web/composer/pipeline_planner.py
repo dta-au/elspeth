@@ -104,7 +104,7 @@ from elspeth.web.composer.audit import (
     finish_arg_error,
 )
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
-from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads, require_bounded_text
+from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_tool_arguments, require_bounded_text
 from elspeth.web.composer.capability_skill import (
     PLANNER_DISCOVERY_TOOL_NAMES,
     PLANNER_RECOVERY_TOOL_NAMES,
@@ -1925,7 +1925,7 @@ def _parse_json_object(raw: object, *, label: str) -> Mapping[str, Any]:
     if type(raw) is not str or not raw.strip():
         raise _planner_error(f"{label} must be a non-empty JSON string", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     try:
-        parsed = bounded_json_loads(raw, label=label)
+        parsed = bounded_tool_arguments(raw, label=label)
     except (json.JSONDecodeError, JsonBoundaryError, TypeError, ValueError) as exc:
         raise _planner_error(f"{label} is not strict JSON", code=ComposerPlannerCode.MALFORMED_RESPONSE) from exc
     if type(parsed) is not dict:
