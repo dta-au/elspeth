@@ -112,6 +112,30 @@ async def test_a_row_the_store_cannot_hand_out_sets_only_its_own_run_aside(
 
 
 @pytest.mark.asyncio
+async def test_run_rows_without_a_valid_id_are_counted_once_and_hold_up_no_other_run(
+    stored: _Stored, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = stored.engine.raw_connection()
+    try:
+        raw.driver_connection.execute("PRAGMA foreign_keys = OFF")
+        changed = raw.driver_connection.execute("UPDATE runs SET id = 'private text' WHERE id = ?", (str(stored.broken.id),))
+        assert changed.rowcount == 1
+        raw.driver_connection.commit()
+        raw.driver_connection.execute("PRAGMA foreign_keys = ON")
+    finally:
+        raw.close()
+    passes = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 2
+    with capture_logs() as logs:
+        returned, ended, ended_with = await _run_periodic_passes(
+            monkeypatch, stored.coordinator, stored.sessions, stored.coordinator._execution, passes=passes
+        )
+    assert (returned, ended, ended_with) == ([frozenset()] * passes, False, None)
+    assert stored.visited == [str(stored.sound.id)] * passes
+    assert [entry["rows"] for entry in logs if entry["event"] == "run_recovery_rows_without_an_id"] == [1]
+    assert "private text" not in str(logs)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("table", "column", "key", "value", "error_type"), UNREADABLE[:2])
 async def test_a_run_outside_the_candidates_whose_row_cannot_be_handed_out_ends_no_pass(
     stored: _Stored, table: str, column: str, key: str, value: str, error_type: str

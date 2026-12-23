@@ -739,7 +739,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `recovery_task_cancelled` and stops; before, it went on without recovery.
 - A web server waits for a session database whose file cannot be read or opened
   for a moment, as it waits for a busy one. A row of one run that cannot be read
-  sets only that run aside.
+  sets only that run aside. A run row without a valid id is counted in the log
+  (`run_recovery_rows_without_an_id`) and holds up no other run.
 - An interrupted run whose recorded release or latest checkpoint fails its
   checks is now reported once as a damaged run (`run_recovery_record_damaged`).
   Only its own session waits, and the run continues by itself when the record is

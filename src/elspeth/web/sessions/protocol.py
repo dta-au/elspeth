@@ -1865,6 +1865,13 @@ class DamagedRunRecordError(AuditIntegrityError):
         super().__init__(f"The stored record of run {run_id} is damaged ({error_type})")
 
 
+class UnnamedRunRowError(AuditIntegrityError):
+    """A stored run row whose own run or session id is malformed, so that it belongs to no run that could be set aside."""
+
+    def __init__(self) -> None:
+        super().__init__("A stored run row carries a malformed run or session id")
+
+
 class RunAlreadyActiveError(Exception):
     """Raised when attempting to create a run while one is already active.
 
@@ -3717,8 +3724,8 @@ class SessionServiceProtocol(Protocol):
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None: ...
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
-        """Return the runs recovery has to visit; a run whose own row cannot be read is the error that names it."""
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]:
+        """Return the runs recovery has to visit; a run whose own row cannot be read is the error that names it, or that says it has no name."""
         ...
 
     async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:

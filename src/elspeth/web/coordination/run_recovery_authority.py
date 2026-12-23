@@ -33,6 +33,7 @@ from elspeth.web.sessions.protocol import (
     DamagedRunRecordError,
     RunRecord,
     SessionRunStatus,
+    UnnamedRunRowError,
 )
 
 
@@ -175,12 +176,15 @@ class RepositoryGlobalRunRecoveryAuthority:
             raise DamagedRunRecordError(run_id, error_type=type(failure).__name__) from failure
 
     @staticmethod
-    def _named(candidate: Row[Any], damage: DamagedRunRecordError) -> DamagedRunRecordError:
-        """The damage under the run's id in its one form; a malformed run or session id names no run and raises ``ValueError``."""
-        run_id, _session_id = str(UUID(candidate.id)), UUID(candidate.session_id)
+    def _named(candidate: Row[Any], damage: DamagedRunRecordError) -> DamagedRunRecordError | UnnamedRunRowError:
+        """The damage under the run's id in its one form, unless the run or session id is itself malformed and names no run."""
+        try:
+            run_id, _session_id = str(UUID(candidate.id)), UUID(candidate.session_id)
+        except ValueError:
+            return UnnamedRunRowError()
         return DamagedRunRecordError(run_id, error_type=damage.error_type)
 
-    def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
+    def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]:
         """Discover candidates without cancelling or claiming them.
 
         A caller must acquire fresh EXECUTE authority before projecting anything.
@@ -189,12 +193,12 @@ class RepositoryGlobalRunRecoveryAuthority:
         read takes its place in the result as the error that names it, so that
         one damaged row does not hide every other candidate. Only a store that
         gives no answer ends the discovery.
-        A row whose run or session id is itself malformed belongs to no run, and
-        its ``ValueError`` ends the discovery.
+        A row whose run or session id is itself malformed belongs to no run. It
+        takes its place as the error that says so, for the caller to count.
         """
         with self._engine.connect() as conn:
             candidates = conn.execute(select(runs_table.c.id, runs_table.c.session_id).where(_recoverable_run_predicate())).all()
-        result: list[RunRecord | DamagedRunRecordError] = []
+        result: list[RunRecord | DamagedRunRecordError | UnnamedRunRowError] = []
         for candidate in candidates:
             with locked_session_transaction(self._engine, candidate.session_id) as conn:
                 database_now = sessions_database_now(conn)

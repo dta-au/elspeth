@@ -84,6 +84,7 @@ from elspeth.web.sessions.protocol import (
     RunRecord,
     SessionOperationMutationTransaction,
     SessionRunStatus,
+    UnnamedRunRowError,
 )
 
 if TYPE_CHECKING:
@@ -778,6 +779,8 @@ class RunRecoveryCoordinator:
         self._damaged_runs: Mapping[str, str] = {}
         # The runs that the current pass has found damaged so far.
         self._found_damaged: set[str] = set()
+        # How many run rows without a valid id the last pass passed over.
+        self._unnamed_rows = 0
 
     async def recover(self, *, early: bool = False) -> frozenset[str]:
         """Visit every recoverable run; a failure at one run is that run's alone.
@@ -826,7 +829,9 @@ class RunRecoveryCoordinator:
         )
         # Read before the list: a run that a worker leaves open from here on is not forgotten by this pass.
         left_open = self._execution.get_left_open_runs()
-        candidates = await self._sessions.list_recoverable_run_records()
+        listed = await self._sessions.list_recoverable_run_records()
+        candidates = [entry for entry in listed if not isinstance(entry, UnnamedRunRowError)]
+        self._report_unnamed_rows(len(listed) - len(candidates))
         self._undecided_now = set()
         self._found_on_hold = {}
         self._found_damaged = set()
@@ -865,6 +870,14 @@ class RunRecoveryCoordinator:
         for run_id in self._on_hold.keys() - self._found_on_hold.keys() - self._keeps_logged_state:
             self._log_hold_ended(run_id, self._on_hold.pop(run_id))
         return frozenset(self._undecided_now)
+
+    def _report_unnamed_rows(self, rows: int) -> None:
+        """Say how many run rows carry no valid id, each time the number changes; never what they hold instead."""
+        if rows != self._unnamed_rows:
+            self._unnamed_rows = rows
+            slog.error(
+                "run_recovery_rows_without_an_id", rows=rows, operator_action="repair the ids of these run rows; none of them is recovered"
+            )
 
     def _leave_for_next_pass(self, run_id: str, failure: Exception) -> None:
         """Put a run that this pass could not finish on the list of runs on hold; log it when its cause is new."""

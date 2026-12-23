@@ -445,6 +445,7 @@ from elspeth.web.sessions.protocol import (
     TransitionResponseSettlement,
     TrustModeAutoCommitRevokedError,
     UnavailableCompositionStateVersion,
+    UnnamedRunRowError,
     decode_stored_composition_validation_errors,
     ordinary_proposal_rejected_payload,
     serialize_composition_validation_errors,
@@ -8431,9 +8432,9 @@ class SessionServiceImpl:
             ),
         )
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]:
         return cast(
-            "tuple[RunRecord | DamagedRunRecordError, ...]",
+            "tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]",
             await self._run_sync(
                 RepositoryGlobalRunRecoveryAuthority(self._engine).list_recoverable_run_records,
             ),
