@@ -6,6 +6,7 @@ from threading import Event, Lock
 
 from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.engine._tier_1_chain import raise_keeping_own_links
 
 
 class WorkAdmissionRefused(InterruptedError):
@@ -156,7 +157,9 @@ class CallerLatch:
                 with self._lock:
                     if self._refusal is None:
                         self._refusal = exc
-        raise self._refusal
+        # Asked while a row's own interruption is handled, the refusal would
+        # otherwise leave with that interruption in place of its own context.
+        raise_keeping_own_links(self._refusal)
 
     def raised(self, error: BaseException) -> bool:
         """Whether ``error`` is the caller's refusal itself."""

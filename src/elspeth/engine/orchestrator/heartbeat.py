@@ -80,6 +80,7 @@ from elspeth.contracts.coordination import (
 )
 from elspeth.contracts.errors import HeartbeatUnansweredError, RunWorkerEvictedError
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+from elspeth.engine._tier_1_chain import raise_keeping_own_links
 
 __all__ = ["RunHeartbeatThread"]
 
@@ -286,7 +287,9 @@ class RunHeartbeatThread:
         """
         failure = self.fatal_failure()
         if failure is not None:
-            raise failure
+            # The stored error is raised wherever the run asks, also while it
+            # handles another error: it leaves with its own context.
+            raise_keeping_own_links(failure)
 
     def fatal_failure(self) -> BaseException | None:
         """The fatal thread failure, if any, for an owner that only asks.
