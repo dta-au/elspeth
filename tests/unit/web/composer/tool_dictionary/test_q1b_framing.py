@@ -19,6 +19,7 @@ from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.web.composer import pipeline_planner, tool_batch
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, SurfaceCapability, eligibility_for
 from elspeth.web.composer.tool_dictionary.floor import assess_floor, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import resolve_owner
@@ -128,7 +129,7 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
 
     initial, retry, final = requests
     dispatch.assert_called_once()
-    assert dispatch.call_args.args[:2] == (name, {})
+    assert dispatch.call_args.args[:2] == (name, ReceivedToolArguments({}))
     assert result.state == before
     for request, call in zip(requests, result.llm_calls, strict=True):
         assert call.status is ComposerLLMCallStatus.SUCCESS
@@ -232,7 +233,7 @@ async def _planner(
         assert not recorder.invocations
     else:
         dispatch.assert_called_once()
-        assert dispatch.call_args.args[:2] == (name, {})
+        assert dispatch.call_args.args[:2] == (name, ReceivedToolArguments({}))
         _, corrected, terminal = recorder.planner_attempts
         assert corrected.selected_tools == (name,) and corrected.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED
         assert corrected.to_dict()["requested_information"] == ["expression.grammar" if name == _GRAMMAR else "pipeline.full"]

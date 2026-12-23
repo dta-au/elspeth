@@ -15,6 +15,7 @@ import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.core.canonical import canonical_json
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.sessions.routes.composer import proposals
@@ -62,7 +63,7 @@ def test_seeded_invalid_metadata_terminalizes_once(tmp_path: Path, monkeypatch: 
         dispatches = []
         execute = proposals.execute_tool
 
-        def observe(name: str, received: dict[str, Any], *args: Any, **kwargs: Any) -> ToolResult:
+        def observe(name: str, received: ReceivedToolArguments, *args: Any, **kwargs: Any) -> ToolResult:
             dispatches.append((name, received))
             return execute(name, received, *args, **kwargs)
 
@@ -97,7 +98,7 @@ def test_seeded_invalid_metadata_terminalizes_once(tmp_path: Path, monkeypatch: 
         ]
 
         def assert_rejected() -> None:
-            assert dispatches == [("set_metadata", arguments)]
+            assert dispatches == [("set_metadata", ReceivedToolArguments(arguments))]
             stored = asyncio.run(sessions.get_authoritative_composition_proposal(session_id=sid, proposal_id=row.id))
             assert stored.row.status == "rejected" and stored.row.committed_state_id is None
             assert stored.row.arguments_json == row.arguments_json
