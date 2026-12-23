@@ -245,17 +245,15 @@ class _Run:
             ).scalars()
             return [json.loads(detail)["reason"] for detail in details]
 
-    def failed_attempts(self, token_id: str) -> int:
+    def nodes_with_a_state(self, token_id: str) -> set[str]:
+        """The nodes that hold a state of this token, whatever its status."""
         with self.db.engine.connect() as conn:
-            return len(
-                conn.execute(
-                    select(node_states_table.c.state_id).where(
-                        node_states_table.c.run_id == self.run_id,
-                        node_states_table.c.token_id == token_id,
-                        node_states_table.c.status == "failed",
-                    )
-                ).all()
-            )
+            nodes = conn.execute(
+                select(node_states_table.c.node_id).where(
+                    node_states_table.c.run_id == self.run_id, node_states_table.c.token_id == token_id
+                )
+            ).scalars()
+            return set(nodes)
 
 
 @pytest.fixture
@@ -321,6 +319,12 @@ def test_a_hosts_stop_hands_the_row_in_work_back_and_the_next_process_finishes_i
     assert run.completed_outcomes() == {run.token_of_row(0): 1}
     assert run.row_error_reasons() == []
     assert run.work_item_status(token_id) == "failed"
+    # A node that the row never entered holds no record of it.
+    entered = run.nodes_with_a_state(token_id)
+    assert [node for node in entered if "first_of_the_stretch" in node]
+    assert [node for node in entered if "third_of_the_stretch" in node] == []
+    if place.node == "first":
+        assert [node for node in entered if "second_of_the_stretch" in node] == []
     assert host.asked > 0
     assert (stopped.rows_processed, stopped.rows_succeeded, stopped.rows_failed, stopped.rows_routed_failure) == (
         (2, 1, 0, 0) if the_run_is == "fresh" else (1, 0, 0, 0)

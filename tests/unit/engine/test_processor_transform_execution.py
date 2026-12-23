@@ -2244,6 +2244,28 @@ class TestAHostsStopWithoutARetryManager:
                 claim_progress=ClaimProgress.UNSTARTED,
             )
 
+    def test_a_claim_in_work_that_meets_the_stop_before_its_next_node_leaves_no_record_there(self) -> None:
+        processor, ctx = self._stopped(StopCause.HOST)
+
+        with (
+            patch.object(
+                processor._transform_executor,
+                "execute_transform",
+                side_effect=self._the_stop_arrives_then(ctx, WorkAdmissionRefused("not admitted")),
+            ),
+            patch.object(processor, "_record_pre_attempt_shutdown_state") as recorded,
+            pytest.raises(StartedWorkHandedBack),
+        ):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        recorded.assert_not_called()
+
     @pytest.mark.parametrize("cause", [StopCause.USER, None])
     def test_a_users_stop_at_the_same_place_still_fails_the_row(self, cause: StopCause | None) -> None:
         processor, ctx = self._stopped(cause)
