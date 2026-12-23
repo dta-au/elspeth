@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
-from sqlalchemy import Connection, create_engine, event, literal, literal_column, make_url, select
+from sqlalchemy import Connection, create_engine, event, literal, make_url, select
 from tests.helpers.postgres_target import postgres_test_target, provisioned_postgres_url
 from tests.unit.core.payload_ledger.test_durability import _INSERT, create_cases, exact_readback
 
@@ -169,21 +169,19 @@ def test_the_profile_is_read_from_the_server_catalog(plain: str) -> None:
         for shadow in shadows:
             admin.execute(f"CREATE FUNCTION other.{shadow}")
         admin.execute("SET search_path = other, pg_catalog")
-        for (name, expression), value in zip(durability.POSTGRES_DURABILITY_COLUMNS, expected, strict=True):
-            assert admin.execute(f"SELECT {expression}").fetchone() == (value,)
-            # Control: without its schema the same expression finds the other function.
-            assert admin.execute(f"SELECT {expression.replace('pg_catalog.', '')}").fetchone() != (value,), name
         assert admin.execute(durability.POSTGRES_DURABILITY_SQL).fetchone() == expected
+        # Control: without its schema every column finds one of the other functions.
+        found = admin.execute(durability.POSTGRES_DURABILITY_SQL.replace("pg_catalog.", "")).fetchone()
+        assert found == ("other", "other", "other", "other", True, True)
 
 
 @pytest.mark.parametrize("recognised", [True, False])
 def test_the_profile_columns_serve_a_larger_statement(cluster: str, recognised: bool) -> None:
     """A read that also needs the route can select the same columns, with the same value types."""
     engine = create_engine(_database(cluster, marker=recognised))
-    columns = (literal_column(expression).label(name) for name, expression in durability.POSTGRES_DURABILITY_COLUMNS)
     try:
         with engine.connect() as conn:
-            row = conn.execute(select(literal(1).label("one"), *columns)).one()
+            row = conn.execute(select(literal(1).label("one"), *durability.POSTGRES_DURABILITY_COLUMNS)).one()
             assert tuple(row)[1:] == tuple(conn.exec_driver_sql(durability.POSTGRES_DURABILITY_SQL).one())
             assert row.aurora is recognised
     finally:

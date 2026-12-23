@@ -619,7 +619,7 @@ def withdraw_closure_on(conn: Connection, binding: PayloadBinding, plan: Closure
         return _save(conn, plan, _withdraw(plan))
 
 
-def _release(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, limit: int) -> ClosurePlan:
+def _release_page(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, limit: int) -> ClosurePlan:
     from elspeth.core.payload_ledger.issuance import return_page_on
 
     remaining = limit
@@ -933,7 +933,7 @@ def advance_closure_on(conn: Connection, binding: PayloadBinding, plan: ClosureP
         elif plan.state is PayloadWorkState.FROZEN:
             updated = _verify(conn, binding, plan, limit)
         elif plan.state is PayloadWorkState.WITHDRAWING:
-            updated = _release(conn, binding, plan, limit)
+            updated = _release_page(conn, binding, plan, limit)
         else:
             raise PayloadClosureError("Expected a closure in preparation or withdrawal")
         return _save(conn, plan, updated)

@@ -1,5 +1,6 @@
 """A stable payload operation returns only after exact, independent confirmation."""
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -9,13 +10,16 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import Connection, event
+from sqlalchemy import Connection, event, select
+from sqlalchemy.dialects import postgresql
 
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, LeaseDeadlineExpiredError, record_issued_deadline
 from elspeth.core.payload_ledger import arbitration
 from elspeth.core.payload_ledger.durability import (
+    POSTGRES_DURABILITY_COLUMNS,
+    POSTGRES_DURABILITY_SQL,
     PayloadCommitUnknown,
     PayloadDurabilityError,
     _CommitRoute,
@@ -390,6 +394,12 @@ def test_postgres_refusal_names_the_setting_and_value(settings: tuple[object, ..
     assert requirement.startswith("Landscape database cannot confirm durable commits: ")
     assert named in requirement
     assert "Commit requirements" in observed
+
+
+def test_the_fixed_profile_statement_selects_exactly_the_shared_columns() -> None:
+    compiled = select(*POSTGRES_DURABILITY_COLUMNS).compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    assert " ".join(str(compiled).split()) == POSTGRES_DURABILITY_SQL
+    assert re.findall(r"(?<!pg_catalog\.)\b\w+\(", POSTGRES_DURABILITY_SQL.replace("'pg_catalog.aurora_version()'", "''")) == []
 
 
 def test_postgres_refusal_lists_every_failed_setting_and_the_whole_profile() -> None:

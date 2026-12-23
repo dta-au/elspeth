@@ -841,7 +841,7 @@ def held_reservations_on(
     )
 
 
-def _restore(conn: Connection, reservation: Reservation, disposition_id: str, now: datetime) -> None:
+def _return_member(conn: Connection, reservation: Reservation, disposition_id: str, now: datetime) -> None:
     """Give one held member back in the state it was reserved from."""
     key, binding = reservation.member, reservation.epoch.binding
     state = PayloadDigestState.ACTIVE if reservation.origin is PayloadReservationOrigin.ACTIVE else PayloadDigestState.DELETED
@@ -875,7 +875,7 @@ def _return_unissued(conn: Connection, reservation: Reservation, close_id: str, 
         or conn.scalar(select(permits.c.issuance_id).where(_member_key(permits, binding, key)).limit(1)) is not None
     ):
         raise PayloadIssuanceError("Only a never-issued singleton may be returned")
-    _restore(conn, reservation, close_id, now)
+    _return_member(conn, reservation, close_id, now)
     if plan["kind"] == PayloadWorkKind.PURGE:
         _require_change(
             conn.execute(
@@ -945,7 +945,7 @@ def return_page_on(conn: Connection, binding: PayloadBinding, *, work_id: str, v
         raise PayloadIssuanceError("Content with an earlier permit requires its verified file")
     now = read_landscape_decision_time(conn)
     for reservation in page:
-        _restore(conn, reservation, work_id, now)
+        _return_member(conn, reservation, work_id, now)
 
 
 def close_epoch_on(conn: Connection, binding: PayloadBinding, joined: JoinedIssuer, *, close_id: str) -> None:

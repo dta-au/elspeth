@@ -859,7 +859,10 @@ _EXPECTED_DML_COUNT = 257
 # decision provenance together with the outcome. The write set is unchanged.
 # _adopt_committed_losses is the one new site. _transition_on also keeps the row of
 # a failed item whose children still need their work; same fenced update.
-_EXPECTED_DML_INVENTORY_SHA256 = "02e3651afe033f23c73c99a0f3fba8e490ee546755329da2468e2640c036fe7e"
+# Returning reserved payloads before a refused purge moves four payload statements into
+# shared helpers: closure._unassign_seed and issuance._return_member. Same 257 sites and
+# write set; only the reservation update's disposition value has another name.
+_EXPECTED_DML_INVENTORY_SHA256 = "e4acaba918d2f0e6c6c29c124827fbffe90beb8a56b0b06ba963228a0590b133"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1249,7 +1252,9 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f
 # An item outcome writes its member losses inside its own fenced transaction:
 # record_token_outcome -> record_group_losses. The close of that claim marks such
 # a loss adopted: record_group_losses -> _adopt_committed_losses. Two arrivals.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 247
+# Returning reserved payloads adds eight payload helper edges (closure: _save and
+# _unassign_seed, issuance: _return_member) and replaces three.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 252
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1278,7 +1283,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 247
 # and so for seal and abort). Same helpers, same call fingerprints, same number of edges;
 # measured on the merge against an archive of the integration line, whose digest matched
 # the value it pinned (4cd17bd5…).
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "8dc0c82475338103b3432249e8a25fff33638bbe187a400b988f15bd0bdfe4a2"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "bef8960e9b46cab0251ae711a3df4aa46c78c59c719a0f755894ba47c92d2499"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -18266,7 +18271,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # they were, and a failure at or after the commit is still never repeated.
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
-    _PAYLOAD_DURABILITY_PATH: "4327d4fdbea758b5c60a85d6d652e450470ebc0843b3abd73ba31bfa3af9a72a",
+    _PAYLOAD_DURABILITY_PATH: "0a4bac89342dd89fc2e574b822b83698a797dc2e620d50aaa0c8ffae9edb5c50",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation

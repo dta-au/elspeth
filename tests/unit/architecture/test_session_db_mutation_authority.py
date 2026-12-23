@@ -10826,7 +10826,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     # loop in _confirm, and again when durable_phase was added
                     # beside it. _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "e52f933423271ddb643f05f9f8b744f02ce9fff70146c4b32971c8e6e2669ea6"
+                    == "d76e391ced5a633a73e6ab81cdc95ad242eec4a698495e4a28d5db54233545a9"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -18176,7 +18176,11 @@ def test_enrollment_read_requires_both_reviewed_helpers(tmp_path: Path) -> None:
     assert live[0].authority is None and not live[0].connection_escape
 
     for path, marker, replacement in (
-        (durability, 'POSTGRES_DURABILITY_SQL = "SELECT "', 'POSTGRES_DURABILITY_SQL = "DELETE FROM sessions RETURNING "'),
+        (
+            durability,
+            "SELECT pg_catalog.current_setting('fsync')",
+            "DELETE FROM sessions RETURNING pg_catalog.current_setting('fsync')",
+        ),
         (durability, "if driver.autocommit is not False:", "if store(driver):"),
         (schema, "return _connection_target_is_empty(bind)", "return store(bind)"),
         (schema, "SELECT 1 FROM pg_catalog.pg_namespace", "DELETE FROM sessions"),
