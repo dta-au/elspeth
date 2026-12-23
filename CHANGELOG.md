@@ -519,6 +519,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   only the requested JSON document or event stream. Verbose messages,
   `.env` warnings and console telemetry go to stderr, even when the console
   exporter selects stdout. Keep the two streams separate when parsing events.
+  With `--format json`, log records on stderr are JSON objects too, one per
+  line, as with `--json-logs`. Read stderr by line: an error event has `event`
+  and no `level`, and a log record always has `level`. The
+  `export_resume_refused` event is now one line, as every other error event.
+  Logs of a `--json` report stay text.
 - The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
 - A Composer tool effect receipt is settled only by the validated settlement path, which writes a settled marker in the same transaction. Readiness reports a receipt as settled only from that marker, and full export verifies it.
 - Composer private diagnostic evidence is written only through the typed evidence path and is located by its tool call. A diagnostic-evidence envelope from any other writer is refused with an audit integrity error.
@@ -610,7 +615,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   asks for it again for up to the run liveness window (80 seconds), where
   it used to fail after one 5-second wait. Nothing of the write has run
   while it waits, and a writer whose authority ended during the wait is
-  still refused by its fence. The first refusal is logged once as a warning,
+  still refused by its fence. The first refusal is logged once as a warning
+  (a separate JSON log record on stderr with `--format json`),
   and the error at the end of the window says how long the write waited and
   what to check before a resume. The heartbeat of a run, best-effort
   coordination events and the web sign-in audit keep the single 5-second
