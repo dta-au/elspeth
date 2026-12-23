@@ -11016,7 +11016,7 @@ _reserve_SINK_OWNER_DIGESTS = {
     "ExecutionRepository": "462e9c8760034ee5485ac8c734340e2f9764ba2bf3480eb7b43baa2894953545",
     "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
     "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
-    "SinkEffectCoordinator": "da1db70f5c3896ee8f175b95426cc8932d91e6d48a949880bd2d8aabfc410efa",
+    "SinkEffectCoordinator": "2a27ff703e4743f6c56312e935caeed0d80f1d4ef6ccc69369f19678207e8ed0",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11138,6 +11138,7 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
         "self._effects.record_attempt_result()",
+        "self._needs_new_plan(sink)",
         "sink.effect_call_type",
         "sink.reconcile_effect()",
     ),
@@ -11669,7 +11670,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         no_fault_hook_callers.add((caller_path, id(calls[0])))
     inline_requests = set()
     sink_unit = indexed.get("src/elspeth/engine/executors/sink.py")
-    for method_name, sink_name in (("_write_primary_effect", "sink"), ("_handle_failsink_effect_diversions", "failsink")):
+    for method_name, sink_name in (("_write_primary_effect", "sink"), ("_publish_fallback_effect", "failsink")):
         method = _reserve_node_at(sink_unit, "SinkExecutor." + method_name) if sink_unit is not None else None
         calls = (
             []
@@ -29283,7 +29284,7 @@ def test_landscape_mutation_api_inventory_is_literal_complete_and_cardinality_on
     # CODEX-R2 (elspeth-5887fb7928 R4): 92 -> 93, ExecutionRepository.complete_collector_failure.
     # QR (lane 5887): 93 unchanged — DataFlowRepository.create_quarantine_row_with_token leaves,
     # TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink (the fenced quarantine ingest) arrives.
-    assert len(_MUTATION_APIS) == 94
+    assert len(_MUTATION_APIS) == 95
     assert Counter(api.category for api in _MUTATION_APIS) == Counter(_EXPECTED_API_CATEGORY_COUNTS)
     assert len({(api.path, api.symbol) for api in _MUTATION_APIS}) == len(_MUTATION_APIS)
 

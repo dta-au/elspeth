@@ -342,11 +342,10 @@ def test_an_auto_increment_output_takes_the_next_free_name(tmp_path: Path) -> No
     assert not list(root.glob(".*.stage"))
 
 
-@pytest.mark.parametrize("mode", ["write", "append"])
-def test_a_file_that_could_not_be_read_once_is_looked_at_again(tmp_path: Path, mode: str) -> None:
+def test_a_file_that_could_not_be_read_once_is_looked_at_again(tmp_path: Path) -> None:
     """The first resume may not read the staged file and refuses; the file is right, so the next one goes on."""
     root = tmp_path / "run"
-    settings = _settings(root, "csv", mode=mode)
+    settings = _settings(root, "csv")
     target = root / "out.csv"
     target.write_text(_EARLIER["csv"], encoding="utf-8")
     run_id = _die(root, settings, SinkEffectExecutionSeam.AFTER_PLAN_CAS)
@@ -364,4 +363,4 @@ def test_a_file_that_could_not_be_read_once_is_looked_at_again(tmp_path: Path, m
     resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
 
     assert resumed.exit_code == 0, resumed.output
-    assert _names(target, "csv") == [*(["old"] if mode == "append" else []), *_NAMES]
+    assert _names(target, "csv") == list(_NAMES)

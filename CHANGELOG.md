@@ -591,8 +591,6 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   that file was changed, removed or put back after the run was cut. It no longer
   refuses, and it no longer reports rows as written when an earlier file with
   the same content was removed.
-- A resume looks at an output's file again when an earlier resume could not read
-  it.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

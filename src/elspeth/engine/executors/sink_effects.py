@@ -837,7 +837,7 @@ class SinkEffectCoordinator:
             return result
         member_ordinals = frozenset(member.ordinal for member in request.finalization_members)
         reconciliation, reconcile_attempt_id = self._reconcile(
-            plan, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
+            effect, plan, request, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
         )
         if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
             if not self._needs_new_plan(effect, plan, request, sink):
@@ -1789,17 +1789,20 @@ class SinkEffectCoordinator:
             raise
 
     @staticmethod
-    def _is_applied(attempt: SinkEffectAttempt) -> bool:
+    def _reconcile_verdict(attempt: SinkEffectAttempt) -> SinkEffectReconcileKind | None:
+        """What a reconciliation answered, or None for any other attempt."""
         if attempt.action is not SinkEffectAttemptAction.RECONCILE or attempt.evidence_json is None:
-            return False
+            return None
         if attempt.state is not SinkEffectAttemptState.RETURNED:
-            return False
+            return None
         result = decode_sink_effect_returned_result(SinkEffectAttemptAction.RECONCILE, attempt.evidence_json)
-        return type(result) is SinkEffectReconcileResult and result.kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR
+        return result.kind if type(result) is SinkEffectReconcileResult else None
 
     def _reconcile(
         self,
+        effect: SinkEffect,
         plan: SinkEffectPlan,
+        request: SinkEffectExecutionRequest,
         sink: _SinkEffectAdapter,
         ctx: RestrictedSinkEffectContext,
         lease: SinkEffectLease,
@@ -1815,10 +1818,18 @@ class SinkEffectCoordinator:
             action=SinkEffectAttemptAction.COMMIT,
             state=SinkEffectAttemptState.RESPONSE_LOST,
         )
-        # Only an exact application is final. A target that could not be read or
-        # did not fit then, or that was still untouched, may differ by now.
+        # A target found untouched may differ by now, so that answer is never
+        # reused. A target that contradicted the plan keeps the write refused,
+        # except where the plan provably was not published and its sink may
+        # replace whatever the target holds.
+        verdicts = [(attempt, self._reconcile_verdict(attempt)) for attempt in attempts]
+        standing = {SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR, SinkEffectReconcileKind.UNKNOWN}
+        if any(verdict is SinkEffectReconcileKind.UNKNOWN for _attempt, verdict in verdicts) and self._needs_new_plan(
+            effect, plan, request, sink
+        ):
+            standing.remove(SinkEffectReconcileKind.UNKNOWN)
         returned = self._returned_attempt(
-            [attempt for attempt in attempts if self._is_applied(attempt)],
+            [attempt for attempt, verdict in verdicts if verdict in standing],
             action=SinkEffectAttemptAction.RECONCILE,
             request_hash=request_hash,
             started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
