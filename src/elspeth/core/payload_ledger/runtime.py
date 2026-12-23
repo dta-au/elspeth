@@ -402,10 +402,11 @@ class RunPayloadStore:
             if index == len(pin.members) or pin.members[index].sha256 != key:
                 return
             page = (pin.members[index],)
-            self._check(
-                deadline,
-                lambda conn: require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=page),
-            )
+
+            def require_member(conn: Connection) -> None:
+                require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=page)
+
+            self._check(deadline, require_member)
             return
 
         def require_pin(conn: Connection) -> None:

@@ -11728,7 +11728,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "6301530e14d9bbdc467a16c820ace3ab725df7d865de0e9a586e73e36107fad2",
+            "e499dcf1b668acda6deecd7115493d28676ebefd982087721e1b7a34b56a07a5",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -16153,7 +16153,10 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # its transaction begins. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Engines report the state of a refused psycopg2 connect, and an SQLite error without a result
     # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "988b26e29ecb9b25a04330db27c8554a74ba41b06633430adbf12db208cd44d6",
+    # A run at work asks for a busy write lock as long as it is held, engines probe a silent
+    # server, and two index names of the work queue changed. Locked EMPTY admission, occupancy
+    # and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "6de692c5f23f0f1d268162fba42f905b18b6b28d7c7951b594f45d1a97e9871c",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -23182,7 +23185,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._save_miss"): (
         "durable_phase",
-        "cf760e48531e5585c6fc89a5143ddb15c8c67aa9f60b4e1d1aba71543e73376b",
+        "26e8fd5db6fa588a6ca0c36f74bee6b6e9082ecc55a46ca345aafd6d21900f39",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "_save_rejection"): (
         "durable_phase",

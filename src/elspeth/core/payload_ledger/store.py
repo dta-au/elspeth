@@ -394,11 +394,11 @@ class LedgerStore:
             self._save_miss(sealed, observation, deadline)
 
     def _save_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation, deadline: OperationDeadline) -> None:
-        def observe(conn: Connection) -> None:
+        def record(conn: Connection) -> None:
             self._authorize(conn)
             discrepancy.observe_on(conn, self.binding, sealed, observation)
 
-        def observed(conn: Connection, _done: None) -> bool:
+        def recorded(conn: Connection, _done: None) -> bool:
             return discrepancy.matches_observation_on(conn, self.binding, observation)
 
         durable_phase(
@@ -406,6 +406,6 @@ class LedgerStore:
             deadline,
             "settle",
             transaction=partial(_transaction, self.db, self.limits, deadline),
-            body=observe,
-            confirm=observed,
+            body=record,
+            confirm=recorded,
         )

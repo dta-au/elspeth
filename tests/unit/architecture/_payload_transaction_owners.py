@@ -187,7 +187,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     # ``_phase_owner`` proves that form. Their routes are unchanged.
     "store.LedgerStore._abort": ("e810114645a616fce7b590bf", ("discrepancy.observe_on", "attempts.abort_on")),
     "store.LedgerStore._claim": ("f08d659ef047ed615eccd553", ("attempts.claim_on",)),
-    "store.LedgerStore._save_miss": ("cf760e48531e5585c6fc89a5", ("discrepancy.observe_on",)),
+    "store.LedgerStore._save_miss": ("26e8fd5db6fa588a6ca0c36f", ("discrepancy.observe_on",)),
     "store.LedgerStore._seal": ("4a2d36b4f848d40e35d46b4d", ("attempts.seal_on", "discrepancy.record_repair_on")),
 }
 
