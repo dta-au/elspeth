@@ -3240,7 +3240,8 @@ class _ClockScanner(ast.NodeVisitor):
                 "select(token_work_items_table).where(items.run_id == run_id)",
                 "query.where(undecided_failed_work_clause())",
                 "query.where(items.status == TokenWorkStatus.LEASED.value, items.pending_sink_name.is_(None), "
-                "items.lease_owner.is_distinct_from(expired_peer_of), items.lease_expires_at < read_landscape_decision_time(conn))",
+                "items.lease_owner.is_distinct_from(expired_peer_of), "
+                "lease_ended_clause(read_landscape_decision_time(conn), read_departed_holders(conn, run_id=run_id)))",
                 "conn.execute(query)",
             )
             clause = "undecided_failed_work_clause"

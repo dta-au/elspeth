@@ -151,6 +151,10 @@ class SchedulerQuiescencePort(RunIdentityPort, Protocol):
         """Measure the work the run still owes."""
         ...
 
+    def seconds_until_open_write_rows_are_free(self) -> float | None:
+        """Time left on another worker's last lease of a row of an unfinished output write, or None."""
+        ...
+
     def peer_claim_deadlines(self) -> Mapping[str, datetime]:
         """Lease deadlines of the producer claims peers hold, by work item id."""
         ...

@@ -77,15 +77,34 @@ meanings:
 
 A dead worker is one whose **run heartbeat** has expired. A worker stuck in a
 long LLM call is *slow*, not dead: its item lease may expire while its run
-heartbeat stays live. `recover_expired_leases` therefore reaps an expired item
-lease only when **both signals are stale** — the lease has expired **and** the
-owner's `run_workers` row is absent, `evicted`, `departed`, or `active` but
-heartbeat-expired past a grace window — **or** the lease has been expired
-longer than the hard stall budget (`item_stall_budget_seconds`, default
-`600s` = 2 × the 300s item lease). The stall-budget arm covers the
-heartbeat-thread-alive-but-drain-wedged pathology and writes a `worker_stalled`
-coordination event in the same transaction as the attempt rotation, so the
-rotation is reconstructable from the ledger.
+heartbeat stays live. While the owner has not left the run,
+`recover_expired_leases` therefore reaps an expired item lease only when
+**both signals are stale** — the lease has expired **and** the owner's
+`run_workers` row is absent, or `active` but heartbeat-expired past a grace
+window — **or** the lease has been expired longer than the hard stall budget
+(`item_stall_budget_seconds`, default `600s` = 2 × the 300s item lease). The
+stall-budget arm covers the heartbeat-thread-alive-but-drain-wedged pathology
+and writes a `worker_stalled` coordination event in the same transaction as
+the attempt rotation, so the rotation is reconstructable from the ledger.
+
+A worker that has **left the run** (`run_workers.status` is `departed` or
+`evicted`) never becomes active again and can no longer write, so its item
+leases end with its membership, whatever time is left on them. A leader that
+ends with an error departs together with its seat, and a resume that takes the
+seat of a dead leader evicts it. The first sweep of the next leader therefore
+returns every row the former leader held, and a retry does not wait for them.
+
+An output write that is not finished can only be finished with all of its rows.
+If the registration of the worker that holds some of them is missing, a resume
+waits at its start until the time of those leases has run out, and then goes
+on with all rows. It logs this once, with the longest time it can take:
+
+```text
+The resume waits for rows of a worker that has ended, because an output write needs all of its rows. It waits for at most 240 s.
+```
+
+A stop request ends this wait. The rows that a joined worker processes neither
+start nor extend it.
 
 In N>1, `recover_expired_leases` is **leader-only and epoch-fenced**
 (`scheduler/leases.py:439`, reached through the `scheduler_repository.py:380`
@@ -219,7 +238,8 @@ sqlite3 <DB> "
 "
 ```
 
-Any row returned is a candidate for `recover_expired_leases`. Note the
+Any row returned is a candidate for `recover_expired_leases`, as is any
+`leased` row whose owner is `departed` or `evicted` in `run_workers`. Note the
 `lease_owner` values — if all expired leases belong to a single
 `worker:<run_id>:<uuid>`, that worker is dead. If they span multiple owners,
 multiple workers died (or are partitioned from the database). **At N>1,
@@ -251,8 +271,8 @@ fields.
 
 The supported recovery path is `elspeth resume`. The resume command starts
 a fresh leader `RowProcessor` whose drain loop calls `recover_expired_leases`
-on every iteration; expired leases owned by dead/evicted/departed workers (or
-past the stall budget) are reaped automatically.
+on every iteration; every lease of an evicted or departed worker, and expired
+leases of dead workers (or past the stall budget), are reaped automatically.
 
 ```bash
 elspeth resume <RUN_ID>          # Dry run — check resume readiness

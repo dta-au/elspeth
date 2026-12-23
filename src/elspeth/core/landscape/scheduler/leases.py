@@ -41,6 +41,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     record_coordination_event,
     record_coordination_events,
 )
+from elspeth.core.landscape.scheduler.ended_leases import lease_ended_clause, read_departed_holders
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.fencing import (
     fenced_write,
@@ -536,15 +537,23 @@ class SchedulerLeaseRepository:
         grace_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
         stall_budget_seconds: float = DEFAULT_ITEM_STALL_BUDGET_SECONDS,
     ) -> int:
-        """Return expired LEASED work to READY under current leader authority.
+        """Return LEASED work whose lease has ended to READY under current leader authority.
 
         ``coordination_token`` (ADR-030 §C.4 row 8): the repair sweep is a
         LEADER verb — the verify-and-extend epoch fence runs as the first
         statement of the transaction so a deposed leader cannot rotate
         attempts under the new one.
 
-        **Liveness-aware reap (slice 4, §A.5/§C.1):** An expired item lease is
-        reapable ONLY under one of two conditions:
+        **A holder that left the run:** a lease also ends when its holder's
+        ``run_workers`` row is ``departed`` or ``evicted``, whatever time is
+        left on it (``ended_leases.read_departed_holders``). A leader that ends
+        with an error departs with its seat, and a resume that takes the seat
+        of a dead leader evicts it, so the next leader's first sweep returns
+        every row that leader held, never a part of them.
+
+        **Liveness-aware reap (slice 4, §A.5/§C.1):** While its holder has not
+        left the run, an expired item lease is reapable ONLY under one of two
+        conditions:
 
         1. ``owner_registry_dead`` — the ``run_workers`` row for the lease
            owner is ABSENT, has status IN ('evicted','departed'), or has
@@ -625,7 +634,7 @@ class SchedulerLeaseRepository:
         #    the per-row UPDATE, a peer reaper may have already returned the
         #    row to PENDING_SINK and a peer claimant may have leased it
         #    again with a fresh ``lease_expires_at``. Without the
-        #    ``lease_expires_at < database_now`` predicate on the UPDATE, the caller
+        #    ``lease_ended_clause`` predicate on the UPDATE, the caller
         #    would clobber the peer's live lease. The READY-recovery branch
         #    is incidentally protected by ``work_item_id`` rotation at the
         #    next-attempt bump, but symmetry costs nothing and survives the
@@ -660,13 +669,15 @@ class SchedulerLeaseRepository:
         # Discovery only bounds this sweep's candidates. Rows that expire
         # after discovery are left to the next sweep. Owner liveness is not
         # filtered here: it may expire while this transaction waits for locks.
+        # A holder that left the run is known once and for good.
+        departed_holders = read_departed_holders(conn, run_id=run_id)
         discovery_now = read_landscape_decision_time(conn)
         candidates = (
             conn.execute(
                 select(token_work_items_table.c.work_item_id, token_work_items_table.c.lease_owner)
                 .where(token_work_items_table.c.run_id == run_id)
                 .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-                .where(token_work_items_table.c.lease_expires_at < discovery_now)
+                .where(lease_ended_clause(discovery_now, departed_holders))
                 .where(lease_owner_not_caller)
             )
             .mappings()
@@ -732,7 +743,7 @@ class SchedulerLeaseRepository:
                     .where(token_work_items_table.c.work_item_id.in_(chunk))
                     .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                     .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-                    .where(token_work_items_table.c.lease_expires_at < database_now)
+                    .where(lease_ended_clause(database_now, departed_holders))
                     .where(lease_owner_not_caller)
                     .where(reap_eligible)
                 )
@@ -766,8 +777,8 @@ class SchedulerLeaseRepository:
         # The two item kinds rotate in two statements, each binding a count
         # that does not grow with a sink write. A sink-redrive item keeps its
         # identity and attempt, so its UPDATE needs no per-item value: it
-        # re-selects by the discovery predicates (lease_expires_at <
-        # discovery_now bounds the sweep to the discovered candidates, and the
+        # re-selects by the discovery predicates (the leases that had ended at
+        # discovery_now bound the sweep to the discovered candidates, and the
         # owner set is worker-sized) and RETURNING names exactly the rows it
         # changed; a lost owner can hold a whole sink write's items, so no
         # per-item list is bound. A transform item takes a fresh identity per
@@ -778,7 +789,6 @@ class SchedulerLeaseRepository:
         rotation_filters = (
             token_work_items_table.c.run_id == coordination_token.run_id,
             token_work_items_table.c.status == TokenWorkStatus.LEASED.value,
-            token_work_items_table.c.lease_expires_at < database_now,
             lease_owner_not_caller,
             reap_eligible,
         )
@@ -788,7 +798,7 @@ class SchedulerLeaseRepository:
             conn.execute(
                 update(token_work_items_table)
                 .where(*rotation_filters)
-                .where(token_work_items_table.c.lease_expires_at < discovery_now)
+                .where(lease_ended_clause(discovery_now, departed_holders))
                 .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                 .where(sink_redrive_shaped)
                 .where(complete_pending_sink_bundle)
@@ -814,6 +824,12 @@ class SchedulerLeaseRepository:
                 update(token_work_items_table)
                 .where(*rotation_filters)
                 .where(token_work_items_table.c.work_item_id == bindparam("b_prior_work_item_id"))
+                .where(
+                    or_(
+                        token_work_items_table.c.lease_expires_at < database_now,
+                        token_work_items_table.c.lease_owner == bindparam("b_departed_holder"),
+                    )
+                )
                 .where(~sink_redrive_shaped)
                 .values(
                     work_item_id=bindparam("b_next_work_item_id"),
@@ -824,8 +840,14 @@ class SchedulerLeaseRepository:
                     updated_at=database_now,
                 ),
                 [
-                    {"b_prior_work_item_id": prior_id, "b_next_work_item_id": next_ids[prior_id], "b_next_attempt": next_attempts[prior_id]}
-                    for prior_id in transform_ids
+                    {
+                        "b_prior_work_item_id": row["work_item_id"],
+                        "b_departed_holder": row["lease_owner"] if row["lease_owner"] in departed_holders else None,
+                        "b_next_work_item_id": next_ids[row["work_item_id"]],
+                        "b_next_attempt": next_attempts[row["work_item_id"]],
+                    }
+                    for row in expired
+                    if not row["_sink_redrive_shaped"]
                 ],
             ).rowcount
             transform_changed = frozenset(

@@ -4191,6 +4191,10 @@ class RowProcessor:
         """Measure the work the run still owes, for a wait that checks whether its peers advance."""
         return self._scheduler.reads.remaining_work(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
 
+    def seconds_until_open_write_rows_are_free(self) -> float | None:
+        """Time left on another worker's last lease of a row of an unfinished output write, or None."""
+        return self._scheduler.reads.seconds_until_open_write_rows_are_free(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
+
     def peer_claim_deadlines(self) -> Mapping[str, datetime]:
         """Lease deadlines of the producer claims peers hold, by work item id."""
         return self._scheduler.reads.peer_claim_deadlines(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)

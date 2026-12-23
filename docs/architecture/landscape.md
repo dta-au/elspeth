@@ -349,7 +349,8 @@ for either source index or ingest sequence. See [Plugin Protocol — Source row 
 - `token_work_items` lease state mutations are CAS-gated on
   `expected_lease_owner` (ADR-026). The `LEASED` status carries a
   non-empty `lease_owner` by check constraint; `recover_expired_leases`
-  rotates `work_item_id` and `attempt` on lease expiry except for
+  rotates `work_item_id` and `attempt` when a lease expires or its holder
+  has left the run (`departed` or `evicted`), except for
   `PENDING_SINK` rows where both are preserved (sink work isn't replayed).
 - `token_parents` and `validation_errors` use run-scoped foreign keys; neither
   lineage nor quarantine evidence can cross a run boundary.

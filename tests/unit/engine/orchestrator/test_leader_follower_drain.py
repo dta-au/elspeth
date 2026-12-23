@@ -45,6 +45,8 @@ class _FakeProcessor:
         self.items_left = 1
         self.claims = {"item-1": _LEASED_UNTIL}
         self.reap_count = 0
+        self.rows_of_open_writes_held = 0
+        self.recovered: Callable[[_FakeProcessor], int] | None = None
         self.on_reap: Callable[[_FakeProcessor], None] | None = None
 
     def peer_lease_wait_budget_seconds(self) -> float:
@@ -60,7 +62,7 @@ class _FakeProcessor:
         self.reap_count += 1
         if self.on_reap is not None:
             self.on_reap(self)
-        return self.reap_count
+        return self.reap_count if self.recovered is None else self.recovered(self)
 
     def peer_active_lease_owners(self) -> list[str]:
         return list(self.owners)
@@ -70,6 +72,9 @@ class _FakeProcessor:
 
     def peer_claim_deadlines(self) -> dict[str, datetime]:
         return dict(self.claims)
+
+    def seconds_until_open_write_rows_are_free(self) -> float | None:
+        return self.rows_of_open_writes_held + 0.2 if self.rows_of_open_writes_held else None
 
 
 class _FakeClock:
@@ -120,6 +125,70 @@ def test_wait_returns_immediately_when_no_peer_leases() -> None:
     drain.wait_for_peer_leases()
 
     assert sleeps == []
+    assert proc.reap_count == 0
+
+
+def _holds_rows(held: int) -> _FakeProcessor:
+    proc = _FakeProcessor(peer_active=False)
+    proc.rows_of_open_writes_held = held
+    return proc
+
+
+def test_a_resume_waits_until_the_last_row_of_an_open_write_is_free() -> None:
+    proc = _holds_rows(3)
+
+    def one_ends(peer: _FakeProcessor) -> int:
+        # The first two sweeps find nothing, then each one takes a row back.
+        if peer.reap_count <= 2:
+            return 0
+        peer.rows_of_open_writes_held -= 1
+        return 1
+
+    proc.recovered = one_ends
+    sleeps: list[float] = []
+    with capture_logs() as logs:
+        _make(proc, monotonic=_FakeClock([]), sleeps=sleeps).wait_for_rows_of_open_writes()
+    assert proc.reap_count == 5
+    assert sleeps == [0.5, 0.5]
+    assert logs == [
+        {
+            "log_level": "warning",
+            "event": "The resume waits for rows of a worker that has ended, because an output write needs all of its rows. "
+            "It waits for at most 4 s.",
+        }
+    ]
+
+
+@pytest.mark.parametrize("held", [0, 2], ids=["no open write", "the first sweep frees them all"])
+def test_a_resume_that_need_not_wait_says_nothing(held: int) -> None:
+    proc = _holds_rows(held)
+
+    def all_end(peer: _FakeProcessor) -> int:
+        peer.rows_of_open_writes_held = 0
+        return held
+
+    proc.recovered = all_end
+    with capture_logs() as logs:
+        _make(proc, monotonic=_FakeClock([]), sleeps=[]).wait_for_rows_of_open_writes()
+    assert proc.reap_count == (1 if held else 0)
+    assert logs == []
+
+
+def test_a_stop_ends_the_wait_for_the_rows_of_an_open_write() -> None:
+    proc = _holds_rows(1)
+    with pytest.raises(_ShutdownSentinel):
+        _make(proc, monotonic=_FakeClock([]), sleeps=[], shutdown_set=True).wait_for_rows_of_open_writes()
+    assert proc.reap_count == 0
+
+
+def test_a_lost_seat_ends_the_wait_for_the_rows_of_an_open_write() -> None:
+    proc = _holds_rows(1)
+
+    def evicted() -> None:
+        raise RunWorkerEvictedError(worker_id="w1", run_id="run-x")
+
+    with pytest.raises(RunWorkerEvictedError):
+        _make(proc, monotonic=_FakeClock([]), sleeps=[], latch=evicted).wait_for_rows_of_open_writes()
     assert proc.reap_count == 0
 
 

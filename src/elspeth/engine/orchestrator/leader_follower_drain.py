@@ -30,6 +30,7 @@ Behaviour-preserving. Invariants held exactly:
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol
@@ -64,6 +65,8 @@ class PeerLeaseProcessor(Protocol):
     def remaining_work(self) -> RemainingWork: ...
 
     def peer_claim_deadlines(self) -> Mapping[str, datetime]: ...
+
+    def seconds_until_open_write_rows_are_free(self) -> float | None: ...
 
 
 class LeaderFollowerDrain:
@@ -103,6 +106,33 @@ class LeaderFollowerDrain:
         self._poll_interval = poll_interval
         self._peer_wait_deadline = 0.0
         self._last_check: tuple[RemainingWork, Mapping[str, datetime]] | None = None
+
+    def wait_for_rows_of_open_writes(self) -> None:
+        """Wait until a resume can take every row of each output write that is not finished.
+
+        Such a write is finished with exactly the rows it was reserved for. The
+        rows of a former leader are free as soon as it has left the run. When
+        its registration cannot tell, its leases end by time, one after another,
+        and a resume that took the first of them would hold a part of a write.
+        Only the leader leases rows for an output, so nobody renews these
+        leases, and the wait ends with the last of them. The rows that a joined
+        worker processes are not among them, and neither start nor extend it.
+        """
+        told = False
+        while (seconds_left := self._processor.seconds_until_open_write_rows_are_free()) is not None:
+            if self._shutdown_event is not None and self._shutdown_event.is_set():
+                raise self._make_shutdown_error()
+            if self._check_coordination_latch is not None:
+                self._check_coordination_latch()
+            if self._processor.reap_expired_peer_leases():
+                continue
+            if not told:
+                told = True
+                slog.warning(
+                    "The resume waits for rows of a worker that has ended, because an output write needs all of its rows. "
+                    f"It waits for at most {math.ceil(seconds_left)} s."
+                )
+            self._sleep(self._poll_interval)
 
     def wait_for_peer_leases(self) -> bool:
         """Wait (bounded) for peer followers to finish in-flight LEASED items.

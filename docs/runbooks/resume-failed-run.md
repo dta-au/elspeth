@@ -274,10 +274,9 @@ Notes:
   claim can be called again, as after a process that died at that point.
 - If the cause is not fixed, resume fails the same way, the run stays
   `failed` and nothing is recorded as completed. Resume again after the fix.
-  If that failed resume had already taken a row waiting for its sink, the row
-  is held until its item lease (300 seconds) lapses; a resume before then
-  processes the requeued row but stops with `residual scheduler work`, and a
-  later resume finishes the run.
+  You can resume again at once: rows that the failed resume had taken are
+  free again when it ends. If it stopped while it wrote an output, the next
+  resume first waits for that write's own lease, up to 5 minutes.
 - `elspeth abandon` refuses a `failed` run as resumable. To give up on the
   run instead, start a fresh one.
 

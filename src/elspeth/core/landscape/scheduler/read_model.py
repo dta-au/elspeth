@@ -9,7 +9,7 @@ events. Extracted from ``TokenSchedulerRepository``
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
@@ -29,14 +29,18 @@ from elspeth.contracts.scheduler import (
     SchedulerEventType,
     TokenWorkStatus,
 )
+from elspeth.contracts.sink_effects import SinkEffectState
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.core.landscape.schema import (
     pending_sink_bundle_clause,
     run_workers_table,
     scheduler_events_table,
+    sink_effect_members_table,
+    sink_effects_table,
     token_outcomes_table,
     token_work_items_table,
 )
@@ -927,6 +931,32 @@ class SchedulerReadModel:
         )
         with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
             return tuple(conn.execute(query).scalars())
+
+    def seconds_until_open_write_rows_are_free(self, *, run_id: str, caller_owner: str) -> float | None:
+        """Time left on the last lease that another worker has on a row of an output write that is not finished.
+
+        ``None`` when there is no such lease. A lease counts until maintenance
+        has taken it back, also when its time is over (then the answer is 0).
+        """
+        work, effects, members = token_work_items_table.c, sink_effects_table.c, sink_effect_members_table.c
+        open_states = [state.value for state in SinkEffectState if state is not SinkEffectState.FINALIZED]
+        in_open_writes = (
+            select(members.token_id)
+            .join(sink_effects_table, members.effect_id == effects.effect_id)
+            .where(effects.run_id == run_id, effects.state.in_(open_states))
+        )
+        query = (
+            select(func.max(work.lease_expires_at))
+            .where(work.run_id == run_id, work.status == TokenWorkStatus.LEASED.value)
+            .where(work.pending_sink_name.is_not(None), work.lease_owner != caller_owner, work.token_id.in_(in_open_writes))
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            last: datetime | None = conn.execute(query).scalar_one()
+            if last is None:
+                return None
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=UTC)
+            return max((last - read_landscape_decision_time(conn)).total_seconds(), 0.0)
 
     def peer_claim_deadlines(self, *, run_id: str, caller_owner: str) -> dict[str, datetime]:
         """Lease deadline of each producer claim a peer holds, by work item id.
