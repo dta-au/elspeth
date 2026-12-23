@@ -1033,9 +1033,12 @@ class RunRecoveryCoordinator:
                 if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
                     await self._interrupter_of(run)
                 else:
-                    handed_over = await self._goes_on(run, observation)
                     handovers = self._handovers_at(run_id, observation.leader_epoch)
-                    if handed_over and ends_instead_of_continuing(observation, handovers=handovers) is None:
+                    # A visit that ends the run instead reads neither its resume record nor its permit.
+                    handed_over = (
+                        await self._goes_on(run, observation) and ends_instead_of_continuing(observation, handovers=handovers) is None
+                    )
+                    if handed_over:
                         await self._require_resume_record(run_id)
             if handed_over or run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
                 # An ended run is closed whatever its permit says.
