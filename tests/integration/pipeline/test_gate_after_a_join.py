@@ -173,6 +173,17 @@ _TOPOLOGIES = {
         + _join("joined", "a: a_done, b: b")
         + "\n    on_success: out"
     ),
+    # The route of the gate in branch a is the join's own input: its jump lands on the join itself.
+    "a-branch-gate-that-routes-into-the-join": (
+        "gates:"
+        + _SPLIT
+        + _gate("keep", "a", "True", true="a_kept", false="discard")
+        + _gate("choose", "joined", "row['a']['id'] == 1", true="chosen", false="out")
+        + "\ntransforms:"
+        + _LAST
+        + "\ncoalesce:"
+        + _join("joined", "a: a_kept, b: b")
+    ),
     "after-a-row-union": (
         "gates:"
         + _SPLIT
@@ -249,6 +260,7 @@ _EXPECTED: dict[str, tuple[list[dict[str, Any]], list[tuple[str, ...]]]] = {
         [{"a": {"a1": _row(n) | {"mark": "done"}, "a2": _row(n), "last": "done"}, "b": _row(n)} for n in (1, 2, 3)],
         [("sink_out",)] * 3,
     ),
+    "a-branch-gate-that-routes-into-the-join": ([_joined(1, "last"), _joined(2), _joined(3)], [_BOTH, _TO_OUTPUT, _TO_OUTPUT]),
     "after-a-row-union": (
         [_row(1) | {"last": "done"}] * 2 + [_row(2)] * 2 + [_row(3)] * 2,
         [("row_union_both", *_BOTH)] * 2 + [("row_union_both", *_TO_OUTPUT)] * 4,
