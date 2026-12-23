@@ -147,10 +147,15 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
         error_class = "ToolArgumentError"
         error = f"Tool '{name}' arguments must be a JSON object, got list."
         arguments = {"_decoded_non_object": []}
-    elif raw == "{":
+    elif raw in ("{", ""):
         category = ToolArgumentErrorCategory.WIRE_JSON_INVALID
         error_class = "JSONDecodeError"
-        error = "Invalid JSON in arguments: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+        place = (
+            "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+            if raw
+            else "Expecting value: line 1 column 1 (char 0)"
+        )
+        error = f"Invalid JSON in arguments: {place}"
         arguments = {"_unparseable_arguments": raw, "_truncated": False}
     else:
         category = ToolArgumentErrorCategory.WIRE_JSON_BOUNDS
@@ -244,8 +249,8 @@ async def _planner(
 
 def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], planner: dict[str, Any]) -> None:
     document = parse_shared(ENTRIES / "shared.yaml")
-    (claim,) = document.claims
-    assert claim.id == "framing.q1b_i" and claim.applies is ClaimSelector.WEB_PLANNER_FRAMING
+    (claim,) = (claim for claim in document.claims if claim.applies is ClaimSelector.WEB_PLANNER_FRAMING)
+    assert claim.id == "framing.q1b_i"
     assert claim.kind is RequirementKind.EVIDENCE and claim.basis == SharedBasis("reviewed")
     assert claim.assertion_id == test_identifiable_framing.__name__
     (owner,) = claim.owners
@@ -289,8 +294,9 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
 @pytest.mark.parametrize("name", [_GRAMMAR, "get_pipeline_state"])
 @pytest.mark.parametrize(
     ("case_id", "raw"),
-    [("brace", "{"), ("array", "[]"), ("depth", '{"x":' + "[" * 64 + "0" + "]" * 64 + "}")],
-    ids=["brace", "array", "depth"],
+    # No text at all is the likeliest wrong call of a tool without arguments. It is not read as an empty object.
+    [("brace", "{"), ("empty", ""), ("array", "[]"), ("depth", '{"x":' + "[" * 64 + "0" + "]" * 64 + "}")],
+    ids=["brace", "empty", "array", "depth"],
 )
 async def test_identifiable_framing(
     tmp_path: Path, tool_context: ToolContext, name: str, dialect: ToolContractDialect, case_id: str, raw: str

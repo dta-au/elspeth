@@ -46,6 +46,7 @@ from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
@@ -63,6 +64,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     WireObservation,
 )
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
+from tests.unit.web.composer.tool_dictionary.web_cases import _sequence
 
 
 class McpDifference(StrEnum):
@@ -83,6 +85,8 @@ class McpExecution:
     meaningful_fields: tuple[str, ...]
     revision: str | None
     expected_data: str | None
+    # The case of this one call. A sequence of calls has a name of its own.
+    sent: str
 
     def observation(self) -> VariantObservation:
         row = self.invocation
@@ -145,23 +149,25 @@ def _surface(snapshot: RegistrarSnapshot, name: str) -> SurfaceKey:
 
 async def run_mcp_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case: str) -> McpExecution:
     """Run the registered tools/list and tools/call routes against a fresh checkout."""
-    (run,) = await run_mcp_calls(snapshot, root, tool, case, 1)
+    (run,) = await run_mcp_calls(snapshot, root, tool, case)
     return run
 
 
-async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case: str, times: int) -> tuple[McpExecution, ...]:
-    """Send the same call one or more times to one server."""
+async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case: str) -> tuple[McpExecution, ...]:
+    """Send the calls of one case in turn to one server."""
     name = tool.value
     surface = _surface(snapshot, name)
-    # An independent, meaning-checked direct execution supplies the same input recipe and data control.
-    direct = run_direct_case(snapshot, tool, case)[1]
-    assert_direct_meaning(direct)
+    # An independent, meaning-checked direct execution of each call supplies the same input recipe and data control.
+    cases = _sequence(name, case)
+    controls = [run_direct_case(snapshot, tool, sent)[1] for sent in cases]
+    for control in controls:
+        assert_direct_meaning(control)
+    direct = controls[0]
     manager = SessionManager(root)
     session_id = "012345abcdef"
     manager.save(session_id, direct.before)
     before = manager.checkout(session_id).state
     assert before == direct.before
-    arguments = json.loads(direct.received)
     outcomes: list[ReturnedObservation | ToolArgumentErrorObservation] = []
     admitted: list[str] = []
     revisions: list[str | None] = []
@@ -211,7 +217,16 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
             observer.setattr(server, "_validate_tool_arguments", observe_validation)
             observer.setattr(server, "execute_tool", observe_execution)
             observer.setattr(ToolArgumentBinding, "admit", observe_admission)
-            replies = [(await _call_handler(handlers, name, arguments)).root for _ in range(times)]
+            replies: list[Any] = []
+            received: list[Any] = []
+            for control in controls:
+                arguments = json.loads(control.received)
+                if replies and replies[-1].isError:
+                    # The repaired call is the one that the refusal asks for.
+                    arguments = instructed_arguments(json.loads(replies[-1].content[0].text), received[-1])
+                    assert arguments is not None, "the refusal does not say which call to make"
+                received.append(arguments)
+                replies.append((await _call_handler(handlers, name, arguments)).root)
         invocations = _reload(events_sidecar_path(root, session_id), name)
         wires = []
         for reply, invocation in zip(replies, invocations, strict=True):
@@ -228,16 +243,14 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
     after = SessionManager(root).checkout(session_id).state
     runs = []
     reached = before
-    for index, (actual, wire, invocation) in enumerate(zip(outcomes, wires, invocations, strict=True)):
+    taken = list(zip(admitted, revisions, strict=True)) if admitted else []
+    for actual, wire, invocation, control, sent, arguments in zip(outcomes, wires, invocations, controls, cases, received, strict=True):
         admission = revision = expected_data = None
         if type(actual) is ReturnedObservation:
-            assert len(admitted) == len(revisions) == times
-            admission, revision = admitted[index], revisions[index]
-            assert type(direct.actual) is ToolResult
-            expected_data = json.dumps(deep_thaw(direct.actual.data))
-        else:
-            assert not admitted
-        assert admission == direct.admitted
+            admission, revision = taken.pop(0)
+            assert type(control.actual) is ToolResult
+            expected_data = json.dumps(deep_thaw(control.actual.data))
+        assert admission == control.admitted
         entered = reached
         if type(actual) is ReturnedObservation:
             reached = CompositionState.from_dict(json.loads(actual.members_json)["updated_state"])
@@ -250,13 +263,15 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
                 invocation,
                 entered,
                 reached,
-                direct.received,
+                json.dumps(arguments, separators=(",", ":")),
                 admission,
-                direct.meaningful_fields,
+                control.meaningful_fields,
                 revision,
                 expected_data,
+                sent,
             )
         )
+    assert not taken
     # The saved session holds the draft that the last answer described.
     assert reached == after
     return tuple(runs)
@@ -316,7 +331,7 @@ def assert_mcp_frame_meaning(variant: VariantObservation) -> None:
 def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
     """Check SDK, admission, persisted outcome and data separately from byte equality."""
     row = run.invocation
-    name, case = run.ref.tool.value, run.ref.case_id
+    name, case = run.ref.tool.value, run.sent
     (block,) = run.wire.blocks
     assert row.tool_name == name and row.tool_call_id == block.call_id
     assert row.version_before == run.before.version and row.actor == "composer-mcp:cli" and row.cache_hit is False

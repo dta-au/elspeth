@@ -64,7 +64,7 @@ async def test_registered_mcp_capture_and_reloaded_outcome(
 
 @pytest.mark.asyncio
 async def test_repeated_mcp_call_is_executed_and_recorded_again(tmp_path: Path, live: RegistrarSnapshot) -> None:
-    first, second = await run_mcp_calls(live, tmp_path, ToolId("get_expression_grammar"), "repeat", 2)
+    first, second = await run_mcp_calls(live, tmp_path, ToolId("get_expression_grammar"), "repeat")
     for run in (first, second):
         assert assert_mcp_meaning(run) is None
     assert first.invocation.tool_call_id != second.invocation.tool_call_id

@@ -53,11 +53,26 @@ async def test_web_reference_meaning_and_wire(live: RegistrarSnapshot, name: str
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ("unmarked", "false-marker", "text-marker", "marked-extra"))
+@pytest.mark.parametrize("case", ("unmarked", "text-marker", "marked-extra"))
 async def test_web_marker_cases_run_only_where_the_wire_has_a_marker(live: RegistrarSnapshot, case: str) -> None:
     (run,) = await run_web_case(live, ToolId("get_expression_grammar"), case)
     assert run.surface.member.dialect is ToolContractDialect.OPENAI_STRICT
     assert_web_meaning(run)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "dialects"),
+    (("false-marker", (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT)), ("true-marker", (ToolContractDialect.NONE,))),
+)
+async def test_the_marker_is_an_argument_too_many_on_the_plain_wire(
+    live: RegistrarSnapshot, case: str, dialects: tuple[ToolContractDialect, ...]
+) -> None:
+    runs = await run_web_case(live, ToolId("get_expression_grammar"), case)
+    assert tuple(run.surface.member.dialect for run in runs) == dialects
+    for run in runs:
+        assert_web_meaning(run)
+        assert all(type(step.actual) is ToolArgumentError for step in run.steps)
 
 
 @pytest.mark.asyncio

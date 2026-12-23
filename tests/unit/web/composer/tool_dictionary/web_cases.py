@@ -54,6 +54,7 @@ from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
@@ -80,10 +81,12 @@ _REPAIR = {
 
 _EDITS = {**EDITS, **UNCONFORMING}
 _READS = ("read", "repeat")
-_REFUSED = ("extra", "array", "unmarked", "false-marker", "text-marker", "marked-extra")
+_REFUSED = ("extra", "array", "unmarked", "false-marker", "true-marker", "text-marker", "marked-extra")
 _MARKERS: dict[str, dict[str, object]] = {
     "unmarked": {},
     "false-marker": {"_elspeth_no_arguments": False},
+    # Right on the strict wire. The plain wire has no marker, so that it is one more argument there.
+    "true-marker": {"_elspeth_no_arguments": True},
     "text-marker": {"_elspeth_no_arguments": "yes"},
     "marked-extra": {"_elspeth_no_arguments": True, "extra": True},
 }
@@ -140,7 +143,7 @@ def _observe_schema_rejection(patch: pytest.MonkeyPatch, outcomes: list[ToolResu
 
 def _arguments(name: str, case: str, strict: bool) -> Any:
     if case in _MARKERS:
-        assert strict and name == "get_expression_grammar"
+        assert name == "get_expression_grammar" and (strict or case in ("false-marker", "true-marker"))
         return _MARKERS[case]
     arguments = json.loads(_INPUTS[name, case])
     if (
@@ -286,11 +289,14 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         if index >= len(cases):
             assert index <= len(cases) + 2, kwargs["messages"][-1]
             return _make_llm_response(content="Done.")
+        arguments = _arguments(name, cases[index], strict)
         if index and _refused(name, cases[index - 1]):
             feedback = json.loads(_feedback(kwargs["messages"], ids[index - 1])[0].text)
-            assert feedback == _refusal(name, cases[index - 1], strict)
+            told = instructed_arguments(feedback, _arguments(name, cases[index - 1], strict))
+            # The repaired call is the one that the refusal asks for. Only a refusal that names no call leaves it to the case.
+            arguments = arguments if told is None else told
         reply = _tool_batch_response((ids[index], name, {}))
-        reply.choices[0].message.tool_calls[0].function.arguments = json.dumps(_arguments(name, cases[index], strict))
+        reply.choices[0].message.tool_calls[0].function.arguments = json.dumps(arguments)
         return reply
 
     batch = tool_batch.run_tool_batch

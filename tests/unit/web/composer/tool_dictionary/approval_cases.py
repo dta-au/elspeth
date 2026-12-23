@@ -47,6 +47,7 @@ from tests.unit.web.composer.test_compose_loop_wire_decode import _persisted_ass
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments, instructed_decision
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
 from tests.unit.web.composer.tool_dictionary.observations import (
     FrameBoundary,
@@ -56,7 +57,14 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     WireObservation,
     case_bytes,
 )
-from tests.unit.web.composer.tool_dictionary.web_cases import WebStep, _arguments, _feedback, _observe_schema_rejection, _refusal
+from tests.unit.web.composer.tool_dictionary.web_cases import (
+    WebStep,
+    _arguments,
+    _feedback,
+    _observe_schema_rejection,
+    _refusal,
+    _sequence,
+)
 from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app, _save_test_composition_state
 
 _TOOL = ToolId("set_metadata")
@@ -165,6 +173,10 @@ class ApprovalTurn:
     checkpoints: tuple[Checkpoint, ...]
 
 
+# Stands for the arguments of the call that the refusal before it asks for.
+AS_TOLD = object()
+
+
 async def _compose(
     composer: ComposerServiceImpl,
     sessions: SessionServiceImpl,
@@ -176,6 +188,7 @@ async def _compose(
     """Send these calls of the edit, one in each reply of the provider, and record what became of each."""
     ids = tuple(call_id for call_id, _ in sends)
     calls: list[dict[str, Any]] = []
+    sent: list[Any] = []
     snapshots: list[Checkpoint] = []
     batches: list[_DispatchOutcome] = []
     previews: list[Outcome] = []
@@ -189,8 +202,13 @@ async def _compose(
             # A turn that ends in a refusal may ask the provider again before it gives up.
             assert index <= len(sends) + 2, kwargs["messages"][-1]
             return _make_llm_response(content="Done.")
+        arguments = sends[index][1]
+        if arguments is AS_TOLD:
+            arguments = instructed_arguments(json.loads(_feedback(kwargs["messages"], ids[index - 1])[0].text), sent[-1])
+            assert arguments is not None, "the refusal does not say which call to make"
+        sent.append(arguments)
         reply = _tool_batch_response((ids[index], "set_metadata", {}))
-        reply.choices[0].message.tool_calls[0].function.arguments = json.dumps(sends[index][1])
+        reply.choices[0].message.tool_calls[0].function.arguments = json.dumps(arguments)
         return reply
 
     execute = tool_batch.execute_tool
@@ -236,6 +254,7 @@ async def _compose(
         _observe_schema_rejection(patch, previews)
         patch.setattr(ToolArgumentBinding, "admit", observe_admit)
         async with acquire_compose_context(sessions, sid) as context:
+            earlier = len(await sessions.get_messages(sid, limit=None))
             message = await sessions.add_message(
                 sid, "user", "Set the pipeline name.", writer_principal="route_user_message", session_operation_context=context
             )
@@ -251,7 +270,7 @@ async def _compose(
             )
     assert result.state == before and len(calls) > len(sends) == len(batches) == len(previews)
     assert snapshots[0] == base and snapshots[len(sends)] == await _checkpoint(sessions, sid)
-    messages = await sessions.get_messages(sid, limit=None)
+    messages = (await sessions.get_messages(sid, limit=None))[earlier:]
     stored = [ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=str(sid)) for row in _private_rows(messages)]
     checkpoints = [item for item in stored if item.status == "provider_request"]
     for item, request in zip(checkpoints, calls, strict=True):
@@ -259,7 +278,7 @@ async def _compose(
         prepared = json.loads(item.arguments.content)
         assert prepared["messages"] == request["messages"] and prepared["tools"] == request["tools"]
     entries = _persisted_assistant_entries(composer, str(sid))
-    steps = []
+    steps: list[WebStep] = []
     diagnostics = [item for item in stored if item.status != "provider_request"]
     for index, (call_id, dispatch, diagnostic) in enumerate(zip(ids, batches, diagnostics, strict=True)):
         (function,) = [tool["function"] for tool in calls[index]["tools"] if tool["function"]["name"] == "set_metadata"]
@@ -284,6 +303,8 @@ async def _compose(
             )
         )
     for row in await sessions.list_composition_proposals(sid):
+        if row.tool_call_id not in ids:
+            continue
         # What waits for the user is the call as it was admitted.
         admission = json.loads(admitted[ids.index(row.tool_call_id)])
         assert row.user_message_id == message.id and str(row.base_state_id) == base.head
@@ -357,6 +378,12 @@ class ApprovalSession:
     draft: CompositionState
     base: Checkpoint
 
+    async def reloaded(self) -> ApprovalSession:
+        """The same session with the draft that is saved now."""
+        record = await self.sessions.get_current_state(self.sid)
+        assert record is not None
+        return replace(self, draft=state_from_record(record), base=await _checkpoint(self.sessions, self.sid))
+
     async def turn(self, *sends: tuple[str, Any]) -> ApprovalTurn:
         return await _compose(self.composer, self.sessions, self.sid, self.draft, self.base, sends)
 
@@ -410,6 +437,40 @@ async def approval_session(root: Path, dialect: ToolContractDialect) -> AsyncIte
         yield ApprovalSession(client, sessions, composer, sid, seed, state_from_record(initial), base)
 
 
+async def run_waiting_case(snapshot: RegistrarSnapshot, root: Path, *, moved: bool) -> tuple[VariantObservation, ...]:
+    """An edit is refused because another one waits. The user decides as the refusal says, and the edit is asked again."""
+    case_id = "waiting-moved" if moved else "waiting"
+    observed = []
+    for dialect in (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT):
+        strict = dialect is ToolContractDialect.OPENAI_STRICT
+        first, second = (_arguments(_TOOL.value, case, strict) for case in ("rename", "describe"))
+        async with approval_session(root / dialect.value, dialect) as session:
+            waits = await session.turn(("call_0", first))
+            assert_staged_meaning("rename", strict, session.base, waits)
+            if moved:
+                # The draft that the waiting edit was made for is no longer the saved one.
+                await _save_test_composition_state(session.sessions, session.sid, session.seed, provenance="session_seed")
+            refused = await (await session.reloaded()).turn(("call_1", second))
+            (refusal,) = refused.steps
+            decision = instructed_decision(json.loads(refusal.wire.blocks[0].text))
+            assert decision is not None, "the refusal does not say what the user has to decide"
+            proposal, verb = decision
+            assert (proposal, verb) == (waits.checkpoints[-1].proposal_id, "reject" if moved else "accept")
+            path = f"/api/sessions/{session.sid}/proposals/{proposal}/{verb}"
+            decided = await (session.client.post(path) if verb == "accept" else session.client.post(path, json={}))
+            assert decided.status_code == 200, decided.text
+            asked = await (await session.reloaded()).turn(("call_2", second))
+        steps = (*waits.steps, *refused.steps, *asked.steps)
+        observed.append(
+            VariantObservation(
+                ObservationRef(_TOOL, case_id, f"staged.{dialect.value}"),
+                _staging_surface(snapshot, dialect),
+                tuple(step.observation() for step in steps),
+            )
+        )
+    return tuple(observed)
+
+
 async def run_staged_case(snapshot: RegistrarSnapshot, root: Path, case_id: str) -> tuple[VariantObservation, ...]:
     """Make the calls of an ordinary case while each edit waits for the user."""
     observed = []
@@ -419,10 +480,15 @@ async def run_staged_case(snapshot: RegistrarSnapshot, root: Path, case_id: str)
             continue
         strict = dialect is ToolContractDialect.OPENAI_STRICT
         async with approval_session(root / dialect.value, dialect) as session:
-            sent = _arguments(_TOOL.value, case_id, strict)
-            turn = await session.turn(*((f"call_{index}", sent) for index in range(2 if case_id == "repeat" else 1)))
+            first, *later = _sequence(_TOOL.value, case_id)
+            sends = [_arguments(_TOOL.value, first, strict)]
+            sends.extend(AS_TOLD if case_id == "root-repair" else _arguments(_TOOL.value, sent, strict) for sent in later)
+            turn = await session.turn(*((f"call_{index}", arguments) for index, arguments in enumerate(sends)))
+        if case_id == "root-repair":
+            assert_staged_repair(strict, session.base, turn)
+        else:
+            assert_staged_meaning(case_id, strict, session.base, turn)
         preview = turn.previews[0]
-        assert_staged_meaning(case_id, strict, session.base, turn)
         if type(preview) is ToolResult:
             # The tool made a candidate of its own. The session keeps the draft that it had.
             assert preview.updated_state.metadata == {**EDITS, **UNCONFORMING}[case_id].applied(session.base.metadata)
@@ -434,6 +500,13 @@ async def run_staged_case(snapshot: RegistrarSnapshot, root: Path, case_id: str)
             )
         )
     return tuple(observed)
+
+
+def assert_staged_repair(strict: bool, base: Checkpoint, turn: ApprovalTurn) -> None:
+    """The refused call leaves nothing behind. The call that the refusal asks for waits as one proposal."""
+    (refused, repaired), (refusal, preview), (before, between, after) = turn.steps, turn.previews, turn.checkpoints
+    assert_staged_meaning("extra", strict, base, ApprovalTurn((refused,), (refusal,), (before, between)))
+    assert_staged_meaning("rename", strict, base, ApprovalTurn((repaired,), (preview,), (between, after)))
 
 
 def assert_staged_meaning(case_id: str, strict: bool, base: Checkpoint, turn: ApprovalTurn) -> None:

@@ -22,6 +22,7 @@ def test_reference_cases_are_closed_and_unique() -> None:
             "extra",
             "root-repair",
             "false-marker",
+            "true-marker",
             "repeat",
             "array",
             "unmarked",

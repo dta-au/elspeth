@@ -23,8 +23,9 @@ GROUP = CaseGroup(
     variants={
         ("get_expression_grammar", "read"): FULL,
         ("get_expression_grammar", "extra"): FULL,
-        ("get_expression_grammar", "root-repair"): (*WEB, *PLANNER),
-        ("get_expression_grammar", "false-marker"): ("web.openai_strict", *PLANNER),
+        ("get_expression_grammar", "root-repair"): (*WEB, *PLANNER, "mcp"),
+        ("get_expression_grammar", "false-marker"): (*WEB, *PLANNER),
+        ("get_expression_grammar", "true-marker"): ("web.none", "planner.none"),
         ("get_expression_grammar", "repeat"): FULL,
         ("get_expression_grammar", "array"): FULL,
         ("get_expression_grammar", "unmarked"): STRICT,

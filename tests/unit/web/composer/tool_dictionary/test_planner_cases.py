@@ -55,6 +55,13 @@ async def test_planner_marker_cases_run_only_where_the_wire_has_a_marker(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_the_planner_refuses_the_marker_on_the_plain_wire(tmp_path: Path, live: RegistrarSnapshot) -> None:
+    (run,) = await run_planner_case(live, tmp_path, _GRAMMAR, "true-marker")
+    assert run.surface.member.dialect is ToolContractDialect.NONE
+    assert_planner_meaning(run)
+
+
+@pytest.mark.asyncio
 async def test_observation_names_the_credit_of_each_attempt(tmp_path: Path, live: RegistrarSnapshot) -> None:
     for run in await run_planner_case(live, tmp_path / "repeat", _GRAMMAR, "repeat"):
         first, second = run.observation().steps

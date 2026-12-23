@@ -52,6 +52,7 @@ from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _M
 from tests.unit.web.composer.test_planner_strict_dialect import _PLANNER_MODEL
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
+from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     FrameBoundary,
@@ -164,7 +165,7 @@ def _inputs(name: str, case: str, strict: bool) -> tuple[Any, ...]:
         return ({},)
     if case == "array":
         return ([],)
-    if case in _MARKERS and strict:
+    if case in _MARKERS and strict is not (case == "true-marker"):
         return (_MARKERS[case],)
     raise ValueError(case)
 
@@ -225,16 +226,33 @@ def _shown(selected: str) -> str:
     return json.dumps({**result, "post_call_hints": [hint["text"] for hint in result["post_call_hints"]]}, ensure_ascii=False)
 
 
+class _Obedient(_ScriptedCompletion):
+    """Answers the refusal of its first call with the call that the refusal asks for."""
+
+    def __init__(self, sent: Any, *responses: Any) -> None:
+        super().__init__(*responses)
+        self._sent = sent
+
+    async def __call__(self, **kwargs: Any) -> Any:
+        scripted = await super().__call__(**kwargs)
+        if len(self.requests) != 2:
+            return scripted
+        told = instructed_arguments(json.loads(_feedback(kwargs["messages"], "call_0")[0].text), self._sent)
+        assert told is not None, "the refusal does not say which call to make"
+        return _response_with_call_id("call_1", _GRAMMAR, told)
+
+
 async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: ObservationRef, surface: SurfaceKey) -> PlannerExecution:
     dialect = surface.member.dialect
     assert dialect is not None
     strict = dialect is _STRICT
     name, case = ref.tool.value, ref.case_id
     inputs = _inputs(name, case, strict)
-    completion = _ScriptedCompletion(
+    replies = (
         *(_response_with_call_id(f"call_{i}", name, arguments) for i, arguments in enumerate(inputs)),
         _text_response("I cannot propose a change."),
     )
+    completion = _Obedient(inputs[0], *replies) if case == "root-repair" else _ScriptedCompletion(*replies)
     recorder = audit.BufferingRecorder()
     state = _empty_state()
     frame = case == "array"
@@ -361,7 +379,8 @@ async def run_planner_case(snapshot: RegistrarSnapshot, tmp_path: Path, tool: To
         assert (row.reach is Reach.EXCLUDED) is (case_id == "excluded")
         surface = replace(row.surface, offer_profile=OfferProfile.NARROWED) if case_id == "omitted" else row.surface
         assert surface.member.dialect is not None
-        if case_id in ("unmarked", "text-marker", "marked-extra") and surface.member.dialect is not _STRICT:
+        strict = surface.member.dialect is _STRICT
+        if (case_id in ("unmarked", "text-marker", "marked-extra") and not strict) or (case_id == "true-marker" and strict):
             continue
         ref = ObservationRef(tool, case_id, f"planner.{surface.member.dialect.value}")
         runs.append(await _execute(snapshot, tmp_path, ref, surface))

@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import pairwise
 from types import MappingProxyType
 from typing import Any
 
@@ -21,12 +22,13 @@ from jsonschema import Draft202012Validator
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, SurfaceCapability, SurfaceKey
+from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle, OfferProfile, SurfaceCapability, SurfaceKey
 from elspeth.web.composer.tool_dictionary.floor import DECIDED_KEYS, NEVER_ABSENT, NEVER_PRESENT, SurfaceFacts
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario, SchemaDocument
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_paths
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
+from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments, instructed_decision
 from tests.unit.web.composer.tool_dictionary.observations import FrameBoundary
 
 
@@ -546,6 +548,57 @@ def _omissible(surface: SurfaceKey) -> tuple[str, ...]:
     return (OMITTED,) if surface.member.path is EntryPath.PLANNER else ()
 
 
+INSTRUCTED = "the call that a refusal asks for"
+
+
+def instruction_followed(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+    """A refusal may say which call to make instead. The very next call is that one, and it is admitted."""
+    if cell.scenario is not Scenario.REVIEWED or cell.subject != (INSTRUCTED,) or not run.has_wire:
+        return None
+    shown = None
+    for refused, following in pairwise(run.steps):
+        if refused.unread or not refused.refused_arguments:
+            continue
+        told = instructed_arguments(refused.answer(), refused.received)
+        if told is None or following.received != told:
+            continue
+        assert following.admitted is not None and following.succeeded, "the call that the refusal asks for was refused"
+        shown = Facet.SHOWN
+    return shown
+
+
+def _answered(surface: SurfaceKey) -> tuple[str, ...]:
+    """Each of these paths answers a model, on its own wire and in its own words."""
+    return (INSTRUCTED,) if surface.member.path in (EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP) else ()
+
+
+DECIDED_FIRST = ("the user accepts first", "the user rejects first")
+_PENDING = "approval_proposal_pending"
+
+
+def decision_followed(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+    """While a change waits, the refusal of the next one says what the user has to decide. Then the same call is admitted."""
+    if cell.scenario is not Scenario.REVIEWED or cell.subject[0] not in DECIDED_FIRST:
+        return None
+    shown = None
+    for waits, refused, asked in zip(run.steps, run.steps[1:], run.steps[2:], strict=False):
+        answer = {} if refused.unread or refused.refused_arguments else refused.answer()
+        if not answer or answer["success"] or [error["error_code"] for error in answer["validation"]["errors"]] != [_PENDING]:
+            continue
+        told = instructed_decision(answer)
+        assert told is not None, "the refusal does not say what the user has to decide"
+        proposal, verb = told
+        assert proposal == waits.answer()["data"]["proposal_id"], "the refusal names another proposal"
+        assert asked.received == refused.received and asked.admitted is not None and asked.succeeded, "the same call was refused again"
+        if cell.subject[0].startswith(f"the user {verb}s"):
+            shown = Facet.SHOWN
+    return shown
+
+
+def _staged(surface: SurfaceKey) -> tuple[str, ...]:
+    return DECIDED_FIRST if surface.lifecycle is Lifecycle.STAGE else ()
+
+
 NO_OBJECT = "arguments that are not an object"
 # The code that JSON-RPC 2.0 reserves for invalid parameters.
 _INVALID_PARAMS = "-32602"
@@ -574,6 +627,8 @@ SHARED_RULES: Mapping[str, ClaimRule] = MappingProxyType(
         "constraint": ClaimRule(RequirementKind.ARGUMENTS, constraint),
         "admitted_unchanged": ClaimRule(RequirementKind.ARGUMENTS, admitted_unchanged),
         "argument_refusal": ClaimRule(RequirementKind.REFUSAL, argument_refusal),
+        "instruction_followed": ClaimRule(RequirementKind.REFUSAL, instruction_followed, _answered),
+        "decision_followed": ClaimRule(RequirementKind.REFUSAL, decision_followed, _staged),
         "refused_by_the_protocol": ClaimRule(RequirementKind.REFUSAL, refused_by_the_protocol, _answered_by_the_library),
         "reads_only": ClaimRule(RequirementKind.EFFECTS, reads_only),
         "recorded": ClaimRule(RequirementKind.EVIDENCE, recorded),
