@@ -1333,6 +1333,15 @@ class TestRuntimePreflightProbe:
         assert exc_info.value.__cause__ is auth_error
         assert not route.called
 
+    @pytest.mark.parametrize("location", ["mailto:x", "https://xn--a/", "/\u00e9"])
+    def test_probe_refuses_an_unusable_redirect(self, location: str) -> None:
+        provider = _provider()
+        with patch("socket.getaddrinfo", return_value=self._PUBLIC), respx.mock:
+            respx.get(host="93.184.216.34").respond(status_code=302, headers=[(b"location", location.encode())])
+            with pytest.raises(RetrievalError, match="answer refused: Redirect Location") as exc_info:
+                self._probe(provider)
+        assert exc_info.value.retryable is False
+
     def test_probe_transport_failure_is_retryable(self) -> None:
         provider = _provider()
         with patch("socket.getaddrinfo", return_value=self._PUBLIC), respx.mock:

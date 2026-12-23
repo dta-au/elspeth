@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import socket
 from functools import partial
-from typing import Any
 
 import httpx
 import pytest
 
-from elspeth.core.security.web import SSRFBlockedError, validate_url_for_ssrf
+from elspeth.core.security.web import SSRFBlockedError, parse_http_target
 from elspeth.plugins.infrastructure.clients.deadline import (
     InvalidRedirectURL,
     deadline_bound_async_client,
@@ -83,10 +81,6 @@ def test_followed_redirect_is_resolved_against_the_host_name(logical_url: str, l
     _admit("/x")
 
 
-def _found(*_args: Any, **_kwargs: Any) -> list[tuple[Any, ...]]:
-    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.27.120", 0))]
-
-
 @pytest.mark.parametrize(
     "url",
     [
@@ -98,15 +92,17 @@ def _found(*_args: Any, **_kwargs: Any) -> list[tuple[Any, ...]]:
     ],
     ids=["length", "length-with-ip", "octal", "surrogate"],
 )
-def test_address_which_httpx_cannot_represent_is_refused(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
-    monkeypatch.setattr(socket, "getaddrinfo", _found)
+def test_address_which_httpx_cannot_represent_is_refused(url: str) -> None:
+    """No name is resolved, so replay comes to the same result."""
     with pytest.raises(SSRFBlockedError) as refused:
-        validate_url_for_ssrf(url)
+        parse_http_target(url)
     assert refused.value.kind == "malformed_url"
     assert len(str(refused.value)) < 200
 
 
-def test_address_of_the_greatest_length_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(socket, "getaddrinfo", _found)
-    url = "https://a.example/" + "a" * (_MAX - len("https://104.18.27.120:443/"))
-    assert validate_url_for_ssrf(url).original_url == url
+def test_address_of_the_greatest_length_is_accepted() -> None:
+    longest = f"https://[{':'.join(['ffff'] * 8)}]:443/"
+    url = "https://a.example/" + "a" * (_MAX - len(longest))
+    assert parse_http_target(url).url == url
+    with pytest.raises(SSRFBlockedError):
+        parse_http_target(url + "a")

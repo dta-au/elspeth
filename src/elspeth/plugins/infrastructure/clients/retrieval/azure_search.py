@@ -569,6 +569,9 @@ class AzureSearchProvider:
         except (RetrievalError, InterruptedError):
             # Cancellation is an OSError subclass. Keep it visible to the engine's shutdown path.
             raise
+        except SSRFBlockedError as exc:
+            # The answer has a redirect target which the client refuses, although it does not follow it.
+            raise RetrievalError(f"Azure AI Search answer refused: {exc}", retryable=False) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
             raise RetrievalError(f"Search request failed: {exc}", retryable=True) from exc
         except httpx.HTTPError as exc:
@@ -780,6 +783,8 @@ class AzureSearchProvider:
             )
         except HTTPResponseBodyRefused as exc:
             raise RetrievalError(str(exc), retryable=False, status_code=exc.response_payload.status_code) from exc
+        except SSRFBlockedError as exc:
+            raise RetrievalError(f"Azure AI Search readiness answer refused: {exc}", retryable=False) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
             raise RetrievalError(f"Readiness probe failed: {exc}", retryable=True) from exc
         except httpx.HTTPError as exc:
