@@ -810,6 +810,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   repeated resumes of one run cannot reach that error either.
 - A run can be resumed after one or more of its resumes were cut while they held rows rejected at the source, once
   the item leases of the cut resume have expired. Each waiting row is written once and keeps its own error reference.
+  The first resume of a run with such rows now also finishes when its source sets `snapshot_for_resume` and the run
+  was cut while it still read that source.
   Resume accepts the failed source state of a row only when the row's own record says that the source rejected it and
   the error, its hash and the routing decision agree. Any other disagreement stops the resume.
 
