@@ -233,6 +233,26 @@ def test_content_with_an_earlier_permit_needs_its_verified_file(
         assert _states(ledger_db) == ({"ADMITTED"}, {"RESERVED"}, {"DELETING"})
 
 
+@pytest.mark.parametrize("outstanding", [False, True])
+def test_a_return_page_checks_earlier_permits_itself(ledger_db: LandscapeDB, tmp_path: Path, outstanding: bool) -> None:
+    if outstanding:
+        approval, pending = _outstanding(ledger_db, tmp_path)
+        binding, key = approval.binding, pending.reservation.member.sha256
+        reason = "removal has begun"
+    else:
+        binding, (key,) = _retired(ledger_db, tmp_path, b"content")
+        with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "blocked")):
+            assert _execute(ledger_db, binding).dispositions[0].state == "FAILED"
+        reason = "requires its verified file"
+    before = _states(ledger_db)
+    verified = frozenset({key}) if outstanding else frozenset()
+    with ledger_db.write_connection() as conn:
+        (plan,) = closure.pending_closures_on(conn, binding, after=None, limit=2)
+        with pytest.raises(issuance.PayloadIssuanceError, match=reason):
+            closure.return_closure_on(conn, binding, plan, verified=verified, limit=2)
+    assert _states(ledger_db) == before == ({"ADMITTED"}, {"RESERVED"}, {"DELETING"})
+
+
 def test_an_outstanding_permit_stays_held(ledger_db: LandscapeDB, tmp_path: Path) -> None:
     approval, pending = _outstanding(ledger_db, tmp_path)
     assert _refused(ledger_db, approval.binding).startswith("1 payload(s) stay held")
