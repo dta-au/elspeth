@@ -16,12 +16,14 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.pool import QueuePool
 
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.landscape import unanswered
 from elspeth.core.landscape.database import SQLiteBeginBusy
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.core.landscape.source_lifecycle import incomplete_sources
 from elspeth.core.landscape.unanswered import store_unanswered_reason, watch_engine_errors
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from tests.fixtures.landscape_outage import SqliteFault, StatementFault, real_sqlite_error
 
@@ -82,7 +84,7 @@ def test_the_engines_own_failure_to_record_a_failure_is_opened_once(tmp_path: Pa
     assert store_unanswered_reason(_wrapped(_wrapped(error), AuditIntegrityError)) == "lock"
     assert store_unanswered_reason(_wrapped(SQLiteBeginBusy("no write lock"), AuditIntegrityError)) == "lock"
     assert store_unanswered_reason(_wrapped(_wrapped(error, AuditIntegrityError), AuditIntegrityError)) is None
-    assert store_unanswered_reason(_wrapped(_wrapped(error, LandscapePostCommitError), AuditIntegrityError)) is None
+    assert store_unanswered_reason(_wrapped(_wrapped(error, LandscapePostCommitError), AuditIntegrityError)) == "lock"
     assert store_unanswered_reason(_wrapped(_failed_statement(engine, "full", tmp_path), AuditIntegrityError)) is None
     assert store_unanswered_reason(_wrapped(RuntimeError("a plugin failed"), AuditIntegrityError)) is None
     assert store_unanswered_reason(AuditIntegrityError("a finding of its own")) is None
@@ -106,12 +108,63 @@ def test_a_finding_that_was_being_handled_when_the_database_went_away_is_still_a
         assert store_unanswered_reason(_wrapped(again, AuditIntegrityError)) == "lock"
 
 
-def test_an_error_after_the_row_was_written_is_an_answer(tmp_path: Path) -> None:
+_LEDGER_WAITS = [
+    (SQLiteBeginBusy("the write lock was not obtained"), "lock"),
+    (PayloadContentionError("the lock was not obtained"), "lock"),
+    (PayloadDeadlineError("the time ran out"), "deadline"),
+    (PayloadCommitUnknown("the commit was sent and not confirmed"), "commit_unknown"),
+]
+
+
+@pytest.mark.parametrize(("error", "reason"), _LEDGER_WAITS)
+def test_an_owned_wait_error_is_no_answer_bare_and_behind_each_wrapper(error: Exception, reason: str) -> None:
+    """None of these asks for a cause: a lock that was not obtained and time that ran out say nothing about the run."""
+    assert store_unanswered_reason(error) == reason
+    for wrapper in (LandscapeRecordError, LandscapePostCommitError, AuditIntegrityError):
+        assert store_unanswered_reason(_wrapped(error, wrapper)) == reason
+    for inner in (LandscapeRecordError, LandscapePostCommitError):
+        assert store_unanswered_reason(_wrapped(_wrapped(error, inner), AuditIntegrityError)) == reason
+
+
+@pytest.mark.parametrize("wrapper", [LandscapeRecordError, LandscapePostCommitError, AuditIntegrityError])
+def test_any_other_payload_error_is_an_answer(wrapper: type[AuditIntegrityError]) -> None:
+    error = PayloadLedgerError("the stored registration contradicts the record")
+
+    assert store_unanswered_reason(error) is None
+    assert store_unanswered_reason(_wrapped(error, wrapper)) is None
+
+
+def test_an_outage_right_after_a_row_was_written_is_no_answer_and_a_failure_then_is_an_answer(tmp_path: Path) -> None:
     engine = _engine(tmp_path, "audit.db")
     watch_engine_errors(engine)
-    error = _failed_statement(engine, "busy", tmp_path)
 
-    assert store_unanswered_reason(_wrapped(error, LandscapePostCommitError)) is None
+    assert store_unanswered_reason(_wrapped(_failed_statement(engine, "busy", tmp_path), LandscapePostCommitError)) == "lock"
+    for answer in (_failed_statement(engine, "full", tmp_path), OSError("the payload file"), AuditIntegrityError("the row is gone")):
+        assert store_unanswered_reason(_wrapped(answer, LandscapePostCommitError)) is None
+    assert store_unanswered_reason(LandscapePostCommitError("no cause")) is None
+
+
+def test_a_wait_error_that_was_being_handled_does_not_make_the_next_one_a_finding(tmp_path: Path) -> None:
+    engine = _engine(tmp_path, "audit.db")
+    watch_engine_errors(engine)
+    first = _wrapped(PayloadContentionError("the lock was not obtained"), LandscapePostCommitError)
+
+    assert store_unanswered_reason(_while_handling(first, _failed_statement(engine, "busy", tmp_path))) == "lock"
+
+
+def test_a_finding_inside_a_group_is_still_a_finding(tmp_path: Path) -> None:
+    engine = _engine(tmp_path, "audit.db")
+    watch_engine_errors(engine)
+    finding = AuditIntegrityError("a stored row does not match")
+    plugin_error = RuntimeError("a plugin failed")
+
+    for group in (
+        ExceptionGroup("together", [plugin_error, finding]),
+        ExceptionGroup("outer", [ExceptionGroup("inner", [finding]), plugin_error]),
+    ):
+        assert store_unanswered_reason(_while_handling(group, _failed_statement(engine, "busy", tmp_path))) is None
+    harmless = ExceptionGroup("together", [plugin_error, _wrapped(PayloadContentionError("the lock was not obtained"))])
+    assert store_unanswered_reason(_while_handling(harmless, _failed_statement(engine, "busy", tmp_path))) == "lock"
 
 
 @pytest.mark.parametrize("kind", ["full", "corrupt"])
@@ -153,11 +206,6 @@ def test_a_pool_with_no_free_connection_is_no_answer(tmp_path: Path) -> None:
 
     assert store_unanswered_reason(raised.value) == "pool_timeout"
     assert store_unanswered_reason(_wrapped(raised.value)) == "pool_timeout"
-
-
-def test_the_owned_lock_and_commit_errors_are_no_answer() -> None:
-    assert store_unanswered_reason(SQLiteBeginBusy("the write lock was not obtained")) == "lock"
-    assert store_unanswered_reason(PayloadCommitUnknown("the commit was sent and not confirmed")) == "commit_unknown"
 
 
 def test_a_cancelled_statement_is_not_named_from_a_limit_that_an_earlier_step_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -94,3 +94,20 @@ class StatementFault:
             # twice would lose what was being handled when it was first raised.
             raise copy(self._error)
         return False
+
+
+class HeldWriteLock:
+    """Another connection that holds the write lock of a SQLite audit database until it is let go."""
+
+    def __init__(self, database: Path) -> None:
+        self._holder = sqlite3.connect(database, timeout=5, isolation_level=None, check_same_thread=False)
+
+    def take(self) -> None:
+        self._holder.execute("BEGIN IMMEDIATE")
+
+    def let_go(self) -> None:
+        if self._holder.in_transaction:
+            self._holder.execute("ROLLBACK")
+
+    def close(self) -> None:
+        self._holder.close()

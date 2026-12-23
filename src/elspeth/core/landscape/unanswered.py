@@ -27,12 +27,12 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.core.landscape.database import SQLiteBeginBusy
-from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
-from elspeth.core.payload_ledger.arbitration import transient_reason
+from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, transient_reason
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 
 type UnansweredReason = Literal[
-    "lock", "deadlock", "serialization", "idle_timeout", "disconnect", "connect", "pool_timeout", "commit_unknown"
+    "lock", "deadlock", "serialization", "idle_timeout", "disconnect", "connect", "pool_timeout", "commit_unknown", "deadline"
 ]
 
 _LOCK = Lock()
@@ -76,12 +76,13 @@ def _database_reason(exc: SQLAlchemyError) -> UnansweredReason | None:
 
 
 def _linked_errors(exc: BaseException) -> Iterator[BaseException]:
-    """Every other error in ``exc``'s cause and context chain, each once."""
+    """Every other error that ``exc`` leads to by cause, by context or as a member of a group, each once."""
     seen = {id(exc)}
     pending = [exc]
     while pending:
         current = pending.pop()
-        for linked in (current.__cause__, current.__context__):
+        members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        for linked in (current.__cause__, current.__context__, *members):
             if linked is not None and id(linked) not in seen:
                 seen.add(id(linked))
                 pending.append(linked)
@@ -106,29 +107,42 @@ def store_unanswered_reason(exc: BaseException) -> UnansweredReason | None:
 
 
 def _reason(exc: BaseException) -> UnansweredReason | None:
-    """Judge one error by its owned class:
+    """Judge one error by its owned class. At most two wrappers are opened, each once and in this order:
 
-    - a database error that a watched engine raised;
-    - a ``LandscapeRecordError`` whose direct cause is such an error (the
-      repositories wrap a failed statement once). ``LandscapePostCommitError``
-      is not one: there the row was written;
-    - ``SQLiteBeginBusy``: the write lock was not obtained, nothing ran;
-    - ``PayloadCommitUnknown``: a commit was sent and its answer did not come;
-    - an ``AuditIntegrityError`` whose direct cause is one of the above. While
-      the database is still away the engine cannot record the first failure
-      either, and raises that class from the second one. A subclass has a
-      meaning of its own and is not opened, nor is a second such wrapper.
+    - an ``AuditIntegrityError``. While the database is still away the engine
+      cannot record the first failure either, and raises that class from the
+      second one. A subclass has a meaning of its own and is not opened here,
+      nor is a second such wrapper;
+    - a ``LandscapeRecordError``: the repositories wrap a failed statement or
+      a failed payload step once. For ``LandscapePostCommitError`` the row was
+      written before the database went away. A process that dies at that point
+      leaves the same record, and a successor continues from it.
+
+    Both are judged by their direct cause.
     """
     if type(exc) is contract_errors.AuditIntegrityError:
         wrapped = exc.__cause__
         return None if wrapped is None or type(wrapped) is contract_errors.AuditIntegrityError else _reason(wrapped)
-    if isinstance(exc, LandscapePostCommitError):
-        return None
     if isinstance(exc, LandscapeRecordError):
-        cause = exc.__cause__
-        return _database_reason(cause) if isinstance(cause, SQLAlchemyError) else None
-    if isinstance(exc, SQLiteBeginBusy):
+        return None if exc.__cause__ is None else _unwrapped_reason(exc.__cause__)
+    return _unwrapped_reason(exc)
+
+
+def _unwrapped_reason(exc: BaseException) -> UnansweredReason | None:
+    """Judge an error that is no wrapper:
+
+    - ``SQLiteBeginBusy``: the write lock was not obtained, nothing ran;
+    - ``PayloadContentionError``: a step of the payload ledger, which lives in
+      the same database, did not obtain its lock;
+    - ``PayloadDeadlineError``: such a step used up its time. Time that ran
+      out says nothing about the run, so no cause is asked for;
+    - ``PayloadCommitUnknown``: a commit was sent and its answer did not come;
+    - a database error that a watched engine raised.
+    """
+    if isinstance(exc, SQLiteBeginBusy | PayloadContentionError):
         return "lock"
+    if isinstance(exc, PayloadDeadlineError):
+        return "deadline"
     if isinstance(exc, PayloadCommitUnknown):
         return "commit_unknown"
     if isinstance(exc, SQLAlchemyError):

@@ -12,6 +12,7 @@ at a chosen statement of the real engine (``tests/fixtures/landscape_outage``).
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,20 +24,25 @@ import pytest
 from sqlalchemy import update
 from sqlalchemy.exc import SQLAlchemyError
 
-from elspeth.contracts import PipelineRow, RunStatus
+from elspeth.contracts import CallStatus, CallType, PipelineRow, RunStatus
+from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import StoreUnansweredPolicy
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadLedgerError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
-from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState, token_work_items_table
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
+from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
@@ -56,7 +62,7 @@ from tests.e2e.recovery.harness import (
     _PassthroughTransform,
     _run_to_interrupted_checkpoint,
 )
-from tests.fixtures.landscape_outage import SqliteFault, StatementFault, real_sqlite_error
+from tests.fixtures.landscape_outage import HeldWriteLock, SqliteFault, StatementFault, real_sqlite_error
 from tests.fixtures.plugins import CollectSink
 
 _PENDING_ROW = {"id": 3, "value": 30}
@@ -66,6 +72,8 @@ _DATABASE_FAILURE = (SQLAlchemyError, LandscapeRecordError)
 
 
 _LEAVE = StoreUnansweredPolicy.LEAVE
+# One ledger step gives up after this, so that a test need not wait for the real 30 seconds.
+_SHORT_LEDGER_BUDGET = RunPayloadPolicy(operation_seconds=1)
 
 
 @dataclass
@@ -249,6 +257,90 @@ def test_an_outage_right_after_a_row_was_written_leaves_the_run_and_the_row_is_n
         assert successor.sink.results == []
     assert _status(crashed) is RunStatus.COMPLETED
     assert _duplicate_terminal_outcome_tokens(crashed.db, crashed.run_id) == []
+
+
+@pytest.fixture
+def held_lock(tmp_path: Path) -> Iterator[Callable[[], HeldWriteLock]]:
+    """Open the other connection once the audit database exists."""
+    opened: list[HeldWriteLock] = []
+
+    def hold() -> HeldWriteLock:
+        opened.append(HeldWriteLock(tmp_path / "audit.db"))
+        return opened[-1]
+
+    yield hold
+    for lock in opened:
+        lock.close()
+
+
+def _record_a_call(ctx: Any) -> None:
+    ctx.landscape.record_call(
+        member_token=ctx.require_member_token(),
+        work_item=ctx.require_work_item(),
+        state_id=ctx.state_id,
+        call_index=0,
+        call_type=CallType.HTTP,
+        status=CallStatus.SUCCESS,
+        request_data=RawCallPayload({"ask": "one"}),
+        response_data=RawCallPayload({"answer": "two"}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("step", "raised"),
+    [("the_payloads_of_a_call_that_was_inserted", LandscapePostCommitError), ("the_result_of_a_row", PayloadLedgerError)],
+)
+def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    held_lock: Callable[[], HeldWriteLock],
+    step: str,
+    raised: type[Exception],
+) -> None:
+    """The ledger lives in the audit database and reports the wait as an error of its own.
+
+    Another connection really holds the write lock, and lets go once the
+    ledger has given up: from then on a failed end could be recorded.
+    """
+    crashed = _crashed_with_one_pending_row(tmp_path)
+    lock = held_lock()
+    given_up: list[Exception] = []
+    in_step = threading.Event()
+    process = _PassthroughTransform.process
+    acquire_many = LedgerStore.acquire_many
+
+    def process_then_store(self: _PassthroughTransform, row: PipelineRow, ctx: Any) -> TransformResult:
+        if not given_up:
+            in_step.set()
+            if step == "the_payloads_of_a_call_that_was_inserted":
+                _record_a_call(ctx)
+        return process(self, row, ctx)
+
+    def acquire_against_the_lock(self: LedgerStore, **arguments: Any) -> Any:
+        if not in_step.is_set() or given_up:
+            return acquire_many(self, **arguments)
+        lock.take()
+        try:
+            return acquire_many(self, **arguments)
+        except Exception as exc:
+            given_up.append(exc)
+            raise
+        finally:
+            lock.let_go()
+
+    monkeypatch.setattr(_PassthroughTransform, "process", process_then_store)
+    monkeypatch.setattr(LedgerStore, "acquire_many", acquire_against_the_lock)
+
+    with _successor(crashed) as first:
+        with pytest.raises(raised) as ended:
+            first.resume(store_unanswered=_LEAVE, payload_policy=_SHORT_LEDGER_BUDGET)
+        assert first.sink.results == []
+    assert [type(error) for error in given_up] in ([PayloadContentionError], [PayloadDeadlineError])
+    assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)
+    assert _seat_holder(crashed) is None
+
+    _claims_of_the_departed_leader_run_out(crashed)
+    _complete_and_check_output(crashed)
 
 
 def test_a_finding_that_could_not_be_recorded_during_an_outage_still_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
