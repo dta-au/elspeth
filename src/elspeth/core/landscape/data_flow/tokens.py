@@ -19,7 +19,7 @@ from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Select, and_, bindparam, func, select, union_all
+from sqlalchemy import CompoundSelect, and_, bindparam, func, select, union_all
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts import AggregationParentDisposition, CoalesceParentCompletion, CommittedChild, CommittedCollect, Row, Token
@@ -222,19 +222,16 @@ def _expected_child_frames(
     return (*parent_path, LineageFrame(kind=kind, group_id=group_id, member_key=member_key))
 
 
-def _releases_query(*, run_id: str, representative_token_id: str, closed_group_id: str) -> Select[tuple[str, int, str, str | None, str]]:
-    """Releases that this representative opened or that closed this group.
+def _committed_release_ids(*, run_id: str, representative_token_id: str, closed_group_id: str) -> CompoundSelect[tuple[str]]:
+    """The ids of the releases that this representative opened or that closed this group.
 
     Each condition finds its groups in an index of its own. Joined by OR,
     SQLite would visit every group of the run for each release.
     """
     groups = group_records_table.c
     in_run = select(groups.group_id).where(groups.run_id == run_id)
-    found = union_all(
+    return union_all(
         in_run.where(groups.opener_token_id == representative_token_id), in_run.where(groups.closes_group_id == closed_group_id)
-    )
-    return select(groups.group_id, groups.member_count, groups.opener_token_id, groups.closes_group_id, groups.kind).where(
-        groups.run_id == run_id, groups.group_id.in_(found)
     )
 
 
@@ -2247,7 +2244,11 @@ class RowTokenRepository:
 
         if run_id != coordination_token.run_id:
             raise AuditIntegrityError("collect_tokens: members do not belong to the authority's run")
-        release = _releases_query(run_id=run_id, representative_token_id=representative.token_id, closed_group_id=group_id)
+        groups = group_records_table.c
+        found = _committed_release_ids(run_id=run_id, representative_token_id=representative.token_id, closed_group_id=group_id)
+        release = select(groups.group_id, groups.member_count, groups.opener_token_id, groups.closes_group_id, groups.kind).where(
+            groups.run_id == run_id, groups.group_id.in_(found)
+        )
         store = self._run_store(run_id, leader=coordination_token)
         replay = self._ops.execute_fetchone(release) is not None
         prepared = []
