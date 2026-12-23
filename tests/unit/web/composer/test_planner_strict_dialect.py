@@ -301,7 +301,7 @@ async def test_a_discovery_name_outside_the_sent_palette_is_refused_undecoded(
     assert invocation.tool_name == "list_models"
     assert invocation.status is ComposerToolStatus.ARG_ERROR
     assert invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
-    assert invocation.arguments_canonical == canonical_json({"_invalid_wire_arguments": True, "field_count": 1})
+    assert invocation.arguments_canonical == canonical_json({"_redaction_status": "tool_not_offered"})
     assert (invocation.strict_sent, invocation.wire_conformant) == (None, None)
 
 

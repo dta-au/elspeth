@@ -5,7 +5,8 @@ The answer to that request keeps it, and every dispatcher asks it whether a
 call may run. A call whose tool is not in the offer runs nothing: it is
 answered with :meth:`ToolOffer.refusal_payload`, which names the offered
 tools, and is recorded as an ``ARG_ERROR`` with the
-``tool_not_offered`` category.
+``tool_not_offered`` category. Its arguments are recorded and stored as
+:func:`refused_call_arguments`, on every path.
 
 The comparison is exact. A tool name is never trimmed, re-cased or otherwise
 normalised before it is compared.
@@ -24,6 +25,11 @@ from elspeth.web.composer.protocol import ToolArgumentError
 TOOL_NOT_OFFERED_CODE: Final[str] = "tool_not_offered"
 TOOL_NOT_OFFERED_ERROR: Final[str] = "This tool was not offered in this request. Nothing ran and nothing changed."
 _NO_TOOLS_INSTRUCTION: Final[str] = "No tools are offered in this request. Reply in text."
+
+
+def refused_call_arguments() -> dict[str, str]:
+    """Return the one value-free marker for the arguments of a call outside its offer."""
+    return {"_redaction_status": TOOL_NOT_OFFERED_CODE}
 
 
 @final
@@ -85,4 +91,4 @@ class ToolOffer:
         }
 
 
-__all__ = ["TOOL_NOT_OFFERED_CODE", "TOOL_NOT_OFFERED_ERROR", "ToolOffer"]
+__all__ = ["TOOL_NOT_OFFERED_CODE", "TOOL_NOT_OFFERED_ERROR", "ToolOffer", "refused_call_arguments"]

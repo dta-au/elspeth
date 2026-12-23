@@ -330,7 +330,7 @@ def assert_planner_meaning(run: PlannerExecution) -> None:
         assert inv.status is ComposerToolStatus.ARG_ERROR and inv.version_after is None
         assert inv.error_category is step.actual.category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
         assert step.actual.code == TOOL_NOT_OFFERED_CODE
-        assert json.loads(inv.arguments_canonical) == {"_invalid_wire_arguments": True, "field_count": len(raw)}
+        assert json.loads(inv.arguments_canonical) == {"_redaction_status": TOOL_NOT_OFFERED_CODE}
         (block,) = step.wire.blocks
         assert block.role == "tool" and block.call_id == inv.tool_call_id
         payload = json.loads(block.text)

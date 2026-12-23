@@ -3112,7 +3112,7 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
     assert event.tool_call_id == "call_unknown_canary"
     evidence = json.loads(event.payload_json)
     assert json.loads(evidence["received_arguments"]) == {canary_key: canary_value}
-    assert json.loads(evidence["effective_arguments"]) == {"_redaction_status": "unknown_tool"}
+    assert json.loads(evidence["effective_arguments"]) == {"_redaction_status": "tool_not_offered"}
     display_rows = [
         {"role": row["role"], "content": row["content"], "tool_calls": row["tool_calls"] if row["role"] == "assistant" else None}
         for row in rows

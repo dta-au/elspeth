@@ -18,8 +18,14 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer import pipeline_planner, tool_batch
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.audit import BufferingRecorder
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_record
 from elspeth.web.composer.capability_skill import PLANNER_DISCOVERY_TOOL_NAMES
-from elspeth.web.composer.progress import convergence_progress_event, tool_batch_progress_event, tool_started_progress_event
+from elspeth.web.composer.progress import (
+    convergence_progress_event,
+    tool_batch_progress_event,
+    tool_completed_progress_event,
+    tool_started_progress_event,
+)
 from elspeth.web.composer.protocol import ComposerConvergenceError
 from elspeth.web.composer.provider_gateway import (
     _admit_composer_llm_completion,
@@ -40,6 +46,7 @@ _stub_advisor_end_gate_clean = composer_helpers._stub_advisor_end_gate_clean
 
 _NONE = ToolContractDialect.NONE
 _INVENTED = "this_tool_does_not_exist"
+_REFUSED_ARGUMENTS = {"_redaction_status": "tool_not_offered"}
 
 
 def _loop_tools(*, without: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
@@ -48,6 +55,16 @@ def _loop_tools(*, without: frozenset[str] = frozenset()) -> list[dict[str, Any]
 
 def _names(tools: list[dict[str, Any]]) -> tuple[str, ...]:
     return tuple(tool["function"]["name"] for tool in tools)
+
+
+def _assert_stored_as_refused(invocation: Any) -> None:
+    """The stored call has the one marker, and its result says what the row beside it says."""
+    assert json.loads(invocation.arguments_canonical) == _REFUSED_ARGUMENTS
+    content, stored = redacted_tool_invocation_content_and_record(invocation)
+    assert json.loads(stored.arguments_canonical) == _REFUSED_ARGUMENTS
+    assert stored.error_category == "tool_not_offered" and stored.result_canonical is not None
+    assert json.loads(stored.result_canonical) == json.loads(content)
+    assert json.loads(content)["error_category"] == "tool_not_offered"
 
 
 def _refusal_of(offer: tuple[str, ...]) -> dict[str, object]:
@@ -170,7 +187,7 @@ async def test_loop_refuses_a_registered_tool_that_its_request_did_not_offer() -
     assert invocation.status is ComposerToolStatus.ARG_ERROR
     assert invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
     assert invocation.version_before == 1 and invocation.version_after is None and invocation.admission is None
-    assert json.loads(invocation.arguments_canonical) == {"_redaction_status": "unknown_tool"}
+    _assert_stored_as_refused(invocation)
     assert json.loads(invocation.result_canonical) == _refusal_of(_names(sent))
     stored = json.loads(result.persisted_tool_row_content[0])
     assert stored["error_category"] == "tool_not_offered" and "list_sinks" not in json.dumps(stored)
@@ -189,7 +206,9 @@ async def test_loop_gives_a_name_that_does_not_exist_the_same_refusal() -> None:
     assert _INVENTED not in json.dumps(feedback)
     (invocation,) = result.tool_invocations
     assert invocation.status is ComposerToolStatus.ARG_ERROR
-    assert "canary-value" not in invocation.arguments_canonical
+    _assert_stored_as_refused(invocation)
+    (assistant_call,) = result.persisted_assistant_tool_calls
+    assert json.loads(assistant_call["function"]["arguments"]) == _REFUSED_ARGUMENTS
     assert "canary-value" not in repr(result.persisted_assistant_tool_calls) + "".join(result.persisted_tool_row_content)
 
 
@@ -343,6 +362,7 @@ async def _run_planner(
     tool_context: ToolContext,
     *responses: Any,
     without: str | None = None,
+    max_tool_calls: int = 3,
 ) -> tuple[_ScriptedCompletion, BufferingRecorder, list[str], pipeline_planner.PipelinePlannerError]:
     completion = _ScriptedCompletion(*responses, _planner_text_response("I cannot propose a change."))
     recorder = BufferingRecorder()
@@ -362,7 +382,14 @@ async def _run_planner(
         ),
         pytest.raises(pipeline_planner.PipelinePlannerError) as terminal,
     ):
-        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder, information_aware=True)
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            information_aware=True,
+            model_overrides={"max_tool_calls_per_turn": max_tool_calls},
+        )
     return completion, recorder, ran, terminal.value
 
 
@@ -410,6 +437,24 @@ async def test_planner_refuses_any_other_name_and_planning_continues(tmp_path: P
     (refused,) = recorder.invocations
     assert refused.status is ComposerToolStatus.ARG_ERROR
     assert refused.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    _assert_stored_as_refused(refused)
+
+
+@pytest.mark.asyncio
+async def test_planner_does_not_send_a_list_without_its_proposal_or_recovery_tools(tmp_path: Path, tool_context: ToolContext) -> None:
+    build = pipeline_planner.planner_tool_definitions
+    for missing in ("emit_pipeline_proposal", "handoff_to_user", "restore_parked_graph"):
+
+        def lacking(policy: Any = None, *, dialect: ToolContractDialect, missing: str = missing) -> list[dict[str, Any]]:
+            return [tool for tool in build(policy, dialect=dialect) if tool["function"]["name"] != missing]
+
+        completion = _ScriptedCompletion(_planner_text_response("I cannot propose a change."))
+        with (
+            patch.object(pipeline_planner, "planner_tool_definitions", new=lacking),
+            pytest.raises(AuditIntegrityError, match="lacks its proposal or recovery tools"),
+        ):
+            await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+        assert completion.requests == []
 
 
 async def _run_planner_out(tmp_path: Path, tool_context: ToolContext, *responses: Any) -> tuple[_ScriptedCompletion, str]:
@@ -436,6 +481,22 @@ async def test_planner_ends_after_six_identical_calls_outside_the_offer(tmp_path
     assert code == ComposerPlannerCode.DISCOVERY_CYCLE.value and len(completion.requests) == 6
     # The repeat hint quotes a tool name, so a refused name earns none.
     assert [_hints(request) for request in completion.requests] == [[]] * 6
+
+
+@pytest.mark.asyncio
+async def test_planner_counts_identical_refused_calls_of_one_answer_once(tmp_path: Path, tool_context: ToolContext) -> None:
+    six = _response(*[(_INVENTED, {})] * 6)
+    completion, recorder, ran, terminal = await _run_planner(tmp_path, tool_context, six, max_tool_calls=6)
+
+    # The model reads all six refusals and ends planning by its own choice.
+    assert ran == [] and len(recorder.invocations) == 6
+    assert len(completion.requests) == 2 and terminal.planner_code is ComposerPlannerCode.DECLINED
+    offered = _names(completion.requests[0]["tools"])
+    assert [_planner_feedback(completion.requests[1], f"call-{n}") for n in range(1, 7)] == [_refusal_of(offered)] * 6
+
+    # Over several answers the limit stays: the sixth answer ends planning.
+    repeated, code = await _run_planner_out(tmp_path, tool_context, *[_response(*[(_INVENTED, {})] * 3) for _ in range(12)])
+    assert code == ComposerPlannerCode.DISCOVERY_CYCLE.value and len(repeated.requests) == 6
 
 
 @pytest.mark.asyncio
@@ -466,6 +527,8 @@ async def test_planner_progress_reports_no_work_for_a_refused_call(tmp_path: Pat
         await _run_planner(tmp_path, tool_context, _response((_INVENTED, {}), ("list_sources", {})))
     assert tool_batch_progress_event(("list_sources",)) in events and tool_started_progress_event("list_sources") in events
     assert tool_batch_progress_event((_INVENTED,)) not in events and tool_started_progress_event(_INVENTED) not in events
+    assert tool_completed_progress_event("list_sources", True) in events
+    assert tool_completed_progress_event(_INVENTED, False) not in events
 
 
 @pytest.mark.asyncio

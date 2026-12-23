@@ -22,9 +22,11 @@ from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.models import blobs_table, chat_messages_table, composition_states_table
@@ -205,6 +207,28 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
         ("call_complete", "set_pipeline", "pending")
     ]
     assert _count_rows(harness.engine, composition_states_table) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_call_outside_the_offer_does_not_count_as_a_pipeline_change(tmp_path: Path) -> None:
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    sent = [tool for tool in composer_loop_tool_definitions(ToolContractDialect.NONE) if tool["function"]["name"] != "set_pipeline"]
+    llm = _ScriptedLLM(
+        _fake_llm_response(
+            tool_calls=(
+                _metadata_call("call_offered", "first"),
+                {"id": "call_refused", "name": "set_pipeline", "arguments": _valid_pipeline_args(tmp_path, metadata_name="second")},
+            )
+        ),
+        _fake_llm_response(content="One change awaits your approval."),
+    )
+    with patch("elspeth.web.composer.service.composer_loop_tool_definitions", return_value=sent):
+        await _compose(harness, llm, state)
+
+    assert _tool_feedback(llm, 1, "call_refused")["error_code"] == "tool_not_offered"
+    (proposal,) = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
+    assert proposal.tool_name == "set_metadata" and proposal.status == "pending"
 
 
 @pytest.mark.asyncio

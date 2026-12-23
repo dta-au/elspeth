@@ -2686,7 +2686,7 @@ class TestReviewRegistry:
 
         These aids ride in the planner request — whose palette carries no
         ``request_interpretation_review``, so obeying an unconditional
-        instruction to call it lands on the DISCOVERY_ONLY terminal guard — and
+        instruction to call it earns a ``tool_not_offered`` refusal — and
         in the compose-loop catalog context, whose palette does carry it. The
         STAGING half is unconditional on both surfaces and stays verbatim; only
         the CALL half is scoped. The conditional clause is shared word-for-word

@@ -232,7 +232,7 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
 from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, argument_refusal_body
-from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, ToolOffer
+from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, ToolOffer, refused_call_arguments
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIAS_SET,
     COMPONENTS_WITHHELD_KEY,
@@ -5418,23 +5418,6 @@ async def _plan_pipeline_inner(
             )
             return accepted_plan
 
-        # A call outside the offer is refused on its own below. An offered
-        # tool that is not read-only discovery still ends planning.
-        if any(reply.offer.admits(call.name) and call.name not in _PLANNER_DISCOVERY_TOOL_NAME_SET for call in calls):
-            trail.finish_attempt(
-                ComposerPlannerAttemptPhase.HATCH if is_hatch_turn else ComposerPlannerAttemptPhase.DISCOVERY,
-                ComposerPlannerAttemptOutcome.GUARD_FIRED,
-                planner_code=ComposerPlannerCode.DISCOVERY_ONLY,
-                led_to=ComposerPlannerAttemptLedTo.TERMINAL,
-                tool_calls=len(calls),
-            )
-            if is_hatch_turn:
-                assert hatch_error is not None
-                raise hatch_error
-            raise _planner_error(
-                "planner may execute read-only discovery tools only before its terminal proposal",
-                code=ComposerPlannerCode.DISCOVERY_ONLY,
-            )
         discovery_turns += 1
         if not is_hatch_turn and discovery_turns > model_config.max_discovery_turns:
             if _hatch_available():
@@ -5497,7 +5480,13 @@ async def _plan_pipeline_inner(
             dispatch, canonicalization_failed = begin_dispatch_or_arg_error(
                 call.call_id,
                 call.name,
-                {"_invalid_wire_arguments": True, "field_count": len(call.arguments)} if call.wire_error is not None else call.arguments,
+                (
+                    refused_call_arguments()
+                    if not offer.admits(call.name)
+                    else {"_invalid_wire_arguments": True, "field_count": len(call.arguments)}
+                    if call.wire_error is not None
+                    else call.arguments
+                ),
                 version_before=current_state.version,
                 actor=originating_message.user_id or "pipeline-planner",
                 strict_sent=call.strict_sent,
@@ -5603,6 +5592,7 @@ async def _plan_pipeline_inner(
             await asyncio.gather(*pending)
         discovery_results = iter(task.result() for task in discovery_tasks)
         new_information: list[ComposerPlannerInformationClass] = []
+        refused_in_answer: set[tuple[str, str]] = set()
         for call in calls:
             result_call, discovery_result, retry_hash, admitted_arguments = next(discovery_results)
             if result_call is not call:
@@ -5704,12 +5694,16 @@ async def _plan_pipeline_inner(
                         information_manifest = information_manifest.with_result(resolved, available=True)
                     else:
                         information_manifest = information_manifest.with_result(requested, available=False)
-            else:
-                failure = (call.name, retry_hash)
+            elif (failure := (call.name, retry_hash)) not in refused_in_answer:
                 consecutive_argument_failures = consecutive_argument_failures + 1 if failure == last_argument_failure else 1
                 last_argument_failure = failure
                 argument_retry.record_failure(*failure)
-            await emit_progress(lifecycle.progress, tool_completed_progress_event(call.name, information_available))
+                if not reply.offer.admits(call.name):
+                    # Identical refused calls of one answer count once: the
+                    # model reads a refusal only with the next request.
+                    refused_in_answer.add(failure)
+            if reply.offer.admits(call.name):
+                await emit_progress(lifecycle.progress, tool_completed_progress_event(call.name, information_available))
         if next(discovery_results, None) is not None:
             raise AuditIntegrityError("planner discovery produced an unowned result")
         if consecutive_argument_failures >= _MAX_CONSECUTIVE_ARGUMENT_REJECTIONS:

@@ -395,7 +395,7 @@ class TestUnknownToolNameComposeLoopAuditShape:
         assert payload["success"] is False and payload["error_code"] == "tool_not_offered"
         assert "set_pipeline" in payload["repair_instruction"]
         assert "this_tool_does_not_exist" not in invocation.result_canonical
-        assert json.loads(invocation.arguments_canonical) == {"_redaction_status": "unknown_tool"}
+        assert json.loads(invocation.arguments_canonical) == {"_redaction_status": "tool_not_offered"}
         stored = await service._require_sessions_service().get_messages(UUID(session_id), limit=None)
         passes = [
             row.tool_calls[0]["pass"]

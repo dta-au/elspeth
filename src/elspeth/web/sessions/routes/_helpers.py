@@ -3043,7 +3043,6 @@ _FREEFORM_PLANNER_INVALID_PROVIDER_CODES: Final[frozenset[str]] = frozenset(
         ComposerPlannerCode.COMPOSITION_EXHAUSTED.value,
         ComposerPlannerCode.DISCOVERY_CYCLE.value,
         ComposerPlannerCode.DISCOVERY_EXHAUSTED.value,
-        ComposerPlannerCode.DISCOVERY_ONLY.value,
         ComposerPlannerCode.MALFORMED_RESPONSE.value,
         ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED.value,
         ComposerPlannerCode.RESPONSE_TRUNCATED.value,
