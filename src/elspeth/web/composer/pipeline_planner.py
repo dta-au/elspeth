@@ -5754,6 +5754,8 @@ async def _plan_pipeline_inner(
             ComposerPlannerAttemptPhase.DISCOVERY,
             ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED,
             led_to=ComposerPlannerAttemptLedTo.CONTINUE,
+            # The attempt names nothing for such a call, so its record says why.
+            codes=tuple(call.wire_error.code for call in calls if call.wire_error is not None),
             tool_calls=len(calls),
             new_information=tuple(new_information),
         )
