@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
+
 from elspeth.contracts.malformed_response import CAUSE_TOKEN, MalformedResponseReason
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
@@ -323,7 +325,9 @@ def operation_location_host_matches(operation_url: str, endpoint: str) -> bool:
         parsed_ep_port = ep.port
         op_port = parsed_op_port if parsed_op_port is not None else 443
         ep_port = parsed_ep_port if parsed_ep_port is not None else 443
-    except ValueError:
+        # The poll sends this address. HTTPX refuses some that urlparse accepts.
+        httpx.URL(operation_url)
+    except (ValueError, httpx.InvalidURL):
         return False
     if op.scheme != "https" or not op.hostname:
         return False

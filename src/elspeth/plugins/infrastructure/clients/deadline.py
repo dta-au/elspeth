@@ -62,6 +62,10 @@ class HTTPDeadlineTransportError(httpx.HTTPError):
         super().__init__(self.code)
 
 
+class InvalidRedirectURL(httpx.RemoteProtocolError):
+    """The ``Location`` of an answer gives no address that HTTPX can request."""
+
+
 @dataclass(frozen=True)
 class HTTPDeadline:
     """One absolute expiration, shared by dispatch and body decoding."""
@@ -698,6 +702,19 @@ class _GuardedBase(BaseClient):
 
     def build_request(self, method: str, url: httpx.URL | str, *, headers: HeaderTypes | None = None, **kwargs: Any) -> httpx.Request:
         return super().build_request(method, url, headers=_admit_headers(headers), **kwargs)
+
+    def _build_redirect_request(self, request: httpx.Request, response: httpx.Response) -> httpx.Request:
+        """Report each unusable ``Location`` as a fault of the answer.
+
+        HTTPX does so when it cannot parse the header. It raises ``InvalidURL``
+        or an IDNA error, which are no transport errors, when it cannot
+        complete the address, for example ``mailto:x``. It builds this request
+        also if it does not follow the redirect.
+        """
+        try:
+            return super()._build_redirect_request(request, response)
+        except (httpx.InvalidURL, UnicodeError):
+            raise InvalidRedirectURL("Invalid URL in location header", request=request) from None
 
 
 class GuardedClient(httpx.Client, _GuardedBase):

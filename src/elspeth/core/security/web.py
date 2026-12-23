@@ -667,7 +667,21 @@ def validate_url_for_ssrf(
     ipv4_addrs = [ip for ip in ip_list if ":" not in ip]
     selected_ip = ipv4_addrs[0] if ipv4_addrs else ip_list[0]
 
-    return SSRFSafeRequest(target.url, selected_ip, target.host_header, target.port, target.path, target.scheme, target.hostname)
+    return _sendable(SSRFSafeRequest(target.url, selected_ip, target.host_header, target.port, target.path, target.scheme, target.hostname))
+
+
+def _sendable(request: SSRFSafeRequest) -> SSRFSafeRequest:
+    """Refuse an address which HTTPX cannot represent, for example one that is too long.
+
+    HTTPX raises ``InvalidURL`` for it, which is no transport error. It has to
+    parse the address with the host name and the one with the IP address.
+    """
+    try:
+        for url in (request.original_url, request.connection_url):
+            httpx.URL(url)
+    except (httpx.InvalidURL, UnicodeError):
+        raise SSRFBlockedError(f"Malformed URL; {_safe_unparsed_url_diagnostic(request.original_url)}.", kind="malformed_url") from None
+    return request
 
 
 def validate_archived_ssrf_request(

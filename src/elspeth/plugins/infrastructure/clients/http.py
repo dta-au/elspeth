@@ -13,6 +13,7 @@ import math
 import re
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -78,6 +79,7 @@ from elspeth.plugins.infrastructure.clients.deadline import (
     DeadlineHTTPTransport,
     HTTPDeadline,
     HTTPDeadlineExceeded,
+    InvalidRedirectURL,
     deadline_bound_client,
     http_deadline_scope,
 )
@@ -113,14 +115,37 @@ _HTTP_URL_IN_TEXT = re.compile(r"https?://\S+", re.IGNORECASE)
 _FINGERPRINTED_AUTH = re.compile(r"<fingerprint:[0-9a-f]{64}>\Z")
 
 
-def _admit_raw_redirect_location(response: httpx.Response, *, manual_follow: bool) -> None:
-    """Admit the raw URI reference before httpx builds a redirect request."""
+def _admit_raw_redirect_location(response: httpx.Response, *, manual_follow: bool, logical_url: str) -> None:
+    """Admit the raw URI reference before httpx builds a redirect request.
+
+    ``logical_url`` is the requested address with its host name. A redirect
+    that we follow is resolved against it.
+    """
     if response.has_redirect_location or (manual_follow and response.is_redirect and "location" in response.headers):
         location = response.headers["location"]
         if not location.isascii():
             raise SSRFBlockedError("Redirect Location is not ASCII", kind="malformed_url")
         if contains_ascii_control_character(location):
             raise SSRFBlockedError("Redirect Location contains an ASCII control character", kind="malformed_url")
+        if manual_follow:
+            try:
+                # Reading the host decodes an IDNA name.
+                _ = httpx.URL(logical_url).join(location).host
+            except (httpx.InvalidURL, UnicodeError):
+                raise _invalid_redirect_url() from None
+
+
+def _invalid_redirect_url() -> SSRFBlockedError:
+    return SSRFBlockedError("Redirect Location is not a valid URL", kind="malformed_url")
+
+
+@contextmanager
+def _refuse_invalid_redirect() -> Iterator[None]:
+    """Refuse a ``Location`` that HTTPX cannot use, like each other refused redirect target."""
+    try:
+        yield
+    except InvalidRedirectURL:
+        raise _invalid_redirect_url() from None
 
 
 def _received_headers(response: httpx.Response) -> httpx.Headers:
@@ -169,6 +194,7 @@ _REPLAYABLE_TRANSPORT_ERRORS: Mapping[str, type[httpx.TransportError]] = Mapping
             httpx.UnsupportedProtocol,
             httpx.LocalProtocolError,
             httpx.RemoteProtocolError,
+            InvalidRedirectURL,
         )
     }
 )
@@ -2226,6 +2252,7 @@ class AuditedHTTPClient(AuditedClientBase):
         params: dict[str, str | int | float] | None,
         deadline: HTTPDeadline,
         follow_redirects: bool,
+        logical_url: str,
         timing: CallTiming,
         before_send: Callable[[], None] | None = None,
     ) -> httpx.Response:
@@ -2237,7 +2264,7 @@ class AuditedHTTPClient(AuditedClientBase):
 
         def send(transport: httpx.Client) -> httpx.Response:
             self._run_before_send(before_send)
-            with timing.provider_call():
+            with _refuse_invalid_redirect(), timing.provider_call():
                 return self._request_with_optional_body_cap(
                     transport,
                     method,
@@ -2257,7 +2284,7 @@ class AuditedHTTPClient(AuditedClientBase):
                 follow_redirects=False,
                 trust_env=False,
                 transport=DeadlineHTTPTransport(deadline),
-                event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects)]},
+                event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects, logical_url=logical_url)]},
             ) as deadline_client:
                 return send(deadline_client)
         return send(client)
@@ -2445,7 +2472,9 @@ class AuditedHTTPClient(AuditedClientBase):
                 with deadline_bound_client(
                     timeout=effective_timeout,
                     trust_env=self._audit_policy is HTTPAuditPolicy.GENERIC,
-                    event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects)]},
+                    event_hooks={
+                        "response": [partial(_admit_raw_redirect_location, manual_follow=follow_redirects, logical_url=logical_request_url)]
+                    },
                 ) as ssrf_client:
                     response = self._send_ssrf_safe_request(
                         ssrf_client,
@@ -2459,6 +2488,7 @@ class AuditedHTTPClient(AuditedClientBase):
                         params=params,
                         deadline=deadline,
                         follow_redirects=follow_redirects,
+                        logical_url=logical_request_url,
                         before_send=before_send,
                         timing=timing,
                     )
@@ -2820,9 +2850,10 @@ class AuditedHTTPClient(AuditedClientBase):
                         raise httpx.ConnectTimeout("HTTP redirect exceeded its remaining deadline") from exc
                     raise
                 with (
+                    _refuse_invalid_redirect(),
                     deadline_bound_client(
                         timeout=timeout,
-                        event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=True)]},
+                        event_hooks={"response": [partial(_admit_raw_redirect_location, manual_follow=True, logical_url=redirect_url)]},
                     ) as hop_client,
                     hop_timing.provider_call(parent=parent_timing),
                 ):

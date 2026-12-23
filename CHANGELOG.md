@@ -795,6 +795,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
+  cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
+  again.
 - Replay and verify go on past a row that failed before it sent a request, for example because its host name did not
   resolve. This holds for `web_scrape` (also for a later page of a paginated row), `blob_fetch` and `azure_ai_search`,
   and for Azure rows without a managed identity token. Replay gives the row its recorded failure without a lookup.
