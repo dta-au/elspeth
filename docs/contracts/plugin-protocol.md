@@ -1204,6 +1204,11 @@ nothing or have an HTTP error answer for every request it sent, and
 mean nothing was applied. The default says no. Confirm only statuses with which
 the target refuses a write before it acts.
 
+A client reports each try of a member's write with `record_member_call_timing`.
+It sets `unsent` only where the failure arose before the request was handed to
+a connection. The attempt is then recorded as not sent. A client that reports
+nothing proves nothing: its failed write counts as possibly applied.
+
 A verdict needs an answer. When the target could not be asked (no connection, a
 timeout, no access, a busy or locked target), reconciliation raises
 `SinkEffectTargetUnavailableError` with the plugin name and the cause. The

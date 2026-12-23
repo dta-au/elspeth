@@ -197,7 +197,8 @@ class SinkEffectResponseLostCause(StrEnum):
     the call returned, and the executor refused the returned result before
     recording it. ERROR_ANSWERS asserts that every send of a member's write got
     an HTTP error answer, and records their statuses; whether these prove that
-    nothing was applied is the adapter's to say. UNRECORDED asserts
+    nothing was applied is the adapter's to say. NOT_SENT asserts that the
+    client reported that no part of the request left. UNRECORDED asserts
     nothing: no answer was recorded, but one may have arrived. A refusal
     while recording the result, a result outside the closed union, and every
     attempt written before this cause existed all carry UNRECORDED.
@@ -206,6 +207,7 @@ class SinkEffectResponseLostCause(StrEnum):
     UNRECORDED = "unrecorded"
     RESULT_REFUSED = "result_refused"
     ERROR_ANSWERS = "error_answers"
+    NOT_SENT = "not_sent"
 
 
 def _require_exact_enum[EnumT: StrEnum](value: object, enum_type: type[EnumT], field_name: str) -> None:

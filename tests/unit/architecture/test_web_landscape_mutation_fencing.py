@@ -11035,8 +11035,9 @@ _reserve_SINK_OWNER_DIGESTS = {
     "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
     "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
     # Reviewed: a member write that was provably refused is looked up as if it had not been tried. The coordinator
-    # reads the recorded attempts for that and asks the sink. No Landscape write was added.
-    "SinkEffectCoordinator": "c9c171adb979386da91c29a178c3c00bb78827a60c49de5599af918f6a792d57",
+    # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
+    # already recorded can also name the cause "not sent".
+    "SinkEffectCoordinator": "79273df6bb61099126927020c1a90e82e3c88a889e61674a9cfebce272acf625",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (

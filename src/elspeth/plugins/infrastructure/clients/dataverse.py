@@ -18,7 +18,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -172,6 +172,20 @@ class DataverseLimiterRefusal(DataverseClientError):
             request_headers=fingerprint_headers({**dataverse_request_headers(), **(extra_headers or {})}),
         )
         self.refusal = refusal
+
+
+class DataverseNotConnected(DataverseClientError):
+    """No connection was made or handed out, so no part of the request left."""
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedRequest:
+    """One admitted, authenticated and pinned request, ready to be sent."""
+
+    connection_url: str
+    headers: dict[str, str] = field(repr=False)
+    fingerprinted: dict[str, str]
+    extensions: dict[str, bytes] | None
 
 
 class DataverseHeaderRefusal(DataverseClientError):
@@ -790,17 +804,15 @@ class DataverseClient:
             throttle_waits=tuple(waits),
         )
 
-    def _dispatch_request(
+    def _prepare_request(
         self,
-        method: str,
         url: str,
         *,
         timing: CallTiming,
-        json_body: dict[str, object] | None,
         extra_headers: dict[str, str] | None,
         before_send: Callable[[], None] | None,
-    ) -> tuple[httpx.Response, dict[str, str]]:
-        """Acquire a permit, authenticate and measure only the pinned HTTP exchange."""
+    ) -> _PreparedRequest:
+        """Do everything that comes before the send. A failure here proves that nothing of this request left."""
         try:
             acquire_rate_limit(self._limiter, self._shutdown_event, timing=timing)
         except LimiterWaitExceeded as exc:
@@ -843,19 +855,40 @@ class DataverseClient:
         # admission and request setup, immediately before each physical send.
         if before_send is not None:
             before_send()
+        return _PreparedRequest(connection_url, headers, fingerprinted, extensions)
+
+    def _send_request(
+        self,
+        method: str,
+        url: str,
+        request: _PreparedRequest,
+        *,
+        timing: CallTiming,
+        json_body: dict[str, object] | None,
+    ) -> httpx.Response:
+        """Measure only the pinned HTTP exchange."""
+        limiter_wait_ms = timing.limiter_wait_ms
         try:
             with http_deadline_scope(self._request_timeout_seconds), timing.provider_call():
                 if method == "PATCH":
-                    response = self._client.patch(
-                        connection_url,
+                    return self._client.patch(
+                        request.connection_url,
                         json=json_body,
-                        headers=headers,
-                        extensions=extensions,
+                        headers=request.headers,
+                        extensions=request.extensions,
                     )
-                else:
-                    response = self._client.get(connection_url, headers=headers, extensions=extensions)
+                return self._client.get(request.connection_url, headers=request.headers, extensions=request.extensions)
         except InvalidHTTPHeaderValue:
-            raise DataverseHeaderRefusal(url=url, request_headers=fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
+            raise DataverseHeaderRefusal(url=url, request_headers=request.fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise DataverseNotConnected(
+                f"Connection failed: {exc}",
+                retryable=True,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
+                request_url=url,
+                request_headers=request.fingerprinted,
+            ) from exc
         except httpx.TimeoutException as exc:
             raise DataverseClientError(
                 f"Request timed out: {exc}",
@@ -863,16 +896,7 @@ class DataverseClient:
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
-                request_headers=fingerprinted,
-            ) from exc
-        except httpx.ConnectError as exc:
-            raise DataverseClientError(
-                f"Connection failed: {exc}",
-                retryable=True,
-                latency_ms=timing.latency_ms,
-                limiter_wait_ms=limiter_wait_ms,
-                request_url=url,
-                request_headers=fingerprinted,
+                request_headers=request.fingerprinted,
             ) from exc
         except httpx.HTTPError as exc:
             raise DataverseClientError(
@@ -881,10 +905,8 @@ class DataverseClient:
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
-                request_headers=fingerprinted,
+                request_headers=request.fingerprinted,
             ) from exc
-
-        return response, fingerprinted
 
     def _execute_request(
         self,
@@ -901,18 +923,24 @@ class DataverseClient:
             self._before_request(url, extra_headers or {})
         timing = CallTiming()
         response = None
+        unsent = True
         try:
-            response, fingerprinted = self._dispatch_request(
-                method, url, timing=timing, json_body=json_body, extra_headers=extra_headers, before_send=before_send
-            )
+            request = self._prepare_request(url, timing=timing, extra_headers=extra_headers, before_send=before_send)
+            unsent = False
+            response = self._send_request(method, url, request, timing=timing, json_body=json_body)
+        except DataverseNotConnected:
+            unsent = True
+            raise
         finally:
             # Each dispatch contributes separately, even if the next acquisition
             # is refused or interrupted before the retry reaches the provider.
             record_member_call_timing(
-                latency_ms=timing.latency_ms,
+                latency_ms=None if unsent else timing.latency_ms,
                 limiter_wait_ms=timing.limiter_wait_ms,
                 status_code=response.status_code if response is not None else None,
+                unsent=unsent,
             )
+        fingerprinted = request.fingerprinted
         latency_ms = timing.latency_ms
         assert latency_ms is not None
         limiter_wait_ms = timing.limiter_wait_ms

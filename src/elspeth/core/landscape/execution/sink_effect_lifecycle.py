@@ -164,7 +164,8 @@ def response_lost_evidence(
     rows and their hashes keep their meaning. RESULT_REFUSED names only the
     refusing exception's type, from ``RESULT_REFUSAL_TYPE_NAMES``: its
     message can quote plugin-supplied keys, and the refused result itself is
-    not recorded. ERROR_ANSWERS holds the HTTP status of every send.
+    not recorded. ERROR_ANSWERS holds the HTTP status of every send. NOT_SENT
+    holds nothing else: there was no send.
     """
     if type(cause) is not SinkEffectResponseLostCause:
         raise TypeError("cause must be SinkEffectResponseLostCause")
@@ -172,6 +173,10 @@ def response_lost_evidence(
         if refusal_type is not None or not are_error_answers(statuses):
             raise ValueError("error answers require one HTTP error status for every send and no refusal type")
         return {"cause": cause.value, "classification": "response_lost", "statuses": list(statuses)}
+    if cause is SinkEffectResponseLostCause.NOT_SENT:
+        if refusal_type is not None or statuses:
+            raise ValueError("a write that was not sent has no send and no refusal type")
+        return {"cause": cause.value, "classification": "response_lost"}
     if cause is SinkEffectResponseLostCause.UNRECORDED:
         if refusal_type is not None:
             raise ValueError("an unrecorded response-lost attempt has no refusal type")
@@ -200,6 +205,9 @@ def error_answers(attempt: SinkEffectAttempt) -> tuple[int, ...] | None:
     statuses: tuple[int, ...] | None = None
     if data == {"classification": "response_lost"}:
         expected = response_lost_evidence(SinkEffectResponseLostCause.UNRECORDED, None)
+    elif data == {"cause": "not_sent", "classification": "response_lost"}:
+        statuses = ()
+        expected = response_lost_evidence(SinkEffectResponseLostCause.NOT_SENT, None)
     elif set(data) == {"cause", "classification", "refusal_type"} and (
         type(data["refusal_type"]) is str and data["refusal_type"] in RESULT_REFUSAL_TYPE_NAMES
     ):
@@ -1092,6 +1100,8 @@ class SinkEffectLifecycle:
             raise TypeError("recovery_lease must be exact SinkEffectLease or None")
         if member_timing is not None and type(member_timing) is not MemberCallTiming:
             raise TypeError("member_timing must be exact MemberCallTiming or None")
+        if cause is SinkEffectResponseLostCause.NOT_SENT and (member_timing is None or not member_timing.nothing_was_sent):
+            raise ValueError("a write is recorded as not sent only when its client reported it")
         evidence = response_lost_evidence(cause, refusal_type, () if member_timing is None else member_timing.statuses)
         evidence_json = canonical_json(evidence)
         evidence_hash = sha256(evidence_json.encode("utf-8")).hexdigest()

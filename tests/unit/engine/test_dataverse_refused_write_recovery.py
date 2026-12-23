@@ -10,6 +10,7 @@ import json
 from collections.abc import Iterator
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import httpx
@@ -19,10 +20,11 @@ from elspeth.contracts.audit import SinkEffectAttempt
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.sink_effect_http import SinkEffectHTTPEnvironment, SinkEffectHTTPPostRequest, SinkEffectHTTPPostResponse
-from elspeth.contracts.sink_effect_timing import record_member_call_timing
+from elspeth.contracts.sink_effect_timing import MemberCallTiming, record_member_call_timing
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
     SinkEffectAttemptState,
+    SinkEffectCommitResult,
     SinkEffectReconcileKind,
     SinkEffectResponseLostCause,
 )
@@ -53,14 +55,16 @@ class _Table(httpx.BaseTransport):
 
     def __init__(self, record: dict[str, str] | None) -> None:
         self.record = record
-        self.answers: list[int | str] = []
+        self.answers: list[int | str | httpx.TransportError] = []
         self.sent = 0
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             return httpx.Response(404) if self.record is None else httpx.Response(200, json=self.record)
-        self.sent += 1
         answer = self.answers.pop(0) if self.answers else 204
+        if isinstance(answer, httpx.TransportError):
+            raise answer
+        self.sent += 1
         if answer == _CUT:
             raise httpx.ReadTimeout("no answer")
         if answer == 204:
@@ -99,7 +103,11 @@ def _attempts(setup: RecorderSetup, action: SinkEffectAttemptAction) -> list[Sin
 
 
 def _write_fails(
-    setup: RecorderSetup, sink: DataverseSink, request: SinkEffectExecutionRequest, table: _Table, *answers: int | str
+    setup: RecorderSetup,
+    sink: DataverseSink,
+    request: SinkEffectExecutionRequest,
+    table: _Table,
+    *answers: int | str | httpx.TransportError,
 ) -> None:
     table.answers = list(answers)
     with pytest.raises(DataverseClientError):
@@ -156,11 +164,136 @@ def test_an_update_that_may_have_been_applied_is_not_sent_again(
     assert "start a new run" in history.operator_guidance
 
 
-@pytest.mark.parametrize("order", [(_CUT, 400), (400, _CUT)], ids=["cut_then_refused", "refused_then_cut"])
-def test_one_attempt_without_an_answer_makes_the_row_uncertain(
-    setup: RecorderSetup, sink: DataverseSink, table: _Table, order: tuple[int | str, ...]
+_NOT_SENT = '{"cause":"not_sent","classification":"response_lost"}'
+
+
+def _is_sent_by_the_next_resume(setup: RecorderSetup, sink: DataverseSink, request: SinkEffectExecutionRequest, table: _Table) -> None:
+    sent = table.sent
+    assert table.record == _EARLIER
+    _coordinator(setup).execute(request, sink)
+    assert (table.sent, table.record) == (sent + 1, _EXPECTED_RECORD)
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_an_update_without_a_connection_is_sent_by_the_next_resume(
+    setup: RecorderSetup, sink: DataverseSink, table: _Table, failure: type[httpx.TransportError]
 ) -> None:
-    """The record was missing at both lookups, so the row was sent twice. The write that was cut may still have arrived."""
+    request = _request(setup, sink.name, dict(_ROW))
+    _write_fails(setup, sink, request, table, failure("no connection"))
+    # The next resume fails in the same way: two attempts, and neither sent anything.
+    _write_fails(setup, sink, request, table, failure("no connection"))
+
+    attempts = _attempts(setup, SinkEffectAttemptAction.COMMIT)
+    assert [(attempt.state, attempt.evidence_json) for attempt in attempts] == [(SinkEffectAttemptState.RESPONSE_LOST, _NOT_SENT)] * 2
+    assert [error_answers(attempt) for attempt in attempts] == [(), ()]
+    assert table.sent == 0
+    _is_sent_by_the_next_resume(setup, sink, request, table)
+
+
+class _TokenFailure(Exception):
+    """The sign-in library's own error."""
+
+
+@pytest.mark.parametrize("step", ["get_auth_headers", "_validate_url_ssrf"], ids=["token", "address"])
+@pytest.mark.parametrize("failure", [_TokenFailure, DataverseClientError, KeyboardInterrupt])
+def test_an_update_that_failed_before_it_was_sent_is_sent_by_the_next_resume(
+    setup: RecorderSetup,
+    sink: DataverseSink,
+    table: _Table,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    failure: type[BaseException],
+) -> None:
+    request = _request(setup, sink.name, dict(_ROW))
+    raised = DataverseClientError("not found", retryable=False) if failure is DataverseClientError else failure("not available")
+
+    def fail(*_args: object) -> None:
+        raise raised
+
+    commit = sink.commit_member_effect
+
+    def commit_during_the_outage(*args: Any) -> SinkEffectCommitResult:
+        with monkeypatch.context() as outage:
+            outage.setattr(sink._client, step, fail)
+            return commit(*args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sink, "commit_member_effect", commit_during_the_outage)
+        with pytest.raises(failure):
+            _coordinator(setup).execute(request, sink)
+
+    (attempt,) = _attempts(setup, SinkEffectAttemptAction.COMMIT)
+    assert (attempt.state, attempt.evidence_json) == (SinkEffectAttemptState.RESPONSE_LOST, _NOT_SENT)
+    assert table.sent == 0
+    _is_sent_by_the_next_resume(setup, sink, request, table)
+
+
+def test_a_throttled_update_that_then_finds_no_connection_is_sent_by_the_next_resume(
+    setup: RecorderSetup, sink: DataverseSink, table: _Table
+) -> None:
+    request = _request(setup, sink.name, dict(_ROW))
+    _write_fails(setup, sink, request, table, 429, httpx.ConnectError("no connection"))
+    (attempt,) = _attempts(setup, SinkEffectAttemptAction.COMMIT)
+    assert error_answers(attempt) == (429,)
+    _is_sent_by_the_next_resume(setup, sink, request, table)
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        (503, httpx.ConnectError("no connection")),
+        (httpx.WriteError("cut"),),
+        (httpx.WriteTimeout("cut"),),
+        (httpx.ReadError("cut"),),
+        (httpx.ReadTimeout("cut"),),
+        (httpx.RemoteProtocolError("closed"),),
+    ],
+    ids=lambda answers: "-".join(str(answer) if type(answer) is int else type(answer).__name__ for answer in answers),
+)
+def test_an_update_that_may_have_left_is_not_sent_again(
+    setup: RecorderSetup, sink: DataverseSink, table: _Table, answers: tuple[int | httpx.TransportError, ...]
+) -> None:
+    request = _request(setup, sink.name, dict(_ROW))
+    _write_fails(setup, sink, request, table, *answers)
+    sent = table.sent
+    with pytest.raises(SinkEffectUnknownError):
+        _coordinator(setup).execute(request, sink)
+    assert (table.sent, table.record) == (sent, _EARLIER)
+
+
+def test_a_client_that_reports_nothing_proves_nothing(
+    setup: RecorderSetup, sink: DataverseSink, table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _request(setup, sink.name, dict(_ROW))
+
+    def silent(*_args: object) -> None:
+        raise RuntimeError("the write ended without a report")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sink, "commit_member_effect", silent)
+        with pytest.raises(RuntimeError):
+            _coordinator(setup).execute(request, sink)
+    (attempt,) = _attempts(setup, SinkEffectAttemptAction.COMMIT)
+    assert attempt.evidence_json == '{"classification":"response_lost"}'
+    with pytest.raises(SinkEffectUnknownError):
+        _coordinator(setup).execute(request, sink)
+    assert (table.sent, table.record) == (0, _EARLIER)
+
+
+@pytest.mark.parametrize(
+    ("order", "sent"),
+    [
+        ((_CUT, 400), 2),
+        ((400, _CUT), 2),
+        ((_CUT, httpx.ConnectError("no connection")), 1),
+        ((httpx.ConnectError("no connection"), _CUT), 1),
+    ],
+    ids=["cut_then_refused", "refused_then_cut", "cut_then_not_sent", "not_sent_then_cut"],
+)
+def test_one_attempt_without_an_answer_makes_the_row_uncertain(
+    setup: RecorderSetup, sink: DataverseSink, table: _Table, order: tuple[int | str | httpx.TransportError, ...], sent: int
+) -> None:
+    """The record was missing at both lookups, so the row was tried twice. The write that was cut may still have arrived."""
     table.record = None
     request = _request(setup, sink.name, dict(_ROW))
     for answer in order:
@@ -170,7 +303,7 @@ def test_one_attempt_without_an_answer_makes_the_row_uncertain(
     with pytest.raises(SinkEffectUnknownError):
         _coordinator(setup).execute(request, sink)
 
-    assert (table.sent, table.record) == (2, _EARLIER)
+    assert (table.sent, table.record) == (sent, _EARLIER)
 
 
 @pytest.mark.parametrize("answer", [400, 503, _CUT])
@@ -213,6 +346,9 @@ def _refused_attempt(setup: RecorderSetup, sink: DataverseSink, table: _Table) -
         {"cause": "result_refused", "classification": "response_lost", "statuses": [400]},
         {"cause": "result_refused", "classification": "response_lost", "refusal_type": ["ValueError"]},
         {"cause": "unrecorded", "classification": "response_lost"},
+        {"cause": "not_sent", "classification": "response_lost", "statuses": []},
+        {"cause": "not_sent", "classification": "response_lost", "note": ""},
+        {"cause": "not_sent"},
         {"classification": "returned"},
         {},
     ],
@@ -258,6 +394,26 @@ def test_only_an_attempt_that_ended_can_hold_answers(setup: RecorderSetup, sink:
 def test_error_answers_are_recorded_only_when_every_send_has_one(statuses: tuple[int | None, ...]) -> None:
     with pytest.raises(ValueError, match="every send"):
         response_lost_evidence(SinkEffectResponseLostCause.ERROR_ANSWERS, None, statuses)
+
+
+@pytest.mark.parametrize("statuses", [(None,), (429,), (204,)], ids=str)
+def test_not_sent_is_recorded_only_without_any_send(statuses: tuple[int | None, ...]) -> None:
+    with pytest.raises(ValueError, match="no send"):
+        response_lost_evidence(SinkEffectResponseLostCause.NOT_SENT, None, statuses)
+
+
+@pytest.mark.parametrize("timing", [None, MemberCallTiming()], ids=["no_measurement", "no_report"])
+def test_not_sent_is_recorded_only_with_the_clients_own_report(
+    setup: RecorderSetup, sink: DataverseSink, table: _Table, timing: MemberCallTiming | None
+) -> None:
+    attempt = _refused_attempt(setup, sink, table)
+    with pytest.raises(ValueError, match="reported"):
+        setup.factory.execution.sink_effects.mark_response_lost(
+            attempt.attempt_id,
+            coordination_token=setup.coordination_token,
+            cause=SinkEffectResponseLostCause.NOT_SENT,
+            member_timing=timing,
+        )
 
 
 class _RefusingFlow(power_automate._Flow):

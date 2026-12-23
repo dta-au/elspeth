@@ -62,11 +62,16 @@ def _sum_measured(total: float | None, value: float | None) -> float | None:
 
 @dataclass(frozen=True, slots=True)
 class MemberCallTiming:
-    """Provider time and limiter wait aggregated over dispatches, excluding backoff and setup."""
+    """Provider time and limiter wait aggregated over dispatches, excluding backoff and setup.
+
+    ``unsent`` counts the tries whose client reported that no part of the
+    request left. Such a try has no status and no provider duration.
+    """
 
     latency_ms: float | None = None
     limiter_wait_ms: float | None = None
     statuses: tuple[int | None, ...] = ()
+    unsent: int = 0
 
     def __post_init__(self) -> None:
         for value in (self.latency_ms, self.limiter_wait_ms):
@@ -78,6 +83,13 @@ class MemberCallTiming:
             raise ValueError("Member call statuses must be HTTP status codes or None")
         if bool(self.statuses) != (self.latency_ms is not None):
             raise ValueError("Every member dispatch needs a provider duration")
+        if type(self.unsent) is not int or self.unsent < 0:
+            raise ValueError("The count of unsent member tries must be a non-negative integer")
+
+    @property
+    def nothing_was_sent(self) -> bool:
+        """Did the client report it? A client that reports nothing also has no status, and proves nothing."""
+        return self.unsent > 0 and not self.statuses
 
     def admission_failure(self, failure: MemberAdmissionFailure) -> dict[str, object]:
         from elspeth.contracts.call_data import HTTPCallError
@@ -123,16 +135,25 @@ def member_call_timing() -> Iterator[MemberCallMeasurements]:
         _active.reset(token)
 
 
-def record_member_call_timing(*, latency_ms: float | None, limiter_wait_ms: float | None, status_code: int | None = None) -> None:
-    """Report one provider attempt, including failures and admission-only waits."""
+def record_member_call_timing(
+    *, latency_ms: float | None, limiter_wait_ms: float | None, status_code: int | None = None, unsent: bool = False
+) -> None:
+    """Report one provider attempt, including failures and admission-only waits.
+
+    ``unsent`` asserts that no part of the request left. A client sets it only
+    where the failure arose before the request was handed to a connection.
+    """
+    if unsent and latency_ms is not None:
+        raise ValueError("An unsent member try has no provider duration")
     measurements = _active.get()
     if measurements is None:
         return
     statuses = () if latency_ms is None else (status_code,)
-    attempt = MemberCallTiming(latency_ms, limiter_wait_ms, statuses)
+    attempt = MemberCallTiming(latency_ms, limiter_wait_ms, statuses, int(unsent))
     current = measurements.total
     measurements.total = MemberCallTiming(
         _sum_measured(current.latency_ms, attempt.latency_ms),
         _sum_measured(current.limiter_wait_ms, attempt.limiter_wait_ms),
         current.statuses + attempt.statuses,
+        current.unsent + attempt.unsent,
     )

@@ -1106,6 +1106,7 @@ class SinkEffectCoordinator:
         """Scope the member's authority and keep local admission out of its call duration.
 
         ``keeps_error_answers`` is for a write whose adapter can say what its error answers prove.
+        Such a write also keeps its client's report that nothing was sent.
         """
         revoke: Callable[[], None] | None = None
         with (
@@ -1123,11 +1124,15 @@ class SinkEffectCoordinator:
                 )
                 raise
             except BaseException:
-                answered = keeps_error_answers and are_error_answers(measurements.total.statuses)
+                cause = SinkEffectResponseLostCause.UNRECORDED
+                if keeps_error_answers and measurements.total.nothing_was_sent:
+                    cause = SinkEffectResponseLostCause.NOT_SENT
+                elif keeps_error_answers and are_error_answers(measurements.total.statuses):
+                    cause = SinkEffectResponseLostCause.ERROR_ANSWERS
                 self._effects.mark_response_lost(
                     attempt.attempt_id,
                     coordination_token=coordination_token,
-                    cause=SinkEffectResponseLostCause.ERROR_ANSWERS if answered else SinkEffectResponseLostCause.UNRECORDED,
+                    cause=cause,
                     member_timing=measurements.total,
                 )
                 raise

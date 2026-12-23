@@ -219,16 +219,18 @@ again.
 `elspeth resume` finishes a run that writes to Dataverse. A row with a recorded
 result is not sent again. A row without one is looked up first: an exact record
 means it was stored, and no record means it is sent, also when Dataverse
-refused it before. For a record that differs from the row, the recorded answers
-of the earlier writes decide:
+refused it before. For a record that differs from the row, the record of the
+earlier writes decides:
 
 | What the audit trail holds for this row's writes | A differing record |
 |---|---|
+| Nothing was sent: no access token, no address for the host, or no connection to Dataverse | `NOT_APPLIED`: the row is sent |
 | Every request was answered with 400, 401, 403, 404, 409, 412, 413 or 429 | `NOT_APPLIED`: the row is sent again |
-| Any request had no answer, was cut, or got another error, such as 408, 425 or a server error | `UNKNOWN`: the write may have arrived, and another user may have changed the record since |
+| Any request was cut or had no answer on an open connection, got another error, such as 408, 425 or a server error, or the process ended during the write | `UNKNOWN`: the write may have arrived, and another user may have changed the record since |
 
-Correct the cause of a refusal, such as an expired permission, before you
-resume.
+Each write of the row counts, and within a write each request: one that may
+have arrived is enough for `UNKNOWN`. Correct the cause, such as an expired
+permission or a missing connection, before you resume.
 
 When a member is first reconciled before any write attempt, a single existing
 record that differs from the plan does not block it: the member performs its
