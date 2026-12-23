@@ -84,6 +84,7 @@ from elspeth.core.operations import _render_exception
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.declaration_dispatch import run_boundary_checks
+from elspeth.engine.executors.refused_rows_effect import RefusedRowsEffect
 from elspeth.engine.executors.replay_sink_effect import VirtualReplaySinkEffect, durable_diversion_attributions
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
@@ -206,6 +207,16 @@ class _MemberDiversion:
     error_hash: str
     # Set when the sink never saw the row, because a field it requires is missing.
     missing_fields: SinkRequiredFieldsViolation | None = None
+
+    @classmethod
+    def before_the_sink(cls, reason: str, *, missing_fields: SinkRequiredFieldsViolation | None = None) -> _MemberDiversion:
+        """A refusal by what the sink declares. ``reason`` names no row or token, so equal refusals have equal hashes."""
+        return cls(
+            reason=reason,
+            reason_hash=stable_hash({"diversion_reason": reason}),
+            error_hash=compute_error_hash(reason),
+            missing_fields=missing_fields,
+        )
 
 
 class _UnpromisedRow(NamedTuple):
@@ -936,9 +947,14 @@ class SinkExecutor:
         sink_node_id: str,
         join_group_id_by_token: Mapping[str, str | None],
         error_hash_by_token: Mapping[str, str | None],
+        refusals: Mapping[str, _MemberDiversion] | None,
         ctx: PluginContext,
     ) -> _EffectPrimaryWrite:
         """Publish one primary batch through the durable effect coordinator.
+
+        ``refusals`` is set for source-rejected rows that this output refuses
+        by what it declares, one reason per row. They are recorded as diverted
+        and the output never sees them.
 
         ``pending_outcome`` supplies the batch's common outcome and path.
         Each member's error reference comes from ``error_hash_by_token``, so
@@ -959,16 +975,17 @@ class SinkExecutor:
 
         row_contracts = [token.row_data.contract for token in tokens]
         try:
-            self._run_sink_boundary_checks(
-                sink=sink,
-                rows=rows,
-                tokens=tokens,
-                run_id=self._run_id,
-                node_id=sink_node_id,
-                row_contracts=row_contracts,
-                run_mode=ctx.run_mode,
-            )
-            self._validate_sink_input(sink, rows, contracts=row_contracts)
+            if refusals is None:
+                self._run_sink_boundary_checks(
+                    sink=sink,
+                    rows=rows,
+                    tokens=tokens,
+                    run_id=self._run_id,
+                    node_id=sink_node_id,
+                    row_contracts=row_contracts,
+                    run_mode=ctx.run_mode,
+                )
+                self._validate_sink_input(sink, rows, contracts=row_contracts)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
             failing = [
                 (token, state) for token, state in all_states if type(state) is NodeStateOpen and token.token_id not in durable_member_ids
@@ -1102,17 +1119,22 @@ class SinkExecutor:
             for member in members
         )
         sink._reset_diversion_log()
-        effect_adapter: SinkProtocol | VirtualReplaySinkEffect
-        if ctx.run_mode is RunMode.LIVE:
+        effect_adapter: SinkProtocol | VirtualReplaySinkEffect | RefusedRowsEffect
+        if refusals is not None:
+            effect_adapter = RefusedRowsEffect(
+                sink_node_id=sink_node_id,
+                hashes_by_token={token_id: (refusal.reason_hash, refusal.error_hash) for token_id, refusal in refusals.items()},
+            )
+        elif ctx.run_mode is RunMode.LIVE:
             effect_adapter = sink
         else:
             if ctx.replay_from is None:
                 raise OrchestrationInvariantError("replay sink execution requires a source run")
             effect_adapter = VirtualReplaySinkEffect(factory=self._factory, source_run_id=ctx.replay_from, sink_node_id=sink_node_id)
-        http_factory = self._http_factory_for_sink(sink_name, sink, ctx)
+        http_factory = None if refusals is not None else self._http_factory_for_sink(sink_name, sink, ctx)
         result = SinkEffectCoordinator(
             bind_original_headers=sink.bind_original_header_contract
-            if ctx.run_mode is RunMode.LIVE and sink.needs_resume_field_resolution
+            if refusals is None and ctx.run_mode is RunMode.LIVE and sink.needs_resume_field_resolution
             else None,
             factory=self._factory,
             worker_id=self._worker_id,
@@ -1156,7 +1178,11 @@ class SinkExecutor:
             if token.token_id not in partition.diversion_by_token:
                 continue
             diversion = partition.diversion_by_token[token.token_id]
-            diversions.append(RowDiversion(row_index=index, reason=diversion.reason, row_data=token.row_data.to_dict()))
+            reason = diversion.reason
+            if refusals is not None and refusals[token.token_id].reason_hash == diversion.reason_hash:
+                # The same check gives the same words again after a cut.
+                reason = refusals[token.token_id].reason
+            diversions.append(RowDiversion(row_index=index, reason=reason, row_data=token.row_data.to_dict()))
             diversion_error_hashes[index] = diversion.error_hash
             diversion_reason_hashes[index] = diversion.reason_hash
         return _EffectPrimaryWrite(
@@ -1388,6 +1414,7 @@ class SinkExecutor:
 
         enriched = [entry.enriched for entry in fallback_rows]
         refused = self._rows_without_required_fields(failsink, sink_node_id=failsink_node_id, rows=enriched)
+        self._let_refused_rows_go(failsink, rows=enriched, refused=refused)
         failsink_states = self._reuse_or_open_states(
             rows=[row for row in enriched if row.token.token_id in refused],
             sink_node_id=failsink_node_id,
@@ -1492,40 +1519,72 @@ class SinkExecutor:
                     outputs=BoundaryOutputs(),
                 )
             except SinkRequiredFieldsViolation as violation:
-                reason = str(violation)
-                refused[token.token_id] = _MemberDiversion(
-                    reason=reason,
-                    reason_hash=stable_hash({"diversion_reason": reason}),
-                    error_hash=compute_error_hash(reason),
-                    missing_fields=violation,
+                missing = ", ".join(sorted(sink.declared_required_fields - row.keys()))
+                refused[token.token_id] = _MemberDiversion.before_the_sink(
+                    f"Sink '{sink.name}' does not take this row: it lacks the required field(s) {missing}", missing_fields=violation
                 )
         return refused
 
-    def _discard_rejected_rows_without_required_fields(
+    def _refused_rejected_rows(self, sink: SinkProtocol, *, sink_node_id: str, tokens: Sequence[TokenInfo]) -> dict[str, _MemberDiversion]:
+        """Name the source-rejected rows that do not fit what this output declares, each with its reason.
+
+        A row its source rejected has no promised fields or types, so a
+        mismatch is no fault of the source or of a transform. It reaches only
+        that row, which goes the output's ``on_write_failure`` way.
+        """
+        rejected = [_UnpromisedRow(token, token.row_data.to_dict()) for token in tokens]
+        refused = self._rows_without_required_fields(sink, sink_node_id=sink_node_id, rows=rejected)
+        declared = DeclaredSpellings.of(reads=sink.declared_read_fields, creates=())
+        for token, row in rejected:
+            if token.token_id in refused or declared.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract):
+                # Refused already, or a setting that spells a field as in the header: the boundary checks refuse that for the run.
+                continue
+            try:
+                sink.input_schema.model_validate(row)
+            except ValidationError as exc:
+                refused[token.token_id] = _MemberDiversion.before_the_sink(
+                    f"Sink '{sink.name}' does not take this row: {safe_validation_error_text(exc, sink.input_schema)}"
+                )
+        self._let_refused_rows_go(sink, rows=rejected, refused=refused)
+        return refused
+
+    @staticmethod
+    def _let_refused_rows_go(sink: SinkProtocol, *, rows: Sequence[_UnpromisedRow], refused: Mapping[str, _MemberDiversion]) -> None:
+        """Ask the output to give up rows it never saw; one that must keep every row raises, as for a row it refuses itself."""
+        sink._reset_diversion_log()
+        sink._log_diversions(
+            [
+                RowDiversion(row_index=index, reason=refused[token.token_id].reason, row_data=row)
+                for index, (token, row) in enumerate(rows)
+                if token.token_id in refused
+            ]
+        )
+        sink._reset_diversion_log()
+
+    def _discard_refused_rejected_rows(
         self,
-        sink: SinkProtocol,
         *,
+        refusals: Mapping[str, _MemberDiversion],
         sink_node_id: str,
         step_in_pipeline: int,
-        tokens: list[TokenInfo],
+        tokens: Sequence[TokenInfo],
         on_token_written: Callable[[TokenInfo], None] | None,
-    ) -> frozenset[str]:
-        """Discard the source-rejected rows that lack a field their output requires; return their tokens.
+    ) -> DiversionCounts:
+        """Discard source-rejected rows that this output refuses.
 
         Why the source rejected a row stays on its state there; what the output
         needs goes on its state here.
         """
-        rejected = [_UnpromisedRow(token, token.row_data.to_dict()) for token in tokens]
-        refused = self._rows_without_required_fields(sink, sink_node_id=sink_node_id, rows=rejected)
         states = self._reuse_or_open_states(
-            rows=[row for row in rejected if row.token.token_id in refused],
+            rows=[_UnpromisedRow(token, token.row_data.to_dict()) for token in tokens],
             sink_node_id=sink_node_id,
             step_in_pipeline=step_in_pipeline,
         )
-        self._handle_discard_diversions(
-            divert_states=[(token, state, refused[token.token_id]) for token, state in states], on_token_written=on_token_written
+        return DiversionCounts(
+            discard_mode=self._handle_discard_diversions(
+                divert_states=[(token, state, refusals[token.token_id]) for token, state in states], on_token_written=on_token_written
+            )
         )
-        return frozenset(refused)
 
     def _reuse_or_open_states(
         self,
@@ -1945,24 +2004,84 @@ class SinkExecutor:
             raise OrchestrationInvariantError(f"Sink '{sink.name}' executed without node_id - orchestrator bug")
         sink_node_id: str = sink.node_id
 
-        discarded_at_sink = 0
+        refusals: dict[str, _MemberDiversion] = {}
         if pending_outcome.path is TerminalPath.QUARANTINED_AT_SOURCE:
-            discarded = self._discard_rejected_rows_without_required_fields(
-                sink, sink_node_id=sink_node_id, step_in_pipeline=step_in_pipeline, tokens=tokens, on_token_written=on_token_written
-            )
-            discarded_at_sink = len(discarded)
-            tokens = [token for token in tokens if token.token_id not in discarded]
-            if not tokens:
-                return None, DiversionCounts(discard_mode=discarded_at_sink)
-            join_group_id_by_token = {key: value for key, value in join_group_id_by_token.items() if key not in discarded}
-            error_hash_by_token = {key: value for key, value in error_hash_by_token.items() if key not in discarded}
+            refusals = self._refused_rejected_rows(sink, sink_node_id=sink_node_id, tokens=tokens)
+        refused_tokens = [token for token in tokens if token.token_id in refusals]
+        tokens = [token for token in tokens if token.token_id not in refusals]
+        kept_ids = {token.token_id for token in tokens}
 
+        def write_group(group: list[TokenInfo], group_refusals: Mapping[str, _MemberDiversion] | None) -> tuple[Artifact, DiversionCounts]:
+            other_group = kept_ids if group_refusals is not None else refusals.keys()
+            return self._write_group(
+                sink=sink,
+                tokens=group,
+                refusals=group_refusals,
+                ctx=ctx,
+                step_in_pipeline=step_in_pipeline,
+                sink_name=sink_name,
+                sink_node_id=sink_node_id,
+                pending_outcome=pending_outcome,
+                join_group_id_by_token={key: value for key, value in join_group_id_by_token.items() if key not in other_group},
+                error_hash_by_token={key: value for key, value in error_hash_by_token.items() if key not in other_group},
+                effect_mode=effect_mode,
+                failsink=failsink,
+                failsink_name=failsink_name,
+                failsink_effect_mode=failsink_effect_mode,
+                failsink_edge_id=failsink_edge_id,
+                on_token_written=on_token_written,
+            )
+
+        artifact: Artifact | None = None
+        written = DiversionCounts()
+        if tokens:
+            artifact, written = write_group(tokens, None)
+        refused = DiversionCounts()
+        if refused_tokens and failsink is None:
+            refused = self._discard_refused_rejected_rows(
+                refusals=refusals,
+                sink_node_id=sink_node_id,
+                step_in_pipeline=step_in_pipeline,
+                tokens=refused_tokens,
+                on_token_written=on_token_written,
+            )
+        elif refused_tokens:
+            _, refused = write_group(refused_tokens, refusals)
+        return artifact, DiversionCounts(
+            failsink_mode=written.failsink_mode + refused.failsink_mode, discard_mode=written.discard_mode + refused.discard_mode
+        )
+
+    def _write_group(
+        self,
+        *,
+        sink: SinkProtocol,
+        tokens: list[TokenInfo],
+        refusals: Mapping[str, _MemberDiversion] | None,
+        ctx: PluginContext,
+        step_in_pipeline: int,
+        sink_name: str,
+        sink_node_id: str,
+        pending_outcome: PendingOutcome,
+        join_group_id_by_token: Mapping[str, str | None],
+        error_hash_by_token: Mapping[str, str | None],
+        effect_mode: str,
+        failsink: SinkProtocol | None,
+        failsink_name: str | None,
+        failsink_effect_mode: str | None,
+        failsink_edge_id: str | None,
+        on_token_written: Callable[[TokenInfo], None] | None,
+    ) -> tuple[Artifact, DiversionCounts]:
+        """Record one effect for these rows, then route each row it diverted.
+
+        ``refusals`` is set when the output refuses every one of these rows by
+        what it declares; nothing is published for them.
+        """
         # Extract exact member payloads for effect identity and preparation.
         rows = [t.row_data.to_dict() for t in tokens]
 
         # Scope the sink row contract to the primary operation. The caller's
         # context may be reused by later operations with different row shapes.
-        primary_ctx = ctx.for_contract(self._merge_batch_contract(tokens))
+        primary_ctx = ctx.for_contract(self._merge_batch_contract(tokens) if refusals is None else None)
 
         # CRITICAL: Clear state_id before entering operation context.
         primary_ctx.state_id = None
@@ -1987,6 +2106,7 @@ class SinkExecutor:
             sink_node_id=sink_node_id,
             join_group_id_by_token=join_group_id_by_token,
             error_hash_by_token=error_hash_by_token,
+            refusals=refusals,
             ctx=primary_ctx,
         )
         diversions = effect_write.diversions
@@ -2063,4 +2183,4 @@ class SinkExecutor:
                 )
                 diversion_counts = DiversionCounts(discard_mode=discard_count)
 
-        return artifact, replace(diversion_counts, discard_mode=diversion_counts.discard_mode + discarded_at_sink)
+        return artifact, diversion_counts

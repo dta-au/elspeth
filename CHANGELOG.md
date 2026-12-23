@@ -582,8 +582,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   then fails.
 - A row that neither an output nor its `on_write_failure` output can write, or
   that lacks a field the latter requires, is discarded and counted as failed.
-  So is a row rejected by its source that lacks a field its output requires.
-  Such a row no longer ends the run.
+  A row rejected by its source that does not fit the schema of its output goes
+  to the `on_write_failure` output of that output, or is discarded. Such rows no
+  longer end the run.
 - A run that was cut while it recorded discarded rows can be resumed.
 - `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
   a SQLite audit database it was off by the machine's own offset from UTC.
