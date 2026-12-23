@@ -771,6 +771,7 @@ def assemble_and_validate_pipeline_config(
         sink_effect_admission=sink_effect_admission,
         sink_effect_bindings=execution_sink_bindings_for_runtime(settings, sink_effect_bindings or {}),
         escalation_fixpoint_bound=graph.escalation_fixpoint_bound,
+        max_expand_group_width=settings.max_expand_group_width,
     )
 
     validate_pipeline_route_targets(

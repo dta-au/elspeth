@@ -912,6 +912,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
   row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
   recorded row error.
+- A run that other workers joined with `elspeth join` no longer fails when one of them takes a row on its way to a
+  coalesce or collector that writes straight to a sink.
+- Workers that join a run with `elspeth join` now apply `max_expand_group_width` as the first worker does.
 - The application and gateway images include a native dependency index and
   bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
   the installed files, references visible in the binaries and additional
