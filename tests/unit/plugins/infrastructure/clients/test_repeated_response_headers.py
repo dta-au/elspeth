@@ -9,7 +9,9 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 
+from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse
 from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.security.web import SSRFBlockedError
 from elspeth.plugins.infrastructure.clients.fingerprinting import audited_response_headers
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, _http_error_evidence
@@ -32,6 +34,8 @@ _HIDDEN = [
 ]
 _NAMES = ["location", "content-location", "operation-location", "azure-asyncoperation"]
 _SURFACES = ["get", "post", "pinned", "hop", "gzip", "refused", "power_automate"]
+# What the client gives to record_call that has a written form of its own.
+_RECORDED = (HTTPCallRequest, HTTPCallResponse, HTTPCallError, TokenUsage)
 
 
 class _Seen:
@@ -43,16 +47,20 @@ class _Seen:
     def responses(self) -> list[Any]:
         return [call.kwargs["response_data"] for call in self.recorder.record_call.call_args_list]
 
-    def everything(self) -> str:
+    def texts(self) -> tuple[str, str]:
+        """All that the audit received, and all that telemetry received."""
         calls = [
-            {name: value.to_dict() if hasattr(value, "to_dict") else value for name, value in call.kwargs.items()}
+            {name: value.to_dict() if isinstance(value, _RECORDED) else value for name, value in call.kwargs.items()}
             for call in self.recorder.record_call.call_args_list
         ]
         events = [
             (event, *(None if part is None else part.to_dict() for part in (event.request_payload, event.response_payload)))
             for event in self.telemetry
         ]
-        return repr((calls, events))
+        return repr(calls), repr(events)
+
+    def everything(self) -> str:
+        return "\n".join(self.texts())
 
 
 @contextmanager
@@ -146,8 +154,12 @@ def test_each_field_is_judged_by_itself(surface: str, name: str, values: tuple[s
 @pytest.mark.parametrize("name", _NAMES)
 @pytest.mark.parametrize("surface", ["get", "post", "pinned", "hop", "gzip", "power_automate"])
 def test_fields_with_nothing_hidden_are_kept_apart(surface: str, name: str, values: tuple[str, ...], kept: tuple[str, ...]) -> None:
-    recorded = _fetch(surface, name, values).responses()[-1]
+    seen = _fetch(surface, name, values)
+    recorded = seen.responses()[-1]
     assert recorded.headers[name] == ", ".join(kept)
+    # The search for a hidden value reads the request and the response, in both texts.
+    for text in seen.texts():
+        assert ", ".join(kept) in text and "'method': " in text and "'status_code': " in text
     assert [value for field, value in recorded.transport.headers if field == name] == list(kept)
 
 
@@ -189,6 +201,7 @@ def test_redirect_with_more_than_one_target_is_not_followed(surface: str, values
     assert (error.value.kind, str(error.value)) == ("malformed_url", "Redirect names more than one target")
     assert len(seen.requested) == (1 if surface == "twice" else 2)
     assert _CANARY not in seen.everything() and "b.example" not in seen.everything()
+    assert "Redirect names more than one target" in seen.texts()[0]
 
 
 @pytest.mark.parametrize(
