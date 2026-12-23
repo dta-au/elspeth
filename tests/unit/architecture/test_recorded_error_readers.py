@@ -52,6 +52,8 @@ _REVIEWED = {
     ),
     _STATE_REPO + "record_failed_source_quarantine_state_on": (_STATES,),
     _STATE_REPO + "validate_existing_source_completed_node_state_on": (_STATES,),
+    # Compares the exact recorded bytes with the work item's own message.
+    _STATE_REPO + "validate_existing_source_rejected_node_state_on": (_STATES,),
     _STATE_REPO + "get_node_state": (_STATES,),
     _STATE_REPO + "_completion_readback": (_STATES,),
     _STATE_REPO + "_complete_on": ("completion.error_json",),
@@ -121,6 +123,21 @@ _REVIEWED = {
         "state.error_json",
         "state.error_json",
         "read_node_error(state.error_json)",
+    ),
+    "plugins/transforms/web_scrape_errors.py:_recorded_page_time_limit": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
+    ),
+    "plugins/transforms/web_scrape_errors.py:repeat_url_refusal": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
+    ),
+    "plugins/infrastructure/clients/retrieval/base.py:RetrievalNotSentError.from_source_row": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
     ),
     # Export and lineage validate the stored text without replacing it. CLI and MCP serialize the full dataclass.
     "core/landscape/exporter.py:LandscapeExporter._iter_records": (

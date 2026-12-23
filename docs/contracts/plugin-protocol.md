@@ -1212,20 +1212,20 @@ data mutation. A timeout is never proof that the target was not changed.
 
 #### Resume Capability
 
-`supports_resume` describes whether a pipeline configuration may reuse an
-existing output target. It is separate from crash recovery, which always uses
-the sink-effect protocol:
+`supports_resume` says whether the command line resumes a run that writes to
+this sink. It is separate from crash recovery, which always uses the
+sink-effect protocol:
 
 ```python
-supports_resume: bool   # Can this sink append to existing output on resume?
+supports_resume: bool   # May the command line resume a run that writes to this sink?
 ```
 
 Sinks that support resume implement three additional methods:
 
 | Method | Purpose |
 |--------|---------|
-| `configure_for_resume()` | Switch to append mode (called by engine on resume) |
-| `validate_output_target()` | Validate existing output matches configured schema |
+| `configure_for_resume()` | Called by the command line before a resume. It must not change the write mode or the collision policy: the run's effect chain already carries the rows it delivered |
+| `validate_output_target()` | Validate existing output matches configured schema (applied on resume to a sink that appends) |
 | `set_resume_field_resolution(mapping)` | Set source field resolution mapping before validation |
 
 Sinks that don't support resume (`supports_resume=False`) will never have these methods called — the CLI rejects resume before execution.

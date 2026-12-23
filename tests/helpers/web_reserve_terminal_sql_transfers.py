@@ -24,7 +24,7 @@ GRAMMARS = {
     FAIL: "2e35cdd2fb84d6663d9a376cdb46849f9e4838c5692c7c13b0ebc7a90237e1fc",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
-NAMESPACE_GRAMMAR = "b948e3fc8f8310f61af05654fdafae903112365638904bb87f67bb5c02021e79"
+NAMESPACE_GRAMMAR = "6b6ef7dc751545113023f79ebad83cb5a2cf7b795c41b296666de4646a190195"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

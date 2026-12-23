@@ -5,14 +5,19 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import update
 
+from elspeth.contracts.composer_admission import AdmissionScope, AdmittedOperation
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import stable_hash
 from elspeth.core.canonical import canonical_json
-from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence
+from elspeth.web.composer.audit import PrivateCandidateStatus, PrivateCandidateWithoutResult, PrivatePlannerCandidate
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence, diagnostic_evidence_identity
+from elspeth.web.composer.planning_application import PlanningApplication
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import _composer_chat_history
@@ -53,6 +58,7 @@ async def test_audit_export_returns_owner_receipts_and_records_each_read(test_cl
             "tool_name",
             "blob_id",
             "effect_kind",
+            "admission_reference",
             "arguments_hash",
             "result_snapshot",
             "result_hash",
@@ -86,6 +92,57 @@ async def test_audit_export_refuses_a_non_owner_before_disclosure(test_client: S
     assert response.status_code == 404
     assert response.json()["detail"] == "Session not found"
     assert service.list_audit_access_log(session_id=str(session.id)) == []
+
+
+@pytest.mark.asyncio
+async def test_private_admission_follows_the_exact_planner_attempt(test_client: SyncASGITestClient) -> None:
+    from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
+
+    service = test_client.app.state.session_service
+    session = await service.create_session("alice", "Planner admission", "local")
+    _, discovery = await _web_dispatch("list_sources", session_id=str(session.id))
+    assert discovery.admission is not None
+    scope = AdmissionScope(stable_hash({"session_scope": f"session:{session.id}"}), 1, "b" * 64, None, None)
+    operation = AdmittedOperation("emit_pipeline_proposal", "c" * 64, scope)
+    received = PrivatePlannerCandidate(
+        diagnostic_evidence_identity("planner-candidate", "request:1:shared"),
+        "shared",
+        operation.tool_name,
+        '{"pipeline":{}}',
+        '{"pipeline":{}}',
+        '{"pipeline":{}}',
+    )
+    accepted = replace(
+        received,
+        evidence_id=diagnostic_evidence_identity("planner-candidate", "request:2:shared"),
+        disposition=PrivateCandidateWithoutResult(PrivateCandidateStatus.ACCEPTED),
+        admission=operation,
+    )
+    async with acquire_compose_context(service, session.id) as context:
+        drafts = PlanningApplication._pipeline_planner_audit_drafts(
+            Mock(spec=PlanningApplication),
+            session_id=session.id,
+            llm_calls=(),
+            planner_attempts=(),
+            invocations=(discovery,),
+            withheld_replies=(),
+            private_candidates=(received, accepted),
+            session_operation_context=context,
+        )
+        await service.add_messages_atomic(session.id, drafts, writer_principal="compose_loop", session_operation_context=context)
+    path = f"/api/sessions/{session.id}/diagnostic-evidence?limit=5"
+    response = await _get(test_client, path)
+    assert response.status_code == 200
+    rows = [ComposerDiagnosticEvidence.from_dict(record["evidence"]) for record in response.json()]
+    assert [(record.tool_call_id, record.admission.reference if record.admission is not None else None) for record in rows] == [
+        (discovery.tool_call_id, discovery.admission.reference),
+        ("shared", None),
+        ("shared", operation.reference),
+    ]
+    assert [row.evidence_id for row in rows[1:]] == [received.evidence_id, accepted.evidence_id]
+    generic = await _get(test_client, f"/api/sessions/{session.id}/messages?include_tool_rows=true&include_raw_content=true")
+    assert generic.status_code == 200
+    assert operation.reference not in generic.text and discovery.admission.reference not in generic.text
 
 
 async def _write_private_evidence(service, session_id: UUID, *, call_id: str = "call_private"):

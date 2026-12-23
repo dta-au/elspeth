@@ -16,6 +16,7 @@ from elspeth.contracts.audit import Call
 from elspeth.contracts.call_mode import ReplaySSRFRequest
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.contracts.uri import HttpTarget
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.testing import make_field, make_pipeline_row
 from tests.fixtures.factories import make_context
@@ -32,7 +33,9 @@ class _PayloadStoreFake:
         return hashlib.sha256(content).hexdigest()
 
 
-def _safe_request_for(url: str, *, resolved_ip: str = "203.0.113.10") -> SSRFSafeRequest:
+def _safe_request_for(url: str | HttpTarget, *, resolved_ip: str = "203.0.113.10") -> SSRFSafeRequest:
+    if isinstance(url, HttpTarget):
+        url = url.url
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
     port = parsed.port or (443 if scheme == "https" else 80)
@@ -113,10 +116,10 @@ def test_blob_fetch_fixed_url_needs_no_url_column(monkeypatch: pytest.MonkeyPatc
     fixed_url = "https://example.test/data.csv"
     seen: list[str] = []
 
-    def _validate(url: str, *, allowed_ranges: Any = ()) -> SSRFSafeRequest:
+    def _validate(target: HttpTarget, *, allowed_ranges: Any = ()) -> SSRFSafeRequest:
         del allowed_ranges
-        seen.append(url)
-        return _safe_request_for(url)
+        seen.append(target.url)
+        return _safe_request_for(target)
 
     monkeypatch.setattr(blob_fetch_module, "validate_url_for_ssrf", _validate)
     options = _config(url=fixed_url, schema={"mode": "observed"})

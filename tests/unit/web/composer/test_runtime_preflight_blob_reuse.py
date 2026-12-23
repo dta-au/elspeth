@@ -51,7 +51,7 @@ from elspeth.web.composer.protocol import ComposerRuntimePreflightError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, SourceSpec
 from elspeth.web.composer.tools import _dispatch
-from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES, execute_tool
+from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES
 from elspeth.web.execution.schemas import (
     CHECK_PATH_ALLOWLIST,
     ValidationCheck,
@@ -60,6 +60,7 @@ from elspeth.web.execution.schemas import (
     ValidationWarning,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import execute_tool
 
 from ._helpers import _empty_state, _make_settings, _mock_catalog
 

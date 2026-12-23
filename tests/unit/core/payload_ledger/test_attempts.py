@@ -40,7 +40,7 @@ from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.payload_ledger import authority as authority_module
-from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, reap_on, require_seal_on, seal_on
+from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, reap_on, require_seal_on, require_seals_on, seal_on
 from elspeth.core.payload_ledger.authority import reserve_holder_on, retire_staging_on
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -242,6 +242,18 @@ class AttemptCases:
                 with pytest.raises(PayloadAttemptError):
                     require_seal_on(conn, ledger.binding, replace(sealed, members=changed_members))
             require_seal_on(conn, ledger.binding, sealed)
+
+    def test_every_seal_of_a_long_list_is_checked(self, ledger: _Ledger) -> None:
+        seals = [ledger.seal(ledger.claim(f"{number:064x}")) for number in range(101)]
+        stale = [replace(seal, members=(replace(seal.members[0], incarnation=2),)) for seal in seals]
+        with ledger.db.write_connection() as conn:
+            require_seals_on(conn, ledger.binding, seals[0].authority, seals)
+            for place in (0, 50, 99, 100):
+                with pytest.raises(PayloadAttemptError) as single:
+                    require_seal_on(conn, ledger.binding, stale[place])
+                with pytest.raises(PayloadAttemptError) as listed:
+                    require_seals_on(conn, ledger.binding, seals[0].authority, [*seals[:place], stale[place], *seals[place + 1 :]])
+                assert str(listed.value) == str(single.value)
 
     def test_new_install_on_deleted_only_and_no_borrow_before_receipt(self, ledger: _Ledger) -> None:
         with ledger.db.write_connection() as conn:

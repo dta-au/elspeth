@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine, delete, event, func, insert, select, update
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.proposal_admission import staged_admission
 
 from elspeth.contracts.blobs import blob_record_snapshot_hash
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
@@ -42,6 +43,7 @@ from elspeth.web.sessions.models import (
     sessions_table,
 )
 from elspeth.web.sessions.proposal_blob_effects import blob_record_snapshot_payload
+from elspeth.web.sessions.proposal_decoder import _tool_proposal_created_payload
 from elspeth.web.sessions.protocol import AuditAccessLogWriteError
 from elspeth.web.sessions.schema import initialize_session_schema
 
@@ -187,12 +189,13 @@ def test_postgres_blob_effect_receipt_commits_atomically_with_replacement_metada
                 proposal_id=str(proposal_id),
                 event_type="proposal.created",
                 actor="composer-web:user:alice",
-                payload={
-                    "schema": "tool_proposal_created.v1",
-                    "tool_call_id": f"call-{proposal_id}",
-                    "tool_name": "update_blob",
-                    "status": "pending",
-                },
+                payload=_tool_proposal_created_payload(
+                    tool_call_id=f"call-{proposal_id}",
+                    tool_name="update_blob",
+                    base_state_id=None,
+                    arguments=arguments,
+                    admission=staged_admission("update_blob", arguments, session_id=session.id).to_record(),
+                ),
                 created_at=now,
             )
         )

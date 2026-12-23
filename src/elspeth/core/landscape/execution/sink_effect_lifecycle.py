@@ -417,6 +417,7 @@ class SinkEffectLifecycle:
         if tuple(sorted((*accepted, *diverted))) != durable_ordinals:
             raise LandscapeRecordError("planned accepted/diverted ordinals must exactly partition durable members")
         reason_hashes: dict[int, str] = {}
+        diverted_members = frozenset(diverted)
         if "diversion_attribution" in evidence:
             raw_attribution = evidence["diversion_attribution"]
         else:
@@ -431,7 +432,7 @@ class SinkEffectLifecycle:
             error_hash = item["error_hash"]
             if (
                 type(ordinal) is not int
-                or ordinal not in diverted
+                or ordinal not in diverted_members
                 or ordinal in reason_hashes
                 or type(reason_hash) is not str
                 or _LOWER_HEX_64.fullmatch(reason_hash) is None

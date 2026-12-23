@@ -394,7 +394,6 @@ def test_batch_prerequisites_keep_all_six_distinct_resource_kinds():
         assert not has_unavailable_prerequisite(tool, arguments, set(promised), saved)
 
 
-@pytest.mark.parametrize("tool", ["wire_secret_ref", "wire_blob_inline_ref"])
 @pytest.mark.parametrize(
     ("arguments", "expected"),
     [
@@ -418,5 +417,20 @@ def test_batch_prerequisites_keep_all_six_distinct_resource_kinds():
         ({"target": "node", "target_id": None}, set()),
     ],
 )
-def test_wire_prerequisites_use_exact_selector_but_keep_resource_names_open(tool, arguments, expected):
-    assert referenced_resources(tool, arguments) == expected
+def test_secret_wiring_uses_exact_selector_but_keeps_resource_names_open(arguments, expected):
+    assert referenced_resources("wire_secret_ref", arguments) == expected
+
+
+@pytest.mark.parametrize(
+    ("field_path", "expected"),
+    [
+        ("node:summarise.options.prompt_template", {("node", "summarise")}),
+        ("output:report.options.header", {("output", "report")}),
+        ("source.options.lookup", {("source", "source")}),
+        ("source:orders.options.lookup", {("source", "orders")}),
+        ("elsewhere", set()),
+    ],
+)
+def test_file_wiring_depends_on_the_component_its_field_path_names(field_path: str, expected: set[tuple[str, str]]) -> None:
+    arguments = {"field_path": field_path, "blob_id": "11111111-1111-4111-8111-111111111111"}
+    assert referenced_resources("wire_blob_inline_ref", arguments) == expected

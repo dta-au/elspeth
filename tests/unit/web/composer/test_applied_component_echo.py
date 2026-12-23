@@ -25,7 +25,7 @@ import pytest
 
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import ToolResult, execute_tool
+from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools import _common as tools_common
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
@@ -36,6 +36,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 
 
 def _empty_state() -> CompositionState:

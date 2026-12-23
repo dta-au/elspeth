@@ -38,6 +38,7 @@ from elspeth.contracts.call_data import (
     encode_urlencoded_form,
     multipart_min_body_size,
 )
+from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
@@ -97,10 +98,13 @@ from elspeth.plugins.transforms.web_scrape_errors import (
     InvalidURLError,
     NetworkError,
     NotFoundError,
+    PageTimeLimit,
     RateLimitError,
     ServerError,
     UnauthorizedError,
     WebScrapeError,
+    page_time_limit_reason,
+    repeat_url_refusal,
     row_url_policy_refusal,
     row_url_value_refusal,
 )
@@ -903,7 +907,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:60c5653d8dac6b64"
+    source_file_hash: str | None = "sha256:e5b2977183799872"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1568,8 +1572,9 @@ class WebScrapeTransform(BaseTransform):
                 safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
             else:
                 safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
-        except (SSRFBlockedError, SSRFNetworkError) as e:
-            return TransformResult.error(row_url_policy_refusal(e))
+        except (SourceRequestNotSentError, SSRFBlockedError, SSRFNetworkError) as e:
+            refused = repeat_url_refusal(e, target, ctx, allowed_ranges=self._allowed_ranges) if type(e) is SourceRequestNotSentError else e
+            return TransformResult.error(row_url_policy_refusal(refused))
 
         # Fetch URL using pinned IP (prevents DNS rebinding between validation and fetch)
         parse = ResponseParse(self._admit_content)
@@ -1604,6 +1609,9 @@ class WebScrapeTransform(BaseTransform):
 
         pagination = self._pagination
         pagination_pages: list[PageProvenance] = []
+        time_limit: PageTimeLimit | None = None
+        if pagination is not None:
+            time_limit = PageTimeLimit(pagination.max_elapsed_seconds, clock=clock.monotonic, started=pagination_started, ctx=ctx)
         pagination_stop_reason: str | None = None
         request_url = url
         seen_urls: set[tuple[str, str, int, str]] = set()
@@ -1639,19 +1647,12 @@ class WebScrapeTransform(BaseTransform):
                 )
             status_error = _status_error(response.status_code, self._method)
             if status_error is not None:
-                if (
-                    pagination is not None
-                    and len(pagination_pages) > 1
-                    and clock.monotonic() - pagination_started > pagination.max_elapsed_seconds
-                ):
-                    return _page_error(
-                        {"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"},
-                        pagination_pages,
-                        stop="unaccepted_status",
-                    )
+                if pagination_pages:
+                    pagination_pages[-1] = replace(pagination_pages[-1], stop="unaccepted_status")
+                if time_limit is not None and len(pagination_pages) > 1 and time_limit.reached(pagination_pages):
+                    return _page_error(page_time_limit_reason(), pagination_pages, stop="unaccepted_status")
                 if status_error.retryable and self._method == "GET":
                     if pagination_pages:
-                        pagination_pages[-1] = replace(pagination_pages[-1], stop="unaccepted_status")
                         status_error.pagination_pages = tuple(pagination_pages)
                     raise status_error
                 return _page_error(
@@ -1679,7 +1680,7 @@ class WebScrapeTransform(BaseTransform):
             outcome = page.outcome
             content = page.content
             next_target: HttpTarget | None = None
-            if pagination is not None:
+            if pagination is not None and time_limit is not None:
                 # A row-wide budget and a stop on the same page are independent
                 # facts. Preserve the page decision even when the row cannot fit.
                 if isinstance(outcome, NoNext):
@@ -1706,17 +1707,19 @@ class WebScrapeTransform(BaseTransform):
                 total_body_bytes += len(response.content)
                 if total_body_bytes > pagination.max_total_body_bytes:
                     return _page_error(
-                        {"reason": "pagination_limit_exceeded", "max_body_bytes": pagination.max_total_body_bytes}, pagination_pages
+                        {"reason": "pagination_limit_exceeded", "cause": "body_size", "max_body_bytes": pagination.max_total_body_bytes},
+                        pagination_pages,
                     )
                 page_contents.append(content)
                 content = self._aggregate_page_contents(page_contents)
                 record_count = len(records or ()) + len(page.records or ())
                 if len(content) > pagination.max_total_content_chars or record_count > pagination.max_total_records:
                     return _page_error(
-                        {"reason": "pagination_limit_exceeded", "error": "aggregate output limit exceeded"}, pagination_pages
+                        {"reason": "pagination_limit_exceeded", "error": "aggregate output limit exceeded", "cause": "output_size"},
+                        pagination_pages,
                     )
-                if clock.monotonic() - pagination_started > pagination.max_elapsed_seconds:
-                    return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
+                if time_limit.reached(pagination_pages):
+                    return _page_error(page_time_limit_reason(), pagination_pages)
             if isinstance(outcome, Stop):
                 return _page_error(
                     {"reason": "validation_failed", "error": outcome.message, "code": outcome.reason.value}, pagination_pages
@@ -1738,18 +1741,22 @@ class WebScrapeTransform(BaseTransform):
                     raise FrameworkBugError("Record provenance accumulator missing its page")
                 record_provenance.extend(page.provenance)
             response_contexts.append(_fetch_response_context(response, final_hostname_url))
-            if pagination is None or pagination_stop_reason is not None:
+            if time_limit is None or pagination_stop_reason is not None:
                 break
             if next_target is None or not isinstance(outcome, Follow):
                 raise FrameworkBugError("Pagination continued without a selected target")
             try:
                 safe_next = self._validate_pagination_url(next_target, ctx, request_headers=request_headers)
+            except SourceRequestNotSentError as unsent:
+                repeated = repeat_url_refusal(unsent, next_target, ctx, allowed_ranges=self._allowed_ranges, pages=pagination_pages)
+                stop = ResponseRefusedReason.LINK_NOT_ALLOWED if repeated is not None else None
+                return _page_error(row_url_policy_refusal(repeated), pagination_pages, stop=stop)
             except (SSRFBlockedError, SSRFNetworkError) as exc:
                 return _page_error(row_url_policy_refusal(exc), pagination_pages, stop=ResponseRefusedReason.LINK_NOT_ALLOWED)
             # The next page shares the remaining budget with the whole walk.
-            remaining = pagination.max_elapsed_seconds - (clock.monotonic() - pagination_started)
+            remaining = time_limit.remaining()
             if remaining <= 0:
-                return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
+                return _page_error(page_time_limit_reason(), pagination_pages)
             pagination_pages[-1] = replace(pagination_pages[-1], stop="followed")
             seen_urls.add(next_target.request_identity)
             request_url = outcome.url
@@ -1763,8 +1770,8 @@ class WebScrapeTransform(BaseTransform):
             except HTTPResponseBodyRefused as exc:
                 return _page_error(exc.as_transform_reason(), pagination_pages)
             except WebScrapeError as exc:
-                if clock.monotonic() - pagination_started > pagination.max_elapsed_seconds:
-                    return _page_error({"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded"}, pagination_pages)
+                if time_limit.reached(pagination_pages):
+                    return _page_error(page_time_limit_reason(), pagination_pages)
                 if exc.retryable:
                     exc.pagination_pages = tuple(pagination_pages)
                     raise

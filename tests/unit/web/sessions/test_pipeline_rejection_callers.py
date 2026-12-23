@@ -31,6 +31,7 @@ from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.planning_application import PlanningApplication
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.state import MissingRequiredControl
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
     RequiredWorkAuthority,
@@ -47,6 +48,7 @@ from elspeth.web.sessions.routes._helpers import _initial_composition_state
 from elspeth.web.sessions.routes.composer import pipeline_settlement
 from tests.fixtures import composer_operation_store
 from tests.fixtures.composer_fakes import install_restricted_plugin_policy, interpretation_surfacing_stub
+from tests.helpers.proposal_admission import current_staged_admission
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.sessions.test_pipeline_rejection_required import prepared_rejection
 
@@ -73,26 +75,30 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
     from sqlalchemy import func
 
     from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+    from elspeth.contracts.freeze import deep_thaw
     from elspeth.core.canonical import stable_hash
     from elspeth.web.catalog.policy_view import PolicyCatalogView
-    from elspeth.web.composer.audit import begin_dispatch, dispatch_with_audit
+    from elspeth.web.composer.audit import dispatch_with_audit
     from elspeth.web.composer.pipeline_commit import _bind_executor_content_hash
     from elspeth.web.composer.pipeline_proposal import (
         PipelineProposal,
         PresentBase,
         composition_content_hash,
         owned_composition_state_authority,
+        owned_composition_state_execution_arguments_from_restored,
         owned_composition_state_review_arguments,
     )
     from elspeth.web.composer.protocol import ToolArgumentError
     from elspeth.web.composer.redaction import redact_tool_call_arguments
     from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-    from elspeth.web.composer.tools import ToolContext, build_set_pipeline_candidate, execute_tool
+    from elspeth.web.composer.tools import ToolContext, build_set_pipeline_candidate
     from elspeth.web.dependencies import create_catalog_service
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+    from elspeth.web.sessions.converters import state_from_record
     from elspeth.web.sessions.models import chat_messages_table, composition_states_table
     from elspeth.web.sessions.protocol import CompositionStateData
     from elspeth.web.sessions.routes._helpers import _persist_tool_invocations
+    from tests.helpers.tool_calls import begin_dispatch, execute_tool
     from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _runnable_pipeline
     from tests.unit.web.coordination.test_composer_operation_authority import start
 
@@ -160,6 +166,7 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
         model_identifier="model",
         model_version="v1",
         provider="test",
+        admission=await current_staged_admission(service, "set_pipeline", arguments, session_id=sid),
     )
     row = await service.create_pipeline_composition_proposal(
         session_id=sid,
@@ -180,12 +187,14 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
     binding = None
     if recovered:
         recorder = BufferingRecorder()
+        base = state_from_record(saved)
+        admission = AdmissionCapture.for_call("set_pipeline", base, session_scope=f"session:{sid}", plugin_snapshot=snapshot)
 
         async def dispatch():
             return execute_tool(
                 "set_pipeline",
-                public,
-                state,
+                deep_thaw(owned_composition_state_execution_arguments_from_restored(proposed)) if owned else public,
+                base,
                 policy,
                 plugin_snapshot=snapshot,
                 data_dir=str(tmp_path),
@@ -194,11 +203,15 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
                 session_operation_context=context,
                 session_operation_authority=service.session_operation_authority,
                 user_id="alice",
+                admission=admission,
+                _interpretation_requirements_are_internal=True,
             )
 
         outcome = await dispatch_with_audit(
             recorder=recorder,
-            audit=begin_dispatch(row.tool_call_id, "set_pipeline", arguments, version_before=state.version, actor="user:alice"),
+            audit=begin_dispatch(
+                row.tool_call_id, "set_pipeline", arguments, version_before=base.version, actor="user:alice", admission=admission
+            ),
             do_dispatch=dispatch,
             version_after_provider=lambda result: result.updated_state.version,
             arg_error_payload_factory=lambda exc: {"error_class": "ToolArgumentError", "error_code": exc.category.value},
@@ -783,6 +796,7 @@ async def test_actual_planner_creation_cancel_retains_nonzero_child_rejection_sc
         model_identifier="model",
         model_version="version",
         provider="test",
+        admission=await current_staged_admission(service, "set_pipeline", expected.authority.proposal.pipeline, session_id=sid),
     )
     entered, release = threading.Event(), threading.Event()
 
@@ -909,6 +923,7 @@ async def test_actual_planner_resource_race_retains_receipts_and_original_cancel
         model_identifier="model",
         model_version="version",
         provider="test",
+        admission=await current_staged_admission(service, "set_pipeline", pipeline, session_id=sid),
     )
     # The same authority passed admission; the resource changes only afterward.
     from elspeth.web.sessions.proposal_blob_refs import validate_proposal_blob_references

@@ -53,9 +53,11 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.web.composer._response_json import FrozenResponseJSON
 from elspeth.web.composer.advisor_output import AdvisorAbandonmentResponse
+from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ComposerResult
 from elspeth.web.composer.provider_errors import ProviderRequestFailure
 from elspeth.web.composer.state import CompositionState, ValidationSummary
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.sessions._persist_payload import AuditOutcome, RedactedToolRow
@@ -66,6 +68,14 @@ if TYPE_CHECKING:
 
 _ToolOutcomeResponse = ToolResult | Mapping[str, Any] | None
 type _AdmittedThinkingArtifact = tuple[MappingProxyType[str, str], ...] | str | None
+
+
+class UnusableModelResponse(ValueError):
+    """The model's response cannot be used as sent, and none of it ran.
+
+    The text is feedback for the model: it names the rule that was broken and
+    never repeats a submitted value.
+    """
 
 
 class _ToolBatchCancellationRequested(Exception):
@@ -127,11 +137,18 @@ class _AdmittedLLMProviderMetadata:
 
 @dataclass(frozen=True, slots=True)
 class _AdmittedLLMCompletion:
-    """Read-once, owned snapshot of one successful provider completion."""
+    """Read-once, owned snapshot of one successful provider completion.
+
+    ``offer`` is the tool list of the request this completion answers. The
+    provider gateway sets it from the list it sent; a completion without one
+    cannot have any of its tool calls dispatched.
+    """
 
     message: _AdmittedAssistantMessage
     tool_batch: _AdmittedToolBatch
     provider_metadata: _AdmittedLLMProviderMetadata
+    recovery_intent: GraphRecoveryIntent | None = None
+    offer: ToolOffer | None = None
 
 
 @dataclass(frozen=True, slots=True)

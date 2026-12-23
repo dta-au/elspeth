@@ -8,7 +8,8 @@ import pytest
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.state import CompositionState, NodeType
-from elspeth.web.composer.tools import ToolResult, execute_tool, get_tool_definitions
+from elspeth.web.composer.tools import ToolResult, get_tool_definitions
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_authoring_reconciliation import _exact_arguments, _trained_context
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_tools import _empty_state

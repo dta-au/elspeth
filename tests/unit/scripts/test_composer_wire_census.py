@@ -128,8 +128,9 @@ def test_live_catalog_includes_zero_knob_tools_and_absence() -> None:
 @pytest.mark.parametrize(
     "replacement",
     [
-        "ctx.service._validate_advisor_arguments(arguments)",
-        "ctx.advisor_checkpoint._validate_advisor_arguments({'trigger': arguments['trigger']})",
+        "ctx.service._validate_advisor_arguments(arguments, admission=capture)",
+        "ctx.advisor_checkpoint._validate_advisor_arguments(arguments)",
+        "ctx.advisor_checkpoint._validate_advisor_arguments({'trigger': arguments['trigger']}, admission=capture)",
     ],
 )
 def test_advisor_interception_requires_owned_receiver_and_complete_arguments(monkeypatch: pytest.MonkeyPatch, replacement: str) -> None:
@@ -139,7 +140,7 @@ def test_advisor_interception_requires_owned_receiver_and_complete_arguments(mon
 
     getsource = census.inspect.getsource
     source = getsource(run_tool_batch)
-    original_call = "ctx.advisor_checkpoint._validate_advisor_arguments(arguments)"
+    original_call = "ctx.advisor_checkpoint._validate_advisor_arguments(arguments, admission=capture)"
     assert source.count(original_call) == 1
 
     def mutated_source(function: object) -> str:

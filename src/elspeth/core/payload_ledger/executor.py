@@ -1027,10 +1027,11 @@ class _Batch:
     def _give_back(self) -> str:
         """Release the content of unfinished removals while no removal may start.
 
-        A run that writes reserved or frozen content is refused, so a refused
-        purge must not leave its earlier work behind. A group stays held if one
-        of its permits is outstanding, a member was already removed, a file
-        with an earlier permit could not be verified, or it is quarantined.
+        A run that writes reserved or frozen content waits, and stops when nothing
+        works on the removal, so a refused purge must not leave its earlier work
+        behind. A group stays held if one of its permits is outstanding, a
+        member was already removed, a file with an earlier permit could not be
+        verified, or it is quarantined.
         """
         held, after, complete = 0, None, False
         try:
@@ -1057,10 +1058,14 @@ class _Batch:
             complete = False
         notes = []
         if not complete:
-            notes.append("Unfinished removals were not all given back: repeat this command until it no longer says so.")
+            # A group is verified as a whole within one batch, so a very large one may never fit.
+            notes.append(
+                "Unfinished removals were not all given back. Repeat this command. If it says so again, "
+                "empty synchronous_standby_names, finish the purge, then set the names again."
+            )
         if held:
             notes.append(
-                f"{held} payload(s) stay held by an unfinished removal, and a run that writes the same content is refused. "
+                f"{held} payload(s) stay held by an unfinished removal, and a run that writes the same content stops after a wait. "
                 "Empty synchronous_standby_names, finish the purge, then set the names again."
             )
         return " ".join(notes) if notes else "No unfinished removal holds content that a run needs."

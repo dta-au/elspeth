@@ -41,6 +41,7 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.config import WebSettings
 from elspeth.web.sessions.routes._helpers import _composer_chat_history
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
+from tests.helpers.tool_calls import answering
 from tests.unit.web.composer._helpers import _composer_service_with_session
 
 from .conftest import build_test_sessions_service
@@ -558,7 +559,8 @@ async def test_discovery_success_between_mutation_failures_does_not_break_anchor
     # Keep the real schema producer and selected response admission. Only
     # mutation failures are injected; a successful discovery without its
     # owned schema data would be producer corruption, not this control.
-    from elspeth.web.composer.tools import ToolResult, execute_tool
+    from elspeth.web.composer.tools import ToolResult
+    from tests.helpers.tool_calls import execute_tool
 
     def dispatch_with_mutation_failures(tool_name: str, *args: Any, **kwargs: Any) -> ToolResult:
         if tool_name == "set_metadata":
@@ -649,7 +651,7 @@ async def test_mutation_success_breaks_anchor() -> None:
         patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
         patch(
             "elspeth.web.composer.tool_batch.execute_tool",
-            side_effect=[arg_error, arg_error, mutation_success, arg_error, arg_error],
+            side_effect=answering(arg_error, arg_error, mutation_success, arg_error, arg_error),
         ),
     ):
         mock_llm.side_effect = scripted.respond

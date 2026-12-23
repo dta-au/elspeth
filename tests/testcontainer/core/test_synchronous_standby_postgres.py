@@ -12,6 +12,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -44,7 +45,7 @@ from elspeth.core.landscape.schema import payload_epochs_table as epochs
 from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import payload_retirements_table as retirements
 from elspeth.core.landscape.schema import payload_work_table as work
-from elspeth.core.payload_ledger import effects, issuance, reconciliation
+from elspeth.core.payload_ledger import effects, inline, issuance, reconciliation
 from elspeth.core.payload_ledger.attempts import abort_on
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadDurabilityError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -115,14 +116,17 @@ def _counts(db: LandscapeDB) -> tuple[int | None, ...]:
 def test_run_start_claim_and_journal_succeed_with_a_synchronous_standby(servers: _Pair, ledger_db: LandscapeDB, tmp_path: Path) -> None:
     _require(servers, ledger_db)
     store = active_run_payload(ledger_db, tmp_path / "payload", "standby-run")
+    # One claim of each kind: staged and registered at the end of the RUN, and two-phase.
     reference = store.store(b"claimed")
+    assert inline.settle_held(store._ledger, deadline=lambda: monotonic() + 20) == (1, 0)
+    two_phase = store._ledger.acquire(b"in two phases", deadline=monotonic() + 20).members[0].sha256
     assert store.retrieve(reference) == b"claimed"
     assert _names(ledger_db) == "*"
     with ledger_db.read_only_connection() as conn:
         delivered = conn.exec_driver_sql("SELECT count(*) FROM sidecar_journal_receipts").scalar_one()
     assert delivered > 0
     journal = (tmp_path / "journal.jsonl").read_text()
-    assert "standby-run" in journal and reference in journal
+    assert "standby-run" in journal and reference in journal and two_phase in journal
     query = ("psql", "-p", "5433", "-U", "test", "-d", str(ledger_db.engine.url.database), "-Atc", "SELECT run_id FROM runs")
     _await(lambda: servers.execute(*query) == "standby-run", "Standby did not receive the acknowledged run")
 

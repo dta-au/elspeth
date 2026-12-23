@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from bs4 import Tag
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis.strategies import characters, text
 
 from elspeth.contracts.malformed_response import ResponseRefusedReason
@@ -580,7 +580,9 @@ def test_parse_charges_each_node_for_its_path(monkeypatch: pytest.MonkeyPatch) -
         extract_content("<div><p>Text</p></div>", "text")
 
 
-@given(text(alphabet=characters(blacklist_characters="<>&"), min_size=1, max_size=200))
+# A page is decoded strictly, so its text never holds a lone surrogate. A character reference to one can occur.
+@given(text(alphabet=characters(codec="utf-8", blacklist_characters="<>&"), min_size=1, max_size=200))
+@example("&#xD800;")
 def test_compact_declaration_is_true_of_what_extraction_actually_emits(content: str):
     """The COMPACT claim must be TRUE, not merely intended.
 

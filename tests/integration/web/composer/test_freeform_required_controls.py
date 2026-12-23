@@ -23,7 +23,7 @@ from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import ToolResult, execute_tool
+from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools._common import _serialize_set_pipeline_arguments
 from elspeth.web.config import WebSettings
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
@@ -32,6 +32,7 @@ from elspeth.web.plugin_policy.coverage import control_coverage_findings
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _Harness,
     _harness,

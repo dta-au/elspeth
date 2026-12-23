@@ -22,6 +22,7 @@ from elspeth.web.coordination.contracts import SessionOperationContext, SessionO
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.protocol import SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _persist_tool_invocations
+from tests.helpers.proposal_admission import admitted
 
 
 def _compose_context(session_id: UUID) -> SessionOperationContext:
@@ -165,22 +166,24 @@ async def test_legacy_tool_invocation_persistence_redacts_advisor_payloads() -> 
     }
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(result)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_advisor_1",
-        tool_name="request_advisor_hint",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=result_canonical,
-        result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=3,
-        version_after=3,
-        started_at=datetime(2026, 5, 24, tzinfo=UTC),
-        finished_at=datetime(2026, 5, 24, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_advisor_1",
+            tool_name="request_advisor_hint",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=result_canonical,
+            result_hash=_hash_canonical(result_canonical),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=3,
+            version_after=3,
+            started_at=datetime(2026, 5, 24, tzinfo=UTC),
+            finished_at=datetime(2026, 5, 24, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()
@@ -252,22 +255,24 @@ async def test_legacy_tool_invocation_persistence_scrubs_type_driven_response_ca
     }
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(result)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_set_source_canary",
-        tool_name="set_source",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=result_canonical,
-        result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.FAILED,
-        error_class=None,
-        error_message=None,
-        version_before=2,
-        version_after=2,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_set_source_canary",
+            tool_name="set_source",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=result_canonical,
+            result_hash=_hash_canonical(result_canonical),
+            status=ComposerToolStatus.FAILED,
+            error_class=None,
+            error_message=None,
+            version_before=2,
+            version_after=2,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()
@@ -311,22 +316,24 @@ async def test_legacy_persistence_aggregates_unknown_top_level_response_key_name
     result = {"success": True, key_canary: "untrusted value"}
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(result)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_unknown_top_level_response_key",
-        tool_name="upsert_node",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=result_canonical,
-        result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=2,
-        version_after=2,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_unknown_top_level_response_key",
+            tool_name="upsert_node",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=result_canonical,
+            result_hash=_hash_canonical(result_canonical),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=2,
+            version_after=2,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()
@@ -376,22 +383,24 @@ async def test_legacy_persistence_bounds_deep_response_before_recursive_projecti
     }
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(result)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_deep_response_canary",
-        tool_name="upsert_node",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=result_canonical,
-        result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.FAILED,
-        error_class=None,
-        error_message=None,
-        version_before=2,
-        version_after=2,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_deep_response_canary",
+            tool_name="upsert_node",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=result_canonical,
+            result_hash=_hash_canonical(result_canonical),
+            status=ComposerToolStatus.FAILED,
+            error_class=None,
+            error_message=None,
+            version_before=2,
+            version_after=2,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()
@@ -468,22 +477,24 @@ async def test_legacy_persistence_summarizes_duplicate_consumer_facts(
     }
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(result)
-    invocation = ComposerToolInvocation(
-        tool_call_id=f"call_{tool_name}_repair_key",
-        tool_name=tool_name,
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=result_canonical,
-        result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.FAILED,
-        error_class=None,
-        error_message=None,
-        version_before=2,
-        version_after=2,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id=f"call_{tool_name}_repair_key",
+            tool_name=tool_name,
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=result_canonical,
+            result_hash=_hash_canonical(result_canonical),
+            status=ComposerToolStatus.FAILED,
+            error_class=None,
+            error_message=None,
+            version_before=2,
+            version_after=2,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()
@@ -531,23 +542,25 @@ async def test_schema_valid_semantic_arg_error_persists_only_closed_argument_pro
     result = {"error": "Tool 'create_blob' failed: semantic constraint"}
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(result)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_create_blob_semantic_arg_error",
-        tool_name="create_blob",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=result_canonical,
-        result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.ARG_ERROR,
-        error_class="ToolArgumentError",
-        error_message="invalid value",
-        version_before=3,
-        version_after=None,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
-        error_category=ToolArgumentErrorCategory.SEMANTIC_RULE,
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_create_blob_semantic_arg_error",
+            tool_name="create_blob",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=result_canonical,
+            result_hash=_hash_canonical(result_canonical),
+            status=ComposerToolStatus.ARG_ERROR,
+            error_class="ToolArgumentError",
+            error_message="invalid value",
+            version_before=3,
+            version_after=None,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+            error_category=ToolArgumentErrorCategory.SEMANTIC_RULE,
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()
@@ -612,24 +625,26 @@ async def test_legacy_set_pipeline_rejects_malformed_bound_content_hash() -> Non
     arguments_canonical = canonical_json(arguments)
     authority_arguments_canonical = composer_authority_canonical_json(arguments)
     result_canonical = canonical_json(result)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_set_pipeline_hash_canary",
-        tool_name="set_pipeline",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=result_canonical,
-        result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=0,
-        version_after=1,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
-        authority_arguments_canonical=authority_arguments_canonical,
-        authority_arguments_hash=_hash_canonical(authority_arguments_canonical),
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_set_pipeline_hash_canary",
+            tool_name="set_pipeline",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=result_canonical,
+            result_hash=_hash_canonical(result_canonical),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=0,
+            version_after=1,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+            authority_arguments_canonical=authority_arguments_canonical,
+            authority_arguments_hash=_hash_canonical(authority_arguments_canonical),
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()
@@ -692,22 +707,24 @@ async def test_legacy_non_arg_failures_use_closed_content_and_envelope_projectio
 ) -> None:
     arguments = {"blob_id": str(uuid4())}
     arguments_canonical = canonical_json(arguments)
-    invocation = ComposerToolInvocation(
-        tool_call_id=f"call_{status.value}_canary",
-        tool_name="get_blob_content",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=None,
-        result_hash=None,
-        status=status,
-        error_class=error_class,
-        error_message=error_message,
-        version_before=3,
-        version_after=None,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id=f"call_{status.value}_canary",
+            tool_name="get_blob_content",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=None,
+            result_hash=None,
+            status=status,
+            error_class=error_class,
+            error_message=error_message,
+            version_before=3,
+            version_after=None,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()
@@ -745,23 +762,25 @@ async def test_arg_error_result_for_response_model_tool_persists_without_success
     }
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(result)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_blob_error_1",
-        tool_name="get_blob_content",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=_hash_canonical(arguments_canonical),
-        result_canonical=result_canonical,
-        result_hash=_hash_canonical(result_canonical),
-        status=ComposerToolStatus.ARG_ERROR,
-        error_class=error_class_canary,
-        error_message=canary,
-        version_before=3,
-        version_after=None,
-        started_at=datetime(2026, 5, 24, tzinfo=UTC),
-        finished_at=datetime(2026, 5, 24, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
-        error_category=ToolArgumentErrorCategory.SEMANTIC_RULE,
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_blob_error_1",
+            tool_name="get_blob_content",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=_hash_canonical(arguments_canonical),
+            result_canonical=result_canonical,
+            result_hash=_hash_canonical(result_canonical),
+            status=ComposerToolStatus.ARG_ERROR,
+            error_class=error_class_canary,
+            error_message=canary,
+            version_before=3,
+            version_after=None,
+            started_at=datetime(2026, 5, 24, tzinfo=UTC),
+            finished_at=datetime(2026, 5, 24, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+            error_category=ToolArgumentErrorCategory.SEMANTIC_RULE,
+        )
     )
     service = _CapturingSessionService()
     session_id = uuid4()

@@ -25,7 +25,6 @@ _EXPECTED_ATTEMPT_OUTCOMES: dict[ComposerPlannerCode, ComposerPlannerAttemptOutc
     ComposerPlannerCode.DISCOVERY_CYCLE: ComposerPlannerAttemptOutcome.GUARD_FIRED,
     ComposerPlannerCode.DISCOVERY_EXHAUSTED: ComposerPlannerAttemptOutcome.BUDGET_EXHAUSTED,
     ComposerPlannerCode.DISCOVERY_NO_GAIN: ComposerPlannerAttemptOutcome.GUARD_FIRED,
-    ComposerPlannerCode.DISCOVERY_ONLY: ComposerPlannerAttemptOutcome.GUARD_FIRED,
     ComposerPlannerCode.MALFORMED_RESPONSE: ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE,
     ComposerPlannerCode.PROSE_REPLY: ComposerPlannerAttemptOutcome.GUARD_FIRED,
     ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED: ComposerPlannerAttemptOutcome.BUDGET_EXHAUSTED,

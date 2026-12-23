@@ -24,6 +24,7 @@ from elspeth.web.composer.discovery_cache import serialize_tool_result, tool_res
 from elspeth.web.composer.session_tool import _SessionAwareDispatchOutcome
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint
 from tests.unit.web.composer.test_compose_loop_context_budget import _GENEROUS_TOKENS, _RecordingProvider, _service, _tool_turn
 from tests.unit.web.composer.test_compose_loop_llm_audit import _empty_state, _make_llm_response, _passing_preflight
@@ -59,6 +60,7 @@ async def _delta_after_refusal(refusal: ValidationSummary) -> dict[str, Any]:
     provider = _RecordingProvider(_tool_turn("call-1"), _tool_turn("call-2"), _make_llm_response(content="Done."))
 
     def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         if arguments["patch"]["name"] == "call-1":
             return ToolResult(success=False, updated_state=current, validation=refusal, affected_nodes=())
         return _apply_rename(current, kwargs["prior_validation"])
@@ -107,6 +109,7 @@ async def _delta_after_session_aware_refusal(refusal: ValidationSummary) -> dict
             affected_nodes=(),
             data={"_kind": "interpretation_review_blocked", "message": "The review was refused."},
         )
+        admit_stand_in(kwargs["audit"].admission)
         kwargs["recorder"].record(finish_success(kwargs["audit"], result_payload=refused.to_dict(), version_after=state.version))
         content = serialize_tool_result(refused)
         kwargs["llm_messages"].append(
@@ -120,6 +123,7 @@ async def _delta_after_session_aware_refusal(refusal: ValidationSummary) -> dict
         return _SessionAwareDispatchOutcome(result=refused, is_discovery=False, post_version=state.version)
 
     def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         return _apply_rename(current, kwargs["prior_validation"])
 
     with (
