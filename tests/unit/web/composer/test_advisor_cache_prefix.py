@@ -29,7 +29,7 @@ from elspeth.web.composer.discovery_cache import tool_result_content_parts
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.pipeline_planner import PlannerBudgetPolicy, PlannerContinuationBudget
 from elspeth.web.composer.provider_quota import admit_provider_attempt, composer_quota_scope
-from elspeth.web.composer.tools import ADVISOR_TRIGGER_DETERMINISTIC_EARLY, ADVISOR_TRIGGER_DETERMINISTIC_END, execute_tool
+from elspeth.web.composer.tools import ADVISOR_TRIGGER_DETERMINISTIC_EARLY, ADVISOR_TRIGGER_DETERMINISTIC_END
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFence, SessionOperationKind
@@ -38,6 +38,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.protocol import SessionServiceProtocol
 from tests.helpers.advisor_review import _TRANSCRIPT_HEADER, _section
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _empty_state
 

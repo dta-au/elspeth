@@ -29,34 +29,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from ipaddress import IPv4Network, IPv6Network
-from typing import Literal
+from typing import get_args
 
 import httpx
 
 from elspeth.contracts.call_mode import ReplaySSRFRequest
+from elspeth.contracts.http_policy import DNSFailureKind, SSRFRefusalKind
 from elspeth.contracts.uri import HttpTarget, UriReference
-
-SSRFRefusalKind = Literal[
-    "origin_not_allowed",
-    "malformed_url",
-    "invalid_port",
-    "missing_scheme",
-    "credentials_in_url",
-    "forbidden_scheme",
-    "missing_hostname",
-    "port_zero",
-    "unparseable_ip",
-    "always_blocked_range",
-    "blocked_range",
-    "archived_request_mismatch",
-]
-
-DNSFailureKind = Literal[
-    "dns_failed",
-    "dns_capacity_exhausted",
-    "dns_timeout",
-    "dns_no_addresses",
-]
 
 
 class SSRFBlockedError(Exception):
@@ -111,6 +90,32 @@ class NetworkError(Exception):
     def __init__(self, message: str, *, kind: DNSFailureKind) -> None:
         super().__init__(message)
         self.kind: DNSFailureKind = kind
+
+
+# The refusals which depend on what the name resolved to. Every other kind
+# depends only on the URL and is decided again from the URL itself.
+_RESOLVED_ADDRESS_REFUSALS: tuple[SSRFRefusalKind, ...] = ("unparseable_ip", "always_blocked_range", "blocked_range")
+_URL_REFUSALS: tuple[SSRFRefusalKind, ...] = get_args(SSRFRefusalKind)
+_DNS_FAILURES: tuple[DNSFailureKind, ...] = get_args(DNSFailureKind)
+
+
+def recorded_resolution_refusal(kind: object, message: str) -> SSRFBlockedError | NetworkError | None:
+    """Rebuild a refusal by name resolution from its recorded kind; None for any other value."""
+    refusal = recorded_url_refusal(kind, message)
+    if type(refusal) is SSRFBlockedError and refusal.kind not in _RESOLVED_ADDRESS_REFUSALS:
+        return None
+    return refusal
+
+
+def recorded_url_refusal(kind: object, message: str) -> SSRFBlockedError | NetworkError | None:
+    """Rebuild any refusal of a URL from its recorded kind; None for a value outside the closed lists."""
+    for refusal in _URL_REFUSALS:
+        if kind == refusal:
+            return SSRFBlockedError(message, kind=refusal)
+    for failure in _DNS_FAILURES:
+        if kind == failure:
+            return NetworkError(message, kind=failure)
+    return None
 
 
 ALLOWED_SCHEMES = {"http", "https"}

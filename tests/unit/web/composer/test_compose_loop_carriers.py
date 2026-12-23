@@ -26,6 +26,7 @@ from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl, _ContextBudgetFrame
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolResult
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import (
     _composer_service_with_session,
     _empty_state,
@@ -248,6 +249,7 @@ async def test_model_turn_admits_one_snapshot_and_discards_raw_provider_objects(
             discovery_turns_used=0,
             failed_turn=None,
             budget_frame=budget_frame,
+            session_id=None,
         )
 
         assert provider_response.choices_reads == 1
@@ -340,6 +342,7 @@ async def test_malformed_model_turn_retains_only_admitted_provider_facts() -> No
             discovery_turns_used=0,
             failed_turn=None,
             budget_frame=budget_frame,
+            session_id=None,
         )
 
     assert not hasattr(exc_info.value, "response")
@@ -462,8 +465,9 @@ def _mutating_set_source_tool(
     _arguments: dict[str, Any],
     current_state: CompositionState,
     _catalog: Any,
-    **_kwargs: Any,
+    **kwargs: Any,
 ) -> ToolResult:
+    admit_stand_in(kwargs["admission"])
     from elspeth.web.composer.state import SourceSpec
 
     new_state = current_state.with_source(SourceSpec(**_SET_SOURCE_ARGUMENTS))

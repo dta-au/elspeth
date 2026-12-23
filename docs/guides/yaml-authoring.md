@@ -621,7 +621,7 @@ sinks:
 
 | Policy | When it applies | Choice |
 | --- | --- | --- |
-| Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. A rejected row that lacks a field the quarantine sink requires is dropped with audit evidence, and the run goes on. |
+| Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. A rejected row that does not fit the quarantine sink's own schema goes that sink's `on_write_failure` way, and the run goes on. |
 | Transform `on_error` | A row cannot be processed | Named sink, or `discard`; inside a bound region the appropriate closer can also be a valid structural destination. |
 | Gate `on_error` | A valid expression fails on a particular row | Named sink, `discard`, or omit to stop the run. Invalid expression syntax always fails configuration validation. |
 | Aggregation `on_error` | A batch flush fails | Named sink or `discard`, applied to every original batch input row. |

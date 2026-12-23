@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -29,7 +30,13 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import AggregationMemberAction
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.node_state_context import AggregationFlushContext
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAttemptError, PayloadAuthorityError, PayloadUnregisteredError
+from elspeth.contracts.payload_identity import (
+    PayloadAssociation,
+    PayloadAttemptError,
+    PayloadAuthorityError,
+    PayloadPublicationError,
+    PayloadUnregisteredError,
+)
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.sink_effects import (
@@ -67,6 +74,7 @@ from elspeth.core.landscape.schema import (
     payload_associations_table,
     payload_audit_events_table,
     payload_declarations_table,
+    payload_obligations_table,
     payload_publications_table,
     run_coordination_table,
     sink_effect_attempts_table,
@@ -211,6 +219,23 @@ def _omit(db: LandscapeDB, table: str, key: str) -> None:
         assert conn.execute(d.delete().where(d.c.publication_id == identity)).rowcount == 1
 
 
+@contextmanager
+def _unreferenced(db: LandscapeDB) -> Iterator[Connection]:
+    """A connection on which one record can be damaged and put back while others refer to it."""
+    with db.engine.connect() as conn:
+        sqlite = conn.dialect.name == "sqlite"
+        # SQLite reads this pragma only outside a transaction: give it to the driver.
+        driver: Any = conn.connection.driver_connection
+        if sqlite:
+            driver.execute("PRAGMA foreign_keys = OFF")
+        else:
+            conn.exec_driver_sql("SET LOCAL session_replication_role = replica")
+        yield conn
+        conn.commit()
+        if sqlite:
+            driver.execute("PRAGMA foreign_keys = ON")
+
+
 def _nothing_reserved(db: LandscapeDB) -> None:
     with db.read_only_connection() as conn:
         for table in (sink_effects_table, sink_effect_members_table):
@@ -348,24 +373,33 @@ class ResultPayloadCases:
             for ordinal, member in enumerate(members)
         }
 
-        # A new process confirms all 102 earlier publications, and one incomplete record at any place stops it.
+        # A new process confirms all 102 earlier publications, and one damaged record at any place stops it.
         assert writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect is None
-        p, d = payload_publications_table.c, payload_declarations_table
-        for place in places:
-            key = canonical_json((effect.effect_id, place))
+        p = payload_publications_table.c
+        unlike, missing = "does not match the prior publication", "members differ from the prior publication"
+        for table, change, refusal in (
+            (payload_declarations_table, "delete", unlike),
+            (payload_obligations_table, "delete", missing),
+            (payload_publications_table, "update", unlike),
+        ):
+            drop = f"DROP TRIGGER trg_{table.name}_{change}"
             with writer.db.write_connection() as conn:
-                if place == places[0]:
-                    drop = "DROP TRIGGER trg_payload_declarations_delete"
-                    conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON payload_declarations")
-                identity = conn.execute(
-                    select(p.publication_id).where(p.owner_table == "sink_effect_members", p.owner_key == key)
-                ).scalar_one()
-                kept = conn.execute(select(d).where(d.c.publication_id == identity)).mappings().one()
-                conn.execute(d.delete().where(d.c.publication_id == identity))
-            with pytest.raises(PayloadPublicationDiscrepancy, match="does not match the prior publication"):
-                writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
-            with writer.db.write_connection() as conn:
-                conn.execute(d.insert().values(**kept))
+                conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON {table.name}")
+            for place in places:
+                key = canonical_json((effect.effect_id, place))
+                with _unreferenced(writer.db) as conn:
+                    identity = conn.scalars(
+                        select(p.publication_id).where(p.owner_table == "sink_effect_members", p.owner_key == key)
+                    ).one()
+                    damaged = table.c.publication_id == identity
+                    kept = conn.execute(select(table).where(damaged)).mappings().one()
+                    conn.execute(
+                        table.delete().where(damaged) if change == "delete" else table.update().where(damaged).values(owner_key="x")
+                    )
+                with pytest.raises(PayloadPublicationDiscrepancy, match=refusal):
+                    writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
+                with _unreferenced(writer.db) as conn:
+                    conn.execute(table.insert().values(**kept) if change == "delete" else table.update().where(damaged).values(**kept))
         assert writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect is None
 
     @pytest.mark.parametrize("ending", ["seat-lost", "process-ends"])
@@ -396,6 +430,101 @@ class ResultPayloadCases:
         effect = writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect
         assert effect is not None
         assert len(_roles(writer.db, "sink_effect_members")) == 102
+
+    @pytest.mark.parametrize("page", [0, 1], ids=["first-page", "later-page"])
+    @pytest.mark.parametrize("stale", ["seal", "seat"])
+    def test_a_retried_reservation_proves_its_authority_and_its_fresh_seals_on_every_page(
+        self, writer: _Writer, monkeypatch: pytest.MonkeyPatch, stale: str, page: int
+    ) -> None:
+        """The earlier publications all match, so only the proof of the confirming writer can refuse."""
+        members = writer.sink_members(count=102)
+        request = _pipeline_request(writer.leader.run_id, "sink", members)
+        reserved = writer.factory.execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect
+        assert reserved is not None
+        before = _supplied(writer.db), _roles(writer.db, "sink_effect_members")
+        acquire, confirm = SinkPayloads.acquire, result_payloads.require_prior_page_on
+        pages: list[int] = []
+
+        def spoiled(*args: Any, **kwargs: Any) -> SinkPayloads | None:
+            payloads = acquire(*args, **kwargs)
+            assert payloads is not None
+            digest = members[(0, 101)[page]].payload_hash
+            hold = payloads.holds[digest]
+            wrong = replace(hold.sealed, members=(replace(hold.sealed.members[0], incarnation=2),))
+            return replace(payloads, holds={**payloads.holds, digest: replace(hold, sealed=wrong)})
+
+        def moved(conn: Connection, publications: Sequence[RunPayloadPublication]) -> None:
+            if len(pages) == page:
+                seat = run_coordination_table
+                conn.execute(seat.update().where(seat.c.run_id == writer.leader.run_id).values(leader_epoch=seat.c.leader_epoch + 1))
+            pages.append(len(publications))
+            confirm(conn, publications)
+
+        if stale == "seal":
+            monkeypatch.setattr(SinkPayloads, "acquire", spoiled)
+        else:
+            monkeypatch.setattr(result_payloads, "require_prior_page_on", moved)
+        with pytest.raises(PayloadAttemptError if stale == "seal" else PayloadAuthorityError):
+            writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
+        assert stale == "seal" or pages == [100, 2][: page + 1]
+        assert (_supplied(writer.db), _roles(writer.db, "sink_effect_members")) == before
+        monkeypatch.undo()
+        assert writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect is None
+
+    def test_a_retried_reservation_compares_every_member_record_and_every_receipt(
+        self, writer: _Writer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """102 confirmed members: a changed member record, or a receipt its seals do not give, at any place stops the retry."""
+        places = (0, 50, 99, 100, 101)
+        members = writer.sink_members(count=102)
+        request = _pipeline_request(writer.leader.run_id, "sink", members)
+        effect = writer.factory.execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect
+        assert effect is not None
+        with writer.db.write_connection() as conn:
+            drop = f"DROP TRIGGER trg_{payload_obligations_table.name}_update"
+            conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON {payload_obligations_table.name}")
+        p, stored = payload_publications_table.c, payload_obligations_table
+        changes = (
+            ({"critical": True}, "does not match the prior publication"),
+            ({"sha256": "0" * 64}, "members differ from the prior publication"),
+        )
+        for place in places:
+            key = canonical_json((effect.effect_id, place))
+            for change, refusal in changes:
+                with _unreferenced(writer.db) as conn:
+                    identity = conn.scalars(
+                        select(p.publication_id).where(p.owner_table == "sink_effect_members", p.owner_key == key)
+                    ).one()
+                    damaged = stored.c.publication_id == identity
+                    kept = conn.execute(select(stored).where(damaged)).mappings().one()
+                    conn.execute(stored.update().where(damaged).values(**change))
+                with pytest.raises(PayloadPublicationDiscrepancy, match=refusal):
+                    writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
+                with _unreferenced(writer.db) as conn:
+                    conn.execute(stored.update().where(damaged).values(**kept))
+
+        confirm = result_payloads.require_prior_page_on
+        for place in places:
+            seen: list[int] = []
+
+            def foreign(
+                conn: Connection, publications: Sequence[RunPayloadPublication], *, place: int = place, seen: list[int] = seen
+            ) -> None:
+                page = list(publications)
+                at = place - sum(seen)
+                seen.append(len(page))
+                if 0 <= at < len(page):
+                    # The stored record names the original attempt, so only the derivation can notice this one.
+                    (member,) = page[at].receipt.obligations
+                    receipt = replace(page[at].receipt, obligations=(replace(member, attempt_id="f" * 32),))
+                    page[at] = replace(page[at], receipt=receipt)
+                confirm(conn, page)
+
+            monkeypatch.setattr(result_payloads, "require_prior_page_on", foreign)
+            with pytest.raises(PayloadPublicationError, match="Unexpected RUN publication receipt"):
+                writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
+        monkeypatch.undo()
+        assert writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect is None
 
     def test_a_page_takes_the_publications_of_one_writer(self, writer: _Writer) -> None:
         """The authority is proven once for a page, so it may not carry another writer's publication."""

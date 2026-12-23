@@ -37,6 +37,8 @@ def test_ledger_ownership_covers_writers_and_relays_only(graph: _Graph) -> None:
     assert writers and writers <= proven, ledger_ownership_problems(units, dml)
     assert (_P + "closure.py", "_discover") in proven
     assert (_P + "publication.py", "publish_staging_on") in proven
+    assert (_P + "inline.py", "_register_on") in proven
+    assert (_P + "inline.py", "_settle") not in proven
     assert (_P + "retirement.py", "_mark") not in proven
     assert (_P + "store.py", "LedgerStore._claim") not in proven
     assert not proven & gate._PAYLOAD_PROVISIONING_WRITERS
@@ -83,7 +85,7 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ),
         ("publication", "require_seals_on(conn, binding, authority, seals)", "require_seals_on(other, binding, authority, seals)"),
         ("attempts", "now = require_authority_on(conn, binding, authority)", "now = require_authority_on(other, binding, authority)"),
-        ("runtime", "    publish_receipt_page_on(conn,", "    publish_receipt_page_on(other,"),
+        ("runtime", "publish_receipt_page_on(\n                conn,", "publish_receipt_page_on(\n                other,"),
         ("landscape/execution/result_payloads", "publish_page_on(conn, evidence)", "publish_page_on(other, evidence)"),
         ("publication", "require_authority_on(conn, binding, authority)", "require_authority_on(other, binding, authority)"),
         (
@@ -125,6 +127,33 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ),
         ("effects", "issuance.issue_on(conn,", "issuance.issue_on(other,"),
         ("runtime", "return publish_on(\n            conn,", "return publish_on(\n            other,"),
+        ("runtime", "inline.record_on(conn, decision, () if", "inline.record_on(other, decision, () if"),
+        ("runtime", "inline.record_on(conn, decision, ())", "inline.record_on(other, decision, ())"),
+        ("runtime", "inline.record_on(conn, _decide_page_on(conn, part), ())", "inline.record_on(other, _decide_page_on(conn, part), ())"),
+        ("runtime", "publish_page_on(conn, (self,))", "publish_page_on(other, (self,))"),
+        ("landscape/data_flow/tokens", "rebound.require_prior_on(conn)", "rebound.require_prior_on(other)"),
+        ("landscape/data_flow/tokens", "_require_prior_on(conn, effect_publication,", "_require_prior_on(other, effect_publication,"),
+        ("landscape/execution_repository", "publication.require_prior_on(conn)", "publication.require_prior_on(other)"),
+        ("landscape/scheduler/payloads", "prepared.require_prior_on(conn)", "prepared.require_prior_on(other)"),
+        (
+            "inline",
+            "_register_on(conn, owner.binding, missing, _clock(view), frozenset(view.rows), view.open_installs())",
+            "_register_on(other, owner.binding, missing, _clock(view), frozenset(view.rows), view.open_installs())",
+        ),
+        ("inline", "owner._authorize(conn)", "owner._authorize(other)"),
+        (
+            "inline",
+            "_register_on(conn, decision.binding, decision.staged, decision.now, decision.present, decision.open_installs)",
+            "_register_on(other, decision.binding, decision.staged, decision.now, decision.present, decision.open_installs)",
+        ),
+        ("inline", "write_publications_on(conn, receipts, decision.now)", "write_publications_on(other, receipts, decision.now)"),
+        (
+            "inline",
+            "with conn.begin_nested():\n        _record_on(conn, decision, receipts)",
+            "with other.begin_nested():\n        _record_on(conn, decision, receipts)",
+        ),
+        ("inline", "conn.execute(\n        attempts.insert(),", "other.execute(\n        attempts.insert(),"),
+        ("inline", "durability import POSTGRES_DURABILITY_COLUMNS,", "foreign import POSTGRES_DURABILITY_COLUMNS,"),
         ("landscape/run_lifecycle_repository", "with admit_run_on(conn,", "with admit_run_on(other,"),
         ("landscape/data_flow/tokens", "self.publication.publish_on(conn)", "self.publication.publish_on(other)"),
         ("landscape/scheduler/payloads", "prepared.publish_on(conn)", "prepared.publish_on(other)"),
@@ -263,6 +292,8 @@ def test_a_phase_body_is_refused_by_its_form_when_its_fingerprint_is_rebound(
         "from elspeth.core.payload_ledger.closure import admit_closure_on as exported\n__all__ = ['exported']",
         "from elspeth.core.payload_ledger.attempts import *\ndef unexpected(conn): reap_on(conn, binding, attempt_id=attempt)",
         "def unexpected(conn): prepared.publish_on(conn)",
+        "def unexpected(conn): prepared.require_prior_on(conn)",
+        "from elspeth.core.payload_ledger import inline\ndef unexpected(conn): inline.record_on(conn, decision, ())",
     ],
 )
 def test_unknown_caller_or_callable_escape_requires_review(graph: _Graph, source: str) -> None:

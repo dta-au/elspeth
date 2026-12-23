@@ -79,9 +79,10 @@ The two signals are intentionally distinct and must not be merged.
 - Failsinks are first-class sink boundaries and run the same Layer 1 contract.
   There a violation reaches only its own row (amended 2026-12-23): the row is
   discarded, with the violation recorded on its failsink state, and the run
-  goes on. The same holds for a row that its source rejected, because no schema
-  promises its fields. For every other row on the primary path a violation
-  still ends the run.
+  goes on. A row that its source rejected has no schema that promises its fields
+  or their types. If it does not fit the sink's required fields or input schema,
+  the sink refuses that row alone, and it goes the sink's `on_write_failure`
+  way. For every other row on the primary path a violation still ends the run.
 - The Layer 2 transactional backstop remains in place for the rarer
   post-Layer-1 divergence case.
 

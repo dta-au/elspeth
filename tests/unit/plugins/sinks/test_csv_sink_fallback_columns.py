@@ -134,6 +134,38 @@ def test_a_direct_row_with_a_new_field_is_still_refused(tmp_path: Path, mode: st
 
 
 @pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("direct_first", [True, False], ids=["direct_first", "fallback_first"])
+def test_a_later_write_that_starts_with_a_new_field_adds_no_column(tmp_path: Path, mode: str, direct_first: bool) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode)
+    direct, fallback = {"id": "1", "name": "a"}, _fallback(id="2", other="x")
+    for row in [direct, fallback] if direct_first else [fallback, direct]:
+        assert file.write(row) == []
+    header = file.path.read_text().splitlines()[0]
+
+    # The earlier direct row has decided the direct columns, also when the new row is the first one of its write.
+    assert file.write({"id": "3", "extra": "no"}, {"id": "4", "name": "d"}) == [0]
+
+    assert file.path.read_text().splitlines()[0] == header
+    assert [row["id"] for row in file.rows()] == (["1", "2", "4"] if direct_first else ["2", "1", "4"])
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_a_direct_row_of_a_fixed_schema_may_not_use_a_fallback_column(tmp_path: Path, mode: str) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode, schema=_FIXED)
+    assert file.write({"id": "1", "name": "a"}) == []
+    assert file.write(_fallback(id="2", other="x")) == []
+
+    # The file has the column ``other``, but only for rows that another output refused.
+    assert file.write({"id": "3", "name": "c", "other": "no"}, {"id": "4", "name": "d"}) == [0]
+
+    assert file.rows() == [
+        _full(id="1", name="a", other=""),
+        _full(id="2", other="x", **_WHY_TEXT),
+        _full(id="4", name="d", other=""),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
 def test_fallback_rows_of_two_outputs_with_different_fields_fit_one_file(tmp_path: Path, mode: str) -> None:
     file = _File(tmp_path / "out.csv", mode=mode)
 

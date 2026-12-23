@@ -899,9 +899,11 @@ on_validation_failure: quarantine  # quarantine or discard
 | `flexible` | At least these fields must be present (extras allowed) |
 | `observed` | Infer schema from data (no explicit field definitions) |
 
-A rejected row that lacks a field its quarantine sink requires, such as the
-`field` of a `text` sink, is dropped and counted as failed. The audit record
-holds both reasons, and the run goes on.
+A rejected row that does not fit the schema of its quarantine sink, or lacks a
+field that sink requires, such as the `field` of a `text` sink, goes the way
+that the sink's `on_write_failure` names: to that output, or it is dropped and
+counted as failed. The audit record holds both reasons, and the run goes on. To
+keep every rejected row, give the quarantine sink `schema: {mode: observed}`.
 
 An `observed` or `flexible` schema infers its contract from the first valid
 row and holds at most 1024 fields in total. A `csv` source whose header (or

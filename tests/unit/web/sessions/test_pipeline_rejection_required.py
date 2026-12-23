@@ -21,6 +21,7 @@ from elspeth.web.sessions.pipeline_rejection_finish_once import (
 )
 from elspeth.web.sessions.protocol import RedactedPipelineArguments
 from tests.fixtures import composer_operation_store
+from tests.helpers.proposal_admission import current_staged_admission
 from tests.unit.web.sessions.test_atomic_pipeline_review_evidence import _prepared_pipeline
 
 operation_store = composer_operation_store.operation_store
@@ -323,6 +324,7 @@ async def test_creation_finish_once_preserves_actual_row_and_all_cancellations(o
         model_identifier="model",
         model_version="version",
         provider="test",
+        admission=await current_staged_admission(service, "set_pipeline", expected.authority.proposal.pipeline, session_id=sid),
     )
     entered, release = threading.Event(), threading.Event()
 

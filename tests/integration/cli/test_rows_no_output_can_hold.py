@@ -496,7 +496,11 @@ def test_an_accepted_row_without_a_field_its_output_requires_still_ends_the_run(
     root = tmp_path / "run"
     settings = _settings_with_rejected_rows(root, output="csv", rejected=({"id": 2},))
     text = settings.read_text()
-    for old, new in (("on_success: out", "on_success: bad"), ('mode: fixed, fields: ["id: int", "name: str"]', "mode: observed")):
+    for old, new in (
+        ("on_success: out", "on_success: bad"),
+        ("on_validation_failure: bad", "on_validation_failure: out"),
+        ('mode: fixed, fields: ["id: int", "name: str"]', "mode: observed"),
+    ):
         assert text.count(old) == 1
         text = text.replace(old, new)
     settings.write_text(text)

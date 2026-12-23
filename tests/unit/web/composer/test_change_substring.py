@@ -12,6 +12,7 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tools import get_tool_definitions
 from elspeth.web.composer.tools._registry import _MUTATION_TOOL_NAMES
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
@@ -347,7 +348,7 @@ async def test_batch_inspection_refuses_until_checkpoint_then_edit_can_continue(
     async def batch(calls: list[dict[str, object]], current_state: object, current_id: str) -> object:
         snapshot, policy_catalog = service._policy_context.build(None)
         outcome, _ = await service._dispatch_tool_batch(
-            call_model=_CallModelOutcome(completion=_make_llm_response(tool_calls=calls)),
+            call_model=_CallModelOutcome(completion=with_loop_offer(_make_llm_response(tool_calls=calls))),
             state=current_state,
             last_validation=None,
             last_runtime_preflight=None,

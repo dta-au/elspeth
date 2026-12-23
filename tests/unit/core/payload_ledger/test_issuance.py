@@ -372,7 +372,8 @@ class IssuanceCases:
             assert not issuance.confirm_close_on(conn, owner.epoch, close_id="late")
             assert not issuance.confirm_epoch_on(conn, owner.epoch)
             _assert_decision(conn, held, "yield", "return", {})
-            expected = "ACTIVE" if origin is PayloadReservationOrigin.ACTIVE else "DELETED"
+            # Nothing was removed, so only a digest that was deleted before says so.
+            expected = "DELETED" if origin is PayloadReservationOrigin.DELETED else "ACTIVE"
             assert conn.execute(select(digests)).one() == (binding.namespace, X, expected, incarnation, receipt, 0, None)
             assert conn.scalar(select(reservations.c.state)) == "RETURNED"
             assert conn.scalar(select(members.c.state)) == "RELEASED"

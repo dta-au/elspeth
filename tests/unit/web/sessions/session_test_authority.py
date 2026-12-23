@@ -9,12 +9,20 @@ from __future__ import annotations
 import contextlib
 import json
 import weakref
+from dataclasses import replace
 from typing import Any, cast
 from uuid import UUID
 
+from sqlalchemy import select
+
+from elspeth.contracts.composer_admission import AdmittedOperation
+from elspeth.web.composer.pipeline_planner import PipelinePlanResult
+from elspeth.web.composer.pipeline_proposal import PresentBase
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFenceLost, SessionOperationKind
+from elspeth.web.sessions.models import proposal_events_table
 from elspeth.web.sessions.protocol import OperationReceiptClaimed, OperationReceiptFence, OperationReceiptKind, OperationReceiptTakenOver
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.helpers.proposal_admission import current_staged_admission
 
 
 def private_evidence_for_test_turn(kwargs: dict[str, Any]) -> tuple:
@@ -231,12 +239,52 @@ class FencedSessionServiceHarness(SessionServiceImpl):
     resolve_interpretation_event = _kw_writer("resolve_interpretation_event", SessionOperationKind.COMPOSE)
     create_pending_interpretation_event = _kw_writer("create_pending_interpretation_event", SessionOperationKind.COMPOSE)
     commit_transition_response = _kw_writer("commit_transition_response", SessionOperationKind.COMPOSE)
-    create_composition_proposal = _kw_writer("create_composition_proposal", SessionOperationKind.COMPOSE)
-    create_pipeline_composition_proposal = _kw_writer("create_pipeline_composition_proposal", SessionOperationKind.COMPOSE)
+    _create_composition_proposal = _kw_writer("create_composition_proposal", SessionOperationKind.COMPOSE)
+    _create_pipeline_proposal = _kw_writer("create_pipeline_composition_proposal", SessionOperationKind.COMPOSE)
+
+    async def create_composition_proposal(self, **kwargs):
+        """Admit a directly created proposal as its preview would have."""
+        if "admission" not in kwargs:
+            kwargs["admission"] = await current_staged_admission(
+                self, kwargs["tool_name"], kwargs["arguments_json"], session_id=kwargs["session_id"]
+            )
+        return await self._create_composition_proposal(**kwargs)
+
+    async def create_pipeline_composition_proposal(self, **kwargs):
+        plan = kwargs["plan"]
+        if type(plan) is PipelinePlanResult and plan.admission is None:
+            admission = await current_staged_admission(self, "set_pipeline", plan.proposal.pipeline, session_id=kwargs["session_id"])
+            if type(plan.proposal.base) is PresentBase:
+                scope = replace(admission.scope, content_hash=plan.proposal.base.composition_content_hash)
+                admission = replace(admission, scope=scope)
+            kwargs["plan"] = replace(plan, admission=admission)
+        return await self._create_pipeline_proposal(**kwargs)
+
     record_auto_interpreted_no_surfaces_event = _kw_writer("record_auto_interpreted_no_surfaces_event", SessionOperationKind.COMPOSE)
     reject_composition_proposal = _kw_writer("reject_composition_proposal", SessionOperationKind.PROPOSAL)
     reject_pipeline_composition_proposal = _kw_writer("reject_pipeline_composition_proposal", SessionOperationKind.PROPOSAL)
-    accept_composition_proposal = _kw_writer("accept_composition_proposal", SessionOperationKind.PROPOSAL)
+    _accept_composition_proposal = _kw_writer("accept_composition_proposal", SessionOperationKind.PROPOSAL)
+
+    async def accept_composition_proposal(self, **kwargs):
+        """Accept as the operation the proposal recorded, unless the test names another."""
+        if "admission" not in kwargs:
+            with self._engine.connect() as conn:
+                payload = conn.execute(
+                    select(proposal_events_table.c.payload).where(
+                        proposal_events_table.c.proposal_id == str(kwargs["proposal_id"]),
+                        proposal_events_table.c.event_type == "proposal.created",
+                    )
+                ).scalar()
+            record = payload["admission"] if payload is not None and "admission" in payload else None
+            kwargs["admission"] = (
+                AdmittedOperation.from_record(
+                    record["canonical"], record["hash"], tool_name=payload["tool_name"], reference=record["reference"]
+                )
+                if record is not None and "candidate_evidence_id" not in payload
+                else None
+            )
+        return await self._accept_composition_proposal(**kwargs)
+
     settle_pipeline_composition_proposal = _kw_writer("settle_pipeline_composition_proposal", SessionOperationKind.PROPOSAL)
     create_run = _kw_writer("create_run", SessionOperationKind.EXECUTE)
 

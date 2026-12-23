@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Column, Integer, MetaData, Table, Text, create_engine
+from sqlalchemy import Column, Integer, MetaData, Table, Text, create_engine, func, select
+from typer.testing import CliRunner
 
+from elspeth.cli import app
 from elspeth.contracts.sink_effects import SinkEffectState
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
@@ -24,6 +26,7 @@ from elspeth.plugins.sinks.csv_sink import CSVSink
 from elspeth.plugins.sinks.database_sink import DatabaseSink, database_effect_ledger_table
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.landscape import RecorderSetup, make_landscape_db, make_recorder_with_run
+from tests.integration.cli.test_an_earlier_file_never_blocks_a_replacement import _attempts, _die, _release_leases
 from tests.unit.engine.test_sink_effect_fresh_member import _dataverse_sink, _request, _TracingDataverseClient
 from tests.unit.plugins.sinks import test_remote_object_sink_effects as remote
 
@@ -215,3 +218,71 @@ def test_an_unwritten_target_that_contradicted_once_stays_refused(setup: Recorde
         _execute(setup, output, request)
 
     assert output.writes() == 0
+
+
+def test_an_empty_ledger_after_a_lost_one_does_not_write_the_rows_again(tmp_path: Path) -> None:
+    """Command line: the rows are in the table, the ledger that says so is lost, and later an empty one stands in its place."""
+    root = tmp_path / "run"
+    root.mkdir()
+    (root / "in.csv").write_text("id,customer\n1,ann\n2,bob\n", encoding="utf-8")
+    metadata = MetaData()
+    deals = Table("deals", metadata, Column("id", Integer), Column("customer", Text))
+    ledger = database_effect_ledger_table(metadata, "_elspeth_effects")
+    target = create_engine(f"sqlite:///{root / 'target.db'}")
+    metadata.create_all(target)
+    settings = root / "settings.yaml"
+    settings.write_text(
+        f"""
+sources:
+  rows:
+    plugin: csv
+    on_success: out
+    options:
+      path: {root / "in.csv"}
+      schema: {{mode: fixed, fields: ["id: int", "customer: str"]}}
+      on_validation_failure: discard
+      snapshot_for_resume: true
+sinks:
+  out:
+    plugin: database
+    on_write_failure: discard
+    options:
+      url: sqlite:///{root / "target.db"}
+      table: deals
+      schema: {{mode: fixed, fields: ["id: int", "customer: str"]}}
+      if_exists: append
+      effect_ledger: {{table: _elspeth_effects, schema_version: 1, permissions: [select, insert]}}
+landscape:
+  url: sqlite:///{root / "audit.db"}
+payload_store:
+  base_path: {root / "payloads"}
+""",
+        encoding="utf-8",
+    )
+
+    def rows() -> list[tuple[int, str]]:
+        with target.connect() as conn:
+            return [(row.id, row.customer) for row in conn.execute(select(deals).order_by(deals.c.id))]
+
+    def resume() -> str:
+        result = CliRunner().invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
+        _release_leases(root)
+        return result.output
+
+    written = [(1, "ann"), (2, "bob")]
+    try:
+        run_id = _die(root, settings, SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
+        assert rows() == written
+        ledger.drop(target)
+        assert "refusing to commit" in resume()
+        assert _attempts(root)[-1] == ("reconcile", "returned")
+        ledger.create(target)
+
+        again = resume()
+
+        assert rows() == written
+        assert "refusing to commit" in again
+        with target.connect() as conn:
+            assert conn.execute(select(func.count()).select_from(ledger)).scalar_one() == 0
+    finally:
+        target.dispose()

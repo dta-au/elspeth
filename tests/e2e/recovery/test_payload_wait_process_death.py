@@ -4,6 +4,12 @@ A ledger step that meets a lock wait pauses and is repeated. The pause may be
 long, and a serving process that is asked to stop during a longer stall is
 ended hard. Each case kills a real process inside such a pause and resumes
 the run in a fresh one.
+
+The steps are those of the two-phase acquisition (claim, then seal). An
+executing run registers most payloads inside its own Landscape write
+instead, whose waits ``test_landscape_write_wait_process_death.py`` covers,
+so each case sends the sink's part of the run through the two-phase
+acquisition, as a writer takes it whenever staging declines.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table
-from elspeth.core.payload_ledger import arbitration
+from elspeth.core.payload_ledger import arbitration, inline
 from elspeth.core.payload_ledger import store as ledger_store
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -40,6 +46,17 @@ from tests.fixtures.landscape import expire_leader_seat
 _PROCESS_TIMEOUT_SECONDS = 30.0
 _ROWS = [{"id": 1, "value": 10}, {"id": 2, "value": 20}, {"id": 3, "value": 30}]
 _EXPECTED_LINES = sorted(json.dumps(row) for row in _ROWS)
+
+
+def _take_the_two_phase_acquisition(armed: list[bool]) -> None:
+    """Once ``armed``, staging declines every acquisition, so each one claims and seals."""
+    stage = inline.stage
+
+    def declines_once_armed(*args: Any, **kwargs: Any) -> Any:
+        return None if armed else stage(*args, **kwargs)
+
+    patch.object(inline, "stage", declines_once_armed).start()
+
 
 # Where the wait falls, as (step that waits, ledger call that meets the lock wait, which call of it).
 _WAITS: dict[str, tuple[str, str, int]] = {
@@ -69,6 +86,7 @@ def _run_into_a_ledger_wait(db: LandscapeDB, pause: object, run_id: str, output_
         fault(self, seam)
 
     patch.object(SinkEffectCoordinator, "_fault", arm_once_the_source_is_read).start()
+    _take_the_two_phase_acquisition(armed)
 
     def meets_a_lock_wait(original: Any) -> Any:
         def run(conn: Connection, *args: Any, **kwargs: Any) -> Any:
@@ -188,6 +206,7 @@ def _run_until_a_seal_runs_out_of_budget(db: LandscapeDB, run_id: str, output_pa
         fault(self, seam)
 
     patch.object(SinkEffectCoordinator, "_fault", arm_once_the_source_is_read).start()
+    _take_the_two_phase_acquisition(armed)
     seal = ledger_store.seal_on
 
     def always_waits(conn: Connection, *args: Any, **kwargs: Any) -> Any:

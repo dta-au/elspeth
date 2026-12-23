@@ -7,12 +7,25 @@ from typing import TYPE_CHECKING
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.enums import RunStatus
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine._best_effort import best_effort
 
 if TYPE_CHECKING:
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+
+
+def settle_staged_payloads(factory: RecorderFactory, *, run_id: str) -> None:
+    """Register the payloads this process staged for the run and never recorded, while its authority holds.
+
+    A row whose transaction never ran (a retried or cancelled call, a failed plugin) leaves such a
+    payload. A failure here is logged and never replaces the error or the status in flight.
+    """
+    store = factory.payload_store
+    if isinstance(store, RunPayloadStore):
+        with best_effort("Register staged payloads at an orderly end", run_id=run_id):
+            store.settle_staged()
 
 
 class RunFinalization:
@@ -23,6 +36,7 @@ class RunFinalization:
         self._heartbeat_stopped = True
 
     def finalize(self, factory: RecorderFactory, status: RunStatus, *, coordination_token: CoordinationToken) -> None:
+        settle_staged_payloads(factory, run_id=coordination_token.run_id)
         try:
             factory.run_lifecycle.finalize_run(status, coordination_token=coordination_token)
             self.status = status

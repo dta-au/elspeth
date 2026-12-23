@@ -24,14 +24,17 @@ from sqlalchemy import Connection, select
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError, _check_id, _check_text, _check_version
 from elspeth.contracts.payload_store import IntegrityError
-from elspeth.core.landscape.schema import PayloadPermitState
+from elspeth.core.canonical import canonical_json
+from elspeth.core.landscape.schema import PayloadAuditEventKind, PayloadPermitState
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_attempts_table as attempts
+from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import arbitration, issuance, liveness
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope
 from elspeth.core.payload_ledger.attempts import attempt_disposition_complete
 from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.core.payload_ledger.discrepancy import _Event, _insert_event_on
 from elspeth.core.payload_ledger.durability import durable_transaction, require_removal_route
 from elspeth.core.payload_ledger.files import (
     PayloadUnavailableError,
@@ -175,6 +178,8 @@ class TempCleanup:
 class TempResult(Enum):
     REMOVED = auto()
     UNOBSERVED = auto()
+    RETAINED = auto()
+    FAILED = auto()
 
 
 def _terminal_temp(conn: Connection, expected: TempCleanup) -> bool:
@@ -243,6 +248,162 @@ def cleanup_temp(
                 return TempResult.UNOBSERVED
             os.fsync(shard_fd)
     return TempResult.REMOVED
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OrphanTemp:
+    """A private temp name that no acquisition holds. The name is its only identity."""
+
+    namespace: str
+    sha256: str
+    temp_id: str
+
+    def __post_init__(self) -> None:
+        _check_text(self.namespace)
+        _check_version(self.sha256, 1)
+        _check_id(self.temp_id)
+
+    @property
+    def name(self) -> str:
+        return f".{self.sha256}.{self.temp_id}.tmp"
+
+
+class _Attributed(Exception):
+    """An acquisition names this temp. Its attempt disposition decides it."""
+
+
+def _temp_decision(conn: Connection, expected: OrphanTemp, event_id: str) -> bool:
+    return (
+        conn.scalar(
+            select(events.c.event_id).where(
+                events.c.event_id == event_id,
+                events.c.namespace == expected.namespace,
+                events.c.sha256 == expected.sha256,
+                events.c.event_kind == PayloadAuditEventKind.DECISION,
+            )
+        )
+        == event_id
+    )
+
+
+def _temp_event(expected: OrphanTemp, action: str, *, operation_id: str, actor_id: str, size: int) -> tuple[str, _Event]:
+    evidence = canonical_json({"action": action, "temp_id": expected.temp_id, "size": size})
+    return uuid4().hex, _Event(expected.sha256, PayloadAuditEventKind.DECISION, operation_id, actor_id, evidence)
+
+
+def _temp_stat(shard_fd: int, name: str) -> os.stat_result | None:
+    try:
+        info = os.stat(name, dir_fd=shard_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not _regular(info):
+        raise IntegrityError("Expected a single regular payload file")
+    return info
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    # An inode number is reused as soon as it is free, so the change times are part of the identity.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def file_age_anchor(info: os.stat_result) -> float:
+    """The later of the content and inode change times. A rename or a restore moves it forward."""
+    return max(info.st_mtime, info.st_ctime)
+
+
+def cleanup_orphan_temp(
+    scope: ArbitrationScope,
+    expected: OrphanTemp,
+    *,
+    older_than: float,
+    operation_id: str,
+    actor_id: str,
+    local: LocalQualification | None = None,
+    stop: Event | None = None,
+) -> TempResult:
+    """Remove one private temp that no acquisition names, recording the decision first.
+
+    A two-phase writer commits its temp identity before it writes the file, and
+    that row is retained. A temp name without a row therefore comes from an
+    installer that renames its temp in the same call, and no record can refer
+    to a temp name. The absence of a row is read under the namespace lock. The
+    age bound is a second guard: removing the temp of a live installer makes
+    its rename fail, and that acquisition fails with an error.
+    """
+    _require_exclusive(scope)
+    if not isinstance(expected, OrphanTemp) or expected.namespace != scope.binding.namespace:
+        raise PayloadLedgerError("Expected an exact bound temporary payload")
+    if stop is not None and not isinstance(stop, Event):
+        raise PayloadLedgerError("Expected a cooperative stop event")
+    if type(older_than) not in (float, int) or older_than <= 0:
+        raise PayloadLedgerError("Expected a temporary payload age bound")
+    for text in (operation_id, actor_id):
+        if type(text) is not str or not 1 <= len(text) <= 128 or "\x00" in text:
+            raise PayloadLedgerError("Expected a temporary payload operation and actor")
+    key, name = expected.sha256, expected.name
+
+    def observe(root_fd: int, shard_fd: int) -> os.stat_result | None:
+        info = _temp_stat(shard_fd, name)
+        _check_root(root_fd, scope.binding)
+        _check_shard(root_fd, key, shard_fd)
+        return info
+
+    with _root(scope.binding) as root_fd:
+        _require_local(scope, root_fd, local)
+        try:
+            os.stat(key[:2], dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return TempResult.UNOBSERVED
+        with _shard(root_fd, key[:2]) as shard_fd:
+            first = observe(root_fd, shard_fd)
+    if first is None:
+        return TempResult.UNOBSERVED
+    if file_age_anchor(first) > older_than:
+        return TempResult.RETAINED
+
+    decision, event = _temp_event(expected, "remove_orphan_temp", operation_id=operation_id, actor_id=actor_id, size=first.st_size)
+    try:
+        with durable_transaction(
+            scope.db, transaction=scope.transaction, confirm=lambda conn: _temp_decision(conn, expected, decision)
+        ) as conn:
+            require_removal_route(conn)
+            if conn.scalar(select(acquisitions.c.temp_id).where(acquisitions.c.temp_id == expected.temp_id).limit(1)) is not None:
+                raise _Attributed
+            _insert_event_on(conn, scope.binding, decision, event)
+    except _Attributed:
+        return TempResult.RETAINED
+    _require_exclusive(scope)
+
+    action = "orphan_temp_absent"
+    with _root(scope.binding) as root_fd:
+        _require_local(scope, root_fd, local)
+        with _shard(root_fd, key[:2]) as shard_fd:
+            current = observe(root_fd, shard_fd)
+            if current is not None and (_file_identity(current) != _file_identity(first) or file_age_anchor(current) > older_than):
+                # Another file took the name, or this one changed, after the decision was recorded.
+                action = "orphan_temp_kept"
+            elif current is not None:
+                _require_exclusive(scope)
+                if stop is not None and stop.is_set():
+                    raise EffectStopped("Temporary payload cleanup stopped")
+                try:
+                    os.unlink(expected.name, dir_fd=shard_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # The request failed and the file may still be there. A later run decides it again.
+                    action = "orphan_temp_failed"
+                else:
+                    os.fsync(shard_fd)
+                    action = "orphan_temp_removed"
+    outcome, event = _temp_event(expected, action, operation_id=operation_id, actor_id=actor_id, size=first.st_size)
+    with durable_transaction(scope.db, transaction=scope.transaction, confirm=lambda conn: _temp_decision(conn, expected, outcome)) as conn:
+        _insert_event_on(conn, scope.binding, outcome, event)
+    if action == "orphan_temp_removed":
+        return TempResult.REMOVED
+    if action == "orphan_temp_failed":
+        return TempResult.FAILED
+    return TempResult.RETAINED if action == "orphan_temp_kept" else TempResult.UNOBSERVED
 
 
 class StorageProfile(Enum):
@@ -438,6 +599,15 @@ def local_executor_id(*, machine_id: str, boot_id: str, pid_namespace: int, pid:
     return f"local-{nonce}-{hashlib.sha256(key.encode('ascii')).hexdigest()}"
 
 
+def _host_identity() -> tuple[str, str, int]:
+    """This host, its boot and the process namespace in which its process numbers count."""
+    return (
+        Path("/etc/machine-id").read_text(encoding="ascii").strip(),
+        Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
+        Path("/proc/self/ns/pid").stat().st_ino,
+    )
+
+
 def _current_local_executor(nonce: str) -> str:
     try:
         # comm (field 2) can contain spaces and parentheses. Field 22 is
@@ -448,16 +618,46 @@ def _current_local_executor(nonce: str) -> str:
         pid = os.getpid()
         if not separator or identity.partition(b" (")[0] != str(pid).encode("ascii") or len(fields) < 20:
             raise PayloadLedgerError("Missing local payload process identity")
+        machine_id, boot_id, pid_namespace = _host_identity()
         return local_executor_id(
-            machine_id=Path("/etc/machine-id").read_text(encoding="ascii").strip(),
-            boot_id=Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
-            pid_namespace=Path("/proc/self/ns/pid").stat().st_ino,
-            pid=pid,
-            start_ticks=int(fields[19]),
-            nonce=nonce,
+            machine_id=machine_id, boot_id=boot_id, pid_namespace=pid_namespace, pid=pid, start_ticks=int(fields[19]), nonce=nonce
         )
     except (OSError, ValueError):
         raise PayloadLedgerError("Cannot establish local payload executor identity") from None
+
+
+def local_executor_lives(executor_id: str) -> bool:
+    """Whether the process behind a recorded executor ID runs where this process can see it.
+
+    False proves nothing. The executor can run in another container or on another host.
+    """
+    recorded = re.fullmatch(r"local-([0-9a-f]{32})-[0-9a-f]{64}", executor_id)
+    if recorded is None:
+        return False
+    try:
+        machine_id, boot_id, pid_namespace = _host_identity()
+        processes = [int(name) for name in os.listdir("/proc") if name.isdecimal()]
+    except OSError:
+        return False
+    for pid in processes:
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b") ")[2].split()
+        except OSError:
+            # It ended since the listing, or this process may not see it.
+            continue
+        # A process that has ended stays listed as a zombie until its parent collects it.
+        if len(fields) < 20 or fields[0] in (b"Z", b"X") or int(fields[19]) < 1:
+            continue
+        if executor_id == local_executor_id(
+            machine_id=machine_id,
+            boot_id=boot_id,
+            pid_namespace=pid_namespace,
+            pid=pid,
+            start_ticks=int(fields[19]),
+            nonce=recorded[1],
+        ):
+            return True
+    return False
 
 
 class PayloadIssuer:

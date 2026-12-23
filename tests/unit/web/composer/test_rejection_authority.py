@@ -10,9 +10,10 @@ from elspeth.web.composer.no_tool_policy import _tool_failure_detail
 from elspeth.web.composer.redaction import GetBlobContentResponseModel, redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import ValidationSummary
-from elspeth.web.composer.tools import ToolResult, execute_tool
+from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools._common import _failure_result, _merged_component_rejection_result
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer._helpers import _empty_state, _mock_catalog
 
 
