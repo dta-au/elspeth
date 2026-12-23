@@ -1201,7 +1201,9 @@ _EXPECTED_CALL_COUNT = 273
 # expand_token moves from handle_transform_node to _mint_expansion with the same
 # authority arguments: a re-claim after an expansion mints through it too.
 # SinkEffectCoordinator._execute_effect_under_lease -> reopen_plan: one arrival, 272 -> 273.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "2e7150bfa7386ff8e27d650fe760842c88ab438b4dee89fbddee6b9b68c0c769"
+# The drain method that returns a claim undecided has a new name,
+# _return_claim_undecided; its one mark_failed call is the same. 273 with both.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "e10f64f4f9c572e495f6e9ab78ef5cdb9b982263ae134e51df740c4c49b48afb"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -11041,10 +11043,15 @@ def _reserve_local_owner_call_receipts(units):
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
-    "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
+    # Reviewed: the two reads that find a recorded aggregation receipt moved into _aggregation_receipt_is_recorded,
+    # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
+    "ExecutionRepository": "a7246a778f114db80d30e098c34ad0a43bfaabf75a56943184dcb0c1b7f1833b",
     "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
     "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
-    "SinkEffectCoordinator": "2a27ff703e4743f6c56312e935caeed0d80f1d4ef6ccc69369f19678207e8ed0",
+    # Reviewed: _check_wait_interruptions asks the caller's authority before it reads the stop, and _prepare and
+    # _plan_and_execute end the lease renewal through stop_at_the_end_of_its_work. No member, receiver or reserve call
+    # changed. Measured on the tree that also carries the reopened plan.
+    "SinkEffectCoordinator": "9a73e3b16a707141175bbef6fd60809c630db6063b21585e9c326dcac1388994",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
