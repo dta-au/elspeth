@@ -247,7 +247,8 @@ async def test_web_framing_still_returns_feedback_before_another_provider_call(
     turn = await _run_schema_turn(fake_composer_service, result_session_id, llm)
     (sent,) = llm.tool_messages
     body = json.loads(sent["content"])
-    assert tuple(body) == ("error",)
+    assert tuple(body) == ("success", "error_code", "error")
+    assert body["success"] is False and body["error_code"] == "wire_json_invalid"
     assert body["error"].startswith("Invalid JSON in arguments: ")
     category = ToolArgumentErrorCategory.WIRE_JSON_INVALID
     _check_refusal(fake_composer_service, result_session_id, turn, llm, body, category, "JSONDecodeError")

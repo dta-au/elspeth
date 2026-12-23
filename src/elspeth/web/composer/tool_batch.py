@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 
 from pydantic import JsonValue
 
-from elspeth.contracts.composer_audit import ComposerArgErrorPayload, PrivateToolAuthoring, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ToolEffectBinding
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord, ToolResultMessage
@@ -1388,7 +1388,6 @@ async def run_tool_batch(
                 strict_sent=call_wire_facts.strict_sent,
                 wire_conformant=call_wire_facts.wire_conformant,
             )
-            error_payload: dict[str, str] | ComposerArgErrorPayload = {"error": f"Invalid JSON in arguments: {exc}"}
             # JsonBoundaryError is ELSPETH's own final-in-practice class (no
             # subclasses); the other three caught classes are decode failures.
             wire_category = (
@@ -1396,6 +1395,7 @@ async def run_tool_batch(
                 if type(exc) is JsonBoundaryError
                 else ToolArgumentErrorCategory.WIRE_JSON_INVALID
             )
+            error_payload = argument_refusal_body(code=wire_category.value, error=f"Invalid JSON in arguments: {exc}")
             recorder.record(
                 finish_arg_error(
                     audit,

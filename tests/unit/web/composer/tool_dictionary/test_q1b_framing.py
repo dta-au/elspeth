@@ -142,9 +142,7 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
     assert refused.strict_sent is fixed.strict_sent
     assert refused.wire_conformant is (False if raw == "[]" else None)
     arguments: dict[str, object]
-    refusal: dict[str, object] = {}
     if raw == "[]":
-        refusal = {"success": False, "error_code": "wire_not_object"}
         category = ToolArgumentErrorCategory.WIRE_NOT_OBJECT
         error_class = "ToolArgumentError"
         error = f"Tool '{name}' arguments must be a JSON object, got list."
@@ -161,7 +159,7 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
         arguments = {"_redaction_status": "invalid_tool_arguments", "error_class": error_class}
     assert refused.error_category is category and refused.error_class == error_class
     assert refused.arguments_canonical == canonical_json(arguments)
-    body = {**refusal, "error": error}
+    body = {"success": False, "error_code": category.value, "error": error}
     assert refused.result_canonical == canonical_json(body)
     (assistant,) = [message for message in retry["messages"] if message["role"] == "assistant"]
     (replay,) = assistant["tool_calls"]

@@ -17,6 +17,7 @@ from elspeth.engine.executors import GateExecutor
 from elspeth.plugins.transforms.llm.provider import FinishReason, LLMQueryResult
 from elspeth.plugins.transforms.value_transform import ValueTransform, ValueTransformConfig
 from elspeth.testing import make_contract, make_pipeline_row
+from elspeth.web.composer.planner_authoring_aids import planner_expression_grammar
 from elspeth.web.composer.tools import get_expression_grammar, get_tool_definitions
 from tests.fixtures.executors import _make_factory, _make_span_factory, _make_token
 from tests.fixtures.factories import make_context, make_source_context
@@ -40,6 +41,8 @@ def test_the_description_names_every_use_that_the_reference_covers(grammar: str)
     (covered,) = (line.removeprefix("Applies to ") for line in grammar.splitlines() if line.startswith("Applies to "))
     (description,) = (tool["description"] for tool in get_tool_definitions() if tool["name"] == "get_expression_grammar")
     assert description.startswith(f"Get the expression syntax reference for {covered} ")
+    guidance = planner_expression_grammar()["guidance"]
+    assert guidance.startswith(f"This is the expression syntax reference for {covered.removesuffix('.')}, verbatim ")
 
 
 _CATEGORY = "row['category'] in ('A', 'B', 'C')"

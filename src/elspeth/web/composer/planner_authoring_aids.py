@@ -2199,8 +2199,8 @@ def planner_model_catalog() -> _ModelCatalog:
 
 
 _EXPRESSION_GRAMMAR_GUIDANCE: Final[str] = (
-    "This is the expression syntax reference for gate conditions and "
-    "value_transform expressions, verbatim from the same reference the "
+    "This is the expression syntax reference for gate conditions, "
+    "value_transform expressions and LLM result_checks, verbatim from the same reference the "
     "get_expression_grammar tool returns. It is deployment-static: author gate "
     "and fork conditions directly from it with no discovery call. When "
     "grammar_omitted replaces it, its whole sha256 and details_via marker "
@@ -2219,7 +2219,7 @@ def _expression_grammar_size(aid: _ExpressionGrammarAid) -> int:
 
 
 def planner_expression_grammar() -> _ExpressionGrammarAid:
-    """Carry the authoring reference for gate and value_transform expressions.
+    """Carry the authoring reference for gate, value_transform and LLM result_checks expressions.
 
     The grammar is static public text with no policy projection, yet every gate
     or fork shape paid a discovery turn to fetch it. It is carried whole: the
