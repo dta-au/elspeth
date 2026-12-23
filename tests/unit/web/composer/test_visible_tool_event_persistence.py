@@ -537,6 +537,13 @@ async def test_planner_only_tool_outside_palette_lists_and_projects_stored_refus
         assert result.success is False
         variant = ToolResultVariant.COMPLETED
     content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    # An argument error keeps its own value-free refusal; a completed call of a
+    # tool without a redaction entry keeps the fixed text.
+    if arg_error:
+        expected = json.loads(content)
+        assert expected["_redaction_status"] == "arg_error" and expected["error_category"] == "model_validation"
+    else:
+        expected = unknown_tool_response_redaction()
     assistant = await service.add_message(
         session.id,
         "assistant",
@@ -569,7 +576,7 @@ async def test_planner_only_tool_outside_palette_lists_and_projects_stored_refus
     listed = _message_response(stored_row)
     assert listed.content == content
     (listed_envelope,) = listed.tool_calls
-    assert json.loads(listed_envelope["invocation"]["result_canonical"]) == unknown_tool_response_redaction()
+    assert json.loads(listed_envelope["invocation"]["result_canonical"]) == expected
     history = AdvisorTranscriptHistory.from_records(
         session_id=str(session.id), actor_user_id="alice", current_request_id=str(current.id), request=current.content, records=rows
     )
@@ -579,7 +586,7 @@ async def test_planner_only_tool_outside_palette_lists_and_projects_stored_refus
         (canonical,) = event["legacy_invocations"]
         assert event["tool_name"] == name
         assert canonical["result_variant"] == variant.value
-        assert json.loads(canonical["result_canonical"]) == unknown_tool_response_redaction()
+        assert json.loads(canonical["result_canonical"]) == expected
 
 
 @pytest.mark.asyncio
