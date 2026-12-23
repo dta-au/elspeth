@@ -405,7 +405,10 @@ Resume mode:
 
 - Uses stored row payloads and, when enabled and sealed, the source snapshot;
   it does not reload the original input file
-- Appends to existing output files (doesn't overwrite)
+- Writes each output in its configured `mode` and with its configured
+  `collision_policy`, and leaves the files a run without the interruption
+  would have left. With `mode: write` (the default) the rows are not added to
+  an earlier run's file; with `mode: append` they are
 - Continues from last successful checkpoint
 - Exits with the same [exit codes](#exit-codes) as `elspeth run --execute`
 

@@ -75,6 +75,11 @@ or an image.
   refused until you move the file. From this release a resumed run writes
   each output in its configured mode and with its configured collision
   policy, and leaves the same files as a run that was not interrupted.
+- **Check your own sink plugins that support resume.** `configure_for_resume()`
+  must no longer switch the write mode or the collision policy, and the
+  resolved effect mode for a resume is the configured one. A sink that still
+  switches to append keeps an earlier run's rows. `elspeth resume` now calls
+  `validate_output_target()` only for a sink whose effect mode is `append`.
 - **Check provider text blocks used by the Composer planner.** Each text
   block must contain `type: text` and a string `text`. The optional
   `cache_control` may be null or use `type: ephemeral` with an optional
@@ -563,10 +568,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   interrupted before its first write to a `mode: write` output kept the
   earlier file's rows in front of its own and ignored `fail_if_exists` and
   `auto_increment`. Resume also no longer refuses because an earlier file at
-  the path of a `mode: write` output has different columns; that file is
-  replaced or left alone as your collision policy says. An output in `mode:
-  append` is still checked before any write. See the upgrade note on output
-  files written by a resumed run.
+  the path of a `mode: write` output has different columns, also with
+  `headers: original`; that file is replaced or left alone as your collision
+  policy says. An output in `mode: append` is still checked before any write.
+  See the upgrade note on output files written by a resumed run.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
