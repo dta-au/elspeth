@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, cast
+from uuid import UUID
 
 import structlog
+from opentelemetry import metrics
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
@@ -18,6 +22,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AbandonRefusedError, AuditIntegrityError, WriteLockHeldError
 from elspeth.core.checkpoint.recovery import NonResumableRunError, check_source_lifecycle_resumable
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_POINTS, fenced_leader_transaction
 from elspeth.core.landscape.schema import run_coordination_events_table, run_start_admissions_table
@@ -43,6 +48,7 @@ from elspeth.web.execution.service import _run_token_usage_entries, close_execut
 from elspeth.web.execution.settlement import RecoverySettlement, select_recovery_settlement
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
+    DamagedRunRecordError,
     RecoverySettlementSupersededError,
     RunRecord,
     SessionOperationMutationTransaction,
@@ -55,6 +61,31 @@ if TYPE_CHECKING:
     from elspeth.web.sessions.service import SessionServiceImpl
 
 slog = structlog.get_logger()
+
+_DAMAGED_RUN_RECORDS_COUNTER = metrics.get_meter(__name__).create_counter(
+    "execution.damaged_run_records_total",
+    description="Runs whose own stored record recovery found damaged, once per run and process. Attribute: error_type.",
+)
+
+
+@contextmanager
+def _record_of(run_id: str) -> Iterator[None]:
+    """Name an integrity failure met here as damage to this one run's record.
+
+    Only for reads of the run's own rows, on a store that is already open and
+    was found sound: opening the store, building its readers and reading its
+    clock stay outside, because their failures belong to every run. A run's
+    values are parsed as well as checked, so damage also arrives as a
+    ``ValueError``. The recorder reports a store that did not answer as a
+    ``LandscapeRecordError`` raised from the database's own error; that is the
+    store, not the run, and it passes through.
+    """
+    try:
+        yield
+    except (AuditIntegrityError, ValueError) as failure:
+        if isinstance(failure, LandscapeRecordError) and isinstance(failure.__cause__, SQLAlchemyError):
+            raise
+        raise DamagedRunRecordError(run_id, error_type=type(failure).__name__) from failure
 
 
 @dataclass(frozen=True)
@@ -137,7 +168,7 @@ def _interruption_entry_point(db: LandscapeDB, run_id: str) -> str | None:
 
 def interruption_entry_point(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> str | None:
     """``_interruption_entry_point`` on its own Landscape connection."""
-    with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db:
+    with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db, _record_of(run_id):
         return _interruption_entry_point(db, run_id)
 
 
@@ -149,42 +180,50 @@ def interrupted_by_its_owner(landscape_url: str, run_id: str, *, create_tables: 
 def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> RecoveryObservation:
     with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db:
         repositories = RecorderFactory(db)
-        run = repositories.run_lifecycle.get_run(run_id)
-        if run is None:
-            return RecoveryObservation(None, False, None)
-        entries = _run_token_usage_entries(db, landscape_run_id=run_id)
-        sources_complete = check_source_lifecycle_resumable(db, run_id).check.can_resume
-        with db.engine.connect() as conn:
-            admission_state = conn.execute(
-                select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
-            ).scalar_one_or_none()
-        admission_prepared = admission_state == "prepared"
-        if run.status == RunStatus.RUNNING:
-            return RecoveryObservation(
-                run.status,
-                repositories.run_coordination.live_leader(run_id=run_id) is not None,
-                None,
-                entries,
-                sources_complete,
-                admission_prepared=admission_prepared,
-            )
-        if run.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
-            return RecoveryObservation(
-                run.status,
-                repositories.run_coordination.live_leader(run_id=run_id) is not None,
-                load_run_accounting_from_db(db, landscape_run_id=run_id),
-                entries,
-                sources_complete,
-                admission_prepared=admission_prepared,
-            )
+        with _record_of(run_id):
+            run = repositories.run_lifecycle.get_run(run_id)
+            if run is None:
+                return RecoveryObservation(None, False, None)
+            entries = _run_token_usage_entries(db, landscape_run_id=run_id)
+            sources_complete = check_source_lifecycle_resumable(db, run_id).check.can_resume
+            needs_leadership = run.status in {RunStatus.RUNNING, RunStatus.FAILED, RunStatus.INTERRUPTED}
+            with db.engine.connect() as conn:
+                admission_state = conn.execute(
+                    select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
+                ).scalar_one_or_none()
+            if needs_leadership:
+                # Found here, before any step that would take the seat.
+                repositories.run_coordination.require_seat(run_id=run_id)
+            accounting = None if run.status == RunStatus.RUNNING else load_run_accounting_from_db(db, landscape_run_id=run_id)
         return RecoveryObservation(
             run.status,
-            False,
-            load_run_accounting_from_db(db, landscape_run_id=run_id),
+            # Reads the store's clock, so its failure is not the run's.
+            needs_leadership and repositories.run_coordination.live_leader(run_id=run_id) is not None,
+            accounting,
             entries,
             sources_complete,
-            admission_prepared=admission_prepared,
+            admission_prepared=admission_state == "prepared",
         )
+
+
+def _require_records_agree(run: RunRecord, observation: RecoveryObservation) -> None:
+    """Refuse a run whose two ended records contradict each other, before anything is written for it."""
+    if observation.status is None or observation.status == RunStatus.RUNNING:
+        return
+    if run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
+        if observation.status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+            raise AuditIntegrityError("Admission refusal conflicts with a successful Landscape result")
+    elif (
+        run.status in SESSION_TERMINAL_RUN_STATUS_VALUES
+        and not _only_closing_steps_left(run)
+        and run.status != _session_status_for(observation.status)
+    ):
+        raise AuditIntegrityError("Recovered Sessions terminal status contradicts Landscape")
+
+
+def _session_status_for(status: RunStatus) -> SessionRunStatus:
+    """The session status an ended Landscape run is projected to."""
+    return cast(SessionRunStatus, "cancelled" if status == RunStatus.INTERRUPTED else status.value)
 
 
 def project_terminal(
@@ -203,7 +242,7 @@ def project_terminal(
     accounting = observation.accounting
     assert accounting is not None
     assert observation.status is not None and observation.status != RunStatus.RUNNING
-    status = cast(SessionRunStatus, "cancelled" if observation.status == RunStatus.INTERRUPTED else observation.status.value)
+    status = _session_status_for(observation.status)
     if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES and run.status != status:
         raise AuditIntegrityError("Recovered Sessions terminal status contradicts Landscape")
     if stored_failure_detail and run.status == "failed":
@@ -300,6 +339,20 @@ def _settled_by_recovery(run: RunRecord) -> bool:
     return run.status == "cancelled" and run.cancellation_source is CancellationSource.RECONCILER
 
 
+def _only_closing_steps_left(run: RunRecord) -> bool:
+    """Whether an ended run is one of the two populations ``_close_projected_run`` finishes."""
+    return run.saga_state is RunSagaState.CANCEL_PENDING or _settled_by_recovery(run)
+
+
+def _visit_reads_interrupter(run: RunRecord, observation: RecoveryObservation) -> bool:
+    """Whether a visit depends on who interrupted this run: to settle a read cut short, or to close its own settlement."""
+    if observation.status != RunStatus.INTERRUPTED:
+        return False
+    if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+        return _settled_by_recovery(run)
+    return run.cancel_requested_at is None and should_settle_mid_read(observation)
+
+
 def repair_terminal_event(transaction: SessionOperationMutationTransaction, *, run: RunRecord, observation: RecoveryObservation) -> bool:
     """Ensure a run whose terminal status is durable has its one terminal event.
 
@@ -308,11 +361,14 @@ def repair_terminal_event(transaction: SessionOperationMutationTransaction, *, r
     """
     if run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
         raise AuditIntegrityError("Terminal event repair requires a terminal session run")
-    if observation.status is not None and observation.status != RunStatus.RUNNING and observation.accounting is not None:
-        observed = "cancelled" if observation.status == RunStatus.INTERRUPTED else observation.status.value
-        if observed == run.status:
-            project_terminal(transaction, run=run, observation=observation, stored_failure_detail=True)
-            return True
+    if (
+        observation.status is not None
+        and observation.status != RunStatus.RUNNING
+        and observation.accounting is not None
+        and _session_status_for(observation.status) == run.status
+    ):
+        project_terminal(transaction, run=run, observation=observation, stored_failure_detail=True)
+        return True
     if run.status == "cancelled":
         # No agreeing Landscape accounting (for example a run cancelled before
         # it started): the run's own stored counters are the record.
@@ -453,6 +509,11 @@ class RunRecoveryCoordinator:
         self._landscape_url = landscape_url
         self._create_tables = create_tables
         self._landscape_passphrase = landscape_passphrase
+        # The runs whose record the last visit found damaged, with the failure
+        # that showed it. Each was reported when it entered.
+        self._damaged_runs: Mapping[str, str] = {}
+        # The runs that the current pass has found damaged so far.
+        self._found_damaged: set[str] = set()
 
     async def recover(self) -> None:
         """Visit every recoverable run, then re-raise one failure.
@@ -466,22 +527,48 @@ class RunRecoveryCoordinator:
         logged as it happens, so a later hang or kill cannot lose it; one
         event after the loop names the run whose failure is re-raised.
         Cancellation (a BaseException) still ends the pass at once.
+
+        Damage to one run's own record (``DamagedRunRecordError``) is not a
+        failure of the pass: only that run waits until its record is repaired,
+        and every pass looks at it once more. The run is left as it was found,
+        with one exception: the accounting of a run that Landscape still shows
+        as running is read only after recovery has taken it over and ended it,
+        or has materialized a user's cancel. A pass that could not look keeps
+        the run on the list: it leaves only when its record was read and found
+        sound, or when nothing is left to recover.
         """
         candidates = await self._sessions.list_recoverable_run_records()
+        self._found_damaged = set()
         failures: list[tuple[str, Exception]] = []
+
+        def record_failure(run_id: str, failure: Exception) -> None:
+            failures.append((run_id, failure))
+            slog.error(
+                "run_recovery_candidate_failed",
+                run_id=run_id,
+                error_type=type(failure).__name__,
+                retryable=is_retryable_recovery_failure(failure),
+            )
+
         for candidate in candidates:
+            if isinstance(candidate, DamagedRunRecordError):
+                self._set_aside(candidate)
+                continue
             if str(candidate.id) in self._execution.get_live_run_ids():
                 continue
             try:
                 await self._recover_candidate(candidate)
             except Exception as failure:
-                failures.append((str(candidate.id), failure))
-                slog.error(
-                    "run_recovery_candidate_failed",
-                    run_id=str(candidate.id),
-                    error_type=type(failure).__name__,
-                    retryable=is_retryable_recovery_failure(failure),
-                )
+                record_failure(str(candidate.id), failure)
+        unread = self._damaged_runs.keys() - self._found_damaged - {run_id for run_id, _ in failures}
+        sound: set[str] = set()
+        for run_id in sorted(unread):
+            try:
+                if not await self._still_damaged(run_id):
+                    sound.add(run_id)
+            except Exception as failure:
+                record_failure(run_id, failure)
+        self._keep_damaged_runs({run_id: error_type for run_id, error_type in self._damaged_runs.items() if run_id not in sound})
         reraised = _failure_to_reraise([recorded for _, recorded in failures])
         if reraised is not None:
             reraised_run_id = next(run_id for run_id, recorded in failures if recorded is reraised)
@@ -494,6 +581,59 @@ class RunRecoveryCoordinator:
             )
             raise reraised
 
+    async def _still_damaged(self, run_id: str) -> bool:
+        """Read a listed run that this pass did not find damaged, as a visit would, without a lease and without writing.
+
+        The visit may have been kept out by an operation in the run's session or
+        by another server, which may also have taken the repaired run up. The
+        start permit is read here for a run whose source read was cut short or
+        whose execution input is missing, too. A visit ends such a run without
+        reading its permit, so a damaged one keeps it listed only until then.
+        """
+        try:
+            run = await self._sessions.read_recoverable_run_record(UUID(run_id))
+            if run is None:
+                return False
+            observation = await run_sync_in_worker(
+                observe_run,
+                self._landscape_url,
+                run_id,
+                create_tables=self._create_tables,
+                passphrase=self._landscape_passphrase,
+            )
+            if observation.live_leader:
+                # The records of a run at work are still being written. The leader of an ended run repairs nothing.
+                return run.status in SESSION_TERMINAL_RUN_STATUS_VALUES
+            with _record_of(run_id):
+                _require_records_agree(run, observation)
+            if _visit_reads_interrupter(run, observation):
+                await run_sync_in_worker(self._interrupter_of, run)
+            if observation.status in {None, RunStatus.RUNNING} or run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
+                # An ended run is closed whatever its permit says.
+                await self._sessions.verify_recoverable_start_permit(run)
+        except DamagedRunRecordError:
+            return True
+        return False
+
+    def _set_aside(self, damage: DamagedRunRecordError) -> None:
+        """Report a damaged run once in this process for each cause, for as long as its record stays damaged."""
+        self._found_damaged.add(damage.run_id)
+        if self._damaged_runs.get(damage.run_id) == damage.error_type:
+            return
+        slog.error(
+            "run_recovery_record_damaged",
+            run_id=damage.run_id,
+            error_type=damage.error_type,
+            operator_action="repair this run's stored record; the next recovery pass then recovers the run",
+        )
+        _DAMAGED_RUN_RECORDS_COUNTER.add(1, {"error_type": damage.error_type})
+        self._keep_damaged_runs({**self._damaged_runs, damage.run_id: damage.error_type})
+
+    def _keep_damaged_runs(self, damaged_runs: Mapping[str, str]) -> None:
+        if damaged_runs != self._damaged_runs:
+            self._damaged_runs = damaged_runs
+            self._execution.set_damaged_runs(damaged_runs)
+
     async def _rebind(self, run: RunRecord, lease: SessionOperationLease) -> bool:
         try:
             await run_sync_in_worker(
@@ -504,6 +644,24 @@ class RunRecoveryCoordinator:
         except SessionOperationFenceLost:
             return False
         return True
+
+    async def _rebind_for_recover_run(self, run: RunRecord, lease: SessionOperationLease) -> bool:
+        """Claim a run for ``recover_run``, which decides on the run's start permit.
+
+        The permit is read before the first write, so a damaged one leaves the
+        run as it was found. Only that read names damage: the transaction
+        around it checks the lease, which is not part of the run's record.
+        """
+
+        def verify(tx: SessionOperationMutationTransaction) -> None:
+            with _record_of(str(run.id)):
+                tx.runs.verify_start_permit_for_recovery(run_id=run.id)
+
+        try:
+            await run_sync_in_worker(self._sessions.session_operation_authority.mutate, lease.context, verify)
+        except SessionOperationFenceLost:
+            return False
+        return await self._rebind(run, lease)
 
     async def _reconcile_terminal(
         self,
@@ -589,6 +747,12 @@ class RunRecoveryCoordinator:
         operator error logged, so the run fails closed and visibly. A refused
         rebind is not an attempt: a live owner may still be closing.
         """
+        # Read before the first write, so that a damaged leadership record leaves the run as it was found.
+        outputs_were_preserved = (
+            _settled_by_recovery(run)
+            and observation.status == RunStatus.INTERRUPTED
+            and await run_sync_in_worker(self._interrupter_of, run) == "abandon"
+        )
         if not await self._rebind(run, lease):
             return
         event_written = await run_sync_in_worker(
@@ -596,11 +760,7 @@ class RunRecoveryCoordinator:
             lease.context,
             lambda tx: repair_terminal_event(tx, run=run, observation=observation),
         )
-        if (
-            _settled_by_recovery(run)
-            and observation.status == RunStatus.INTERRUPTED
-            and await run_sync_in_worker(self._interrupter_of, run) == "abandon"
-        ):
+        if outputs_were_preserved:
             # The settlement preserved the outputs of a run recovery took over
             # (``preserve_outputs``); its re-entry after a crash does the same
             # and only closes the output step. A cancelled run's event is
@@ -745,10 +905,12 @@ class RunRecoveryCoordinator:
             else:
                 await self._reconcile_terminal(run, observation, lease)
             return False
-        if not await self._rebind(run, lease):
+        # A run without its execution input ends below as recovery-required and never reaches ``recover_run``.
+        input_missing = observation.status is None and await self._sessions.get_run_execution_input(run.id) is None
+        if not await (self._rebind(run, lease) if input_missing else self._rebind_for_recover_run(run, lease)):
             return False
         await self._reconcile_token_usage(run, observation, lease)
-        if observation.status is None and await self._sessions.get_run_execution_input(run.id) is None:
+        if input_missing:
             await run_sync_in_worker(
                 self._sessions.session_operation_authority.mutate,
                 lease.context,
@@ -976,10 +1138,12 @@ class RunRecoveryCoordinator:
             await run_sync_in_worker(lease.guard_external_effect)
             if observation.live_leader:
                 return
+            with _record_of(str(run.id)):
+                _require_records_agree(run, observation)
             if run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
                 # Base's branch. Its only writer also writes status ``failed``,
                 # so it precedes the Sessions-terminal routing below.
-                if not await self._rebind(run, lease):
+                if not await self._rebind_for_recover_run(run, lease):
                     return
                 await self._reconcile_token_usage(run, observation, lease)
                 transferred = await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
@@ -989,7 +1153,7 @@ class RunRecoveryCoordinator:
                 # abandons or settles it. The two populations base never had
                 # take the bounded close; every other terminal row takes base's
                 # route, with no mid-read or drift step.
-                if run.saga_state is RunSagaState.CANCEL_PENDING or _settled_by_recovery(run):
+                if _only_closing_steps_left(run):
                     await self._close_projected_run(run, observation, lease)
                     return
                 transferred = await self._reconcile_or_transfer(run, observation, lease)
@@ -1029,7 +1193,7 @@ class RunRecoveryCoordinator:
                     )
                     await asyncio.shield(task)
                 else:
-                    if not await self._rebind(run, lease):
+                    if not await self._rebind_for_recover_run(run, lease):
                         return
                     await self._reconcile_token_usage(run, observation, lease)
                     transferred = await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
@@ -1089,6 +1253,9 @@ class RunRecoveryCoordinator:
                 settle_drift=observation.status is None
                 or (observation.status == RunStatus.RUNNING and observation.sources_complete is True),
             )
+        except DamagedRunRecordError as damage:
+            # Settled here, so that a cancel or a store failure during the close below leaves alone, as for a sound run.
+            self._set_aside(damage)
         finally:
             if not transferred and not obligation.completion_required:
                 await close_execute_lease_before_transfer(lease, primary=sys.exception())

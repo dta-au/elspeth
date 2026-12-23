@@ -666,6 +666,24 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
+- An output that receives rows directly and as the `on_write_failure` output of
+  another now holds all of them in one file, in every mode. A CSV output adds
+  the columns of the diverted rows at the right.
+- A resumed run finishes the output writes that were left open before it writes
+  new rows to the same output. It no longer waits for its own open write and
+  then fails.
+- A row that neither an output nor its `on_write_failure` output can write, or
+  that lacks a field the latter requires, is discarded and counted as failed.
+  A row rejected by its source that does not fit the schema of its output goes
+  to the `on_write_failure` output of that output, or is discarded. Such rows no
+  longer end the run.
+- A run that was cut while it recorded discarded rows can be resumed.
+- `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
+  a SQLite audit database it was off by the machine's own offset from UTC.
+- A resumed run replaces the earlier file of a `mode: write` output also when
+  that file was changed, removed or put back after the run was cut. It no longer
+  refuses, and it no longer reports rows as written when an earlier file with
+  the same content was removed.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.
@@ -904,6 +922,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
   row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
   recorded row error.
+- A run that other workers joined with `elspeth join` no longer fails when one of them takes a row on its way to a
+  coalesce or collector that writes straight to a sink.
+- Workers that join a run with `elspeth join` now apply `max_expand_group_width` as the first worker does.
 - The application and gateway images include a native dependency index and
   bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
   the installed files, references visible in the binaries and additional

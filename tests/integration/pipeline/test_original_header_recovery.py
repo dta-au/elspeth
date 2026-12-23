@@ -9,16 +9,21 @@ import yaml
 from typer.testing import CliRunner
 
 from elspeth.cli import app
-from elspeth.contracts.enums import NodeType
+from elspeth.contracts import PendingOutcome
+from elspeth.contracts.enums import NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import PluginContractViolation
+from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
+from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.sinks.azure_blob_sink import AzureBlobSink
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from elspeth.plugins.sinks.json_sink import JSONSink
 from tests.fixtures.base_classes import inject_write_failure
+from tests.fixtures.landscape import leader_coordination_token
 from tests.integration.pipeline import quarantine_resume_matrix as matrix
 from tests.integration.pipeline.test_builtin_sink_effect_recovery import _begin, _register_sink, _tokens, _write
 from tests.unit.plugins.sinks.test_remote_object_sink_effects import _AzureStore, _s3, _S3Store
@@ -192,6 +197,60 @@ def test_cold_cumulative_sink_keeps_predecessor_names(tmp_path: Path, collision:
             _write(factory=factory, run_id=run_id, sink=sink(), tokens=[second], fault_hook=interrupt)
         _write(factory=factory, run_id=run_id, sink=sink(), tokens=[second])
         assert json.loads(output.read_text()) == [{"Retail Amount": 1}, {"Wholesale Amount": 2}]
+
+
+def test_writes_of_refused_rows_only_leave_the_header_names_to_the_first_written_row(tmp_path: Path) -> None:
+    """A write whose rows were all refused records no names. The next process has none to restore, and needs none."""
+    taken, refused = tmp_path / "taken.jsonl", tmp_path / "refused.jsonl"
+    with LandscapeDB(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
+        factory, run_id, source = _begin(db)
+        output_id = _register_sink(factory, run_id, name="output", plugin_name="json")
+        fallback_id = _register_sink(factory, run_id, name="fallback", plugin_name="json")
+        edge = factory.data_flow.register_edge(
+            output_id, fallback_id, "__failsink__", RoutingMode.DIVERT, coordination_token=leader_coordination_token(factory, run_id)
+        )
+        tokens = [
+            replace(token, row_data=PipelineRow(token.row_data.to_dict(), _contract("id", "Customer ID")))
+            for token in _tokens(factory, run_id=run_id, source_id=source, rows=[{"id": "one"}, {"id": "two"}, {"id": 3}])
+        ]
+        for token in tokens:
+            # Every write is made by a new process: new sinks and a new executor.
+            sinks = [
+                inject_write_failure(JSONSink({"path": str(path), "format": "jsonl", "headers": headers, "schema": schema}), way)
+                for path, headers, schema, way in (
+                    (taken, "original", {"mode": "flexible", "fields": ["id: int"]}, "fallback"),
+                    (refused, "normalized", {"mode": "observed"}, "discard"),
+                )
+            ]
+            sinks[0].node_id, sinks[1].node_id = output_id, fallback_id
+            SinkExecutor(
+                factory.execution,
+                factory.data_flow,
+                SpanFactory(),
+                run_id,
+                factory=factory,
+                worker_id="worker-a",
+                coordination_token=leader_coordination_token(factory, run_id),
+            ).write(
+                sinks[0],
+                [token],
+                PluginContext(run_id=run_id, config={}, landscape=factory.plugin_audit_writer(), node_id=output_id),
+                1,
+                sink_name="output",
+                pending_outcome=PendingOutcome(
+                    outcome=TerminalOutcome.FAILURE, path=TerminalPath.QUARANTINED_AT_SOURCE, error_hash="a" * 16
+                ),
+                effect_mode="write",
+                failsink=sinks[1],
+                failsink_name="fallback",
+                failsink_effect_mode="write",
+                failsink_edge_id=edge.edge_id,
+                join_group_id_by_token={token.token_id: None},
+                error_hash_by_token={token.token_id: "a" * 16},
+            )
+
+    assert [json.loads(line)["id"] for line in refused.read_text().splitlines()] == ["one", "two"]
+    assert [json.loads(line) for line in taken.read_text().splitlines()] == [{"Customer ID": 3}]
 
 
 @pytest.mark.parametrize("provider", ["aws_s3", "azure_blob"])

@@ -419,7 +419,11 @@ class TestCheckpointInterruptedProgress:
                 sink_executor_cls.return_value.write.side_effect = write_side_effect
 
                 orchestrator._sink_flush.write_pending_to_sinks(
-                    factory=SimpleNamespace(execution=object(), data_flow=object()),
+                    # No output write is open: the run was not cut.
+                    factory=SimpleNamespace(
+                        execution=SimpleNamespace(sink_effects=SimpleNamespace(get_open_pipeline_effects=lambda _run_id: ())),
+                        data_flow=object(),
+                    ),
                     run_id="run-x",
                     config=config,
                     ctx=SimpleNamespace(shutdown_event=None),

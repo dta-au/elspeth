@@ -24,6 +24,7 @@ from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectAuditExportSnapshotInput,
@@ -62,6 +63,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     continuation_emission,
     inspect_local_effect,
     iter_path_chunks,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
@@ -115,7 +117,7 @@ class JSONSinkConfig(SinkPathConfig):
         return self
 
 
-class JSONSink(BaseSink):
+class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     """Write rows to a JSON file.
 
     Returns ArtifactDescriptor with SHA-256 content hash for audit integrity.
@@ -136,7 +138,7 @@ class JSONSink(BaseSink):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a896e526a0a60b3e"
+    source_file_hash: str | None = "sha256:60e6454dc5605521"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -553,7 +555,13 @@ class JSONSink(BaseSink):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan)
+        return reconcile_local_effect(plan, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._mode != "append" and self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx

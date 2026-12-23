@@ -899,6 +899,12 @@ on_validation_failure: quarantine  # quarantine or discard
 | `flexible` | At least these fields must be present (extras allowed) |
 | `observed` | Infer schema from data (no explicit field definitions) |
 
+A rejected row that does not fit the schema of its quarantine sink, or lacks a
+field that sink requires, such as the `field` of a `text` sink, goes the way
+that the sink's `on_write_failure` names: to that output, or it is dropped and
+counted as failed. The audit record holds both reasons, and the run goes on. To
+keep every rejected row, give the quarantine sink `schema: {mode: observed}`.
+
 An `observed` or `flexible` schema infers its contract from the first valid
 row and holds at most 1024 fields in total. A `csv` source whose header (or
 `columns`) is wider is refused at header read, before any row is ingested: the
@@ -1030,6 +1036,16 @@ sinks:
 | `plugin` | string | **Yes** | Plugin name: `csv`, `json`, `text`, `document`, `aws_s3`, `database`, `azure_blob`, `dataverse` |
 | `on_write_failure` | string | **Yes** | Per-row write failure handling: `discard` to drop with audit record, or a sink name to divert to a failsink |
 | `options` | object | No | Plugin-specific configuration |
+
+A failsink can also be a normal target of the same run. All its rows go to one
+output, in every mode. In a CSV failsink, a diverted row adds the columns it
+needs at the right of the header (its own fields, `__diversion_reason`,
+`__diverted_from` and `__diversion_timestamp`), and all other records have
+empty cells there, including those of an earlier file in `mode: append`.
+
+A failsink's own `on_write_failure` is always `discard`. A row that it cannot
+write either, or that lacks a field its schema requires, is dropped and counted
+as failed. The audit record holds the reason of both sinks, and the run goes on.
 
 For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can make output-path collisions explicit:
 
@@ -2953,6 +2969,9 @@ Epoch 54 records the decision that routed a failed row to a sink. The
 scheduler stores the decision kind, reference and, for a transform error,
 the state ID of the attempt in `token_work_items`. Recovery checks this
 evidence before it retries delivery. Earlier stores lack these references.
+Waiting work items are indexed in claim order and held rows in intake order.
+Groups without members and losses that no leader has replayed have an index. A
+store without these indexes is refused; start with a fresh store.
 
 Epoch 53 introduced the payload ledger. A Landscape database and its payload
 store form a pair. For a fresh installation choose an empty payload
@@ -3162,7 +3181,9 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-55). The extra fields change record hashes.
+columns](#landscape-schema-epoch-55). The `sink_effect_stream` record has no
+`role` field; the `sink_effect` and `sink_effect_member` records have it. These
+differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
 bundles. This release refuses `audit-export-v3` settings, bundles and pending
 exports. For new runs, remove an explicit `landscape.export.serialization_version`
@@ -3853,16 +3874,19 @@ failure is retried the same way whichever process claimed the row, and each
 attempt is recorded as its own node state.
 
 **Retry time and the row's lease.** A row's attempts and backoff waits run
-inside one claim. The claim's lease (300 seconds) is refreshed after an
-attempt only once a heartbeat interval (60 seconds) has passed since the last
-refresh, so a stretch without a refresh can reach almost the heartbeat
-interval plus one attempt plus one backoff wait. Another worker reclaims a live
-worker's row only when a stretch outlasts the lease plus the stall budget
-(300 + 600 seconds). The reclaimed row then runs again from its node under a
-new attempt number, and its external calls are made again, so keep
-`max_delay_seconds` plus your slowest attempt well under 15 minutes.
-`max_delay_seconds` has no upper bound. A follower waiting out a backoff
-notices that its leader has gone or that the run has finished only when the
+inside one claim, whose lease lasts 300 seconds. The worker renews it at most
+once a minute: after each attempt, during a backoff wait and while it waits
+for a rate limit. It cannot renew it during a call to a plugin. Another worker
+therefore takes over the row of a live worker only when the lease has been
+expired for longer than 600 seconds plus the longest time that a transform of
+the pipeline states for one row, for example the `timeout` of a web request or
+the batch wait of an LLM transform. A valid call within that time keeps its
+row. The end of input has no time limit of its own: the leader waits as long
+as another live worker holds a row, and logs a warning every 15 minutes. The
+row of a worker that has died comes back within a few minutes, whatever the
+transforms state.
+`max_delay_seconds` has no upper bound. A follower waiting out a backoff may
+notice that its leader has gone or that the run has finished only when the
 wait ends, at most `max_delay_seconds` later.
 
 **An error that is neither retryable nor a row error.** When a transform

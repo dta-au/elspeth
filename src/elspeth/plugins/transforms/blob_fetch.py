@@ -11,6 +11,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import HTTPCallRequest
 from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
@@ -50,6 +51,7 @@ from elspeth.plugins.infrastructure.clients.http import (
 )
 from elspeth.plugins.infrastructure.clients.response_text import has_no_content, response_media_type
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.web_scrape_errors import (
@@ -300,7 +302,7 @@ def _build_blob_fetch_output_schema_config(schema_config: SchemaConfig, cfg: Blo
     )
 
 
-class BlobFetch(BaseTransform):
+class BlobFetch(BaseTransform, TimeBoundedCall):
     """Fetch an HTTP(S) URL into the run payload store and emit a blob reference."""
 
     # url_field is the INPUT column (the URL to fetch); every option below is
@@ -319,7 +321,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:7f4800d67ef3eacf"
+    source_file_hash: str | None = "sha256:850223460c2f51ee"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -527,6 +529,11 @@ class BlobFetch(BaseTransform):
         self._payload_store = ctx.payload_store
         self._limiter = ctx.rate_limit_registry
         self._telemetry_emit = ctx.telemetry_emit
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """``timeout`` covers the request with its redirects and its body; storing the body follows."""
+        return self._timeout + local_call_seconds(input_bytes=self._max_body_bytes)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         try:

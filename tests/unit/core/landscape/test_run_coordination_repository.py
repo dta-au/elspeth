@@ -1067,6 +1067,18 @@ class TestReleaseSeatAndSeatHolder:
         repo.release_seat(token=token)
         assert repo.seat_holder(run_id=RUN_ID) is None  # vacant
 
+    def test_require_seat_refuses_only_a_run_without_a_seat(self, engine: Tier1Engine, repo: RunCoordinationRepository) -> None:
+        _seed_run(engine)
+        with pytest.raises(AuditIntegrityError, match="no coordination seat"):
+            repo.require_seat(run_id=RUN_ID)
+
+        token = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.require_seat(run_id=RUN_ID)
+        _expire_seat(engine)
+        repo.require_seat(run_id=RUN_ID)
+        repo.release_seat(token=token)
+        repo.require_seat(run_id=RUN_ID)  # a vacant seat is still the run's seat
+
     def test_live_leader_returns_only_a_live_seat(self, engine: Tier1Engine, repo: RunCoordinationRepository) -> None:
         # live_leader is the liveness read: a lapsed seat's incumbent is not a live leader.
         _seed_run(engine)

@@ -13,6 +13,7 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism, RunMode
 from elspeth.contracts.audit_protocols import PluginAuditWriter
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorCategory
 from elspeth.contracts.events import TelemetryEvent
@@ -28,6 +29,7 @@ from elspeth.plugins.transforms.aws.guardrail_profiles import (
     validate_guardrail_version,
 )
 from elspeth.plugins.transforms.aws.guardrails_client import (
+    LONGEST_GUARDRAIL_CALL_SECONDS,
     MAX_REQUEST_TEXT_CHARS,
     BedrockGuardrailsClient,
     GuardrailPartialCoverageError,
@@ -111,7 +113,7 @@ class BedrockGuardrailTransformConfig(TransformDataConfig):
         return self
 
 
-class BedrockGuardrailTransformBase(BaseTransform, ABC):
+class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
     """Common row scanning, audited call construction, and fail-closed aggregation."""
 
     determinism = Determinism.EXTERNAL_CALL
@@ -230,6 +232,11 @@ class BedrockGuardrailTransformBase(BaseTransform, ABC):
             self._run_id = prior_run_id
             self._telemetry_emit = prior_telemetry
             self._sdk_client = prior_sdk
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """The last field call starts before the row deadline."""
+        return float(self._row_deadline_seconds) + LONGEST_GUARDRAIL_CALL_SECONDS
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         if self._recorder is None or self._sdk_client is None or not self._run_id:

@@ -1926,6 +1926,55 @@ describe("executionStore.rehydrateActiveRun", () => {
     );
   });
 
+  it("does not attach a run whose record is damaged, and attaches it once the record is repaired", async () => {
+    const { fetchRuns } = await import("@/api/client");
+    const damaged = makeRun({
+      id: "run-damaged",
+      status: "running",
+      accounting: null,
+      accounting_corruption: { landscape_run_id: "run-damaged", violations: ["This run's record is damaged."] },
+    });
+    (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([damaged]);
+    (connectToRun as ReturnType<typeof vi.fn>).mockReturnValue({ close: vi.fn() });
+
+    await useExecutionStore.getState().rehydrateActiveRun("session-1");
+
+    expect(useExecutionStore.getState().runs).toHaveLength(1);
+    expect(useExecutionStore.getState().activeRunId).toBeNull();
+    expect(useExecutionStore.getState().progress).toBeNull();
+    expect(connectToRun).not.toHaveBeenCalled();
+
+    (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([{ ...damaged, accounting_corruption: null }]);
+    await useExecutionStore.getState().loadRuns("session-1");
+
+    expect(useExecutionStore.getState().activeRunId).toBe("run-damaged");
+    expect(connectToRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets go of the run it follows when the list reports its record damaged", async () => {
+    const { fetchRuns } = await import("@/api/client");
+    const live = makeRun({ id: "run-live", status: "running" });
+    const close = vi.fn();
+    (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([live]);
+    (connectToRun as ReturnType<typeof vi.fn>).mockReturnValue({ close });
+    await useExecutionStore.getState().rehydrateActiveRun("session-1");
+    expect(useExecutionStore.getState().activeRunId).toBe("run-live");
+
+    (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        ...live,
+        accounting: null,
+        accounting_corruption: { landscape_run_id: "run-live", violations: ["This run's record is damaged."] },
+      },
+    ]);
+    await useExecutionStore.getState().loadRuns("session-1");
+
+    expect(useExecutionStore.getState().activeRunId).toBeNull();
+    expect(useExecutionStore.getState().progress).toBeNull();
+    expect(close).toHaveBeenCalled();
+    expect(connectToRun).toHaveBeenCalledTimes(1);
+  });
+
   // The launch-session stamp has TWO write sites and only execute()'s was
   // covered. rehydrate is the page-reload-during-a-live-run path — precisely
   // where a terminal WS event arrives later — so an unstamped rehydrate makes

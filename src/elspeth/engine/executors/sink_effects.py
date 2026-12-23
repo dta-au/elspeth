@@ -43,6 +43,7 @@ from elspeth.contracts.sink_effect_timing import MemberCallMeasurements, MemberC
 from elspeth.contracts.sink_effects import (
     FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
+    ReplanningSinkEffectCapability,
     RestagingSinkEffectCapability,
     RestrictedSinkEffectContext,
     SinkEffectAttemptAction,
@@ -723,13 +724,33 @@ class SinkEffectCoordinator:
                 raise LandscapeRecordError("original-header sink effect is missing its output contract")
             self._bind_original_headers(contract)
         ctx = self._context(effect)
+        result = self._plan_and_execute(effect, request, sink, ctx, coordination_token=coordination_token)
+        if result is None:
+            # The target changed after it was inspected, and the write replaces
+            # it anyway. One new look is enough: it is taken now.
+            effect = self._require_effect(effect.effect_id)
+            result = self._plan_and_execute(effect, request, sink, ctx, coordination_token=coordination_token)
+        if result is None:
+            raise SinkEffectUnknownError(effect.effect_id)
+        return result
+
+    def _plan_and_execute(
+        self,
+        effect: SinkEffect,
+        request: SinkEffectExecutionRequest,
+        sink: _SinkEffectAdapter,
+        ctx: RestrictedSinkEffectContext,
+        *,
+        coordination_token: CoordinationToken,
+    ) -> SinkEffectFinalizationResult | None:
+        """Execute the effect, or reopen its plan and return None when the target must be inspected again."""
         plan = self._prepare(effect, request, sink, ctx, coordination_token=coordination_token)
         self._require_plan_members(plan, len(request.finalization_members))
         effect = self._require_effect(effect.effect_id)
         if effect.state is SinkEffectState.FINALIZED:
             return self._load_finalized(effect.effect_id)
 
-        if plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION:
+        if plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION and not self._needs_new_plan(effect, plan, request, sink):
             result = self._finalize_no_publication(effect, plan, request, coordination_token=coordination_token)
             self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
             return result
@@ -743,7 +764,7 @@ class SinkEffectCoordinator:
         )
         heartbeat.start()
         try:
-            result = self._execute_effect_under_lease(
+            executed = self._execute_effect_under_lease(
                 effect=effect,
                 request=request,
                 sink=sink,
@@ -760,7 +781,7 @@ class SinkEffectCoordinator:
         # thread: authority was in doubt during the window, so the outcome
         # must not be reported as a clean success.
         heartbeat.check_and_raise()
-        return result
+        return executed
 
     def _execute_effect_under_lease(
         self,
@@ -773,7 +794,7 @@ class SinkEffectCoordinator:
         lease: SinkEffectLease,
         heartbeat: _SinkEffectLeaseHeartbeat,
         coordination_token: CoordinationToken,
-    ) -> SinkEffectFinalizationResult:
+    ) -> SinkEffectFinalizationResult | None:
         self._close_abandoned_attempts(
             effect.effect_id,
             actions=(SinkEffectAttemptAction.COMMIT, SinkEffectAttemptAction.RECONCILE),
@@ -816,10 +837,14 @@ class SinkEffectCoordinator:
             return result
         member_ordinals = frozenset(member.ordinal for member in request.finalization_members)
         reconciliation, reconcile_attempt_id = self._reconcile(
-            plan, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
+            effect, plan, request, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
         )
         if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
-            raise SinkEffectUnknownError(effect.effect_id)
+            if not self._needs_new_plan(effect, plan, request, sink):
+                raise SinkEffectUnknownError(effect.effect_id)
+            heartbeat.refresh_and_check(coordination_token=coordination_token)
+            self._effects.reopen_plan(effect.effect_id, lease=lease, coordination_token=coordination_token)
+            return None
         if reconciliation.kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR:
             assert reconciliation.descriptor is not None
             if plan.descriptor_mode is SinkEffectDescriptorMode.RESULT_DERIVED:
@@ -888,6 +913,22 @@ class SinkEffectCoordinator:
         )
         self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
         return result
+
+    def _needs_new_plan(
+        self, effect: SinkEffect, plan: SinkEffectPlan, request: SinkEffectExecutionRequest, sink: _SinkEffectAdapter
+    ) -> bool:
+        if (
+            type(request.effect_input) is not SinkEffectPipelineMembersInput
+            or effect.predecessor_effect_id is not None
+            or not isinstance(sink, ReplanningSinkEffectCapability)
+        ):
+            return False
+        commit_hash = self._commit_request_hash(plan)
+        commit_started = any(
+            attempt.action is SinkEffectAttemptAction.COMMIT and attempt.request_hash == commit_hash
+            for attempt in self._effects.get_attempts(effect.effect_id)
+        )
+        return sink.effect_needs_new_plan(plan, commit_started=commit_started)
 
     @staticmethod
     def _is_restaging_adapter(sink: object, effect_input: object) -> bool:
@@ -1585,8 +1626,12 @@ class SinkEffectCoordinator:
                     "target": effect.target_json,
                 }
             )
+            attempts = self._effects.get_attempts(effect.effect_id)
+            # A reconciliation in this state found the target changed and
+            # reopened the plan: inspections up to its generation are stale.
+            stale = max((attempt.generation for attempt in attempts if attempt.action is SinkEffectAttemptAction.RECONCILE), default=-1)
             returned_inspection = self._returned_attempt(
-                self._effects.get_attempts(effect.effect_id),
+                [attempt for attempt in attempts if attempt.generation > stale],
                 action=SinkEffectAttemptAction.INSPECT,
                 request_hash=request_hash,
             )
@@ -1743,9 +1788,21 @@ class SinkEffectCoordinator:
                 ) from exc
             raise
 
+    @staticmethod
+    def _reconcile_verdict(attempt: SinkEffectAttempt) -> SinkEffectReconcileKind | None:
+        """What a reconciliation answered, or None for any other attempt."""
+        if attempt.action is not SinkEffectAttemptAction.RECONCILE or attempt.evidence_json is None:
+            return None
+        if attempt.state is not SinkEffectAttemptState.RETURNED:
+            return None
+        result = decode_sink_effect_returned_result(SinkEffectAttemptAction.RECONCILE, attempt.evidence_json)
+        return result.kind if type(result) is SinkEffectReconcileResult else None
+
     def _reconcile(
         self,
+        effect: SinkEffect,
         plan: SinkEffectPlan,
+        request: SinkEffectExecutionRequest,
         sink: _SinkEffectAdapter,
         ctx: RestrictedSinkEffectContext,
         lease: SinkEffectLease,
@@ -1755,13 +1812,24 @@ class SinkEffectCoordinator:
         coordination_token: CoordinationToken,
     ) -> tuple[SinkEffectReconcileResult, str]:
         request_hash = self._reconcile_request_hash(plan)
+        attempts = self._effects.get_attempts(plan.effect_id)
         latest_lost_commit = self._latest_attempt(
-            self._effects.get_attempts(plan.effect_id),
+            attempts,
             action=SinkEffectAttemptAction.COMMIT,
             state=SinkEffectAttemptState.RESPONSE_LOST,
         )
+        # A target found untouched may differ by now, so that answer is never
+        # reused. A target that contradicted the plan keeps the write refused,
+        # except where the plan provably was not published and its sink may
+        # replace whatever the target holds.
+        verdicts = [(attempt, self._reconcile_verdict(attempt)) for attempt in attempts]
+        standing = {SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR, SinkEffectReconcileKind.UNKNOWN}
+        if any(verdict is SinkEffectReconcileKind.UNKNOWN for _attempt, verdict in verdicts) and self._needs_new_plan(
+            effect, plan, request, sink
+        ):
+            standing.remove(SinkEffectReconcileKind.UNKNOWN)
         returned = self._returned_attempt(
-            self._effects.get_attempts(plan.effect_id),
+            [attempt for attempt, verdict in verdicts if verdict in standing],
             action=SinkEffectAttemptAction.RECONCILE,
             request_hash=request_hash,
             started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
