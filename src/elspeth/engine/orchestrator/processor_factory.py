@@ -185,7 +185,8 @@ def build_row_processor(
     - coalesce executor: FOLLOWER gets ``coalesce_executor=None`` even on a
       coalesce graph, WITHOUT the settings.coalesce raise — the barrier/
       coalesce plane is leader-only (ADR-030 §B.2).
-    - coalesce_on_success_map: FOLLOWER gets ``{}`` (no local merges).
+    - coalesce_on_success_map, collector_on_success_map: the same in every
+      mode, from the graph's terminal sinks.
     - aggregation_settings: FOLLOWER gets ``{}`` (no trigger evaluation);
       instead ``follower_barrier_node_ids`` carries the aggregation node ID
       set so batch-aware transforms are intercepted and mark_blocked (§B).
@@ -410,23 +411,16 @@ def build_row_processor(
                 opener_node_id=bindings_by_closer[collector_node_map[collector_name]].opener_node_id,
             )
 
-    # Derive coalesce on_success from graph's terminal sink map (graph-authoritative),
-    # falling back to settings for non-terminal coalesce nodes. Followers never
-    # complete a coalesce merge locally, so their map is empty (§B.2).
-    coalesce_on_success_map: dict[CoalesceName, str] = {}
-    collector_on_success_map: dict[CollectorName, str] = {}
-    if mode is not ProcessorMode.FOLLOWER:
-        terminal_sink_map = graph.get_terminal_sink_map()
-        if settings is not None:
-            coalesce_on_success_map = {
-                CoalesceName(entry.name): entry.on_success for entry in settings.coalesce if entry.on_success is not None
-            }
-        for cname, cnode_id in coalesce_node_map.items():
-            if cnode_id in terminal_sink_map:
-                coalesce_on_success_map[cname] = terminal_sink_map[cnode_id]
-        for collector_name, collector_node_id in collector_node_map.items():
-            if collector_node_id in terminal_sink_map:
-                collector_on_success_map[collector_name] = terminal_sink_map[collector_node_id]
+    # The sink behind each last closer, read from the graph in every mode. A
+    # follower merges nothing, but it claims branch rows that arrive at a last
+    # coalesce and evaluates gates whose route leads to a last closer.
+    terminal_sink_map = graph.get_terminal_sink_map()
+    coalesce_on_success_map: dict[CoalesceName, str] = {
+        coalesce_name: terminal_sink_map[node_id] for coalesce_name, node_id in coalesce_node_map.items() if node_id in terminal_sink_map
+    }
+    collector_on_success_map: dict[CollectorName, str] = {
+        collector_name: terminal_sink_map[node_id] for collector_name, node_id in collector_node_map.items() if node_id in terminal_sink_map
+    }
 
     branch_to_sink = graph.get_branch_to_sink_map()
     unbound_branch_first_node = graph.get_unbound_branch_first_nodes()
