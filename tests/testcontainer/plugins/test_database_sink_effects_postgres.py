@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 
 import pytest
-from sqlalchemy import CheckConstraint, Column, Integer, MetaData, Table, Text, create_engine, func, insert, select
+from sqlalchemy import CheckConstraint, Column, Integer, MetaData, Table, Text, create_engine, func, insert, select, text
 from sqlalchemy.engine import make_url
 from tests.fixtures.base_classes import inject_write_failure
 from tests.helpers.postgres_target import postgres_test_target
@@ -207,8 +207,9 @@ def test_postgres_constraint_diversion_reasons_carry_no_row_value(postgres_url: 
     engine.dispose()
 
 
+@pytest.mark.parametrize("refused", [False, True], ids=["one-batch", "row-by-row"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["narrow-first", "wide-first"])
-def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url: str, reverse: bool) -> None:
+def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url: str, reverse: bool, refused: bool) -> None:
     engine = create_engine(postgres_url)
     metadata = MetaData()
     target = Table(
@@ -226,12 +227,13 @@ def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url:
     rows: list[dict[str, object]] = [
         {"id": 1},
         {"id": 2, "amount": "two"},
-        {"id": 2, "note": "a duplicate id"},
         {"note": "three", "id": 3},
         {"id": 4, "level": None, "note": "four", "amount": "4"},
     ]
     if reverse:
         rows.reverse()
+    if refused:  # a refused row makes the sink insert the rows one at a time
+        rows.extend(({"id": 4, "note": "a duplicate id"}, {"id": 5, "colour": "no such column"}))
     sink = inject_write_failure(
         DatabaseSink(
             {
@@ -252,12 +254,65 @@ def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url:
 
     result = sink.commit_effect(plan, _CTX)
 
-    # The second of the two rows with id 2 is refused; every other row is stored whole.
-    assert result.diverted_ordinals == ((3,) if reverse else (2,))
+    assert result.accepted_ordinals == (0, 1, 2, 3)
+    assert result.diverted_ordinals == ((4, 5) if refused else ())
     absent: dict[str, object] = {"amount": None, "note": "no note", "level": 7}
     with engine.connect() as conn:
         stored = conn.execute(select(target).order_by(target.c.written)).mappings().all()
     assert [{name: value for name, value in row.items() if name != "written"} for row in stored] == [
         {**absent, **rows[ordinal]} for ordinal in result.accepted_ordinals
     ]
+    engine.dispose()
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["one-batch", "row-by-row"])
+def test_postgres_role_with_insert_only_on_the_target_can_write(postgres_url: str, refused: bool) -> None:
+    engine = create_engine(postgres_url)
+    metadata = MetaData()
+    target = Table(
+        "insert_only_output",
+        metadata,
+        Column("written", Integer, primary_key=True, autoincrement=True),
+        Column("id", Integer, unique=True),
+        Column("note", Text),
+    )
+    ledger = database_effect_ledger_table(metadata, "_elspeth_sink_effects")
+    metadata.drop_all(engine, checkfirst=True)
+    metadata.create_all(engine)
+    url = make_url(postgres_url)
+    role = url.set(username="insert_only_writer", password="insert-only")  # secret-scan: allow-this-line
+    with engine.begin() as conn:
+        if conn.scalar(text("SELECT 1 FROM pg_roles WHERE rolname = 'insert_only_writer'")) is None:
+            conn.execute(text("CREATE ROLE insert_only_writer LOGIN PASSWORD 'insert-only'"))  # secret-scan: allow-this-line
+        conn.execute(text("GRANT USAGE ON SCHEMA public TO insert_only_writer"))
+        conn.execute(text(f"GRANT INSERT ON {target.name} TO insert_only_writer"))
+        conn.execute(text(f"GRANT USAGE ON SEQUENCE {target.name}_written_seq TO insert_only_writer"))
+        conn.execute(text(f"GRANT SELECT, INSERT ON {ledger.name} TO insert_only_writer"))
+    rows: list[dict[str, object]] = [{"id": 1}, {"id": 2, "note": "two"}]  # one row per field set
+    if refused:  # a refused row makes the sink insert the rows one at a time
+        rows.append({"id": 2, "note": "a duplicate id"})
+    sink = inject_write_failure(
+        DatabaseSink(
+            {
+                "url": role.render_as_string(hide_password=False),
+                "table": target.name,
+                "schema": {"mode": "observed"},
+                "if_exists": "append",
+                "effect_ledger": {"table": ledger.name, "schema_version": 1, "permissions": ["select", "insert"]},
+            }
+        )
+    )
+    members = tuple(_member(ordinal, row) for ordinal, row in enumerate(rows))
+    effect_input = SinkEffectPipelineMembersInput(
+        members=members, target_snapshot_members=members, target_delivered_member_count=len(members)
+    )
+    inspection = sink.inspect_effect(SinkEffectInspectionRequest(effect_id="c" * 64, target="{}", predecessor_descriptor=None), _CTX)
+    plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="c" * 64, effect_input=effect_input, inspection=inspection), _CTX)
+
+    result = sink.commit_effect(plan, _CTX)
+
+    assert result.accepted_ordinals == (0, 1)
+    assert result.diverted_ordinals == ((2,) if refused else ())
+    with engine.connect() as conn:
+        assert conn.execute(select(target.c.id, target.c.note).order_by(target.c.id)).all() == [(1, None), (2, "two")]
     engine.dispose()

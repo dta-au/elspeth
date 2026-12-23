@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final
@@ -33,7 +33,7 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
-from elspeth.core.landscape.execution.result_payloads import SinkPayloads
+from elspeth.core.landscape.execution.result_payloads import SinkMemberPayload, SinkPayloads
 from elspeth.core.landscape.model_loaders import SinkEffectLoader
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
@@ -99,6 +99,10 @@ class _PipelineWitness:
 
     def __post_init__(self) -> None:
         freeze_fields(self, "state_ids_by_token")
+
+
+def _member_payloads(bindings: Iterable[Row[Any]]) -> list[SinkMemberPayload]:
+    return [SinkMemberPayload(row.effect_id, row.ordinal, row.member_effect_id, row.payload_hash) for row in bindings]
 
 
 def _labeled_hash(tag: str, payload: object) -> str:
@@ -520,15 +524,7 @@ class SinkEffectReservation:
         bindings = self._member_bindings(conn, request, token_ids)
         self._validate_existing_members(request, bindings)
         if payloads is not None:
-            for prior in bindings.values():
-                payloads.publish_on(
-                    conn,
-                    effect_id=prior.effect_id,
-                    ordinal=prior.ordinal,
-                    member_id=prior.member_effect_id,
-                    digest=prior.payload_hash,
-                    prior=True,
-                )
+            payloads.publish_on(conn, _member_payloads(bindings.values()), prior=True)
         unbound = tuple(member for member in request.members if member.token_id not in bindings)
         finalized, opened = self._partition_effects(effects)
         if not unbound:
@@ -560,15 +556,7 @@ class SinkEffectReservation:
                 self._validate_existing_members(request, winners)
                 if len(winners) != len(unbound) or any(row.effect_id != effect.effect_id for row in winners.values()):
                     raise AuditIntegrityError("Missing sink payload membership for a committed winner")
-                for winner in winners.values():
-                    payloads.publish_on(
-                        conn,
-                        effect_id=winner.effect_id,
-                        ordinal=winner.ordinal,
-                        member_id=winner.member_effect_id,
-                        digest=winner.payload_hash,
-                        prior=True,
-                    )
+                payloads.publish_on(conn, _member_payloads(winners.values()), prior=True)
             category = (effect.effect_id,)
             if effect.state is SinkEffectState.FINALIZED:
                 return SinkEffectReservationResult(tuple(sorted(set(finalized) | set(category))), opened, None)
@@ -577,15 +565,14 @@ class SinkEffectReservation:
         self._insert_members(conn, request, identity)
         self._insert_or_compare_operation(conn, request, effect)
         if payloads is not None:
-            for member in identity.members:
-                payloads.publish_on(
-                    conn,
-                    effect_id=effect.effect_id,
-                    ordinal=member.ordinal,
-                    member_id=member.member_effect_id,
-                    digest=member.payload_hash,
-                    prior=False,
-                )
+            payloads.publish_on(
+                conn,
+                [
+                    SinkMemberPayload(effect.effect_id, member.ordinal, member.member_effect_id, member.payload_hash)
+                    for member in identity.members
+                ],
+                prior=False,
+            )
         if stream is not None:
             assert sequence is not None
             result = conn.execute(

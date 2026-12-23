@@ -862,7 +862,10 @@ _EXPECTED_DML_COUNT = 257
 # Returning reserved payloads before a refused purge moves four payload statements into
 # shared helpers: closure._unassign_seed and issuance._return_member. Same 257 sites and
 # write set; only the reservation update's disposition value has another name.
-_EXPECTED_DML_INVENTORY_SHA256 = "e4acaba918d2f0e6c6c29c124827fbffe90beb8a56b0b06ba963228a0590b133"
+# The publication insert writes one page of members in one statement: the fingerprint of
+# publication._write_on moves a47a619ce88571e1 -> f23d981adc719bdc. Measured by the gate's
+# scanner against an archive of the base: one moved, 257 remain, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "5fb58bd5645c296df39ab28821d09de210be51bf1286e4a5085145375409fa96"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1283,7 +1286,10 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 252
 # and so for seal and abort). Same helpers, same call fingerprints, same number of edges;
 # measured on the merge against an archive of the integration line, whose digest matched
 # the value it pinned (4cd17bd5…).
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "bef8960e9b46cab0251ae711a3df4aa46c78c59c719a0f755894ba47c92d2499"
+# publication._publish_on passes a page of members to _write_on on the same connection:
+# b004e07fc78f2c5c -> cd0fbca9c150fabe. Measured by the gate's scanner against an archive
+# of the base: one moved, no arrivals or departures.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "02a2078c6c70d3fa78b2e83cf409ec487f8ab7a44ec2eff7e517d06c3ffbab73"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -11002,8 +11008,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
     "ExecutionRepository": "462e9c8760034ee5485ac8c734340e2f9764ba2bf3480eb7b43baa2894953545",
     "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
-    "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
-    "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
+    "SinkEffectReservation": "618ed68134033fd1a3c5c903463610d3697581745c95ef9db62b692b078098ac",
+    "SinkEffectCoordinator": "2c98673e47270c1d11c29112bae536726c470993a36c98a3c5a052bd08208794",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11739,7 +11745,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "SinkPayloads",
-            "328045dd5dd0cd6310d390976a6c5825e969e597f09ddb8923bb5fc4c418b591",
+            "8dd0bf6eadb3b40c1890c23c5b733812c4b91cdc3b93d2ebe59e1bb220529168",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
@@ -19598,7 +19604,7 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # verified publication seals, and same-seat prior-epoch invalidation.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
     f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "8972d6006d52ba46a954f4d661c3bb85e5044fcf5a822af0d1106ac61757acda",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "cdf572e64280bfdbe4430c7b1c23092256ee26c5e474ff5b1df53e38f9bcfde1",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -19662,15 +19668,17 @@ def _payload_contract_argument(unit, resolver, node, argument_name):
     callee = resolver.qualified_name(node.func, use=node)
     if unit.path == f"{_LANDSCAPE_PREFIX}execution/result_payloads.py":
         # The separately pinned publication module defines this exact integer.
-        return (
-            argument_name == "elspeth.core.payload_ledger.publication.PUBLICATION_RECEIPT_PAGE_SIZE"
-            and _symbol(node) == "require_sink_members_on"
-            and ast.unparse(node)
-            in {
+        return argument_name == "elspeth.core.payload_ledger.publication.PUBLICATION_RECEIPT_PAGE_SIZE" and (
+            _symbol(node),
+            ast.unparse(node),
+        ) in {
+            (
+                "require_sink_members_on",
                 "query.order_by(m.ordinal).execution_options(yield_per=PUBLICATION_RECEIPT_PAGE_SIZE)",
-                "rows.partitions(PUBLICATION_RECEIPT_PAGE_SIZE)",
-            }
-        )
+            ),
+            ("require_sink_members_on", "rows.partitions(PUBLICATION_RECEIPT_PAGE_SIZE)"),
+            ("SinkPayloads.publish_on", "batched(members, PUBLICATION_RECEIPT_PAGE_SIZE, strict=False)"),
+        }
     if unit.path == f"{_PAYLOAD_LEDGER_PREFIX}attempts.py":
         return (
             callee == "elspeth.core.payload_ledger.attempts._ordered"
@@ -21229,7 +21237,15 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("authority", "_executing(run_id),", "True,"),
         ("authority", "expire_unadmitted=kind is PayloadHolderKind.RUN and permit is None,", "expire_unadmitted=True,"),
         ("publication", "admission.require_staging_on(conn, binding, authority, seals)", "pass"),
-        ("publication", "not matches_publication_on(conn, receipt)", "False"),
+        ("publication", "if prior and not matches_publication_page_on(conn, tuple(prior.values())):", "if False:"),
+        (
+            "publication",
+            "matches_publication_page_on(conn, tuple(prior.values()))",
+            "matches_publication_page_on(conn, tuple(prior.values())[:1])",
+        ),
+        ("publication", "not matches_publication_page_on(conn, prior)", "False"),
+        ("publication", "for receipt in receipts\n    )\n    if not matches", "for receipt in receipts[:1]\n    )\n    if not matches"),
+        ("publication", "len(recorded) != len(keys)", "False"),
         ("publication", "not _same_header(recorded[receipt.publication_id], receipt)", "False"),
         ("publication", "PUBLICATION_RECEIPT_PAGE_SIZE = 100", "PUBLICATION_RECEIPT_PAGE_SIZE = 101"),
         ("seat", "a.seat_epoch == receipt.epoch", "True"),
@@ -22252,7 +22268,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
     "src/elspeth/core/landscape/execution/sink_effect_reservation.py": (
         "ImportFrom(module='__future__', names=[alias(name='annotations')], level=0)",
         "Import(names=[alias(name='re')])",
-        "ImportFrom(module='collections.abc', names=[alias(name='Mapping'), alias(name='Sequence')], level=0)",
+        "ImportFrom(module='collections.abc', names=[alias(name='Iterable'), alias(name='Mapping'), alias(name='Sequence')], level=0)",
         "ImportFrom(module='dataclasses', names=[alias(name='dataclass'), alias(name='replace')], level=0)",
         "ImportFrom(module='hashlib', names=[alias(name='sha256')], level=0)",
         "ImportFrom(module='typing', names=[alias(name='TYPE_CHECKING'), alias(name='Any'), alias(name='Final')], level=0)",
@@ -22272,7 +22288,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='LandscapeDB')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
-        "ImportFrom(module='elspeth.core.landscape.execution.result_payloads', names=[alias(name='SinkPayloads')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape.execution.result_payloads', names=[alias(name='SinkMemberPayload'), alias(name='SinkPayloads')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.model_loaders', names=[alias(name='SinkEffectLoader')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.run_coordination_repository', names=[alias(name='fenced_leader_transaction')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='audit_export_snapshots_table'), alias(name='node_states_table'), alias(name='operations_table'), alias(name='rows_table'), alias(name='runs_table'), alias(name='sink_effect_export_snapshots_table'), alias(name='sink_effect_members_table'), alias(name='sink_effect_streams_table'), alias(name='sink_effects_table'), alias(name='tokens_table')], level=0)",
@@ -29997,7 +30013,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "3d36b61e476e3be0fd6a89ca7cb535a30917c681f4b7442b9e461529fb992720"
+        "7dc4d05398d4cc6cfc133ac3192c9bac9ec2c64e95afb6f6a4f27f259d70b72b"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):

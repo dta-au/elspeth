@@ -124,7 +124,7 @@ files:
     Mapping[str, object]: 2
     dict[str, object]: 2
   src/elspeth/contracts/sink_effects.py:
-    Mapping[str, object]: 16
+    Mapping[str, object]: 20
     boundary: 1
     dict[str, object]: 4
   src/elspeth/contracts/transform_contract.py:
@@ -389,12 +389,12 @@ files:
     dict[str, object]: 1
   src/elspeth/plugins/sinks/database_sink.py:
     Mapping[str, object]: 4
-    dict[str, Any]: 10
+    dict[str, Any]: 7
     dict[str, object]: 3
   src/elspeth/plugins/sinks/dataverse.py:
     Mapping[str, object]: 1
     dict[str, Any]: 5
-    dict[str, object]: 6
+    dict[str, object]: 4
   src/elspeth/plugins/sinks/document_sink.py:
     Mapping[str, object]: 1
     dict[str, Any]: 4
@@ -404,7 +404,7 @@ files:
   src/elspeth/plugins/sinks/power_automate.py:
     Mapping[str, object]: 1
     dict[str, Any]: 4
-    dict[str, object]: 6
+    dict[str, object]: 5
   src/elspeth/plugins/sinks/text_sink.py:
     Mapping[str, object]: 1
     dict[str, Any]: 3
@@ -1061,9 +1061,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 730
-  Mapping[str, object]: 316
+  Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 886
-  dict[str, object]: 389
-  soft: 2330
+  dict[str, Any]: 883
+  dict[str, object]: 386
+  soft: 2328

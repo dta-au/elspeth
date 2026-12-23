@@ -109,6 +109,8 @@ _ROUTES = frozenset(
         "require_ready_payload_root",
         "require_ready_registration_on",
         "open_existing",
+        "publish_page_on",
+        "publish_receipt_page_on",
         "stage_for_permit",
         "cancellation_for_permit",
         "member_payload_store",

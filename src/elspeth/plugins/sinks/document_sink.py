@@ -100,7 +100,7 @@ class DocumentSink(BaseSink):
     name = "document"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:aa86d1beef9b9759"
+    source_file_hash: str | None = "sha256:d1bd8a5d8ddbdb59"
     config_model = DocumentSinkConfig
     supports_resume = False
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -161,9 +161,7 @@ class DocumentSink(BaseSink):
         *,
         purpose: SinkEffectExecutionPurpose,
     ) -> ResolvedSinkEffectMode | None:
-        # Unlike text and json, no purpose switches this sink to append:
-        # supports_resume is False, so configure_for_resume() never runs and
-        # the executed mode is "write" for every purpose.
+        # The executed mode is the configured one ("write") for every purpose.
         cfg = DocumentSinkConfig.from_dict(dict(config), plugin_name=cls.name)
         del purpose
         return ResolvedSinkEffectMode(cfg.mode)
