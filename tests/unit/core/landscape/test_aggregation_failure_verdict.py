@@ -33,7 +33,7 @@ from elspeth.contracts import (
     TerminalPath,
     TriggerType,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.errors import AuditIntegrityError, TransformErrorReason
 from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.core.canonical import canonical_json
@@ -91,7 +91,13 @@ def _buffered_batch(setup: RecorderSetup, batch_id: str = "batch-1", tokens: tup
 def _flush_state(setup: RecorderSetup, batch_id: str, state_id: str, *, attempt: int = 0) -> str:
     """Open the flush node_state and move the batch to EXECUTING, as ``execute_flush`` does."""
     state = setup.execution.begin_node_state(
-        "tok-0", "agg-1", 1, {"batch_rows": []}, state_id=state_id, attempt=attempt, member_token=setup.coordination_token.membership
+        "tok-0",
+        "agg-1",
+        1,
+        {"batch_rows": []},
+        state_id=state_id,
+        attempt=NodeAttempt.begins_claim(attempt),
+        member_token=setup.coordination_token.membership,
     )
     setup.execution.update_batch_status(batch_id, BatchStatus.EXECUTING, coordination_token=setup.coordination_token)
     return state.state_id

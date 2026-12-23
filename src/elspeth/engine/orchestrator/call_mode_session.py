@@ -333,8 +333,12 @@ class AuditedCallModeSession:
         """Reject incomplete call archives before any plugin lifecycle hook."""
         calls = self._factory.query.get_all_calls_for_run(self._source_run_id)
         calls.extend(self._factory.execution.get_all_operation_calls_for_run(self._source_run_id))
+        # Only the last claim at a node, and the last start's check of a service, did the work that this run repeats.
+        superseded = self._factory.execution.superseded_call_ids(run_id=self._source_run_id)
         required: list[Call] = []
         for call in calls:
+            if call.call_id in superseded:
+                continue
             if call.operation_id is not None:
                 operation = self._factory.execution.get_operation(call.operation_id)
                 if operation is None:

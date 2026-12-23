@@ -35,6 +35,7 @@ def _factory() -> tuple[Mock, SimpleNamespace]:
         limiter_wait_ms=2500.0,
     )
     factory.query.get_all_calls_for_run.return_value = [call]
+    factory.execution.superseded_call_ids.return_value = frozenset()
     factory.execution.get_all_operation_calls_for_run.return_value = []
     factory.execution.find_call_for_current_parent.return_value = call
     factory.execution.get_call_request_data.return_value = CallDataResult(

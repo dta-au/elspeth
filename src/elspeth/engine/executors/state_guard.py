@@ -22,6 +22,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal
 
 from elspeth.contracts import ExecutionError, NodeStateOpen
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.engine import CollectorSuccessVerdict
 from elspeth.contracts.enums import CollectorGroupFailureReason, NodeStateStatus, OutputMode, TriggerType
@@ -177,7 +178,7 @@ class NodeStateGuard:
         member_token: WorkerMembershipToken,
         step_index: int,
         input_data: dict[str, Any],  # Row data (Tier 2 pipeline data)
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         resume_checkpoint_id: str | None = None,
         auto_fail_phase: NodeStateAutoFailPhase,
     ) -> None:

@@ -389,7 +389,7 @@ def test_verify_requires_managed_identity_preflight_to_settle_even_after_exact_v
         **parent,
     )
     assert decision.is_match is True
-    with pytest.raises(AuditIntegrityError, match=r"0 unconsumed source calls.*1 unsettled managed-identity preflights"):
+    with pytest.raises(AuditIntegrityError, match=r"0 unconsumed source calls.*1 unsettled managed-identity preflights$"):
         session.assert_complete()
 
 

@@ -1157,6 +1157,9 @@ class SchedulerDrainCoordinator:
         the token's attempts at earlier nodes (the source's attempt 0 among
         them) are at other steps. It reads nothing.
 
+        Each node_state names the base of its claim (``claim_first_attempt``),
+        so a reader tells a row taken up again from a retried one.
+
         Reclaim provenance needs no resume checkpoint: the rotation is
         already recorded by the ``recover_expired_lease`` scheduler event, or
         by ``resume_requeue_failed`` when resume returns a FAILED item whose

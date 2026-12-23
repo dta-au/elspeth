@@ -730,6 +730,7 @@ def _seed_group_scan(conn: Connection, member_count: int, *, released: bool, suf
                 run_id=RUN_ID,
                 node_id=NODE_ID,
                 step_index=1,
+                claim_first_attempt=0,
                 status=NodeStateStatus.COMPLETED.value,
                 input_hash=fake_sha256("input"),
                 output_hash=fake_sha256("output"),

@@ -621,6 +621,7 @@ def test_postgres_token_lock_blocks_phantom_node_state_until_outcome_insert(
         node_id=sink_id,
         step_index=0,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.COMPLETED.value,
         input_hash="0" * 64,
         started_at=datetime.now(UTC),

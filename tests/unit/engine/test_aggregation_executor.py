@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -14,6 +15,7 @@ from elspeth.contracts import (
     TokenInfo,
     TransformResult,
 )
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.barrier_scalars import AggregationNodeScalars
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
 from elspeth.contracts.enums import (
@@ -428,6 +430,18 @@ class TestAggregationExecutor:
         # would break the single-transaction receipt guarantee.
         factory.execution.complete_batch.assert_not_called()
         factory.execution.complete_node_state.assert_not_called()
+
+    def test_a_flush_after_a_restore_begins_its_claim_above_the_recorded_attempts(self) -> None:
+        executor, factory, nid = self._make_agg_executor(count=1)
+        contract = _make_contract()
+        token = _make_token(data={"value": "a"}, token_id="t1", contract=contract)
+        _accept_adopted_aggregation_row(executor, nid, replace(token, resume_attempt_offset=2, resume_checkpoint_id="cp-0"))
+        transform = _make_aggregation_transform("agg_transform")
+        transform.process.return_value = TransformResult.success(
+            make_row({"value": "aggregated"}, contract=contract), success_reason={"action": "aggregated"}
+        )
+        executor.execute_flush(nid, transform, make_context(), TriggerType.COUNT)
+        assert factory.execution.begin_node_state.call_args.kwargs["attempt"] == NodeAttempt(number=2, claim_first=2)
 
     def test_execute_flush_success_passes_aggregation_flush_context(self) -> None:
         """Successful flush passes AggregationFlushContext as context_after."""

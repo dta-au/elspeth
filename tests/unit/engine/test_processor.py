@@ -33,7 +33,7 @@ from elspeth.contracts import (
     TransformProtocol,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, TokenRef
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
 from elspeth.contracts.enums import (
@@ -2444,7 +2444,7 @@ class TestDurableSchedulerResumeDrain:
         def executor_side_effect(*, transform, token, ctx, attempt=0):
             assert token.token_id == "token-expired"
             assert token.row_data.to_dict() == {"value": 43}
-            assert attempt == 1
+            assert attempt == NodeAttempt.begins_claim(1)
             return (success_result, token, None)
 
         with patch.object(processor._transform_executor, "execute_transform", side_effect=executor_side_effect):
@@ -4160,7 +4160,7 @@ class TestPendingSinkAttemptOffsetSinkStepScoping:
                 node_id=str(producer_node),
                 step_index=1,
                 input_data={"value": 42},
-                attempt=attempt,
+                attempt=NodeAttempt(number=attempt, claim_first=0),
                 member_token=leader_coordination_token(factory, "test-run").membership,
             )
         # ...while the SINK step only opened attempt 0 (the crashed write).
@@ -4169,7 +4169,7 @@ class TestPendingSinkAttemptOffsetSinkStepScoping:
             node_id="sink-1",
             step_index=sink_step,
             input_data={"value": 42},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             member_token=leader_coordination_token(factory, "test-run").membership,
         )
 

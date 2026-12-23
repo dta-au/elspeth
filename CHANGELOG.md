@@ -253,6 +253,9 @@ or an image.
 - **Preserve the old Landscape store and provision a new epoch-55 Landscape store.**
   Epoch 55 has these changes:
   - A run that is being prepared keeps its hold on stored payloads for as long as it makes progress.
+  - Each attempt of a row at a node records the attempt at which that piece of work began. The audit export carries it
+    as `claim_first_attempt` in each `node_state` record. A retry keeps the number; when the row is taken up again at
+    the node, it is the number of the new attempt.
 
   Epoch 54 links pending sink work to the decision that routed the row.
   Recovery checks the original decision and the recorded error before
@@ -800,6 +803,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   minutes. A step that goes on after such a release ends, and the message gives the reason and the command to repeat.
 - `purge` also releases the hold on a source run that a replay or verify left behind when its process was ended.
   `purge --dry-run` names how many such holds are due.
+- Replay and verify accept a run in which a row was taken up again after an interruption, for example a run that was
+  killed and resumed. They repeat the attempts that decided the row, and leave out those that the interruption cut
+  off. Each start of a run asks its model services for a short reply before the first row; the reply to the last start
+  is the one that is repeated. Earlier releases ended with exit code 4 on such a run and said that the row had no request.
+  Known limit: replay and verify can still end with exit code 4 if an interrupted row took another route when the run was
+  resumed and went there from one batch, collector or join directly to the next.
+- When a repeated row needs an attempt that the recorded run does not have, the error of replay and verify names that
+  attempt and the recorded ones. It said that the state of the row was missing or ambiguous.
 - Before a replay or verify starts, its stored payloads are checked in pages of 100 and no longer one by one.
 - The start of a run checks its payloads and prepares their records before it takes the write lock of the audit database,
   so other writers wait for less time.

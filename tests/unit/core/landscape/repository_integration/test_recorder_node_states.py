@@ -5,7 +5,7 @@ from __future__ import annotations
 from tests.fixtures.landscape import leader_coordination_token
 
 from elspeth.contracts import NodeStateStatus, NodeType
-from elspeth.contracts.audit import NodeStateCompleted
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, NodeStateCompleted
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema import SchemaConfig
 
@@ -468,7 +468,7 @@ class TestRecorderFactoryNodeStates:
             member_token=leader_coordination_token(factory, run.run_id).membership,
             step_index=0,
             input_data={},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
         factory.execution.complete_node_state(
             state1.state_id,
@@ -485,7 +485,7 @@ class TestRecorderFactoryNodeStates:
             member_token=leader_coordination_token(factory, run.run_id).membership,
             step_index=0,
             input_data={},
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
         )
 
         assert state2.attempt == 1
@@ -685,7 +685,7 @@ class TestNodeStateOrderingWithRetries:
             node_id=node1.node_id,
             member_token=leader_coordination_token(factory, run.run_id).membership,
             step_index=0,
-            attempt=1,  # Second attempt first!
+            attempt=NodeAttempt(number=1, claim_first=0),  # Second attempt first!
             input_data={"test": "data"},
         )
         factory.execution.complete_node_state(
@@ -701,7 +701,7 @@ class TestNodeStateOrderingWithRetries:
             node_id=node1.node_id,
             member_token=leader_coordination_token(factory, run.run_id).membership,
             step_index=0,
-            attempt=0,  # First attempt second!
+            attempt=FIRST_NODE_ATTEMPT,  # First attempt second!
             input_data={"test": "data"},
         )
         factory.execution.complete_node_state(
@@ -718,7 +718,7 @@ class TestNodeStateOrderingWithRetries:
             node_id=node2.node_id,  # Different node for step 1
             member_token=leader_coordination_token(factory, run.run_id).membership,
             step_index=1,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             input_data={"test": "data2"},
         )
         factory.execution.complete_node_state(

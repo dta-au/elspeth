@@ -221,6 +221,7 @@ def _failed_source_state() -> NodeStateFailed:
         node_id="source-old",
         step_index=0,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.FAILED,
         input_hash="a" * 64,
         started_at=now,

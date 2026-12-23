@@ -16,7 +16,7 @@ from elspeth.contracts import (
     TransformProtocol,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.declaration_contracts import (
     AggregateDeclarationContractViolation,
     DeclarationContractViolation,
@@ -855,7 +855,7 @@ class TransformExecutor:
         token: TokenInfo,
         ctx: PluginContext,
         *,
-        attempt: int,
+        attempt: NodeAttempt,
     ) -> tuple[TransformResult, TokenInfo, str | None]:
         """Execute a transform with full audit recording and error routing.
 
@@ -894,7 +894,7 @@ class TransformExecutor:
             token: Current token with row data; token.resume_attempt_offset and
                 token.resume_checkpoint_id carry the resume state for this token.
             ctx: Plugin context
-            attempt: Attempt number for retry tracking (0-indexed, default 0)
+            attempt: Attempt within the token's work, with the one at which this claim began
 
         Returns:
             Tuple of (TransformResult with audit fields, updated TokenInfo, error_sink)
@@ -953,8 +953,8 @@ class TransformExecutor:
                 step_index=step,
                 input_data=input_dict,
                 # resume_attempt_offset is the generation base (run-1 max+1 for a re-driven token;
-                # 0 for run-1 tokens); `attempt` is the tenacity retry index within this generation.
-                attempt=token.resume_attempt_offset + attempt,
+                # 0 for run-1 tokens); `attempt` counts the claim and its retries within this generation.
+                attempt=attempt.raised_by(token.resume_attempt_offset),
                 resume_checkpoint_id=token.resume_checkpoint_id,
                 auto_fail_phase="transform_execution",
             ) as guard,
