@@ -230,7 +230,19 @@ def test_rows_with_different_errors_in_one_write_keep_their_own_readable_reason(
 
 
 @pytest.mark.parametrize(
-    "corruption", ["missing", "duplicate", "last-attempt", "two-routes", "hash", "context", "malformed-json", "event-mode", "reason-ref"]
+    "corruption",
+    [
+        "missing",
+        "duplicate",
+        "last-attempt",
+        "two-routes-at-once",
+        "sent-elsewhere-last",
+        "hash",
+        "context",
+        "malformed-json",
+        "event-mode",
+        "reason-ref",
+    ],
 )
 def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path: Path, payload_store, monkeypatch, corruption) -> None:
     target = tmp_path / "retained.csv"
@@ -242,7 +254,10 @@ def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path:
     routes = []
 
     def edge(self, edge_id):
-        return replace(edge_query(self, routes[-1]), edge_id="other") if edge_id == "other" else edge_query(self, edge_id)
+        if edge_id != "other":
+            return edge_query(self, edge_id)
+        other = replace(edge_query(self, routes[-1]), edge_id="other")
+        return replace(other, to_node_id="elsewhere") if corruption == "sent-elsewhere-last" else other
 
     def states(self, token_id):
         rows = states_query(self, token_id)
@@ -256,7 +271,9 @@ def test_gate_disposition_refuses_incomplete_or_contradictory_evidence(tmp_path:
             return [*rows, gate]
         if corruption == "last-attempt":
             return [*rows, replace(gate, attempt=gate.attempt + 1, output_hash="f" * 64)]
-        if corruption == "two-routes":
+        if corruption == "two-routes-at-once":
+            return [*rows, replace(gate, state_id="other")]
+        if corruption == "sent-elsewhere-last":
             return [*rows, replace(gate, state_id="other", attempt=gate.attempt + 1)]
         if corruption == "hash":
             return [replace(state, output_hash="f" * 64) if state.state_id == gate.state_id else state for state in rows]
