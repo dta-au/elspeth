@@ -1647,14 +1647,15 @@ class InlineCases:
         token = leader.authority.token
         assert token is not None
         before = _attempts(ledger_db)
-        sealed = _seal(leader, leader.store(_DATA))
+        ref = leader.store(_DATA)
+        sealed, foreign = _seal(leader, ref), _prepare(leader, ref).receipt
         with pytest.raises(PayloadAttemptError):
             writer._ledger._check_hold(sealed)
         with (
             pytest.raises(PayloadAuthorityError, match="another writer"),
             fenced_member_transaction(ledger_db.engine, member_token=member, verb="payload_test") as conn,
         ):
-            inline.decide_on(conn, writer._ledger, (sealed,), operation_id="op", publication_id="pub")
+            inline.decide_on(conn, writer._ledger, (sealed,), (foreign,))
         assert _attempts(ledger_db) == before
 
     def test_a_staged_payload_is_registered_before_another_writer_of_this_process_acquires_it(

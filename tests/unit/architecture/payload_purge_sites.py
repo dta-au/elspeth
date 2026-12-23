@@ -1082,11 +1082,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "core/payload_ledger/runtime.py": (
         ("", "import", "elspeth.core.payload_ledger.publication.publish_receipt_page_on"),
-        ("publish_page_on", "route", "publication.publish_on(conn)"),
+        ("RunPayloadPublication.publish_on", "route", "publish_page_on(conn, (self,))"),
+        ("_derived", "returns", "LedgerStore"),
         (
             "publish_page_on",
             "route",
-            "publish_receipt_page_on(conn, ledger.binding, ledger.authority, tuple(((publication.receipt, publication.seals) for publication in page)))",
+            "publish_receipt_page_on(conn, ledger.binding, ledger.authority, tuple(((publication.receipt, publication.seals) for publication in part)))",
         ),
         ("", "import", "elspeth.core.payload_ledger.provisioning._open_root"),
         ("", "import", "elspeth.core.payload_ledger.provisioning.provision_payload_root"),

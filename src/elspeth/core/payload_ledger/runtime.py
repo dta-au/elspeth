@@ -8,7 +8,7 @@ on its own connection and can match that same receipt after a lost reply.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -25,6 +25,7 @@ from elspeth.contracts.payload_admission import PayloadAdmissionError, RunPayloa
 from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyManifest
 from elspeth.contracts.payload_identity import (
     PayloadAssociation,
+    PayloadAttemptError,
     PayloadAuthority,
     PayloadAuthorityError,
     PayloadBinding,
@@ -70,6 +71,7 @@ from elspeth.core.payload_ledger.pins import lock_source_and_target_on, require_
 from elspeth.core.payload_ledger.protection import has_live_sources_on
 from elspeth.core.payload_ledger.provisioning import _open_root, _owned_fd, _read_registration_on, provision_payload_root
 from elspeth.core.payload_ledger.publication import (
+    PUBLICATION_RECEIPT_PAGE_SIZE,
     PublicationReceipt,
     SourceLoadDeclaration,
     matches_publication_on,
@@ -217,16 +219,6 @@ class RunPayloadPublication:
         ledger = self._ledger
         return conn.engine is ledger.db.engine and ledger.authority.active_run and ledger.prepared_permit is None
 
-    def _decide_on(self, conn: Connection) -> inline.Decision:
-        ledger = self._ledger
-        receipt = self.receipt
-        decision, unknown = inline.decide_on(
-            conn, ledger, self.seals, operation_id=receipt.operation_id, publication_id=receipt.publication_id
-        )
-        for seal in unknown:
-            require_seal_on(conn, ledger.binding, seal)
-        return decision
-
     def validate_on(self, conn: Connection) -> None:
         """Validate fresh authority and proof for a caller reusing an immutable earlier publication. Writes nothing."""
         self._validated_on(conn)
@@ -252,7 +244,7 @@ class RunPayloadPublication:
         if expected != receipt:
             raise PayloadPublicationError("Unexpected RUN publication proof")
         if inline_checks:
-            return self._decide_on(conn)
+            return _decide_page_on(conn, (self,))
         for seal in self.seals:
             require_seal_on(conn, self._ledger.binding, seal)
         return None
@@ -262,26 +254,9 @@ class RunPayloadPublication:
         ledger = self._ledger
         receipt = self.receipt
         if self._inline(conn):
-            expected = prepare_receipt(
-                ledger.binding,
-                ledger.authority,
-                publication_id=receipt.publication_id,
-                operation_id=receipt.operation_id,
-                owner_table=receipt.owner_table,
-                owner_key=receipt.owner_key,
-                seals=self.seals,
-                associations=receipt.associations,
-                source_load=receipt.source_load,
-            )
-            if expected != receipt:
-                raise PayloadPublicationError("Unexpected RUN publication receipt")
-            decision = self._decide_on(conn)
-            inline.record_on(conn, decision, None if decision.prior else receipt)
-            if not decision.prior:
-                return receipt
-            # A prior publication of this operation is compared exactly by the two-phase path. Its seals are registered now.
-        else:
-            self._require_active_on(conn)
+            publish_page_on(conn, (self,))
+            return receipt
+        self._require_active_on(conn)
         return publish_on(
             conn,
             ledger.binding,
@@ -304,51 +279,74 @@ class RunPayloadPublication:
         decision = self._validated_on(conn)
         if decision is not None:
             # The retrying writer keeps its own registered attempt on the bytes it has just verified.
-            inline.record_on(conn, decision, None)
+            inline.record_on(conn, decision, ())
         require_prior_publication_on(conn, self.receipt)
 
 
-def _one_writer(page: Sequence[RunPayloadPublication]) -> RunPayloadPublication:
-    """A page proves its authority once, so all of it must come from the same writer."""
+def _derived(page: Sequence[RunPayloadPublication]) -> LedgerStore:
+    """A page proves its authority once, so all of it comes from one writer, whose seals give each receipt."""
     if not page or any(type(publication) is not RunPayloadPublication for publication in page):
         raise PayloadPublicationError("Expected a page of RUN publications")
-    first = page[0]
-    if any(publication._ledger is not first._ledger for publication in page):
+    ledger = page[0]._ledger
+    if any(publication._ledger is not ledger for publication in page):
         raise PayloadAuthorityError("Expected publications of one payload writer")
-    return first
+    for publication in page:
+        require_derived_receipt(publication.receipt, ledger.binding, ledger.authority, publication.seals)
+    return ledger
+
+
+def _read_pages(page: Sequence[RunPayloadPublication]) -> Iterator[tuple[RunPayloadPublication, ...]]:
+    """Split a page so that one read names a bounded number of payloads. A single publication is never split."""
+    part: list[RunPayloadPublication] = []
+    named = 0
+    for publication in page:
+        members = sum(len(seal.members) for seal in publication.seals)
+        if part and named + members > PUBLICATION_RECEIPT_PAGE_SIZE:
+            yield tuple(part)
+            part, named = [], 0
+        part.append(publication)
+        named += members
+    yield tuple(part)
+
+
+def _decide_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> inline.Decision:
+    """Prove the writer's authority and check every seal of the page, each once. Nothing is written."""
+    ledger = page[0]._ledger
+    seals = {seal.attempt_id: seal for publication in page for seal in publication.seals}
+    if any(seals[seal.attempt_id] != seal for publication in page for seal in publication.seals):
+        raise PayloadAttemptError("Payload seal does not match acquisition")
+    decision, unknown = inline.decide_on(conn, ledger, seals.values(), tuple(publication.receipt for publication in page))
+    if unknown:
+        require_seals_on(conn, ledger.binding, ledger.authority, unknown)
+    return decision
 
 
 def publish_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> None:
-    """Publish a bounded page inside the caller's fenced transaction, with the checks of ``RunPayloadPublication.publish_on``.
+    """Publish a bounded page of an executing RUN inside the caller's fenced transaction.
 
-    The transaction keeps the locks that prove the writer's authority, so one proof covers the page.
+    The checks are those of one publication. The transaction keeps the locks that prove the
+    writer's authority, so one proof covers the page. What the seals still lack is registered
+    with the publications, as one group for each read.
     """
-    first = _one_writer(page)
-    if first._inline(conn):
-        # A seal of an executing RUN can still lack its rows. Its publication registers them.
-        for publication in page:
-            publication.publish_on(conn)
-        return
-    first._require_active_on(conn)
-    ledger = first._ledger
-    publish_receipt_page_on(conn, ledger.binding, ledger.authority, tuple((publication.receipt, publication.seals) for publication in page))
+    ledger = _derived(page)
+    for part in _read_pages(page):
+        decision = _decide_page_on(conn, part)
+        receipts = tuple(publication.receipt for publication in part)
+        inline.record_on(conn, decision, () if decision.prior else receipts)
+        if decision.prior:
+            # Each earlier publication is compared exactly, and what the part adds is written there.
+            publish_receipt_page_on(
+                conn, ledger.binding, ledger.authority, tuple((publication.receipt, publication.seals) for publication in part)
+            )
 
 
 def require_prior_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> None:
     """Validate a cold retry of a bounded page without replacing any original publication."""
-    first = _one_writer(page)
-    if first._inline(conn):
-        for publication in page:
-            publication.require_prior_on(conn)
-        return
-    first._require_active_on(conn)
-    ledger = first._ledger
-    for publication in page:
-        require_derived_receipt(publication.receipt, ledger.binding, ledger.authority, publication.seals)
-    seals = {seal.attempt_id: seal for publication in page for seal in publication.seals}
-    if seals:
-        require_seals_on(conn, ledger.binding, ledger.authority, tuple(seals.values()))
-    require_prior_publication_page_on(conn, tuple(publication.receipt for publication in page))
+    _derived(page)
+    for part in _read_pages(page):
+        # The retrying writer keeps its own registered attempts on the bytes it has just verified.
+        inline.record_on(conn, _decide_page_on(conn, part), ())
+        require_prior_publication_page_on(conn, tuple(publication.receipt for publication in part))
 
 
 @dataclass(frozen=True, slots=True, eq=False)

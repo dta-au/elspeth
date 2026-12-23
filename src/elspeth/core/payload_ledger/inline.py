@@ -55,6 +55,7 @@ from elspeth.contracts.payload_identity import (
     PayloadBinding,
     PayloadHolderKind,
     PayloadLedgerError,
+    PayloadPublicationError,
     PayloadRunMode,
     PayloadUnderRemovalError,
 )
@@ -100,7 +101,7 @@ from elspeth.core.payload_ledger.arbitration import PhaseWaits, _transaction
 from elspeth.core.payload_ledger.durability import POSTGRES_DURABILITY_COLUMNS, _require_local, durable_phase, require_postgres_route
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
 from elspeth.core.payload_ledger.provisioning import _owned_fd
-from elspeth.core.payload_ledger.publication import PublicationReceipt, write_publication_on
+from elspeth.core.payload_ledger.publication import PUBLICATION_RECEIPT_PAGE_SIZE, PublicationReceipt, write_publications_on
 from elspeth.core.payload_ledger.transitions import DigestVersion, transition_digest
 
 if TYPE_CHECKING:
@@ -160,6 +161,9 @@ class Staged:
 _CAPACITY = 4096
 # The most digests one read of undecided attempts names.
 _READ_PAGE = 100
+# Rows of one statement of an insert that returns them. An individual SQLite connection can have the traditional
+# 999-variable limit, and the claims have the most columns.
+_INSERT_PAGE = {"insertmanyvalues_page_size": 999 // len(claims.c)}
 # An unregistered file older than this is given a new modification time when it is staged again.
 # A younger one keeps its time, so a file in use can be this much older than the acquisition that
 # uses it. Anything that judges such a file by its age must allow more than this.
@@ -276,6 +280,8 @@ def staging_of(db: LandscapeDB, binding: PayloadBinding) -> StagedMap:
 _NS: BindParameter[str] = bindparam("ns")
 _KEYS: BindParameter[str] = bindparam("keys", expanding=True)
 _HELD: BindParameter[str] = bindparam("held", expanding=True)
+_OPERATIONS: BindParameter[str] = bindparam("operation_ids", expanding=True)
+_PUBLICATIONS: BindParameter[str] = bindparam("publication_ids", expanding=True)
 _RUN: BindParameter[str] = bindparam("run_id")
 _GENERATION: BindParameter[int] = bindparam("generation")
 
@@ -402,11 +408,12 @@ def _namespaces(kind: str) -> Executable:
 
 
 _frozen_states = tuple(literal(state.value, literal_execute=True) for state in FROZEN_MEMBER_STATES)
-_frozen = select(members.c.work_id).where(members.c.namespace == _NS, members.c.state.in_(_frozen_states), members.c.sha256.in_(_KEYS))
-_issuing = select(permits.c.issuance_id).where(
+# Each names one digest that refuses, or none, so that the refusal can name its record.
+_frozen = select(members.c.sha256).where(members.c.namespace == _NS, members.c.state.in_(_frozen_states), members.c.sha256.in_(_KEYS))
+_issuing = select(permits.c.sha256).where(
     permits.c.namespace == _NS, permits.c.state == PayloadPermitState.ISSUING.value, permits.c.sha256.in_(_KEYS)
 )
-_quarantined = select(quarantine.c.original_event_id).where(
+_quarantined = select(quarantine.c.sha256).where(
     quarantine.c.namespace == _NS, quarantine.c.sha256.in_(_KEYS), quarantine.c.clearance_event_id.is_(None)
 )
 _p = publications.c
@@ -414,8 +421,8 @@ _prior = (
     select(func.count())
     .select_from(publications)
     .where(
-        ((_p.kind == _run_kind) & (_p.holder_id == _RUN) & (_p.generation == _GENERATION) & (_p.operation_id == bindparam("operation_id")))
-        | (_p.publication_id == bindparam("publication_id"))
+        ((_p.kind == _run_kind) & (_p.holder_id == _RUN) & (_p.generation == _GENERATION) & _p.operation_id.in_(_OPERATIONS))
+        | _p.publication_id.in_(_PUBLICATIONS)
     )
     .scalar_subquery()
 )
@@ -443,9 +450,9 @@ _view = select(
     _d.byte_receipt,
     _d.protection_hint,
     _c.attempt_id.label("held"),
-    _frozen.exists().label("frozen"),
-    _issuing.exists().label("issuing"),
-    _quarantined.exists().label("quarantined"),
+    _frozen.limit(1).scalar_subquery().label("frozen"),
+    _issuing.limit(1).scalar_subquery().label("issuing"),
+    _quarantined.limit(1).scalar_subquery().label("quarantined"),
 ).select_from(_one.outerjoin(digests, (_d.namespace == _NS) & _d.sha256.in_(_KEYS)).outerjoin(claims, _open_claim))
 # Whether any open registered claim of this RUN protects the digest, also one this process no longer remembers.
 _own = claims.alias("own")
@@ -519,8 +526,8 @@ class _Binds(TypedDict, total=False):
     item_token: str
     keys: list[str]
     held: list[str]
-    operation_id: str
-    publication_id: str
+    operation_ids: list[str]
+    publication_ids: list[str]
 
 
 class _DigestRow(TypedDict):
@@ -629,20 +636,24 @@ class _View:
         states = {row.state for row in self.rows.values()}
         return bool(self.first.frozen or self.first.issuing or PayloadDigestState.DELETING in states)
 
-    def refuse_changed(self, store: LedgerStore, entry: Staged, *, deadline: float) -> None:
-        """The digest rows are what staging saw or the same first install, and the names still hold the verified bytes."""
-        if self.first.frozen or self.first.issuing:
-            raise PayloadRegistrationRace("Payload was frozen for retention after staging")
-        if self.first.quarantined:
-            raise PayloadRegistrationRace("Payload was quarantined after staging")
+    def refuse_changed(self, store: LedgerStore, entry: Staged, *, deadline: float, receipts: Sequence[PublicationReceipt] = ()) -> None:
+        """The digest rows are what staging saw or the same first install, and the names still hold the verified bytes.
+
+        A refusal names the first of ``receipts`` that publishes the payload. It is looked for only then.
+        """
+        named = {member.sha256 for member in entry.members}
+        if self.first.frozen in named or self.first.issuing in named:
+            raise PayloadRegistrationRace(f"Payload was frozen for retention after staging{_record(receipts, entry.sealed)}")
+        if self.first.quarantined in named:
+            raise PayloadRegistrationRace(f"Payload was quarantined after staging{_record(receipts, entry.sealed)}")
         for member, proven in zip(entry.members, entry.sealed.members, strict=True):
             if member.fresh and member.sha256 not in self.rows:
                 continue
             # A row that appeared after staging is accepted only as the same first install this seal names.
             if not (self.backs(proven) or (member.fresh and self.joins(proven))):
-                raise PayloadRegistrationRace("Payload digest changed after staging")
+                raise PayloadRegistrationRace(f"Payload digest changed after staging{_record(receipts, entry.sealed)}")
         if not _current(store, entry, deadline=deadline):
-            raise PayloadRegistrationRace("Payload file changed after staging")
+            raise PayloadRegistrationRace(f"Payload file changed after staging{_record(receipts, entry.sealed)}")
 
 
 def _read_outside(db: LandscapeDB, kind: str, values: _Binds) -> Sequence[Row[Any]]:
@@ -1039,8 +1050,8 @@ def _settle(store: LedgerStore, owner: LedgerStore, entries: list[Staged], deadl
         named = {
             "keys": [member.sha256 for entry in entries for member in entry.members],
             "held": [entry.sealed.attempt_id for entry in entries],
-            "operation_id": "",
-            "publication_id": "",
+            "operation_ids": [],
+            "publication_ids": [],
         }
         owner._authorize(conn)
         view = _View.of(conn.execute(_inside_view(conn.dialect.name), _values(owner.binding, owner.authority) | named).all())
@@ -1051,8 +1062,11 @@ def _settle(store: LedgerStore, owner: LedgerStore, entries: list[Staged], deadl
         missing = [entry for entry in entries if not entry.registered]
         for entry in missing:
             view.refuse_changed(owner, entry, deadline=deadline)
-        for entry in missing:
-            _register_on(conn, owner.binding, entry, _clock(view), frozenset(view.rows), view.open_installs())
+        if missing and (view.first.frozen or view.first.issuing or view.first.quarantined):
+            # The read names one such payload, here one of an attempt that has its rows. Another may be behind it.
+            raise PayloadRegistrationRace("Payload was frozen or quarantined after staging")
+        if missing:
+            _register_on(conn, owner.binding, missing, _clock(view), frozenset(view.rows), view.open_installs())
 
     def confirmed(conn: Connection, _: None) -> bool:
         # The attempt ids are these entries' alone, so their sealed claims exist only if this registration committed.
@@ -1271,10 +1285,11 @@ def _refuse_on(conn: Connection, store: LedgerStore) -> None:
 
 @dataclass(slots=True)
 class Decision:
-    """The checked outcome of one publication's seals: what to insert, and at what time."""
+    """The checked outcome of a page's seals: what to insert, and at what time."""
 
     binding: PayloadBinding
     now: datetime
+    # Some publication of the page has a record already. The exact comparison decides each of them.
     prior: bool
     staged: list[Staged]
     # The digests that had a row when the decision was read. Registration inserts only the others.
@@ -1283,13 +1298,30 @@ class Decision:
     open_installs: frozenset[str]
 
 
+def _record(receipts: Sequence[PublicationReceipt], sealed: SealedAttempt) -> str:
+    """The first record of the page that publishes a payload of this attempt, as the end of a refusal's text."""
+    named = {member.sha256 for member in sealed.members}
+    for receipt in receipts:
+        if any(association.sha256 in named for association in receipt.associations):
+            return f": {receipt.owner_table} {receipt.owner_key}"
+    return ""
+
+
 def decide_on(
-    conn: Connection, store: LedgerStore, seals: tuple[SealedAttempt, ...], *, operation_id: str, publication_id: str
+    conn: Connection, store: LedgerStore, seals: Iterable[SealedAttempt], receipts: Sequence[PublicationReceipt]
 ) -> tuple[Decision, list[SealedAttempt]]:
-    """Prove authority, then check every inline seal with one read. Nothing is written.
+    """Prove authority once, then check every inline seal of a page of publications with one read. Nothing is written.
 
     Also returns the seals this module does not know, for the two-phase seal check.
     """
+    operations = [receipt.operation_id for receipt in receipts]
+    publication_ids = [receipt.publication_id for receipt in receipts]
+    if (
+        not 1 <= len(receipts) <= PUBLICATION_RECEIPT_PAGE_SIZE
+        or len(set(operations)) != len(receipts)
+        or len(set(publication_ids)) != len(receipts)
+    ):
+        raise PayloadPublicationError("Expected a bounded page of distinct publications")
     prove_on(conn, store)
     transaction = conn.get_transaction()
     binding, authority = store.binding, store.authority
@@ -1300,8 +1332,10 @@ def decide_on(
         entry = store.staging.find(seal.attempt_id)
         if entry is None:
             unknown.append(seal)
-        elif entry.sealed != seal or seal.authority != authority:
+        elif seal.authority != authority:
             raise PayloadAuthorityError("Payload seal belongs to another writer")
+        elif entry.sealed != seal:
+            raise PayloadAttemptError("Payload seal does not match acquisition")
         elif entry.written_in(transaction):
             written.append(entry)
         else:
@@ -1310,7 +1344,12 @@ def decide_on(
     # Every seal's claims are read here, also those of an attempt remembered as only staged: this read
     # waits behind any commit of its rows, so it alone can say that such a commit happened after all.
     held = [entry.sealed.attempt_id for entry in (*reading, *written)]
-    values = _values(binding, authority) | {"keys": keys, "held": held, "operation_id": operation_id, "publication_id": publication_id}
+    values = _values(binding, authority) | {
+        "keys": keys,
+        "held": held,
+        "operation_ids": operations,
+        "publication_ids": publication_ids,
+    }
     view = _View.of(conn.execute(_inside_view(conn.dialect.name), values).all())
     if conn.dialect.name == "postgresql":
         first = view.first
@@ -1331,7 +1370,8 @@ def decide_on(
         elif not all(map(view.backs, entry.sealed.members)):
             raise PayloadAttemptError("No complete current payload attempt")
     for entry in staged:
-        view.refuse_changed(store, entry, deadline=_budget(store))
+        # The budget starts for each entry, so a long page has as much time for a file as a single publication.
+        view.refuse_changed(store, entry, deadline=_budget(store), receipts=receipts)
     # With nothing staged these are the two-phase seal check's own refusals.
     if view.first.frozen or view.first.issuing:
         raise PayloadProtectionError("Payload is frozen for retention")
@@ -1340,43 +1380,48 @@ def decide_on(
     return Decision(binding, _clock(view), int(view.first.prior) > 0, staged, frozenset(view.rows), view.open_installs()), unknown
 
 
-def _record_on(conn: Connection, decision: Decision, receipt: PublicationReceipt | None) -> None:
-    for entry in decision.staged:
-        _register_on(conn, decision.binding, entry, decision.now, decision.present, decision.open_installs)
-    if receipt is not None:
-        write_publication_on(conn, receipt, decision.now)
+def _record_on(conn: Connection, decision: Decision, receipts: Sequence[PublicationReceipt]) -> None:
+    if decision.staged:
+        _register_on(conn, decision.binding, decision.staged, decision.now, decision.present, decision.open_installs)
+    if receipts:
+        write_publications_on(conn, receipts, decision.now)
 
 
-def record_on(conn: Connection, decision: Decision, receipt: PublicationReceipt | None) -> None:
-    """Insert the decided attempts and, with a receipt, their publication, as one group.
+def record_on(conn: Connection, decision: Decision, receipts: Sequence[PublicationReceipt]) -> None:
+    """Insert the decided attempts and the given publications of their page, as one group.
 
     PostgreSQL aborts the transaction at the first failed statement. SQLite
     does not, so there a caller that handled the failure could commit a part.
     """
     if conn.dialect.name == "postgresql":
-        _record_on(conn, decision, receipt)
+        _record_on(conn, decision, receipts)
         return
     with conn.begin_nested():
-        _record_on(conn, decision, receipt)
+        _record_on(conn, decision, receipts)
 
 
 def _register_on(
-    conn: Connection, binding: PayloadBinding, entry: Staged, now: datetime, present: frozenset[str], open_installs: frozenset[str]
+    conn: Connection,
+    binding: PayloadBinding,
+    entries: Sequence[Staged],
+    now: datetime,
+    present: frozenset[str],
+    open_installs: frozenset[str],
 ) -> None:
-    """Insert one attempt already sealed. The caller compared the digest rows and files under the namespace lock.
+    """Insert attempts already sealed, with one set of statements for all of them.
 
+    The caller compared the digest rows and files under the namespace lock.
     ``present`` names the digests that already had a row in that comparison: another writer
-    registered or claimed the same first install, and this attempt adds its claim to that row.
+    registered or claimed the same first install, and an attempt adds its claim to that row.
     ``open_installs`` names those of them that still lack the receipt or the protection mark;
     each is completed here. Staging registers an earlier attempt on a digest before it stages
     another, so one transaction completes a digest once.
     """
-    sealed = entry.sealed
-    authority = sealed.authority
-    holder = authority.holder
     created: list[_DigestRow] = []
     decisions: list[_DecisionRow] = []
-    for member, proven in zip(entry.members, sealed.members, strict=True):
+    placed = [(entry, member, proven) for entry in entries for member, proven in zip(entry.members, entry.sealed.members, strict=True)]
+    for entry, member, proven in placed:
+        sealed = entry.sealed
         if member.fresh and member.sha256 in open_installs:
             transition_digest(
                 conn,
@@ -1387,7 +1432,7 @@ def _register_on(
                 byte_receipt=proven.byte_receipt,
                 protection_hint=1,
                 operation_id=sealed.attempt_id,
-                actor_id=authority.worker_id,
+                actor_id=sealed.authority.worker_id,
             )
         if not member.fresh or member.sha256 in present:
             continue
@@ -1409,7 +1454,7 @@ def _register_on(
                 "sha256": member.sha256,
                 "event_kind": PayloadAuditEventKind.DECISION.value,
                 "operation_id": sealed.attempt_id,
-                "actor_id": authority.worker_id,
+                "actor_id": sealed.authority.worker_id,
                 "recorded_at": now,
                 "evidence_json": json.dumps(
                     {
@@ -1424,35 +1469,41 @@ def _register_on(
                 ),
             }
         )
-    if created and len(conn.execute(digests.insert().returning(digests.c.sha256), created).all()) != len(created):
-        raise PayloadAttemptError("Payload digest insert did not preserve exact coverage")
-    if decisions and len(conn.execute(events.insert().returning(events.c.event_id), decisions).all()) != len(decisions):
-        raise PayloadAttemptError("Payload decision insert did not preserve exact coverage")
+    if created:
+        inserted = conn.execute(digests.insert().returning(digests.c.sha256), created, execution_options=_INSERT_PAGE).all()
+        recorded = conn.execute(events.insert().returning(events.c.event_id), decisions, execution_options=_INSERT_PAGE).all()
+        if len(inserted) != len(created):
+            raise PayloadAttemptError("Payload digest insert did not preserve exact coverage")
+        if len(recorded) != len(decisions):
+            raise PayloadAttemptError("Payload decision insert did not preserve exact coverage")
     conn.execute(
         attempts.insert(),
-        {
-            "namespace": binding.namespace,
-            "kind": holder.kind.value,
-            "holder_id": holder.holder_id,
-            "generation": holder.generation,
-            "attempt_id": sealed.attempt_id,
-            "worker_id": authority.worker_id,
-            "seat_epoch": authority.seat_epoch,
-            "state": PayloadAttemptState.SEALED.value,
-            "member_count": len(entry.members),
-            "manifest_hash": stable_hash([(m.sha256, m.supplied) for m in entry.members]),
-            "admitted_at": now,
-            "sealed_at": now,
-            "invalidated_at": None,
-            "disposition_id": None,
-        },
+        [
+            {
+                "namespace": binding.namespace,
+                "kind": entry.sealed.authority.holder.kind.value,
+                "holder_id": entry.sealed.authority.holder.holder_id,
+                "generation": entry.sealed.authority.holder.generation,
+                "attempt_id": entry.sealed.attempt_id,
+                "worker_id": entry.sealed.authority.worker_id,
+                "seat_epoch": entry.sealed.authority.seat_epoch,
+                "state": PayloadAttemptState.SEALED.value,
+                "member_count": len(entry.members),
+                "manifest_hash": stable_hash([(m.sha256, m.supplied) for m in entry.members]),
+                "admitted_at": now,
+                "sealed_at": now,
+                "invalidated_at": None,
+                "disposition_id": None,
+            }
+            for entry in entries
+        ],
     )
-    conn.execute(manifest.insert(), [{"attempt_id": sealed.attempt_id, "sha256": m.sha256, "supplied": m.supplied} for m in entry.members])
+    conn.execute(manifest.insert(), [{"attempt_id": e.sealed.attempt_id, "sha256": m.sha256, "supplied": m.supplied} for e, m, _ in placed])
     conn.execute(
         acquisitions.insert(),
         [
             {
-                "attempt_id": sealed.attempt_id,
+                "attempt_id": e.sealed.attempt_id,
                 "sha256": m.sha256,
                 "namespace": binding.namespace,
                 "incarnation": v.incarnation,
@@ -1461,7 +1512,7 @@ def _register_on(
                 "supplied": m.supplied,
                 "protection_ended_by": None,
             }
-            for m, v in zip(entry.members, sealed.members, strict=True)
+            for e, m, v in placed
         ],
     )
     protected = conn.execute(
@@ -1470,18 +1521,20 @@ def _register_on(
             {
                 "namespace": binding.namespace,
                 "sha256": v.sha256,
-                "kind": holder.kind.value,
-                "holder_id": holder.holder_id,
-                "generation": holder.generation,
-                "attempt_id": sealed.attempt_id,
+                "kind": e.sealed.authority.holder.kind.value,
+                "holder_id": e.sealed.authority.holder.holder_id,
+                "generation": e.sealed.authority.holder.generation,
+                "attempt_id": e.sealed.attempt_id,
                 "incarnation": v.incarnation,
                 "state": PayloadClaimState.SEALED.value,
                 "retirement_id": None,
                 "protection_ended_by": None,
             }
-            for v in sealed.members
+            for e, _, v in placed
         ],
+        execution_options=_INSERT_PAGE,
     ).all()
-    if len(protected) != len(entry.members):
+    if len(protected) != len(placed):
         raise PayloadAttemptError("Payload claim insert did not preserve exact coverage")
-    entry.pending = conn.get_transaction()
+    for entry in entries:
+        entry.pending = conn.get_transaction()

@@ -652,9 +652,9 @@ def _write_on(conn: Connection, receipts: Sequence[PublicationReceipt], now: dat
                 raise PayloadPublicationError("Incomplete payload edge evidence")
 
 
-def write_publication_on(conn: Connection, receipt: PublicationReceipt, now: datetime) -> None:
-    """Insert one publication whose authority and seals the caller has already proven in this transaction."""
-    _write_on(conn, (receipt,), now)
+def write_publications_on(conn: Connection, receipts: Sequence[PublicationReceipt], now: datetime) -> None:
+    """Insert a page of publications whose authority and seals the caller has already proven in this transaction."""
+    _write_on(conn, receipts, now)
 
 
 def _require_active_on(conn: Connection, namespace: str, holder: HolderKey, now: datetime) -> None:

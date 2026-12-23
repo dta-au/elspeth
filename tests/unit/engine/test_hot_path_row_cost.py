@@ -101,7 +101,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (863, 184),
+                "statements": (874, 173),
                 "commits": (88, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -118,18 +118,18 @@ INSERT edges 5 0
 INSERT node_states 1 3
 INSERT nodes 4 0
 INSERT operations 2 0
-INSERT payload_acquisitions 1 3
-INSERT payload_associations 1 3
-INSERT payload_attempts 1 3
+INSERT payload_acquisitions 2 2
+INSERT payload_associations 2 2
+INSERT payload_attempts 2 2
 INSERT payload_audit_events 2 1
-INSERT payload_claims 1 3
-INSERT payload_declarations 3 5
+INSERT payload_claims 2 2
+INSERT payload_declarations 4 4
 INSERT payload_digests 2 1
 INSERT payload_holders 1 0
-INSERT payload_manifest_members 1 3
+INSERT payload_manifest_members 2 2
 INSERT payload_namespaces 1 0
-INSERT payload_obligations 1 3
-INSERT payload_publications 3 5
+INSERT payload_obligations 2 2
+INSERT payload_publications 4 4
 INSERT payload_store_identity 1 0
 INSERT routing_events 0 1
 INSERT rows 0 1
@@ -150,8 +150,8 @@ PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
 PRAGMA query_only 88 26
 PRAGMA synchronous 15 4
-RELEASE <expression> 4 6
-SAVEPOINT <expression> 4 6
+RELEASE <expression> 5 5
+SAVEPOINT <expression> 5 5
 SELECT <expression> 139 11
 SELECT artifacts 1 0
 SELECT calls 3 0
@@ -166,7 +166,7 @@ SELECT payload_attempts 3 0
 SELECT payload_declarations 9 0
 SELECT payload_edges 9 0
 SELECT payload_holders 15 6
-SELECT payload_members 5 10
+SELECT payload_members 6 9
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 0
 SELECT payload_publications 10 0
@@ -209,7 +209,7 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (900, 620),
+                "statements": (911, 609),
                 "commits": (91, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -229,18 +229,18 @@ INSERT group_records 0 1
 INSERT node_states 1 5
 INSERT nodes 6 0
 INSERT operations 2 0
-INSERT payload_acquisitions 1 4
-INSERT payload_associations 1 6
-INSERT payload_attempts 1 4
+INSERT payload_acquisitions 2 3
+INSERT payload_associations 2 5
+INSERT payload_attempts 2 3
 INSERT payload_audit_events 2 2
-INSERT payload_claims 1 4
-INSERT payload_declarations 3 14
+INSERT payload_claims 2 3
+INSERT payload_declarations 4 13
 INSERT payload_digests 2 2
 INSERT payload_holders 1 0
-INSERT payload_manifest_members 1 4
+INSERT payload_manifest_members 2 3
 INSERT payload_namespaces 1 0
-INSERT payload_obligations 1 6
-INSERT payload_publications 3 14
+INSERT payload_obligations 2 5
+INSERT payload_publications 4 13
 INSERT payload_store_identity 1 0
 INSERT routing_events 0 1
 INSERT rows 0 1
@@ -263,8 +263,8 @@ PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
 PRAGMA query_only 88 94
 PRAGMA synchronous 15 13
-RELEASE <expression> 4 19
-SAVEPOINT <expression> 4 19
+RELEASE <expression> 5 18
+SAVEPOINT <expression> 5 18
 SELECT <expression> 148 40
 SELECT artifacts 1 0
 SELECT calls 3 0
@@ -282,7 +282,7 @@ SELECT payload_attempts 3 0
 SELECT payload_declarations 9 6
 SELECT payload_edges 9 6
 SELECT payload_holders 15 22
-SELECT payload_members 5 26
+SELECT payload_members 6 25
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 12
 SELECT payload_publications 10 12
@@ -328,7 +328,7 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (747, 136),
+                "statements": (756, 127),
                 "commits": (88, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -344,18 +344,18 @@ UPDATE token_work_items 1 11
                 "INSERT node_states": (1, 3),
                 "INSERT nodes": (4, 0),
                 "INSERT operations": (2, 0),
-                "INSERT payload_acquisitions": (1, 3),
-                "INSERT payload_associations": (1, 3),
-                "INSERT payload_attempts": (1, 3),
+                "INSERT payload_acquisitions": (2, 2),
+                "INSERT payload_associations": (2, 2),
+                "INSERT payload_attempts": (2, 2),
                 "INSERT payload_audit_events": (2, 1),
-                "INSERT payload_claims": (1, 3),
-                "INSERT payload_declarations": (3, 5),
+                "INSERT payload_claims": (2, 2),
+                "INSERT payload_declarations": (4, 4),
                 "INSERT payload_digests": (2, 1),
                 "INSERT payload_holders": (1, 0),
-                "INSERT payload_manifest_members": (1, 3),
+                "INSERT payload_manifest_members": (2, 2),
                 "INSERT payload_namespaces": (1, 0),
-                "INSERT payload_obligations": (1, 3),
-                "INSERT payload_publications": (3, 5),
+                "INSERT payload_obligations": (2, 2),
+                "INSERT payload_publications": (4, 4),
                 "INSERT payload_store_identity": (1, 0),
                 "INSERT routing_events": (0, 1),
                 "INSERT rows": (0, 1),
@@ -388,7 +388,7 @@ UPDATE token_work_items 1 11
                 "SELECT payload_declarations": (9, 0),
                 "SELECT payload_edges": (9, 0),
                 "SELECT payload_holders": (15, 6),
-                "SELECT payload_members": (5, 10),
+                "SELECT payload_members": (6, 9),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 0),
                 "SELECT payload_publications": (10, 0),
@@ -433,7 +433,7 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (775, 450),
+                "statements": (784, 441),
                 "commits": (91, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -452,18 +452,18 @@ UPDATE token_work_items 1 11
                 "INSERT node_states": (1, 5),
                 "INSERT nodes": (6, 0),
                 "INSERT operations": (2, 0),
-                "INSERT payload_acquisitions": (1, 4),
-                "INSERT payload_associations": (1, 6),
-                "INSERT payload_attempts": (1, 4),
+                "INSERT payload_acquisitions": (2, 3),
+                "INSERT payload_associations": (2, 5),
+                "INSERT payload_attempts": (2, 3),
                 "INSERT payload_audit_events": (2, 2),
-                "INSERT payload_claims": (1, 4),
-                "INSERT payload_declarations": (3, 14),
+                "INSERT payload_claims": (2, 3),
+                "INSERT payload_declarations": (4, 13),
                 "INSERT payload_digests": (2, 2),
                 "INSERT payload_holders": (1, 0),
-                "INSERT payload_manifest_members": (1, 4),
+                "INSERT payload_manifest_members": (2, 3),
                 "INSERT payload_namespaces": (1, 0),
-                "INSERT payload_obligations": (1, 6),
-                "INSERT payload_publications": (3, 14),
+                "INSERT payload_obligations": (2, 5),
+                "INSERT payload_publications": (4, 13),
                 "INSERT payload_store_identity": (1, 0),
                 "INSERT routing_events": (0, 1),
                 "INSERT rows": (0, 1),
@@ -501,7 +501,7 @@ UPDATE token_work_items 1 11
                 "SELECT payload_declarations": (9, 6),
                 "SELECT payload_edges": (9, 6),
                 "SELECT payload_holders": (15, 22),
-                "SELECT payload_members": (5, 26),
+                "SELECT payload_members": (6, 25),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 12),
                 "SELECT payload_publications": (10, 12),

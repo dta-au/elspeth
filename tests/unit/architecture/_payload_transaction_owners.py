@@ -98,7 +98,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "discrepancy.observe_on": ("discrepancy._original_on",),
     "discrepancy.record_discrepancy_on": ("discrepancy._original_on",),
     "discrepancy.record_repair_on": ("discrepancy._link_on",),
-    "inline._record_on": ("inline._register_on", "publication.write_publication_on"),
+    "inline._record_on": ("inline._register_on", "publication.write_publications_on"),
     "inline._register_on": ("transitions.transition_digest",),
     "inline.record_on": ("inline._record_on", "inline._record_on"),
     "issuance._decision": (),
@@ -135,17 +135,17 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "publication.publish_on": ("publication._publish_on",),
     "publication.publish_receipt_page_on": ("publication._publish_on",),
     "publication.publish_staging_on": ("publication._publish_on",),
-    "publication.write_publication_on": ("publication._write_on",),
+    "publication.write_publications_on": ("publication._write_on",),
     "retirement._record_ownership": ("retirement._retire_claims",),
     "retirement._retire_claims": (),
     "retirement.retire_on": ("retirement._record_ownership", "protection.refresh_hints_on"),
-    # An executing RUN records its staged attempts with the publication. Every other authority, and a prior
-    # publication of the same operation, takes the two-phase comparison.
-    _BRIDGE: ("inline.record_on", "publication.publish_on"),
+    # An executing RUN records its staged attempts with the publications of a page, of which one publication is the
+    # smallest. Every other authority, and an earlier publication of the page, takes the two-phase comparison.
+    _BRIDGE: ("runtime.publish_page_on", "publication.publish_on"),
     # A retry that finds its publication keeps the attempt it staged for the comparison. It publishes nothing.
     _PRIOR: ("inline.record_on",),
-    "runtime.publish_page_on": ("publication.publish_on", "publication.publish_receipt_page_on"),
-    "runtime.require_prior_page_on": ("publication.require_prior_on",),
+    "runtime.publish_page_on": ("inline.record_on", "publication.publish_receipt_page_on"),
+    "runtime.require_prior_page_on": ("inline.record_on",),
     "seat.invalidate_displaced_on": ("attempts.end_attempt_protection_on", "protection.refresh_hints_on"),
     "transitions.transition_digest": (),
 }
@@ -189,7 +189,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
     # Staged attempts that must gain their claims before the owner publishes them register alone, under their own
     # authority, as one bounded repeat: the phase form of the store's three, proven by ``_phase_owner``.
-    "inline._settle": ("3545550f8e5d50f192597396", ("inline._register_on",)),
+    "inline._settle": ("9a67fb2bedfe17f0df1db887", ("inline._register_on",)),
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
@@ -220,7 +220,7 @@ _PAGED = {
     "attempts.seal_on": "b9dc517b119460059aa7fab6",
     "authority.reserve_holder_on": "780b75dcc5afd679a442fc8b",
     "closure._discover": "ed98a65f629b50ea84b5b050",
-    "inline._register_on": "474629eaeae8b2e4021612ae",
+    "inline._register_on": "6d714b3671b0ab11c54df775",
     "closure._release_page": "584b57e907cdaca93410d109",
     "closure._settle_edge": "374588c95ad89409cb1f1fb1",
     "closure._settle_edges": "fc0c291223e7ff7fb4c6ef3f",
@@ -229,8 +229,6 @@ _PAGED = {
     "closure.admit_page_on": "e0219f6c02547c06d22454d8",
     "closure.advance_closure_on": "ef5ba45b27a4439500b68e27",
     "closure.finish_closure_on": "ccfbb3e91abc02af51d4cdbb",
-    # One attempt per seal of the publication, each registered once.
-    "inline._record_on": "dae4752cfeb25701e0aa1dab",
     "issuance.close_epoch_on": "66be4e91744f59b8a6c6644e",
     "issuance.return_page_on": "7169c28a9513ab2fa0f4651f",
     "pins._issue": "c989bf818f25ed6d05d74358",
@@ -239,8 +237,8 @@ _PAGED = {
     "publication._connect_on": "f534e01f8fab85627db10a5c",
     "publication._publish_on": "48161542648b733404bb16d4",
     "publication._write_on": "0f9fe3d5fb355c12e449f30c",
-    "runtime.publish_page_on": "466745ce004cd0c9cdf67eb4",
-    "runtime.require_prior_page_on": "7b00a64c05574ef770975715",
+    "runtime.publish_page_on": "f03e1611cd88e0a115222865",
+    "runtime.require_prior_page_on": "099edcaf7c80549b807c4be1",
     "retirement._record_ownership": "3144db6e14d9dcc99eaac4d9",
     "retirement._retire_claims": "8baa616b7b4f1958c77c57cf",
     "seat.invalidate_displaced_on": "7073ff348a519535583bcb94",
@@ -257,7 +255,7 @@ _UNCALLED = {
 # the existing business transaction are part of the same decision.
 _CALLBACKS = {
     "admission.admit_run_on": "961f26b42e0a8782f04ebabd",
-    _BRIDGE: "f0e32be096a4492f75d9bc3a",
+    _BRIDGE: "3e6a7a81871020f6090a048b",
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
     "attempts._member_evidence_on": "d7a2ce94a06d6b0933ecd40e",
@@ -276,14 +274,16 @@ _CALLBACKS = {
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
     # The locked authority proof and the one read that decides every staged seal of a publication.
-    "inline.decide_on": "6ac7062c7823d02373e8bcd6",
+    "inline.decide_on": "299aef88770718c568502571",
     "inline.prove_on": "7f3fadbb877a598593066b06",
-    "runtime.RunPayloadPublication._decide_on": "b910950a7563b85ca14b660e",
-    "runtime.RunPayloadPublication._validated_on": "6dcee519d2079aea9571d130",
-    _PRIOR: "955eafbee94ab8d756ab5256",
+    "runtime.RunPayloadPublication._validated_on": "662e3502042c505740575ec7",
+    _PRIOR: "a21478585608b949e5bfa4da",
     "runtime.RunPayloadPublication._require_active_on": "8936d10ec0691b795d191723",
     # One authority proof covers a page, so all of it comes from one writer.
-    "runtime._one_writer": "01cc6a4c911ce92c21b3f951",
+    "runtime._derived": "4836740a4dc82f12e6492ee9",
+    # A page is split only so that one read names a bounded number of payloads.
+    "runtime._read_pages": "056a0d2d57f8c94f718960de",
+    "runtime._decide_page_on": "e2dc8e9a96e36eb96a7d0251",
     "store.LedgerStore._authorize": "adfd265cd7667569f98ec172",
 }
 

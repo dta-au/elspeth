@@ -1300,7 +1300,13 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 258
 # publication._publish_on passes a page of members to _write_on on the same connection:
 # b004e07fc78f2c5c -> cd0fbca9c150fabe. Measured by the gate's scanner against an archive
 # of the base: one moved, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "63db630017f8923d5fc74f894c68e134c0ba16ea314c885dfef760ce9fa1b705"
+# An executing run's payloads are registered a page at a time on the same connection:
+# inline._record_on and inline._settle.register pass all entries to one _register_on,
+# which passes the worker of each entry's own seal to transition_digest, and
+# publication.write_publications_on passes a page to _write_on. Measured by the gate's
+# scanner against the merge before this step: four moved, one of them with its caller
+# renamed, no arrivals or departures.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "81ddac048627065925228aee570819d333d328f248534d441a9fafd3663568da"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -19623,7 +19629,7 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # verified publication seals, and same-seat prior-epoch invalidation.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
     f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "2c60c96f52a48e8cde92cdd10f88dbd154007d8d2cc99c1a58eeada1f896fcf5",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "f99247ed4996c4b0079a51331eb34b0f50a4197bb4cdf6a2daa533b8eab44812",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -23209,7 +23215,7 @@ _PREPARATION_TRANSACTIONS = {
     # Registers one staged attempt, or a page of them, in its own transaction, under the caller's deadline, as a bounded repeat.
     (f"{_PAYLOAD_LEDGER_PREFIX}inline.py", "_settle"): (
         "durable_phase",
-        "3545550f8e5d50f1925973966e3a37da75493b62550507ff1702a75c8dba4711",
+        "9a67fb2bedfe17f0df1db88792bee2153a8ffaccf2867600456437f53ea95883",
     ),
 }
 
