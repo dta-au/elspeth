@@ -331,33 +331,37 @@ continues as long as the work left in the journal goes down between two
 checks. The recovery of pending sinks has the same guard and says
 `Pending-sink recovery exceeded ...`. The error indicates either:
 
-- A pipeline that produces more work than it consumes (a transform that
-  enqueues N+1 child items per input — almost always a plugin bug), or
-- A barrier that fails to resolve and keeps the worker re-checking the
-  same `blocked` rows.
+- A work item that keeps returning to its own or an earlier position in the
+  pipeline after each claim, or
+- A sink handoff that keeps returning to `pending_sink`.
+
+Both point to an engine fault. Whether the run can go on depends on where it
+stopped. After a stop while a source was still being read, `elspeth resume`
+refuses the run: start a fresh run. After a stop during a resume, run
+`elspeth resume` again once the cause is fixed.
 
 Diagnosis queries:
 
 ```bash
 sqlite3 <DB> "
-  SELECT status, COUNT(*) AS n
+  SELECT status, node_id, step_index, COUNT(*) AS n, MAX(attempt) AS attempts
   FROM token_work_items
   WHERE run_id = '<RUN_ID>'
-    AND status = 'blocked'
-  GROUP BY status;
+    AND status IN ('ready', 'leased', 'pending_sink')
+  GROUP BY status, node_id, step_index;
 "
 ```
 
-If `blocked` rows dominate, the barrier-join coalesce is not reconciling —
-capture the `barrier_key` and the sibling token set:
+The items that remain show where the work comes back. Capture them for the
+position with the most items:
 
 ```bash
 sqlite3 <DB> "
-  SELECT work_item_id, token_id, node_id, barrier_key, attempt
+  SELECT work_item_id, token_id, node_id, step_index, status, attempt
   FROM token_work_items
   WHERE run_id = '<RUN_ID>'
-    AND status = 'blocked'
-  ORDER BY barrier_key, token_id;
+    AND status IN ('ready', 'leased', 'pending_sink')
+  ORDER BY step_index, token_id;
 "
 ```
 

@@ -278,15 +278,15 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     and will crash the pipeline (Tier 2 contract).
 
     The schema can be:
-        - Observed: {"mode": "observed"} - accept any fields (columns inferred from first row)
-        - Fixed: {"mode": "fixed", "fields": ["id: int", "name: str"]} - columns from schema
-        - Flexible: {"mode": "flexible", "fields": ["id: int"]} - columns from schema, extras allowed
+        - Observed: {"mode": "observed"} - accept any fields that are columns of the table
+        - Fixed: {"mode": "fixed", "fields": ["id: int", "name: str"]} - only the declared fields
+        - Flexible: {"mode": "flexible", "fields": ["id: int"]} - declared fields, extras allowed
     """
 
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3ac49371c1fdc743"
+    source_file_hash: str | None = "sha256:43441b81e9f0fe28"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -406,12 +406,12 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         # DataPluginConfig ensures schema_config is not None
         self._schema_config = cfg.schema_config
 
-        # Database supports all schema modes via infer-and-lock:
-        # - mode='fixed': columns from config, extras rejected at insert time
-        # - mode='flexible': declared columns + extras from first row, then locked
-        # - mode='observed': columns from first row, then locked
-        #
-        # Table schema is created on first write; subsequent rows must match.
+        # The table must exist; its columns are read from the database. The schema
+        # mode decides which fields a row may carry:
+        # - mode='fixed': the declared fields only
+        # - mode='flexible': the declared fields and others
+        # - mode='observed': any fields
+        # A field that is not a column of the table fails the write.
 
         # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
         # Sinks receive PIPELINE DATA (already validated by source)
@@ -814,9 +814,10 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             # can carry different fields (observed schemas, rejected rows), so
             # each run of rows with the same fields is inserted on its own.
             # The runs keep the row order, and a field a row does not have is
-            # left out, so the column's own default applies.
+            # left out, so the column's own default applies. Inline inserts read
+            # nothing back, so the role needs no SELECT on the target table.
             for _fields, same_fields in groupby(rows, key=frozenset):
-                conn.execute(insert(target), list(same_fields))
+                conn.execute(insert(target).inline(), list(same_fields))
             batch_savepoint.commit()
         except (IntegrityError, DataError):
             batch_savepoint.rollback()
@@ -830,7 +831,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         for ordinal, row in members:
             row_savepoint = conn.begin_nested()
             try:
-                conn.execute(insert(target), [row])
+                conn.execute(insert(target).inline(), [row])
                 row_savepoint.commit()
             except (IntegrityError, DataError) as exc:
                 row_savepoint.rollback()

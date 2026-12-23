@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import CheckConstraint, Column, Integer, MetaData, Table, Text, create_engine, func, insert, select
+from sqlalchemy import CheckConstraint, Column, Integer, MetaData, Table, Text, create_engine, func, insert, select, text
 from sqlalchemy.engine import make_url
 from tests.fixtures.base_classes import inject_write_failure
 from tests.helpers.postgres_target import postgres_test_target
@@ -261,3 +263,63 @@ def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url:
         {**absent, **rows[ordinal]} for ordinal in result.accepted_ordinals
     ]
     engine.dispose()
+
+
+def test_a_role_that_may_only_insert_stores_single_rows_and_refuses_a_duplicate(postgres_url: str) -> None:
+    engine = create_engine(postgres_url)
+    metadata = MetaData()
+    target = Table(
+        "insert_only_output",
+        metadata,
+        Column("written", Integer, primary_key=True, autoincrement=True),
+        Column("id", Integer, unique=True),
+        Column("note", Text),
+    )
+    database_effect_ledger_table(metadata, "_elspeth_sink_effects")
+    metadata.drop_all(engine, checkfirst=True)
+    metadata.create_all(engine)
+    role = f"writer_{uuid4().hex}"
+    password = uuid4().hex
+    with engine.begin() as conn:
+        conn.execute(text(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
+        conn.execute(text(f"GRANT INSERT ON insert_only_output TO {role}"))
+        conn.execute(text(f"GRANT USAGE ON SEQUENCE insert_only_output_written_seq TO {role}"))
+        conn.execute(text(f"GRANT SELECT, INSERT ON _elspeth_sink_effects TO {role}"))
+    try:
+        sink = inject_write_failure(
+            DatabaseSink(
+                {
+                    "url": make_url(postgres_url).set(username=role, password=password).render_as_string(hide_password=False),
+                    "table": "insert_only_output",
+                    "schema": {"mode": "observed"},
+                    "if_exists": "append",
+                    "effect_ledger": {"table": "_elspeth_sink_effects", "schema_version": 1, "permissions": ["select", "insert"]},
+                }
+            )
+        )
+        rows: list[dict[str, object]] = [{"id": 1}, {"id": 2, "note": "two"}, {"id": 2}]
+        # In the first write every run of equal fields is one row; in the second the duplicate is inserted again alone.
+        members = tuple(_member(ordinal, row) for ordinal, row in enumerate(rows))
+        accepted = []
+        for effect_id, batch in (("c" * 64, members[:2]), ("e" * 64, (members[2],))):
+            batch = tuple(replace(member, ordinal=ordinal) for ordinal, member in enumerate(batch))
+            effect_input = SinkEffectPipelineMembersInput(
+                members=batch, target_snapshot_members=batch, target_delivered_member_count=len(batch)
+            )
+            inspection = sink.inspect_effect(
+                SinkEffectInspectionRequest(effect_id=effect_id, target="{}", predecessor_descriptor=None), _CTX
+            )
+            plan = sink.prepare_effect(
+                SinkEffectPrepareRequest(effect_id=effect_id, effect_input=effect_input, inspection=inspection), _CTX
+            )
+            accepted.append(sink.commit_effect(plan, _CTX).accepted_ordinals)
+        sink.close()
+        assert accepted == [(0, 1), ()]
+        with engine.connect() as conn:
+            stored = conn.execute(select(target.c.id, target.c.note).order_by(target.c.written)).all()
+        assert [tuple(row) for row in stored] == [(1, None), (2, "two")]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f"DROP OWNED BY {role}"))
+            conn.execute(text(f"DROP ROLE {role}"))
+        engine.dispose()
