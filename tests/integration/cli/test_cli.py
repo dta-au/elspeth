@@ -247,6 +247,17 @@ class TestCLIIntegration:
         # Should tell user to add --execute flag (in stderr, captured in output)
         assert "--execute" in result.output
 
+    @pytest.mark.parametrize("flags", [[], ["--dry-run"], ["--dry-run", "--execute"]])
+    def test_json_run_that_executes_nothing_says_why_on_stderr(self, pipeline_config: Path, tmp_path: Path, flags: list[str]) -> None:
+        from elspeth.cli import app
+
+        result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--format", "json", *flags])
+
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        assert result.stderr == "Pipeline configuration valid. Nothing was run: --format json needs --execute and no --dry-run.\n"
+        assert not (tmp_path / "output.json").exists()
+
 
 class TestSourceQuarantineRouting:
     """Integration tests for source quarantine routing to sinks.

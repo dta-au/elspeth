@@ -565,6 +565,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- `elspeth run --format json` without `--execute`, or with `--dry-run`, says on stderr that nothing was run and why.
+- The database output needs only INSERT on its target table, also when one row is written alone.
 - The `llm` source retries a passing provider error (429, 5xx or a lost
   connection) under the run's `retry` settings, and the audit trail records
   every attempt.
