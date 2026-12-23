@@ -16,12 +16,14 @@ from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
 from elspeth.contracts.enums import CallStatus, CallType, NodeStateStatus, NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.payload_dependencies import DependencyFailure
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.config import resolve_config
 from elspeth.core.dag import ExecutionGraph
+from elspeth.core.payload_ledger.rejections import RefusedReference
 from elspeth.core.replay_payload_store import SourceBoundPayloadStore, SourceRefusals, collect_source_payload_refs
 from elspeth.core.template_materialization import TemplateFileError, TemplateOptionMaterializer
 from elspeth.plugins.transforms.blob_csv_expand import BlobCSVExpand
@@ -171,8 +173,10 @@ class _RefusedForOneRow(SourceRefusals):
     def __init__(self, row_id: str, ref: str) -> None:
         self._refusal = (row_id, ref)
 
-    def refused(self, row_ids: tuple[str, ...], content_hash: str) -> bool:
-        return any((row_id, content_hash) == self._refusal for row_id in row_ids)
+    def refused(self, row_ids: tuple[str, ...], content_hash: str) -> RefusedReference | None:
+        if not any((row_id, content_hash) == self._refusal for row_id in row_ids):
+            return None
+        return RefusedReference(content_hash, DependencyFailure.UNREGISTERED_PAYLOAD, ("blob_ref",))
 
 
 def test_refused_reference_is_missing_only_while_its_own_row_is_read() -> None:

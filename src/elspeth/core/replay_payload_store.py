@@ -35,7 +35,7 @@ from elspeth.core.landscape.schema import payload_publications_table as publicat
 from elspeth.core.landscape.schema import rows_table
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.rejections import refused_references_on
+from elspeth.core.payload_ledger.rejections import RefusedReference, refused_references_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 if TYPE_CHECKING:
@@ -162,7 +162,7 @@ def _require_declaration(
         consistent = not manifest.rejections and not refused
     else:
         manifest.require_row_reads()
-        consistent = not refused or _source_refusals(store, source_run_id, (row_id,), refused) == refused
+        consistent = not refused or _source_refusals(store, source_run_id, (row_id,), refused).keys() == refused
     if not consistent or not recorded <= expected:
         raise AuditIntegrityError(f"Source payload dependencies disagree with {table} publication {key}")
     for entry in manifest.entries:
@@ -171,8 +171,10 @@ def _require_declaration(
     return refused
 
 
-def _source_refusals(store: RunPayloadStore, source_run_id: str, row_ids: Collection[str], refs: Collection[str]) -> frozenset[str]:
-    """Return the digests that the source RUN refused for any of its own rows."""
+def _source_refusals(
+    store: RunPayloadStore, source_run_id: str, row_ids: Collection[str], refs: Collection[str]
+) -> dict[str, RefusedReference]:
+    """Return the source RUN's decision about each digest that it refused for any of its own rows."""
     with store.db.read_only_connection() as conn:
         generation = conn.scalar(select(runs.c.payload_generation).where(runs.c.run_id == source_run_id))
         if generation is None:
@@ -183,7 +185,7 @@ def _source_refusals(store: RunPayloadStore, source_run_id: str, row_ids: Collec
             holder=HolderKey(PayloadHolderKind.RUN, source_run_id, generation),
             references=[(row_id, ref) for row_id in row_ids for ref in sorted(refs)],
         )
-    return frozenset(ref for _, ref in found)
+    return {ref: refusal for (_, ref), refusal in found.items()}
 
 
 class SourceRefusals:
@@ -197,9 +199,9 @@ class SourceRefusals:
         self._store = store
         self._source_run_id = source_run_id
 
-    def refused(self, row_ids: tuple[str, ...], content_hash: str) -> bool:
+    def refused(self, row_ids: tuple[str, ...], content_hash: str) -> RefusedReference | None:
         if not row_ids:
-            return False
+            return None
         current, source = rows_table.alias("current_rows"), rows_table.alias("source_rows")
         same_row = and_(
             source.c.run_id == self._source_run_id,
@@ -218,7 +220,8 @@ class SourceRefusals:
             ]
         if len(source_rows) != len(row_ids):
             raise AuditIntegrityError("A replayed row has no matching row in the source run")
-        return bool(_source_refusals(self._store, self._source_run_id, source_rows, (content_hash,)))
+        found = _source_refusals(self._store, self._source_run_id, source_rows, (content_hash,))
+        return found[content_hash] if content_hash in found else None
 
 
 def source_refusals(store: PayloadStore, source_run_id: str) -> SourceRefusals | None:
@@ -449,15 +452,16 @@ class SourceBoundPayloadStore:
         finally:
             self._row_ids = previous
 
-    def _refused(self, content_hash: str) -> bool:
-        return self._refusals is not None and self._refusals.refused(self._row_ids, content_hash)
+    def _refused(self, content_hash: str) -> RefusedReference | None:
+        return None if self._refusals is None else self._refusals.refused(self._row_ids, content_hash)
 
     def _require_source_ref(self, content_hash: str) -> None:
-        """A reference that the source run refused for this row is the same miss again, not foreign evidence."""
+        """A reference that the source run refused for this row gives the same error again, not foreign evidence."""
         if _HASH.fullmatch(content_hash) is None:
             raise PayloadNotFoundError(content_hash or "(empty reference)")
-        if self._refused(content_hash):
-            raise PayloadNotFoundError(content_hash)
+        refused = self._refused(content_hash)
+        if refused is not None:
+            raise refused.error()
         if content_hash not in self._source_refs:
             raise IntegrityError("Payload reference is absent from source-run audit evidence")
 

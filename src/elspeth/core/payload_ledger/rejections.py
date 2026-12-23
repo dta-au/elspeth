@@ -7,15 +7,18 @@ resumed run all find the same one.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass
 from functools import partial
 from time import monotonic
 
 from sqlalchemy import Connection, select
 
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, PayloadNotYetVisibleError
 from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyManifest, DependencyRejection
 from elspeth.contracts.payload_identity import HolderKey, _check_digest, _validate_id
+from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.journal import defer_journal_delivery
@@ -104,26 +107,55 @@ def record_rejection(
 _REFUSED = "payload_reference_refused"
 
 
+# The two reasons for which a reference that a step reads is left out of its published row.
+_REFUSED_DIGEST = frozenset({DependencyFailure.UNREGISTERED_PAYLOAD.value, DependencyFailure.NOT_YET_VISIBLE.value})
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedReference:
+    """The RUN's one decision about a digest in a row, and the fields that carried it."""
+
+    sha256: str
+    failure: DependencyFailure
+    fields: tuple[str, ...]
+
+    def error(self) -> PayloadNotFoundError | PayloadNotYetVisibleError:
+        """What the step that reads the reference reports, in this run and in its replay."""
+        if self.failure is DependencyFailure.NOT_YET_VISIBLE:
+            return PayloadNotYetVisibleError(self.sha256, fields=self.fields)
+        return PayloadNotFoundError(self.sha256)
+
+
+def _refused_reference(sha256: str, evidence_json: str) -> RefusedReference:
+    evidence = json.loads(evidence_json)
+    if evidence["action"] != _REFUSED or evidence["failure"] not in _REFUSED_DIGEST:
+        raise AuditIntegrityError("Payload reference refusal carries another decision")
+    fields = tuple(sorted({reference["field"] for reference in evidence["references"]}))
+    return RefusedReference(sha256, DependencyFailure(evidence["failure"]), fields)
+
+
 def _refused_digest_event(namespace: str, holder: HolderKey, row_id: str, digest: str) -> str:
     return stable_hash((_REFUSED, namespace, holder.holder_id, str(holder.generation), row_id, digest))
 
 
 def refused_references_on(
     conn: Connection, *, namespace: str, holder: HolderKey, references: Collection[tuple[str, str]]
-) -> frozenset[tuple[str, str]]:
-    """Return each (row ID, digest) pair that this RUN has already refused."""
+) -> dict[tuple[str, str], RefusedReference]:
+    """Return the decision for each (row ID, digest) pair that this RUN has already refused."""
     expected = {_refused_digest_event(namespace, holder, row_id, digest): (row_id, digest) for row_id, digest in references}
-    found: set[tuple[str, str]] = set()
+    found: dict[tuple[str, str], RefusedReference] = {}
     for chunk in bind_budget_chunks(tuple(expected)):
         rows = conn.execute(
-            select(events.c.event_id, events.c.namespace, events.c.sha256, events.c.event_kind).where(events.c.event_id.in_(chunk))
+            select(events.c.event_id, events.c.namespace, events.c.sha256, events.c.event_kind, events.c.evidence_json).where(
+                events.c.event_id.in_(chunk)
+            )
         )
         for row in rows:
             reference = expected[row.event_id]
             if row.namespace != namespace or row.sha256 != reference[1] or row.event_kind != PayloadAuditEventKind.DECISION:
                 raise AuditIntegrityError("Payload reference refusal differs from its row and digest")
-            found.add(reference)
-    return frozenset(found)
+            found[reference] = _refused_reference(reference[1], row.evidence_json)
+    return found
 
 
 def _present_on(conn: Connection, event_ids: Iterable[str]) -> frozenset[str]:
@@ -143,7 +175,7 @@ def record_refused_references(
     *,
     row_id: str,
     malformed: tuple[DependencyRejection, ...] = (),
-    unregistered: Mapping[str, tuple[DependencyRejection, ...]],
+    unreadable: Mapping[str, tuple[DependencyRejection, ...]],
     owner_table: str,
     owner_key: str,
     envelope_sha256: str,
@@ -153,7 +185,7 @@ def record_refused_references(
     The first envelope that carries the reference is retained as evidence. A
     later one, or another worker, finds that decision and does not replace it.
     """
-    if not ledger.authority.active_run or not (malformed or unregistered):
+    if not ledger.authority.active_run or not (malformed or unreadable):
         raise AuditIntegrityError("Expected refused payload references for an active run")
     _check_digest(envelope_sha256)
     _validate_id(owner_table, 64)
@@ -180,10 +212,13 @@ def record_refused_references(
         return _Event(sha256, PayloadAuditEventKind.DECISION, f"refuse:{event_id}", actor, canonical_json(evidence))
 
     planned: dict[str, _Event] = {}
-    for digest, refused in unregistered.items():
+    for digest, refused in unreadable.items():
         _check_digest(digest)
+        (failure,) = {r.failure for r in refused}
+        if failure.value not in _REFUSED_DIGEST:
+            raise AuditIntegrityError("Expected a reference that no step can read")
         event_id = _refused_digest_event(namespace, holder, row_id, digest)
-        planned[event_id] = event(event_id, digest, DependencyFailure.UNREGISTERED_PAYLOAD, refused)
+        planned[event_id] = event(event_id, digest, failure, refused)
     for r in malformed:
         identity = (_REFUSED, namespace, holder.holder_id, str(holder.generation), row_id, r.node_id, r.kind, r.field, r.index, r.failure)
         event_id = stable_hash(identity)

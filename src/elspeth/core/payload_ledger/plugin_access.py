@@ -9,9 +9,9 @@ acquires a verified hold first, and reports an unregistered digest as the
 documented miss. A registered file that shared storage has not shown yet is
 the failure of the one row that needs it.
 
-A reference that the RUN refused for a row stays a miss while a step works on
-that row, even after someone registers the bytes. A retry or a resumed run
-then gives the row the same result as an uninterrupted one.
+A reference that the RUN refused for a row stays refused, for the same reason,
+while a step works on that row, even after the bytes appear. A retry or a
+resumed run then gives the row the same result as an uninterrupted one.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from elspeth.contracts.errors import PayloadNotYetVisibleError
 from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
-from elspeth.core.payload_ledger.rejections import refused_references_on
+from elspeth.core.payload_ledger.rejections import RefusedReference, refused_references_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 
@@ -51,13 +51,14 @@ class PluginPayloadStore:
         finally:
             self._row_ids = previous
 
-    def _refused(self, content_hash: str) -> bool:
+    def _refused(self, content_hash: str) -> RefusedReference | None:
         if not self._row_ids:
-            return False
+            return None
         run = self._run
         with run.db.read_only_connection() as conn:
             references = [(row_id, content_hash) for row_id in self._row_ids]
-            return bool(refused_references_on(conn, namespace=run.binding.namespace, holder=run.authority.holder, references=references))
+            found = refused_references_on(conn, namespace=run.binding.namespace, holder=run.authority.holder, references=references)
+        return next((found[reference] for reference in references if reference in found), None)
 
     @contextmanager
     def _row_error(self, content_hash: str) -> Iterator[None]:
@@ -79,8 +80,9 @@ class PluginPayloadStore:
         if not is_lower_sha256_hex(content_hash):
             # No payload can be stored under this name. Row data supplied it.
             raise PayloadNotFoundError(content_hash or "(empty reference)")
-        if self._refused(content_hash):
-            raise PayloadNotFoundError(content_hash)
+        refused = self._refused(content_hash)
+        if refused is not None:
+            raise refused.error()
         self._run.hold_registered(content_hash)
 
     def store(self, content: bytes) -> str:

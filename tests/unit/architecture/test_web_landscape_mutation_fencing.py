@@ -23238,7 +23238,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "record_refused_references"): (
         "durable_transaction",
-        "7bbab401146b352411fd31450edf494f9b9f76eae49e78553dfa17a317426111",
+        "379fcf81519dd5fe1f8b8a91fba3a554b36e122c3135afa3c50e980b433d9593",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.stage"): (
         "durable_transaction",

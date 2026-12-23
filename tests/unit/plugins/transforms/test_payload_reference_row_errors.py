@@ -129,9 +129,7 @@ def test_reader_returns_a_row_error_for_an_unusable_reference(name: str, tmp_pat
         record_refused_references(
             run.store._ledger,
             row_id="refused-row",
-            unregistered={
-                digest: (DependencyRejection("read", "blob_ref", DependencyKind.SCALAR, DependencyFailure.UNREGISTERED_PAYLOAD),)
-            },
+            unreadable={digest: (DependencyRejection("read", "blob_ref", DependencyKind.SCALAR, DependencyFailure.UNREGISTERED_PAYLOAD),)},
             owner_table="rows",
             owner_key="refused-row",
             envelope_sha256=digest,

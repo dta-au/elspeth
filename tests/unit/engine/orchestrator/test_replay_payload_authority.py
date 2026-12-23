@@ -113,7 +113,7 @@ def test_replayed_row_takes_the_decision_of_the_source_row_at_its_position(tmp_p
         record_refused_references(
             origin._ledger,
             row_id="origin-0",
-            unregistered={digest: (rejection,)},
+            unreadable={digest: (rejection,)},
             owner_table="tokens",
             owner_key="origin-token-0",
             envelope_sha256=stable_hash("envelope"),
