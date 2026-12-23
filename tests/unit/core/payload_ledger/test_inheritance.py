@@ -118,6 +118,12 @@ class InheritanceCases:
             for wrong in ((), pin.members, tuple(reversed(page)), pin.members[1:5:2], (replace(page[0], incarnation=99),)):
                 with pytest.raises(PayloadLedgerError):
                     pin_service.require_source_pin_page_on(conn, target.binding, pin, owner_id=pin.owner_id, page=wrong)
+            # Single uses name members from anywhere in the pin, and nothing that is not in it.
+            single, foreign = pin.members[1:5:3], (pin.members[0], replace(pin.members[4], incarnation=99))
+            pin_service.require_source_pin_page_on(conn, target.binding, pin, owner_id=pin.owner_id, page=single, contiguous=False)
+            for wrong in ((), pin.members, foreign):
+                with pytest.raises(PayloadLedgerError):
+                    pin_service.require_source_pin_page_on(conn, target.binding, pin, owner_id=pin.owner_id, page=wrong, contiguous=False)
             with pytest.raises(PayloadLedgerError):
                 pin_service.require_source_pin_page_on(conn, target.binding, pin, owner_id="different", page=page)
             with pytest.raises(PayloadLedgerError):

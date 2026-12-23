@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from ipaddress import ip_address
+from itertools import batched
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
@@ -30,7 +31,14 @@ from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.execution.operation_payloads import hold_operation_input
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from elspeth.core.replay_payload_store import require_call_payload, require_published_ref
+from elspeth.core.replay_payload_store import (
+    SOURCE_PAGE,
+    PublishedRef,
+    published_call_refs,
+    require_call_payload,
+    require_published_ref,
+    source_page,
+)
 from elspeth.core.security.web import SSRFBlockedError, parse_http_target
 from elspeth.engine.orchestrator.source_read_verification import canonical_source_read_response, source_read_verification_policy
 
@@ -184,6 +192,7 @@ class AuditedCallModeSession:
         self._mi_preflights: dict[tuple[str | None, str | None, str], str] = {}
         self._operation_mi_preflights: dict[tuple[str, str], str] = {}
         self._source_read_scopes: dict[str, int] = {}
+        self._proven: dict[str, tuple[PublishedRef, ...]] = {}
         self._required = self._preflight_source_calls()
 
     @property
@@ -194,16 +203,26 @@ class AuditedCallModeSession:
     def source_run_id(self) -> str:
         return self._source_run_id
 
-    def _archived_request(self, call: Call) -> CallDataResult:
+    def _require_call_payload(self, call: Call, *, response: bool) -> None:
+        """Check that the source run published this archive, once for each call record.
+
+        The preflight has proved it for all of its calls, and publications of
+        a source run do not change. That proof does not keep the content in
+        place. The claims of this run do so from its admission to its end, and
+        every read checks them again: without them it is refused.
+        """
         store = self._factory.payload_store
-        if isinstance(store, RunPayloadStore):
-            require_call_payload(store, self._source_run_id, call, response=False)
+        if isinstance(store, RunPayloadStore) and not (
+            call.call_id in self._proven and self._proven[call.call_id] == published_call_refs(call, request=True, response=True)
+        ):
+            require_call_payload(store, self._source_run_id, call, response=response)
+
+    def _archived_request(self, call: Call) -> CallDataResult:
+        self._require_call_payload(call, response=False)
         return self._factory.execution.get_call_request_data(call.call_id)
 
     def _archived_response(self, call: Call) -> CallDataResult:
-        store = self._factory.payload_store
-        if isinstance(store, RunPayloadStore):
-            require_call_payload(store, self._source_run_id, call, response=True)
+        self._require_call_payload(call, response=True)
         return self._factory.execution.get_call_response_data(call.call_id)
 
     def _require_source_policy_operation(self, operation_id: str, *, run_id: str, node_id: str | None = None) -> None:
@@ -314,7 +333,7 @@ class AuditedCallModeSession:
         """Reject incomplete call archives before any plugin lifecycle hook."""
         calls = self._factory.query.get_all_calls_for_run(self._source_run_id)
         calls.extend(self._factory.execution.get_all_operation_calls_for_run(self._source_run_id))
-        required: set[str] = set()
+        required: list[Call] = []
         for call in calls:
             if call.operation_id is not None:
                 operation = self._factory.execution.get_operation(call.operation_id)
@@ -324,72 +343,82 @@ class AuditedCallModeSession:
                     self._mode is RunMode.VERIFY and operation.operation_type == "source_load"
                 ):
                     continue
-            request = self._archived_request(call)
-            if request.state is not CallDataState.AVAILABLE:
-                raise AuditIntegrityError(f"Source call {call.call_id} has no complete request archive")
-            response = self._archived_response(call)
-            if call.status is CallStatus.SUCCESS and response.state is not CallDataState.AVAILABLE:
-                raise AuditIntegrityError(f"Source call {call.call_id} has no complete response archive")
-            if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
-                raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete response archive")
-            parsed_error = _retained_error_evidence(call)
-            header_refused = (
-                parsed_error is not None
-                and call.call_type is CallType.HTTP
-                and call.operation_id is not None
-                and "type" in parsed_error
-                and parsed_error["type"] == InvalidHTTPHeaderValue.code
-            )
-            if parsed_error is not None and (header_refused or call_has_limiter_outcome(parsed_error)):
-                unsent = validate_call_admission_outcome(
-                    call_type=call.call_type,
-                    status=call.status,
-                    error_data=parsed_error,
-                    latency_ms=call.latency_ms,
-                    limiter_wait_ms=call.limiter_wait_ms,
-                    has_response=response.state is not CallDataState.NEVER_STORED,
-                    has_provider_usage=call.call_type is CallType.LLM
-                    and any(
-                        value is not None
-                        for value in (
-                            call.prompt_tokens,
-                            call.completion_tokens,
-                            call.cached_prompt_tokens,
-                            call.reasoning_tokens,
-                            call.returned_model,
+            required.append(call)
+        store = self._factory.payload_store
+        # Each call has at most two archives.
+        for page in batched(required, SOURCE_PAGE // 2, strict=False):
+            archives: dict[str, tuple[PublishedRef, ...]] = {}
+            if isinstance(store, RunPayloadStore):
+                archives = {call.call_id: published_call_refs(call, request=True, response=True) for call in page}
+            refs = [ref for named in archives.values() for ref in named]
+            with source_page(store, source_run_id=self._source_run_id, owner_table="calls", refs=refs):
+                for call in page:
+                    request = self._factory.execution.get_call_request_data(call.call_id)
+                    if request.state is not CallDataState.AVAILABLE:
+                        raise AuditIntegrityError(f"Source call {call.call_id} has no complete request archive")
+                    response = self._factory.execution.get_call_response_data(call.call_id)
+                    if call.status is CallStatus.SUCCESS and response.state is not CallDataState.AVAILABLE:
+                        raise AuditIntegrityError(f"Source call {call.call_id} has no complete response archive")
+                    if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
+                        raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete response archive")
+                    parsed_error = _retained_error_evidence(call)
+                    header_refused = (
+                        parsed_error is not None
+                        and call.call_type is CallType.HTTP
+                        and call.operation_id is not None
+                        and "type" in parsed_error
+                        and parsed_error["type"] == InvalidHTTPHeaderValue.code
+                    )
+                    if parsed_error is not None and (header_refused or call_has_limiter_outcome(parsed_error)):
+                        unsent = validate_call_admission_outcome(
+                            call_type=call.call_type,
+                            status=call.status,
+                            error_data=parsed_error,
+                            latency_ms=call.latency_ms,
+                            limiter_wait_ms=call.limiter_wait_ms,
+                            has_response=response.state is not CallDataState.NEVER_STORED,
+                            has_provider_usage=call.call_type is CallType.LLM
+                            and any(
+                                value is not None
+                                for value in (
+                                    call.prompt_tokens,
+                                    call.completion_tokens,
+                                    call.cached_prompt_tokens,
+                                    call.reasoning_tokens,
+                                    call.returned_model,
+                                )
+                            ),
                         )
-                    ),
-                )
-                if parsed_error["type"] == "InterruptedError":
-                    raise AuditIntegrityError(f"Source call {call.call_id} was interrupted during a limiter wait")
-                # Some SDKs have local response metadata (for example zero
-                # attempts). Only an absent response can be a pre-token read.
-                if unsent and response.state is CallDataState.NEVER_STORED:
-                    self._unsent_calls[call.call_id] = "header" if header_refused else "limiter"
-            if (
-                parsed_error is not None
-                and call.status is CallStatus.ERROR
-                and call.call_type is CallType.LLM
-                and call.call_id not in self._unsent_calls
-                and (
-                    "category" not in parsed_error
-                    or type(parsed_error["category"]) is not str
-                    or parsed_error["category"]
-                    not in {
-                        "rate_limit",
-                        "content_policy",
-                        "context_length",
-                        "server",
-                        "network",
-                        "client",
-                        "unknown",
-                        "response_processing",
-                    }
-                )
-            ):
-                raise AuditIntegrityError(f"Source LLM error call {call.call_id} lacks owned error category")
-            required.add(call.call_id)
-        return frozenset(required)
+                        if parsed_error["type"] == "InterruptedError":
+                            raise AuditIntegrityError(f"Source call {call.call_id} was interrupted during a limiter wait")
+                        # Some SDKs have local response metadata (for example zero
+                        # attempts). Only an absent response can be a pre-token read.
+                        if unsent and response.state is CallDataState.NEVER_STORED:
+                            self._unsent_calls[call.call_id] = "header" if header_refused else "limiter"
+                    if (
+                        parsed_error is not None
+                        and call.status is CallStatus.ERROR
+                        and call.call_type is CallType.LLM
+                        and call.call_id not in self._unsent_calls
+                        and (
+                            "category" not in parsed_error
+                            or type(parsed_error["category"]) is not str
+                            or parsed_error["category"]
+                            not in {
+                                "rate_limit",
+                                "content_policy",
+                                "context_length",
+                                "server",
+                                "network",
+                                "client",
+                                "unknown",
+                                "response_processing",
+                            }
+                        )
+                    ):
+                        raise AuditIntegrityError(f"Source LLM error call {call.call_id} lacks owned error category")
+            self._proven.update(archives)
+        return frozenset(call.call_id for call in required)
 
     def _source_call(
         self,

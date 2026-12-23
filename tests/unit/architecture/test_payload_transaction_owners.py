@@ -63,7 +63,11 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ("cleanup", "reap_on(conn, scope.binding,", "reap_on(other, scope.binding,"),
         ("cleanup", "before_binding=lock", "before_binding=other"),
         ("cleanup", "expire_pin_on(conn, scope.binding, pin)", "expire_pin_on(other, scope.binding, pin)"),
-        ("pins", "_renew_live_pin(conn, pin, page=page)", "_renew_live_pin(other, pin, page=page)"),
+        (
+            "pins",
+            "_renew_live_pin(conn, pin, page=page, contiguous=contiguous)",
+            "_renew_live_pin(other, pin, page=page, contiguous=contiguous)",
+        ),
         ("store", "renew_staging_on(conn, self.binding, self.authority)", "renew_staging_on(other, self.binding, self.authority)"),
         ("inheritance", "renew_staging_on(conn, binding, stage)", "renew_staging_on(other, binding, stage)"),
         ("cleanup", "return min(limit, _PAGE)", "return limit"),

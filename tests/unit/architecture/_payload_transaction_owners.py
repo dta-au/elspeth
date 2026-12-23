@@ -303,7 +303,7 @@ _RENEWALS: dict[str, tuple[str, tuple[str, ...]]] = {
     "inheritance._members_on": ("17fc61d22e590af328e9c38e", ("authority.renew_staging_on",)),
     "pins._require_share_use": ("19ac37fa1ed6aa1a09a6de07", ("pins._renew_live_pin",)),
     "pins.require_source_pin_on": ("9638140ac4a71552cb8c8c3f", ("pins._renew_live_pin",)),
-    "pins.require_source_pin_page_on": ("79317616bcbc2a7f98a51088", ("pins._renew_live_pin",)),
+    "pins.require_source_pin_page_on": ("82f92e50dffc9abea014f168", ("pins._renew_live_pin",)),
     "store.LedgerStore._authorize": ("b79811842d6b285cc1713fe9", ("authority.renew_staging_on",)),
 }
 

@@ -1173,21 +1173,13 @@ def _lost(sealed: SealedAttempt) -> PayloadAttemptError:
     )
 
 
-def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = False) -> bool:
-    """Prove an inline seal outside a transaction with one read. False leaves a two-phase seal to its own check.
-
-    After a read under a seal that no row backs yet, the only question is whether the bytes read were the
-    staged file, which needs no statement.
-    """
+def check_hold(store: LedgerStore, sealed: SealedAttempt) -> bool:
+    """Prove an inline seal outside a transaction with one read. False leaves a two-phase seal to its own check."""
     entry = store.staging.find(sealed.attempt_id)
     if entry is None:
         return False
     if entry.sealed != sealed or sealed.authority != store.authority:
         raise PayloadAttemptError("No matching live payload seal")
-    if after_read and not entry.registered and entry.pending is None:
-        if not _current(store, entry, deadline=_budget(store)):
-            raise _lost(sealed)
-        return True
     # Only a read that began after the registering transaction ended can say how it ended.
     decidable = entry.registered or entry.undecided
     view = _outside(store, [member.sha256 for member in sealed.members], [sealed.attempt_id])

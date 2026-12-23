@@ -479,7 +479,9 @@ def _check_source(conn: Connection, binding: PayloadBinding, source: HolderKey, 
     _check_protection(conn, binding, source, members)
 
 
-def _recorded(conn: Connection, pin: UsePin, *, require_unreleased: bool, page: tuple[PinMember, ...] | None = None) -> datetime | None:
+def _recorded(
+    conn: Connection, pin: UsePin, *, require_unreleased: bool, page: tuple[PinMember, ...] | None = None, contiguous: bool = True
+) -> datetime | None:
     """Return the present end of exactly this pin, or nothing.
 
     ``pin`` names the end it was issued with. Its owner may have moved the
@@ -509,7 +511,10 @@ def _recorded(conn: Connection, pin: UsePin, *, require_unreleased: bool, page: 
         .where(m.pin_id == pin.pin_id, m.namespace == pin.namespace)
         .order_by(m.sha256)
     )
-    if page is not None:
+    if page is not None and not contiguous:
+        # Single uses in any order of the pin. Each must be recorded, which proves nothing about the rest.
+        statement = statement.where(m.sha256.in_([member.sha256 for member in page])).limit(len(page) + 1)
+    elif page is not None:
         start = bisect_left(pin.members, page[0].sha256, key=lambda member: member.sha256)
         end = start + len(page)
         if pin.members[start:end] != page:
@@ -673,7 +678,7 @@ def _check_pin_identity(binding: PayloadBinding, pin: UsePin) -> None:
 
 
 def _renew_live_pin(
-    conn: Connection, pin: UsePin, *, page: tuple[PinMember, ...] | None = None, latest: datetime | None = None
+    conn: Connection, pin: UsePin, *, page: tuple[PinMember, ...] | None = None, contiguous: bool = True, latest: datetime | None = None
 ) -> datetime:
     """Recheck a pin, and start its time again in the transaction of its owner's progress.
 
@@ -683,7 +688,7 @@ def _renew_live_pin(
     end again under the same lock of the source holder, which the caller has
     taken. A released pin stays released.
     """
-    end = _recorded(conn, pin, require_unreleased=True, page=page)
+    end = _recorded(conn, pin, require_unreleased=True, page=page, contiguous=contiguous)
     period = pin.expires_at - pin.issued_at
     now = read_landscape_decision_time(conn)
     if end is None:
@@ -719,9 +724,12 @@ def _require_source_owner(conn: Connection, binding: PayloadBinding, pin: UsePin
 
 
 def require_source_pin_page_on(
-    conn: Connection, binding: PayloadBinding, pin: UsePin, *, owner_id: str, page: tuple[PinMember, ...]
+    conn: Connection, binding: PayloadBinding, pin: UsePin, *, owner_id: str, page: tuple[PinMember, ...], contiguous: bool = True
 ) -> None:
-    """Authorize one contiguous copy page under the original immutable manifest, and renew the pin.
+    """Authorize one copy page under the original immutable manifest, and renew the pin.
+
+    A page of a copy is contiguous, so that a member between two pages cannot
+    be left out. A page of single uses is not, and says so.
 
     This proves no other member. Completion and RUN admission still require
     the entire pin, including all live claims and the exact member count.
@@ -730,7 +738,7 @@ def require_source_pin_page_on(
     if type(page) is not tuple or not 1 <= len(page) <= _PAGE:
         raise PayloadPinError("Expected one bounded source page")
     _check_source(conn, binding, pin.holder, page)
-    _renew_live_pin(conn, pin, page=page)
+    _renew_live_pin(conn, pin, page=page, contiguous=contiguous)
 
 
 def require_source_pin_on(conn: Connection, binding: PayloadBinding, pin: UsePin, *, owner_id: str) -> None:

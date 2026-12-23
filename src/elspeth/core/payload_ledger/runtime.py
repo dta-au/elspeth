@@ -8,14 +8,15 @@ on its own connection and can match that same receipt after a lost reply.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from itertools import batched
 from pathlib import Path
-from threading import RLock
+from threading import RLock, local
 from uuid import uuid4
 
 from sqlalchemy import Connection, select
@@ -34,6 +35,7 @@ from elspeth.contracts.payload_identity import (
     PayloadPublicationError,
     PayloadRunMode,
     PayloadUnregisteredError,
+    PinMember,
     UsePin,
     _check_digest,
     _check_version,
@@ -65,7 +67,7 @@ from elspeth.core.payload_ledger.attempts import require_holder_attempt_disposit
 from elspeth.core.payload_ledger.authority import require_authority_on, reserve_holder_on, retire_staging_on
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import durable_transaction
-from elspeth.core.payload_ledger.inherited_roles import inherited_incarnation_on, source_roles_on
+from elspeth.core.payload_ledger.inherited_roles import inherited_members_on, source_roles_on
 from elspeth.core.payload_ledger.liveness import _verify_identity
 from elspeth.core.payload_ledger.pins import lock_source_and_target_on, require_source_pin_on, require_source_pin_page_on
 from elspeth.core.payload_ledger.protection import has_live_sources_on
@@ -83,6 +85,9 @@ from elspeth.core.payload_ledger.publication import (
     require_prior_publication_page_on,
 )
 from elspeth.core.payload_ledger.store import LedgerStore
+
+# One statement or transaction names at most this many payloads.
+_ROLE_PAGE = 100
 
 # A peer can replace the same digest once per writer while a local file
 # is being verified. Charge each reopen against one absolute time budget.
@@ -192,6 +197,17 @@ class _Receipts:
         key = association.field_name, association.sha256
         if key not in self.roles or association.critical:
             self.roles[key] = association
+
+
+class _Reads(local):
+    """What the current thread has read in an open page and not yet checked."""
+
+    page: dict[str, SealedAttempt] | None = None
+
+
+def _pinned(pin: UsePin, ref: str) -> PinMember | None:
+    index = bisect_left(pin.members, ref, key=lambda item: item.sha256)
+    return pin.members[index] if index < len(pin.members) and pin.members[index].sha256 == ref else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +374,7 @@ class RunPayloadStore:
     _source_pin: UsePin | None = None
     dependencies: PayloadDependencyPlan | None = field(default=None, kw_only=True)
     _receipts: _Receipts = field(default_factory=_Receipts, kw_only=True, repr=False)
+    _reads: _Reads = field(default_factory=_Reads, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -451,18 +468,7 @@ class RunPayloadStore:
                 raise PayloadNotFoundError(key)
         raise PayloadAuthorityError("No verified payload hold for this RUN")
 
-    def _check_pin(self, pin: UsePin, deadline: float, *, key: str | None = None) -> None:
-        if key is not None:
-            # A newly supplied staging input need not belong to the source.
-            index = bisect_left(pin.members, key, key=lambda item: item.sha256)
-            if index == len(pin.members) or pin.members[index].sha256 != key:
-                return
-            with _transaction(self.db, self._policy.limits, deadline) as conn:
-                # Preflight may read every payload of a large source. Each read keeps both the pin and the reservation.
-                lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
-                self._ledger._authorize(conn)
-                require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=(pin.members[index],))
-            return
+    def _check_pin(self, pin: UsePin, deadline: float) -> None:
         with _transaction(self.db, self._policy.limits, deadline) as conn:
             lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
             self._ledger._authorize(conn)
@@ -470,72 +476,124 @@ class RunPayloadStore:
 
     def require_inherited(self, ref: str, *, source_run_id: str, field_name: str) -> None:
         """Validate one exact inherited role and hold it under the current caller."""
+        self.require_inherited_roles({(ref, field_name)}, source_run_id=source_run_id)
+
+    def require_inherited_roles(self, roles: Collection[tuple[str, str]], *, source_run_id: str) -> None:
+        """Validate exact inherited roles, digest and field name, and hold them under the current caller."""
         require_no_active_transaction(self.db.engine)
         _validate_id(source_run_id, 64)
-        _check_digest(ref)
-        _validate_id(field_name, 512)
+        for ref, field_name in roles:
+            _check_digest(ref)
+            _validate_id(field_name, 512)
+        for page in batched(sorted(set(roles)), _ROLE_PAGE, strict=False):
+            self._require_inherited_page(frozenset(page), source_run_id)
+
+    def _require_inherited_page(self, roles: frozenset[tuple[str, str]], source_run_id: str) -> None:
+        refs = sorted({ref for ref, _ in roles})
         deadline = self._policy.deadline()
         pin = self._source_pin
         with _transaction(self.db, self._policy.limits, deadline) as conn:
             if pin is not None:
-                index = bisect_left(pin.members, ref, key=lambda item: item.sha256)
-                if pin.holder.holder_id != source_run_id or index == len(pin.members) or pin.members[index].sha256 != ref:
+                members = tuple(member for ref in refs if (member := _pinned(pin, ref)) is not None)
+                if pin.holder.holder_id != source_run_id or len(members) != len(refs):
                     raise PayloadAuthorityError("Expected an inherited member from this source")
-                member = pin.members[index]
                 lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
                 self._ledger._authorize(conn)
-                require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=(member,))
-                if not any(role.field_name == field_name for role in source_roles_on(conn, pin, (member,))):
+                require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=members, contiguous=False)
+                if not roles <= {(role.sha256, role.field_name) for role in source_roles_on(conn, pin, members)}:
                     raise PayloadAuthorityError("Missing inherited role from this source")
-                incarnation = member.incarnation
+                held: dict[str, tuple[int, str | None]] = {member.sha256: (member.incarnation, None) for member in members}
             else:
                 self._active_only()
                 self._ledger._authorize(conn)
-                incarnation = inherited_incarnation_on(
-                    conn, self.binding, self.authority, ref=ref, source_run_id=source_run_id, field_name=field_name
-                )
+                held = {**inherited_members_on(conn, self.binding, self.authority, roles=roles, source_run_id=source_run_id)}
         with self._receipts.lock:
-            if pin is not None and (field_name, ref) not in self._receipts.roles:
+            if pin is not None and any((field_name, ref) not in self._receipts.roles for ref, field_name in roles):
                 raise PayloadAuthorityError("Role is absent from staging")
-        self._hold_incarnation(ref, incarnation, deadline)
+        self._hold_incarnations(held, deadline)
 
     def require_current(self, ref: str, *, incarnation: int) -> None:
         """Hold the exact member of a publication independently checked by its owner."""
         require_no_active_transaction(self.db.engine)
         self._active_only()
         _check_version(ref, incarnation)
-        self._hold_incarnation(ref, incarnation, self._policy.deadline())
+        self._hold_incarnations({ref: (incarnation, None)}, self._policy.deadline())
 
-    def _hold_incarnation(self, ref: str, incarnation: int, deadline: float) -> None:
+    def _hold_incarnations(self, held: Mapping[str, tuple[int, str | None]], deadline: float) -> None:
+        """Hold exact incarnations. An attempt is named when the caller has just read its live claim under this authority."""
         with self._receipts.lock:
-            cold = ref not in self._receipts.by_digest
-            if cold:
-                # A new leader must acquire its own fresh attempt, even for
-                # an independently protected, already published dependency.
-                self._active_only()
-                sealed = self._ledger.adopt(ref, deadline=deadline, deferred=True)
-            else:
-                sealed = self._receipts.by_digest[ref]
-                self._ledger._check_hold(sealed)
-            if not any(m.sha256 == ref and m.incarnation == incarnation for m in sealed.members):
-                raise PayloadAuthorityError("Held receipt differs from the published incarnation")
-            if cold:
-                self._receipts.remember(sealed)
+            unproven: list[SealedAttempt] = []
+            for ref, (incarnation, proven) in held.items():
+                cold = ref not in self._receipts.by_digest
+                if cold:
+                    # A new leader must acquire its own fresh attempt, even for
+                    # an independently protected, already published dependency.
+                    self._active_only()
+                    sealed = self._ledger.adopt(ref, deadline=deadline, deferred=True)
+                else:
+                    sealed = self._receipts.by_digest[ref]
+                    if sealed.attempt_id != proven:
+                        unproven.append(sealed)
+                if not any(m.sha256 == ref and m.incarnation == incarnation for m in sealed.members):
+                    raise PayloadAuthorityError("Held receipt differs from the published incarnation")
+                if cold:
+                    self._receipts.remember(sealed)
+            self._ledger.check_holds(unproven)
 
     def _read(self, key: str, max_bytes: int | None) -> bytes | None:
         require_no_active_transaction(self.db.engine)
         _check_digest(key)
-        deadline = self._policy.deadline()
         with self._receipts.lock:
             if key not in self._receipts.by_digest:
                 self._unheld(key)
             sealed = self._receipts.by_digest[key]
-        if self._source_pin is not None:
-            self._check_pin(self._source_pin, deadline, key=key)
-        content = self._ledger.read_held(sealed, key, max_bytes=max_bytes)
-        if self._source_pin is not None:
-            self._check_pin(self._source_pin, deadline, key=key)
+        page = self._reads.page
+        try:
+            content = self._ledger.read_held(sealed, key, max_bytes=max_bytes, checked_later=page is not None)
+        except (PayloadLedgerError, IntegrityError):
+            # As in the ledger's own read, the reason of a failure is only known once the holds are checked.
+            self._check_reads({key: sealed}, held=True)
+            raise
+        if page is None:
+            self._check_reads({key: sealed}, held=True)
+        else:
+            page[key] = sealed
+            if len(page) == _ROLE_PAGE:
+                self._check_reads(page)
+                page.clear()
         return content
+
+    def _check_reads(self, reads: Mapping[str, SealedAttempt], *, held: bool = False) -> None:
+        """Prove that content which was read is still held. ``held`` says that the ledger has checked the seals."""
+        if not held:
+            self._ledger.check_holds(reads.values())
+        pin = self._source_pin
+        members = () if pin is None else tuple(member for key in sorted(reads) if (member := _pinned(pin, key)) is not None)
+        if pin is None or not members:
+            # A newly supplied staging input need not belong to the source.
+            return
+        with _transaction(self.db, self._policy.limits, self._policy.deadline()) as conn:
+            # Preflight may read every payload of a large source. Each page keeps both the pin and the reservation.
+            lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
+            self._ledger._authorize(conn)
+            require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=members, contiguous=False)
+
+    @contextmanager
+    def reading_page(self) -> Iterator[None]:
+        """Check the holds of everything that this thread reads inside once for each page, at the latest at the end.
+
+        The caller must not act on what it read before the block has ended.
+        Content that was given up meanwhile ends the block with a refusal.
+        """
+        if self._reads.page is not None:
+            raise PayloadAuthorityError("A page of payload reads is already open")
+        page = self._reads.page = {}
+        try:
+            yield
+            if page:
+                self._check_reads(page)
+        finally:
+            self._reads.page = None
 
     def retrieve(self, content_hash: str) -> bytes:
         content = self._read(content_hash, None)

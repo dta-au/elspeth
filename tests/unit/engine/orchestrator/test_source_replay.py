@@ -88,6 +88,7 @@ def _source_audit(
         row_id="row-1",
         source_node_id="source-old",
         source_row_index=5,
+        source_data_ref=None,
         source_data_hash=stable_hash(payload),
         source_contract_json=checkpoint_dumps(contract.to_checkpoint_format()),
     )

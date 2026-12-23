@@ -1112,7 +1112,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunPayloadStore.resume", "returns", "RunPayloadStore"),
         ("RunPayloadStore.store", "store", "self.store_as(content, field_name='preflight', critical=True)"),
         ("RunPayloadStore.store_as", "store", "self.retrieve(key)"),
-        ("RunPayloadStore._read", "store", "self._ledger.read_held(sealed, key, max_bytes=max_bytes)"),
         ("RunPayloadStore.exists", "store", "self.retrieve(content_hash)"),
         ("RunPayloadStore.for_operation", "returns", "RunPayloadStore"),
         (
@@ -1183,6 +1182,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ),
         ("RunPayloadContext.inherit", "construct", "RunPayloadContext(copied, self._request_id)"),
         ("RunPayloadContext.inherit", "returns", "RunPayloadContext"),
+        ("RunPayloadStore._read", "store", "self._ledger.read_held(sealed, key, max_bytes=max_bytes, checked_later=page is not None)"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),
     ),
@@ -1259,8 +1259,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_require_declaration", "construct value", "isinstance(store, RunPayloadStore)"),
         ("_pdf_outputs", "construct value", "isinstance(store, RunPayloadStore)"),
         ("collect_source_payload_refs", "construct value", "isinstance(source_store, RunPayloadStore)"),
-        ("collect_source_payload_refs", "construct value", "isinstance(source_store, RunPayloadStore)"),
-        ("collect_source_payload_refs", "store", "source_store.retrieve(token.token_data_ref)"),
         ("collect_source_payload_refs", "store", "source_store.retrieve(ref)"),
         ("SourceBoundPayloadStore.retrieve", "store", "self._source_store.retrieve(content_hash)"),
         ("SourceBoundPayloadStore.retrieve", "store", "self._current_store.retrieve(content_hash)"),
@@ -1276,6 +1274,16 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_source_refusals", "construct value", "store: RunPayloadStore"),
         ("SourceRefusals.__init__", "construct value", "store: RunPayloadStore"),
         ("source_refusals", "construct value", "isinstance(store, RunPayloadStore)"),
+        ("require_published_refs", "construct value", "store: RunPayloadStore"),
+        ("source_page", "construct value", "isinstance(store, RunPayloadStore)"),
+        (
+            "collect_source_payload_refs",
+            "store",
+            "source_store.retrieve(_audited_ref(token.token_data_ref, location='tokens.token_data_ref'))",
+        ),
+        ("_refused_by_source", "construct value", "store: RunPayloadStore"),
+        ("_Declarations.match", "construct value", "isinstance(self._store, RunPayloadStore)"),
+        ("_Declarations.require_held", "construct value", "isinstance(self._store, RunPayloadStore)"),
     ),
     # Files that no ledger row accounts for. Canonical names take the reconcile route.
     "core/payload_ledger/leftovers.py": (
@@ -1357,10 +1365,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "engine/orchestrator/call_mode_session.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
-        ("AuditedCallModeSession._archived_request", "alias", "store = self._factory.payload_store"),
-        ("AuditedCallModeSession._archived_request", "construct value", "isinstance(store, RunPayloadStore)"),
-        ("AuditedCallModeSession._archived_response", "alias", "store = self._factory.payload_store"),
-        ("AuditedCallModeSession._archived_response", "construct value", "isinstance(store, RunPayloadStore)"),
         ("AuditedCallModeSession._require_source_policy_operation", "alias", "store = self._factory.payload_store"),
         ("AuditedCallModeSession._require_source_policy_operation", "construct value", "isinstance(store, RunPayloadStore)"),
         (
@@ -1368,6 +1372,10 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "store",
             "store.retrieve_bounded(operation.input_data_ref, max_bytes=4096)",
         ),
+        ("AuditedCallModeSession._require_call_payload", "alias", "store = self._factory.payload_store"),
+        ("AuditedCallModeSession._require_call_payload", "construct value", "isinstance(store, RunPayloadStore)"),
+        ("AuditedCallModeSession._preflight_source_calls", "alias", "store = self._factory.payload_store"),
+        ("AuditedCallModeSession._preflight_source_calls", "construct value", "isinstance(store, RunPayloadStore)"),
     ),
     "engine/orchestrator/cleanup.py": (("_trusted_source_codes", "filesystem", "path.open('rb')"),),
     "engine/orchestrator/core.py": (
@@ -1594,7 +1602,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
         ("_quarantine_details", "construct value", "isinstance(source_store, RunPayloadStore)"),
         ("_quarantine_details", "store", "factory.payload_store.retrieve(event.reason_ref)"),
-        ("prepare_audited_sources", "construct value", "isinstance(source_store, RunPayloadStore)"),
     ),
     "engine/orchestrator/source_snapshot.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),

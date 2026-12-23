@@ -23169,17 +23169,21 @@ _PREPARATION_TRANSACTIONS = {
         "read_only_connection",
         "d1e870bf8c01c4979266df893d98249ca3ed3695aa1ccf5553d367a69e5f0f97",
     ),
-    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.check_holds"): (
         "read_only_connection",
-        "58230de3ce3e037ff6d067acb68466e2a14e08edd1b5060e6a83f1d99ba3256c",
+        "ed14fd97a0a7a3cf66c6e117c01f784890b7005ecb9fc134450abab528651d4a",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
         "_transaction",
         "9e0e159dc53f4059464ffca939fe06abf6abea513f2dee95a45a22a62c463c40",
     ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_reads"): (
+        "_transaction",
+        "ea046cc9b4f3e2a58a4891a13efdb847059e62b2d4b29c3ad68b31b9e01aa306",
+    ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_pin"): (
         "_transaction",
-        "54a23c9a08f80c3482999b15a834d79d44136fb2c146e2006064576b70aaa4e1",
+        "48443f3d65671c6f4b9480751185cc4ce593529f0ff779213f8e82ca9e1e235f",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
         "durable_phase",

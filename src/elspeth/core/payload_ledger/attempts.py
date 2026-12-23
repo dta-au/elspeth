@@ -364,9 +364,19 @@ def _coverage_on(
 
 def matches_attempt_on(conn: Connection, binding: PayloadBinding, handle: PendingAttempt | SealedAttempt) -> bool:
     """Read back an exact commit without granting fresh permission to use it."""
-    if not isinstance(handle, (PendingAttempt, SealedAttempt)) or not isinstance(binding, PayloadBinding):
-        raise PayloadAttemptError("Expected an attempt and its payload binding")
-    key = handle.authority.holder
+    return matches_attempts_on(conn, binding, (handle,))
+
+
+def matches_attempts_on(conn: Connection, binding: PayloadBinding, handles: Sequence[PendingAttempt | SealedAttempt]) -> bool:
+    """Read back a bounded page of distinct attempts of one holder, all of them or none."""
+    if (
+        not handles
+        or any(not isinstance(handle, (PendingAttempt, SealedAttempt)) for handle in handles)
+        or not isinstance(binding, PayloadBinding)
+    ):
+        raise PayloadAttemptError("Expected attempts and their payload binding")
+    authority = handles[0].authority
+    key = authority.holder
     h, n = holders.c, namespaces.c
     bound = (
         select(h.reservation_id)
@@ -380,13 +390,13 @@ def matches_attempt_on(conn: Connection, binding: PayloadBinding, handle: Pendin
             h.kind == key.kind,
             h.holder_id == key.holder_id,
             h.generation == key.generation,
-            h.reservation_id == handle.authority.reservation_id,
+            h.reservation_id == authority.reservation_id,
         )
     )
     if not conn.scalar(select(bound.exists())):
         return False
     try:
-        _member_evidence_on(conn, binding, handle, lock=False, check_publication=False)
+        _attempts_evidence_on(conn, binding, handles, lock=False, check_publication=False)
     except PayloadAttemptError:
         return False
     return True

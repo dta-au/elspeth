@@ -27,7 +27,7 @@ _HELD = {
     ("core/payload_ledger/grants.py", "ShareGrants.remint"): {"hold"},
     ("core/payload_ledger/plugin_access.py", "PluginPayloadStore.retrieve"): {"_hold"},
     ("core/payload_ledger/plugin_access.py", "PluginPayloadStore.retrieve_bounded"): {"_hold"},
-    ("core/replay_payload_store.py", "collect_source_payload_refs"): {"require_published_ref", "_require_declaration"},
+    ("core/replay_payload_store.py", "collect_source_payload_refs"): {"source_page", "require_held"},
     ("engine/executors/sink_disposition_reason.py", "resolve_sink_disposition_reason"): {"hold_routing_reason"},
     ("engine/executors/sink_effects.py", "SinkEffectCoordinator._hydrate_member"): {"hold_sink_member"},
     ("engine/orchestrator/call_mode_session.py", "AuditedCallModeSession._require_source_policy_operation"): {
