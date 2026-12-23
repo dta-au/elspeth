@@ -1151,6 +1151,14 @@ def _budget(store: LedgerStore) -> float:
     return monotonic() + store.limits.statement_timeout_ms / 1000
 
 
+def _lost(sealed: SealedAttempt) -> PayloadAttemptError:
+    names = ", ".join(member.sha256 for member in sealed.members)
+    return PayloadAttemptError(
+        f"No matching live payload seal. A file or its record was removed or changed after this run stored it (payload {names}). "
+        "Resume the run, or start it again if it cannot be resumed; it then stores the content again"
+    )
+
+
 def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = False) -> bool:
     """Prove an inline seal outside a transaction with one read. False leaves a two-phase seal to its own check.
 
@@ -1164,7 +1172,7 @@ def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = 
         raise PayloadAttemptError("No matching live payload seal")
     if after_read and not entry.registered and entry.pending is None:
         if not _current(store, entry, deadline=_budget(store)):
-            raise PayloadAttemptError("No matching live payload seal")
+            raise _lost(sealed)
         return True
     # Only a read that began after the registering transaction ended can say how it ended.
     decidable = entry.registered or entry.undecided
@@ -1172,8 +1180,10 @@ def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = 
     if decidable:
         _decide(entry, view)
     backed = all(map(view.backs, sealed.members)) if entry.registered else _current(store, entry, deadline=_budget(store))
-    if not view.first.current or not backed:
+    if not view.first.current:
         raise PayloadAttemptError("No matching live payload seal")
+    if not backed:
+        raise _lost(sealed)
     return True
 
 

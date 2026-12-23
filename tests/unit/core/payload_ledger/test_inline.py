@@ -1453,7 +1453,7 @@ class InlineCases:
         with pytest.raises(inline.PayloadRegistrationRace), _leading(store, token) as conn:
             publication.publish_on(conn)
         assert _attempts(ledger_db) == before
-        with pytest.raises(PayloadAttemptError):
+        with pytest.raises(PayloadAttemptError, match=f"removed or changed after this run stored it .payload {ref}"):
             _prepare(store, ref, "two")
 
     @pytest.mark.parametrize("route", ["inline", "two-phase"])
