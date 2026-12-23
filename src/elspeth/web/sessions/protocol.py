@@ -3645,6 +3645,15 @@ class SessionServiceProtocol(Protocol):
         self, *, session_operation_context: SessionOperationContext, operation: ChargeableOperation
     ) -> ChargeableAdmissionDecision: ...
 
+    async def unsettled_run_token_usage(
+        self,
+        *,
+        session_operation_context: SessionOperationContext,
+        run_id: UUID,
+        entries: tuple[TokenUsageEntry, ...],
+    ) -> tuple[TokenUsageEntry, ...]:
+        """Check a run's complete LLM call list against the ledger; return the calls still to be charged."""
+
     async def record_token_usage(
         self,
         *,
@@ -3653,7 +3662,7 @@ class SessionServiceProtocol(Protocol):
         run_id: UUID | None,
         entries: tuple[TokenUsageEntry, ...],
     ) -> tuple[str, ...]:
-        """Charge auto-title (COMPOSE) or run (EXECUTE) provider calls to the session owner's token ledger."""
+        """Charge auto-title (COMPOSE) or one page of a run's (EXECUTE) provider calls to the session owner's token ledger."""
 
     async def begin_provider_attempt(
         self,

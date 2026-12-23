@@ -681,6 +681,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An interrupted run continues by itself when a credential or the fingerprint
   key was missing on the next server and is back. Until then the run waits, the
   server log says so once, and its user can cancel it.
+- A web run with thousands of LLM calls could finish its work and stay
+  `running`; the server then stopped and could not start again (measured at
+  6,000 calls, one millisecond from the database). Such a run now ends, and can
+  be resumed or recovered. Charging a call no longer gets slower as the run
+  gets longer.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.

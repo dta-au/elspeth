@@ -9,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
@@ -39,7 +40,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationKind,
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.quota_authority import TokenUsageEntry
+from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
@@ -904,12 +905,19 @@ class RunRecoveryCoordinator:
         """
         if observation.token_usage_entries:
             await run_sync_in_worker(lease.guard_external_effect)
-            await self._sessions.record_token_usage(
+            unsettled = await self._sessions.unsettled_run_token_usage(
                 session_operation_context=lease.context,
-                source="run",
                 run_id=run.id,
                 entries=observation.token_usage_entries,
             )
+            for page in batched(unsettled, RUN_TOKEN_USAGE_PAGE, strict=False):
+                await run_sync_in_worker(lease.guard_external_effect)
+                await self._sessions.record_token_usage(
+                    session_operation_context=lease.context,
+                    source="run",
+                    run_id=run.id,
+                    entries=page,
+                )
 
     async def _reconcile_or_transfer(
         self,

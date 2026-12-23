@@ -7,6 +7,7 @@ is the last step before the sink and for one that is not.
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import threading
 from multiprocessing.connection import Connection
@@ -92,6 +93,71 @@ _BRANCH_B = _mark("tail_b", "outer_b", "b_out", "b")
 _PLAIN = "outer_a: a_out, outer_b: b_out"
 _IDENTITY = "outer_a: outer_a, outer_b: b_out"
 
+# Two last closers of one kind, each with its own sink: document 1 belongs in `out`, document 2 in `second`.
+_TWO_SINKS = (
+    _BUFFERED.replace(
+        "\nsinks:\n",
+        """
+sinks:
+  second:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: {out_path}.second.jsonl
+      format: jsonl
+      schema: {{mode: observed}}
+""",
+    )
+    + """
+gates:
+  - name: which
+    input: fork_input
+    condition: "row['id'] == 1"
+    routes: {{"true": one, "false": two}}"""
+)
+
+
+_FORK_OF_TWO = """
+  - name: fork_NAME
+    input: NAME
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [NAME_a, NAME_b]"""
+_MERGE_OF_TWO = """
+  - name: merge_NAME
+    branches: {{NAME_a: NAME_a, NAME_b: NAME_b_out}}
+    policy: require_all
+    merge: nested
+    on_success: SINK"""
+_EXPLODE = """
+  - name: explode_NAME
+    plugin: json_explode
+    input: NAME
+    on_success: NAME_pages
+    on_error: discard
+    options:
+      array_field: items
+      output_field: item
+      schema: {{mode: observed}}"""
+_STITCH = """
+  - name: stitch_NAME
+    plugin: batch_stats
+    input: NAME_pages
+    on_success: SINK
+    options:
+      value_field: item
+      schema: {{mode: observed}}"""
+_PAGES = """
+  - name: pages_NAME
+    opener: explode_NAME
+    closer: stitch_NAME
+    policy: require_all"""
+
+
+def _for_both(entry: str) -> str:
+    return "".join(entry.replace("NAME", name).replace("SINK", sink) for name, sink in (("one", "out"), ("two", "second")))
+
+
 _SHAPES: dict[str, str] = {
     # The closer is the last step: its output is a sink.
     "last-coalesce": _FORK + "\ntransforms:" + _BRANCH_A + _BRANCH_B + _coalesce(_PLAIN),
@@ -108,6 +174,17 @@ _SHAPES: dict[str, str] = {
     "last-coalesce-after-a-collector": _nested_scope(late_sibling=True) + _OUTER_COALESCE_OVER_SCOPE,
     "last-collector": _scope(gated=False, on_success="out") + _INNER_SCOPE_DECLARED,
     "last-collector-gate-in-the-scope": _scope(gated=True, on_success="out") + _INNER_SCOPE_DECLARED,
+    "two-last-coalesces-two-sinks": (
+        _TWO_SINKS
+        + _for_both(_FORK_OF_TWO)
+        + "\ntransforms:"
+        + _for_both(_mark("tail_NAME", "NAME_b", "NAME_b_out", "b"))
+        + "\ncoalesce:"
+        + _for_both(_MERGE_OF_TWO)
+    ),
+    "two-last-collectors-two-sinks": (
+        _TWO_SINKS + "\ntransforms:" + _for_both(_EXPLODE) + "\ncollectors:" + _for_both(_STITCH) + "\nscopes:" + _for_both(_PAGES)
+    ),
     # One more step follows the closer.
     "coalesce-then-a-step": (
         _FORK
@@ -142,6 +219,14 @@ transforms:"""
     "expansion-over-the-width-limit": (_scope(gated=False, on_success="out") + _INNER_SCOPE_DECLARED + "\nmax_expand_group_width: 2\n"),
 }
 _FAILS_A_ROW = {"expansion-over-the-width-limit"}
+# What `out` and `second` must hold: a merged row's document id, a collector row's sum of its document's items.
+# A wrong sink is wrong with one worker too, so comparing the two runs cannot show it.
+_WRITES = {"two-last-coalesces-two-sinks": ([1], [2]), "two-last-collectors-two-sinks": ([3], [12])}
+
+
+def _written(sink_file: Path) -> list[int]:
+    rows = [json.loads(line) for line in sink_file.read_text().splitlines()]
+    return [row["sum"] if "sum" in row else next(iter(row.values()))["id"] for row in rows]
 
 
 def _pipeline(root: Path, shape: str) -> dict[str, Any]:
@@ -263,6 +348,8 @@ def test_a_follower_that_claims_every_ready_row_changes_nothing(tmp_path: Path, 
         assert exitcode == 0
         assert _status(env) == ending
         assert _signature(env, root) == expected
+        if shape in _WRITES:
+            assert (_written(root / "out.jsonl"), _written(root / "out.jsonl.second.jsonl")) == _WRITES[shape]
         # The leader claims a source row as it reads it, for the first buffer. Every later claim is the follower's.
         events = scheduler_events_table.c
         first_buffer = env["graph"].get_aggregation_id_map()[AggregationName("eof_buffer")]

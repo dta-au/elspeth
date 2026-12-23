@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -12,6 +11,7 @@ from elspeth.contracts.coordination import DEFAULT_ITEM_STALL_BUDGET_SECONDS
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.engine.item_stall import item_stall_seconds
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin
+from elspeth.plugins.infrastructure.batching.ports import NullOutputPort
 from elspeth.plugins.infrastructure.clients.retrieval.azure_search import LONGEST_TOKEN_REQUEST_SECONDS
 from elspeth.plugins.infrastructure.local_work import ASSUMED_SLOWEST_BYTES_PER_SECOND
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
@@ -77,7 +77,7 @@ def test_a_shipped_transform_states_its_call_as_soon_as_it_is_built(transform: A
     built = transform(transform.probe_config())
     assert 0 < built.longest_call_seconds < 100_000
     if issubclass(transform, BatchTransformRuntime):
-        built.connect_output(MagicMock(), max_pending=1)
+        built.connect_output(NullOutputPort(), max_pending=1)
         try:
             assert built.batch_wait_timeout == built.longest_call_seconds
         finally:
@@ -90,7 +90,7 @@ def test_a_batch_transform_cannot_wait_longer_than_it_states() -> None:
 
     with pytest.raises(FrameworkBugError, match="waits 3601 s for a row but states a longest call of 3600 s"):
         batch = _Unstated()
-        batch.init_batch_processing(max_pending=1, output=MagicMock(), batch_wait_timeout=3601.0)
+        batch.init_batch_processing(max_pending=1, output=NullOutputPort(), batch_wait_timeout=3601.0)
         batch.shutdown_batch_processing()  # Only reached when it was accepted: its threads would keep the test process alive.
 
 
