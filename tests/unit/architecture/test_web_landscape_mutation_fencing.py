@@ -1338,7 +1338,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 274
 # require_leader_fence_on, which calls verify_and_extend_leader_fence unless fenced_leader_transaction
 # holds it: 81ddac04… -> 29cfb50f…, 258 -> 259. Measured by scripts/fencing_inventory.py against an
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "cd8c39d61c11acf5dc3e039e0d0bd40dc4d44e68e3fa20f2cd348f145974d20d"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "fb881f9a5d1defe091446d4c7dc320aff56c114a6672b8269dc1dbf9d24e2fa9"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -18393,7 +18393,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # Four indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows, held rows and
     # losses that no leader replayed.
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "63b114c7a8452543ebdd4aad471e7676ca1575ff0a43081f9f258fab625d6444",
+    # node_states.claim_first_attempt joins _REQUIRED_COLUMNS. That one entry is the whole difference.
+    "src/elspeth/core/landscape/database.py": "66445f15f6fa49f74c4f8c7861040a2f5988952149daeec3507bbd599a48d00a",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
