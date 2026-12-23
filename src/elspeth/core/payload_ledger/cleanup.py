@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 
-from sqlalchemy import ColumnElement, Connection, select
+from sqlalchemy import ColumnElement, Connection, func, select
 
 from elspeth.contracts.payload_identity import (
     HolderKey,
@@ -178,8 +178,9 @@ def _expired_source_pins(conn: Connection, binding: PayloadBinding) -> tuple[Col
     )
 
 
-def source_pins_due_on(conn: Connection, binding: PayloadBinding) -> bool:
-    return bool(conn.scalar(select(select(pins.c.pin_id).where(*_expired_source_pins(conn, binding)).exists())))
+def source_pins_due_on(conn: Connection, binding: PayloadBinding) -> int:
+    """How many pins a purge would release now."""
+    return conn.scalar(select(func.count()).select_from(pins).where(*_expired_source_pins(conn, binding))) or 0
 
 
 def expire_source_pins(scope: ArbitrationScope, *, limit: int) -> int:

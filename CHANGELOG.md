@@ -671,6 +671,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   When it stands still, `purge` may release its hold on the source run after 5 minutes and that of the new run after 10
   minutes. A step that goes on after such a release ends, and the message gives the reason and the command to repeat.
 - `purge` also releases the hold on a source run that a replay or verify left behind when its process was ended.
+  `purge --dry-run` names how many such holds are due.
 - When a payload write meets another writer, the one-second limit on checking
   the payload file again starts at the first repeat, so the time of the first
   check does not count against it.

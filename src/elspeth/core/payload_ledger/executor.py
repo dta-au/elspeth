@@ -375,7 +375,7 @@ class _Batch:
             self.cursor = replace(self.cursor, retirement=None)
         with scope.transaction() as conn:
             if self.expired_source_pins == limit:
-                self.more |= cleanup.source_pins_due_on(conn, self.binding)
+                self.more |= cleanup.source_pins_due_on(conn, self.binding) > 0
             if self.expired_stages == limit:
                 self.more |= cleanup.staging_due_on(conn, self.binding)
             if self.reaped_attempts == limit:

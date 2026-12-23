@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -32,8 +32,9 @@ from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_pin_members_table as pin_members
 from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.payload_ledger import cleanup, publication
-from elspeth.core.payload_ledger.arbitration import arbitrate
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, arbitrate
 from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED, renew_staging_on, reserve_holder_on
+from elspeth.core.payload_ledger.discovery import PurgeCursor, preview_purge
 from elspeth.core.payload_ledger.grants import ShareGrants
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.liveness import LockMode
@@ -136,12 +137,29 @@ def _open_pins(db: LandscapeDB) -> tuple[int, int]:
         )
 
 
-def _clean(db: LandscapeDB, context: RunPayloadContext, clock: _Clock) -> tuple[int, int]:
+@contextmanager
+def _purging(db: LandscapeDB, context: RunPayloadContext, clock: _Clock) -> Iterator[ArbitrationScope]:
     patient = replace(limits(), lock_timeout_ms=5_000, statement_timeout_ms=10_000)
     with arbitrate(
         db, context.store.binding, LockMode.EXCLUSIVE, limits=patient, deadline=clock.process() + 10, owner_id="purger"
     ) as scope:
+        yield scope
+
+
+def _clean(db: LandscapeDB, context: RunPayloadContext, clock: _Clock) -> tuple[int, int]:
+    with _purging(db, context, clock) as scope:
         return cleanup.expire_source_pins(scope, limit=10), cleanup.expire_staging(scope, limit=10)
+
+
+def _clean_one(db: LandscapeDB, context: RunPayloadContext, clock: _Clock, hold: str) -> int:
+    """Only the step for one kind of hold. The writer that holds the namespace would stop the other step first."""
+    with _purging(db, context, clock) as scope:
+        return (cleanup.expire_source_pins if hold == "pin" else cleanup.expire_staging)(scope, limit=10)
+
+
+def _previewed(db: LandscapeDB, context: RunPayloadContext) -> int:
+    cutoff = datetime(2020, 1, 1, tzinfo=UTC)
+    return preview_purge(db, context.store.binding, cutoff=cutoff, cursor=PurgeCursor(), limit=10).expired_source_pins
 
 
 def _go_on(conn: Connection, context: RunPayloadContext, pin: UsePin, hold: str) -> None:
@@ -240,10 +258,14 @@ class AdoptionTimeCases:
         with _after_each_page(end), pytest.raises(KeyboardInterrupt):
             context.inherit(pin)
         clock.ahead += timedelta(minutes=4)
+        assert _previewed(ledger_db, context) == 0
         assert _clean(ledger_db, context, clock) == (0, 0)
         assert _open_pins(ledger_db) == (1, len(pin.members))
         clock.ahead += timedelta(minutes=2)
+        # The preview names what the purge then does.
+        assert _previewed(ledger_db, context) == 1
         assert _clean(ledger_db, context, clock) == (1, 0)
+        assert _previewed(ledger_db, context) == 0
         assert _open_pins(ledger_db) == (0, 0)
         # A process that was only suspended finds its pin gone, and the reason.
         with pytest.raises(PayloadPinError) as refused:
@@ -273,16 +295,16 @@ class AdoptionTimeCases:
         with _signalled(cleanup, step, nominated), _another_process(ledger_db) as other, ThreadPoolExecutor(1) as purger:
             with ledger_db.write_connection() as conn:
                 _go_on(conn, context, pin, hold)
-                cleaned = purger.submit(_clean, other, context, clock)
+                cleaned = purger.submit(_clean_one, other, context, clock, hold)
                 if conn.dialect.name == "postgresql":
                     assert nominated.wait(20)
                     _wait_until_blocked(ledger_db)
                 else:
                     # SQLite locks the whole database, so the purge waits before it reads the end again.
                     sleep(0.3)
-            pins_released, stages_expired = cleaned.result(timeout=60)
-        assert (pins_released if hold == "pin" else stages_expired) == 0
+            assert cleaned.result(timeout=60) == 0
         # The other hold had no owner that went on. It is released.
+        assert _clean(ledger_db, context, clock) == ((0, 1) if hold == "pin" else (1, 0))
         assert _open_pins(ledger_db) == ((1, 4) if hold == "pin" else (0, 0))
         assert _state(ledger_db) == (PayloadHolderState.RETIRED if hold == "pin" else PayloadHolderState.STAGING)
 
