@@ -578,10 +578,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   checkpoint. The settings and the stored form of a checkpoint do not
   change. A run now stores fewer checkpoints, and their numbers, which go on
   counting rows, have gaps.
+- An output write reads the origin of its rows, acquires their payloads and
+  locks their records in pages, not one row at a time. The order of the
+  locks and the checks of each row do not change.
 - A running pipeline registers each payload in the same transaction as the
   row or record that refers to it. On the pinned linear workload a row costs
-  164 statements and 20 commits on SQLite and 119 and 20 on PostgreSQL; on
-  the fork workload it costs 600 and 67 on SQLite and 433 and 67 on
+  142 statements and 15 commits on SQLite and 107 and 15 on PostgreSQL; on
+  the fork workload it costs 550 and 55 on SQLite and 407 and 55 on
   PostgreSQL. A row late in a long run costs what an early one does. A
   payload that the ledger holds for other runs only, as in a second run over
   the same data, takes one short transaction of its own when the run stores

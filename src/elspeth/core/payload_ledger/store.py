@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
 from time import monotonic
@@ -224,6 +225,17 @@ class LedgerStore:
                 # The refusal came before the claim, so nothing is held while waiting.
                 removals.wait_for_removal(self, tuple(contents), period=budget)
             deadline = monotonic() + budget
+
+    def acquire_each(self, contents: dict[str, bytes], *, deadline: Callable[[], float]) -> dict[str, SealedAttempt]:
+        """Acquire each payload as a deferred attempt of its own, as ``acquire`` does for one, but read the ledger by the page."""
+        require_no_active_transaction(self.db.engine)
+        if any(type(payload) is not bytes or hashlib.sha256(payload).hexdigest() != key for key, payload in contents.items()):
+            raise PayloadAttemptError("Expected immutable payload bytes under their own digests")
+        seals = inline.stage_each(self, contents, deadline=deadline)
+        return {
+            key: seals[key] if key in seals else self.acquire(payload, deadline=deadline(), deferred=True)
+            for key, payload in contents.items()
+        }
 
     def _acquire(self, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> SealedAttempt:
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())

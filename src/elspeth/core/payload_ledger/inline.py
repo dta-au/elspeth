@@ -32,6 +32,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
+from itertools import batched
 from random import uniform
 from threading import Lock, RLock
 from time import monotonic, sleep, time
@@ -886,15 +887,14 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
 
 def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> tuple[Staged, bool] | None:
     """One pass of ``stage``: the new entry, and whether a removal could still take one of its files."""
-    authority = store.authority
-    staging, binding = store.staging, store.binding
+    staging = store.staging
     keys = sorted(contents)
-    if not deferred or not authority.active_run or store.prepared_permit is not None or store.open_operation_id is not None:
+    if not deferred or not _can_stage(store):
         # The two-phase install replaces the file, which would change it under another writer's staged attempt.
         settle_naming(store, keys, deadline=deadline)
         return None
     # Looked up before the rows are read: a removal is recorded before its unlink, so the read shows why a name is absent.
-    present = {key for key in keys if os.path.lexists(f"{binding.root}/{key[:2]}/{key}")}
+    present = _present(store, keys)
     while True:
         earlier = staging.naming(keys)
         view = _outside(store, keys, [entry.sealed.attempt_id for entry in earlier])
@@ -921,6 +921,17 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
             # Retention is deciding one of these digests. The store waits for it and stages again.
             raise PayloadUnderRemovalError("Payload is under removal")
         break
+    return _place(store, contents, view, present, deadline=deadline)
+
+
+def _place(
+    store: LedgerStore, contents: dict[str, bytes | None], view: _View, present: set[str], *, deadline: float
+) -> tuple[Staged, bool] | None:
+    """Verify or install the files of one attempt whose digests ``view`` read, and remember it as staged.
+
+    ``present`` names the files that had a name before that read.
+    """
+    staging, keys = store.staging, sorted(contents)
     for key in keys:
         row = view.row(key)
         if row is None:
@@ -936,7 +947,7 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
     verified: list[VerifiedMember] = []
     unrecorded = False
     try:
-        with files._bound_root(binding, store._reopen(deadline)) as root_fd:
+        with files._bound_root(store.binding, store._reopen(deadline)) as root_fd:
             for key in keys:
                 row = view.row(key)
                 content = contents[key]
@@ -958,11 +969,63 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
                 verified.append(VerifiedMember(key, 1, _first_receipt(key), attempt_id=attempt_id, quarantine_ids=()))
     except _Unrecognised:
         return None
-    entry = Staged(SealedAttempt(authority, attempt_id, tuple(verified)), tuple(staged))
+    entry = Staged(SealedAttempt(store.authority, attempt_id, tuple(verified)), tuple(staged))
     staging.add(entry)
     # Nothing removes a digest that this RUN holds a registered claim on. Without one, retention can take a digest that
     # has a row, and the cleanup a file that it saw before this RUN did. It leaves a file that is written from here on.
-    return entry, unrecorded or not all(row.covered for row in view.rows.values())
+    return entry, unrecorded or not all(row.covered for key in keys if (row := view.row(key)) is not None)
+
+
+def _present(store: LedgerStore, keys: Sequence[str]) -> set[str]:
+    return {key for key in keys if os.path.lexists(f"{store.binding.root}/{key[:2]}/{key}")}
+
+
+def _can_stage(store: LedgerStore) -> bool:
+    """Whether an acquisition of this writer can be staged at all, or belongs to the two-phase protocol."""
+    return store.authority.active_run and store.prepared_permit is None and store.open_operation_id is None
+
+
+def stage_each(store: LedgerStore, contents: dict[str, bytes], *, deadline: Callable[[], float]) -> dict[str, SealedAttempt]:
+    """Stage each payload as an attempt of its own, with one read for a page of them.
+
+    An attempt is what ``stage`` gives for that payload alone. A payload this
+    leaves out is for ``stage`` to decide, which waits, registers an earlier
+    attempt first or names the refusal: one that retention is deciding, one
+    whose earlier attempt has no claim yet, and one whose file is not in the
+    usual shape. Each payload has a deadline of its own.
+    """
+    if not _can_stage(store):
+        return {}
+    staging = store.staging
+    seals: dict[str, SealedAttempt] = {}
+    for page in batched(sorted(contents), _READ_PAGE, strict=False):
+        # Looked up before the rows are read, for the reason given in ``_stage``.
+        present = _present(store, page)
+        earlier = staging.naming(list(page))
+        view = _outside(store, list(page), [entry.sealed.attempt_id for entry in earlier])
+        if not view.first.current or view.first.quarantined or view.removing:
+            continue
+        waiting: set[str] = set()
+        for entry in earlier:
+            if entry.undecided and view.claims(entry):
+                entry.registered, entry.pending = True, None
+            if not entry.registered:
+                waiting.update(member.sha256 for member in entry.members)
+        removable: list[Staged] = []
+        for key in page:
+            placed = None if key in waiting else _place(store, {key: contents[key]}, view, present, deadline=deadline())
+            if placed is not None:
+                entry, exposed = placed
+                seals[key] = entry.sealed
+                if exposed:
+                    removable.append(entry)
+        if removable and not _register_page(store, removable, deadline=deadline()):
+            # One of them was refused. Each starts again on its own, with its bytes at hand.
+            for entry in removable:
+                staging.discard(entry)
+                del seals[entry.sealed.members[0].sha256]
+        _make_room(store, deadline=deadline())
+    return seals
 
 
 def _make_room(store: LedgerStore, *, deadline: float) -> None:

@@ -631,6 +631,14 @@ class RunPayloadStore:
         self._receipts.remember(sealed)
         return JournalHold(self._ledger, sealed)
 
+    def journal_holds(self, contents: dict[str, bytes]) -> dict[str, JournalHold]:
+        """The hold of ``journal_hold`` for each of these supplied payloads, with one read of the ledger for a page of them."""
+        self._active_only()
+        seals = self._ledger.acquire_each(contents, deadline=self._policy.deadline)
+        for sealed in seals.values():
+            self._receipts.remember(sealed)
+        return {key: JournalHold(self._ledger, sealed) for key, sealed in seals.items()}
+
     def prepare(
         self,
         associations: tuple[PayloadAssociation, ...],

@@ -1734,6 +1734,86 @@ class InlineCases:
         (claim,) = [row for row in _all(ledger_db, payload_claims_table) if row.sha256 == theirs and row.holder_id == _RUN]
         assert claim.state == "SEALED" and claim.protection_ended_by is None
 
+    def test_a_page_of_payloads_is_staged_with_one_read_and_as_each_would_be_alone(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """An output write holds the payloads of all its rows. Each keeps an attempt of its own."""
+        store, token = _leader(ledger_db, tmp_path)
+        contents = {sha256(data).hexdigest(): data for data in (f"payload {index}".encode() for index in range(230))}
+        published, staged_before, theirs, leftover, *new = list(contents)
+        _publish(store, token, store.store(contents[published]))
+        first = _seal(store, store.store(contents[staged_before]))
+        assert staged(ledger_db, tmp_path, run_id="other").store.store(contents[theirs]) == theirs
+        assert _leftover(store.binding.root, contents[leftover]) == leftover
+        before = _attempts(ledger_db)
+        with (
+            patch.object(inline, "_outside", wraps=inline._outside) as reads,
+            patch.object(inline, "_settle", wraps=inline._settle) as transactions,
+            patch.object(LedgerStore, "acquire", autospec=True, side_effect=LedgerStore.acquire) as alone,
+        ):
+            holds = store.journal_holds(contents)
+        # A read for each page, and two more for the payload with an earlier attempt that no claim backs yet.
+        assert [len(call.args[1]) for call in reads.call_args_list if len(call.args[1]) > 1] == [100, 100, 30]
+        assert [call.args[1] for call in alone.call_args_list] == [contents[staged_before]]
+        seals = {key: hold.sealed for key, hold in holds.items()}
+        assert list(seals) == list(contents)
+        assert all([member.sha256 for member in sealed.members] == [key] for key, sealed in seals.items())
+        assert len({sealed.attempt_id for sealed in seals.values()}) == len(contents)
+        # A file that a removal could still take has its claim already. No other payload has.
+        assert _attempts(ledger_db) == before | {first.attempt_id, seals[theirs].attempt_id, seals[leftover].attempt_id}
+        assert sum(len(call.args[2]) for call in transactions.call_args_list) == 3
+        for key in (published, staged_before, theirs, leftover, new[0], new[-1]):
+            _publish(store, token, key, f"row-{key[:8]}")
+            assert _seal(store, key) == seals[key] and store.retrieve(key) == contents[key]
+
+    def test_a_page_whose_registration_is_refused_starts_again_one_by_one(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        contents = {sha256(data).hexdigest(): data for data in (b"one", b"two", b"three")}
+        exposed, gone, _new = contents
+        for key in (exposed, gone):
+            _leftover(store.binding.root, contents[key])
+        register = inline._register_page
+
+        def after_a_removal(ledger: LedgerStore, page: list[inline.Staged], *, deadline: float) -> bool:
+            _path(store, gone).unlink()
+            return register(ledger, page, deadline=deadline)
+
+        before = _attempts(ledger_db)
+        with patch.object(inline, "_register_page", after_a_removal):
+            seals = {key: hold.sealed for key, hold in store.journal_holds(contents).items()}
+        # The payload whose file was removed is written again, and nothing of the refused page is left behind.
+        assert _attempts(ledger_db) == before | {seals[exposed].attempt_id}
+        assert set(store._ledger.staging.entries) >= {sealed.attempt_id for sealed in seals.values()}
+        assert sum(entry.sealed.members[0].sha256 in contents for entry in store._ledger.staging.entries.values()) == 3
+        for key, data in contents.items():
+            _publish(store, token, key, f"row-{key[:8]}")
+            assert store.retrieve(key) == data
+
+    def test_a_page_after_a_takeover_gets_the_refusal_of_one_payload(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        expire_leader_seat(ledger_db, _RUN)
+        RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
+            run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=300, entry_point="resume", payload_binding=store.binding
+        )
+        before = _attempts(ledger_db)
+        with pytest.raises(RunLeadershipLostError) as alone:
+            store.store(b"one")
+        with pytest.raises(RunLeadershipLostError) as paged:
+            store.journal_holds({sha256(data).hexdigest(): data for data in (b"one", b"two")})
+        assert str(paged.value) == str(alone.value)
+        assert _attempts(ledger_db) == before and list(store._ledger.staging.entries) == []
+
+    def test_a_page_with_a_payload_under_removal_waits_for_it_as_one_payload_does(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        being_removed(ledger_db, store, b"two")
+        with pytest.raises(PayloadAttemptError) as refused:
+            store._ledger.acquire_each({sha256(data).hexdigest(): data for data in (b"one", b"two")}, deadline=lambda: monotonic() + 0.4)
+        assert refused.value.args == (REMOVAL_STOPPED,)
+
+    def test_a_page_accepts_only_bytes_under_their_own_digest(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        with pytest.raises(PayloadAttemptError, match="under their own digests"):
+            store.journal_holds({sha256(b"one").hexdigest(): b"one", sha256(b"three").hexdigest(): b"four"})
+        assert not _path(store, sha256(b"one").hexdigest()).exists()
+
     def test_the_map_is_bounded_and_a_dropped_seal_is_still_good(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)
         staging = store._ledger.staging
