@@ -188,10 +188,13 @@ def assess_tool(
     def ask(claim: ReviewedClaim, rule: ClaimRule, run: Run, cell: ProofCell) -> Shown:
         ground = Ground(snapshot, tool, by_surface[cell.surface] if cell.surface in by_surface else None)
         try:
-            return rule.check(run, cell, ground)
+            shown = rule.check(run, cell, ground)
         except AssertionError as error:
             place = f"{tool}/{run.ref.case_id}/{run.ref.variant_id}"
             raise ValueError(f"approved run contradicts {claim.id}: {place}: {'/'.join(cell.subject)[:120]}: {error}") from error
+        if shown is not None and cell.scenario is Scenario.DECIDED and claim.assertion_id in SHARED_RULES:
+            raise ValueError(f"a shared assertion cannot say what one tool decides: {tool}/{claim.id}: {cell.subject[-1]}")
+        return shown
 
     bindings: list[Binding] = []
     met: dict[ProofCell, set[str]] = defaultdict(set)

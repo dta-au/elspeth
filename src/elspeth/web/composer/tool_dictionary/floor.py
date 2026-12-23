@@ -58,6 +58,10 @@ NEVER_ABSENT = "never absent"
 NEVER_PRESENT = "never present"
 
 
+DECIDED_KEYS = frozenset({"affected_nodes", "applied_component", "post_call_hints", "validation_delta", "version"})
+"""The keys of the shared envelope whose value each tool decides. Their shape is shared, what they say is not."""
+
+
 class Presence(StrEnum):
     """Whether a position can be there, judged only where the object that holds it is there."""
 
@@ -72,7 +76,7 @@ class ResultLeaf:
 
     Each leaf keeps two cells. PRESENT needs a real value; null and an empty container are not one. ABSENT needs a run
     without it. Where the owner says that one of the two cannot happen, the cell stays and asks every executed run to
-    show that it did not.
+    show that it did not. A key in ``DECIDED_KEYS`` has a third cell, which asks what the tool puts there.
     """
 
     projection: str
@@ -187,6 +191,9 @@ def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple
         subject = (leaf.projection, *leaf.path)
         yield RequirementKind.RESULT, Scenario.PRESENT, (*subject, NEVER_PRESENT) if leaf.presence is Presence.NEVER else subject
         yield RequirementKind.RESULT, Scenario.ABSENT, (*subject, NEVER_ABSENT) if leaf.presence is Presence.ALWAYS else subject
+        if len(leaf.path) == 1 and leaf.path[0] in DECIDED_KEYS:
+            # Whether the key is there says nothing about its value, and the shared case cannot know it.
+            yield RequirementKind.RESULT, Scenario.DECIDED, subject
     named = {(leaf.projection, leaf.path) for leaf in facts.result_leaves}
     for envelope in facts.carried:
         if not envelope.projection or not envelope.paths or any((envelope.projection, path) in named for path in envelope.paths):

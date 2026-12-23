@@ -10,7 +10,7 @@ from typing import Any
 
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario
 from elspeth.web.composer.tools import get_expression_grammar
-from tests.unit.web.composer.tool_dictionary.claim_rules import ClaimRule, Facet, Ground, never_filled, result_rule
+from tests.unit.web.composer.tool_dictionary.claim_rules import LEFT_OUT, ClaimRule, Facet, Ground, decided, never_filled, result_rule
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
 from tests.unit.web.composer.tool_dictionary.test_grammar_meaning import (
     test_documented_builtin_signatures_and_types as check_functions,
@@ -35,10 +35,22 @@ def _true_of_the_language(text: str) -> bool:
 
 
 def _own_value(step: Step, path: tuple[str, ...], value: Any) -> None:
+    assert path[0] == "data", f"a read fills {path[0]}"
     text = value["grammar"] if path == ("data",) else value
     if path == ("data",):
         assert set(value) == {"grammar"}
     assert text == get_expression_grammar() and _true_of_the_language(text)
+
+
+def _nothing_but_the_reference(run: Run, step: Step) -> Mapping[str, Any]:
+    """The reference says nothing about the draft but which version it is."""
+    return {
+        "version": step.before["version"],
+        "affected_nodes": [],
+        "applied_component": LEFT_OUT,
+        "post_call_hints": LEFT_OUT,
+        "validation_delta": LEFT_OUT,
+    }
 
 
 def reference_is_taught(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
@@ -62,6 +74,7 @@ def reference_is_taught(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
 GRAMMAR_RULES: Mapping[str, ClaimRule] = MappingProxyType(
     {
         "reference_returned": ClaimRule(RequirementKind.RESULT, result_rule(_own_value)),
+        "read_decides_nothing": ClaimRule(RequirementKind.RESULT, decided(_nothing_but_the_reference)),
         "read_fills_no_change_keys": ClaimRule(
             RequirementKind.RESULT,
             never_filled("affected_nodes", "applied_component", "post_call_hints", "runtime_preflight", "validation_delta"),

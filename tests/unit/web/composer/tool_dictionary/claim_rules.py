@@ -22,7 +22,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, SurfaceCapability, SurfaceKey
-from elspeth.web.composer.tool_dictionary.floor import NEVER_ABSENT, NEVER_PRESENT, SurfaceFacts
+from elspeth.web.composer.tool_dictionary.floor import DECIDED_KEYS, NEVER_ABSENT, NEVER_PRESENT, SurfaceFacts
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario, SchemaDocument
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_paths
@@ -257,8 +257,6 @@ def _envelope_value(step: Step, path: tuple[str, ...], value: Any) -> None:
             old, new = ({(item.component, item.message) for item in entries} for entries in (before.errors, own.errors))
             assert {(item["component"], item["message"]) for item in value["new_errors"]} == new - old
             assert {(item["component"], item["message"]) for item in value["resolved_errors"]} == old - new
-    elif path == ("affected_nodes",):
-        assert type(value) is list
     elif path == ("state",):
         assert value["version"] == step.after["version"]
         assert CompositionState.from_dict(deep_thaw(step.after)).metadata.name == value["metadata"]["name"]
@@ -273,8 +271,11 @@ def _envelope_value(step: Step, path: tuple[str, ...], value: Any) -> None:
         raise AssertionError(f"no rule for {'/'.join(path)}")
 
 
+_OWN = frozenset({"data", "affected_nodes", "applied_component", "post_call_hints"})
+
+
 def result_rule(own_value: Callable[[Step, tuple[str, ...], Any], None]) -> Assertion:
-    """Check every position that a successful run fills. ``own_value`` holds the meaning of the tool's own data."""
+    """Check every position that a successful run fills. ``own_value`` holds the meaning of what the tool itself fills."""
 
     def check(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         if cell.scenario not in (Scenario.PRESENT, Scenario.ABSENT):
@@ -296,8 +297,57 @@ def result_rule(own_value: Callable[[Step, tuple[str, ...], Any], None]) -> Asse
                 elif cell.scenario is Scenario.ABSENT:
                     shown = Facet.SHOWN if value is _LOST or value is None else shown
                 elif value is not _LOST and value is not None and value not in ("", [], {}):
-                    own_value(step, path, value) if path[0] == "data" else _envelope_value(step, path, value)
+                    own_value(step, path, value) if path[0] in _OWN else _envelope_value(step, path, value)
                     shown = Facet.SHOWN
+        return shown
+
+    return check
+
+
+LEFT_OUT = "left out"
+NO_DIFFERENCE: Mapping[str, Any] = MappingProxyType({"new_errors": [], "resolved_errors": [], "new_warnings": [], "resolved_warnings": []})
+
+
+def _difference(product: Mapping[str, Any]) -> Any:
+    """What the call changed in the validation. The Python result holds the earlier validation, a wire the difference."""
+    if "validation_delta" not in product:
+        return LEFT_OUT
+    earlier, now = product["validation_delta"], product["validation"]
+    if "is_valid" not in earlier:
+        return earlier
+
+    def beyond(entries: list[Any], others: list[Any]) -> list[Any]:
+        known = {(item["component"], item["message"]) for item in others}
+        return [item for item in entries if (item["component"], item["message"]) not in known]
+
+    return {
+        "new_errors": beyond(now["errors"], earlier["errors"]),
+        "resolved_errors": beyond(earlier["errors"], now["errors"]),
+        "new_warnings": beyond(now["warnings"], earlier["warnings"]),
+        "resolved_warnings": beyond(earlier["warnings"], now["warnings"]),
+    }
+
+
+def decided(expected: Callable[[Run, Step], Mapping[str, Any]]) -> Assertion:
+    """Hold every envelope key that a tool decides to the value that the tool's own claim states for the call.
+
+    ``expected`` states all of these keys for each call that ran, and ``LEFT_OUT`` for one that must not be there.
+    """
+
+    def check(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+        if cell.scenario is not Scenario.DECIDED:
+            return None
+        projection, key = cell.subject
+        shown = None
+        for step in run.steps:
+            if not step.executed:
+                continue
+            stated = expected(run, step)
+            assert stated.keys() == DECIDED_KEYS, "the claim does not state every key that a tool decides"
+            product = step.product(projection)
+            value = _difference(product) if key == "validation_delta" else product[key] if key in product else LEFT_OUT
+            assert value == stated[key], f"{key} says {value}"
+            shown = Facet.SHOWN
         return shown
 
     return check

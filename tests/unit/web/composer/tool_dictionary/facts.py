@@ -103,6 +103,10 @@ def _presence(schema: dict[str, Any]) -> dict[_Path, Presence]:
                 raise ValueError(f"unsupported response schema: {ref}")
             found.update(walk(schema["$defs"][ref.removeprefix("#/$defs/")], active | {ref}))
         for key, child in node.get("properties", {}).items():
+            if key not in node.get("required", ()) and ("default" not in child or child["default"] is not None):
+                # A default of null reads as absent whether the answer writes it or leaves it out. Any other default
+                # would depend on the writer, and the schema alone could not say whether the position can be absent.
+                raise ValueError(f"unsupported response default: {key}")
             always = key in node.get("required", ()) and not nullable(child, frozenset())
             found[(key,)] = Presence.ALWAYS if always else Presence.OPTIONAL
             found.update({(key, *path): presence for path, presence in walk(child, active).items()})

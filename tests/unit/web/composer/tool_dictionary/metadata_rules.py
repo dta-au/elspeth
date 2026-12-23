@@ -10,11 +10,14 @@ from typing import Any
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario
 from tests.unit.web.composer.tool_dictionary.claim_rules import (
+    LEFT_OUT,
+    NO_DIFFERENCE,
     ClaimRule,
     Facet,
     Ground,
     Shown,
     argument_refusal,
+    decided,
     never_filled,
     result_rule,
     semantic,
@@ -85,12 +88,25 @@ def edits_metadata_only(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
 
 
 def _receipt(step: Step, path: tuple[str, ...], value: Any) -> None:
+    assert path[0] == "data", f"a metadata edit fills {path[0]}"
     changed = _changed(step)
     expected: dict[str, Any] = {"changed_fields": changed} if changed else {"changed_fields": [], "message": NOTHING_CHANGED}
     if path == ("data",):
         assert value == expected
     else:
         assert value == expected[path[1]]
+
+
+def _new_version_and_nothing_else(run: Run, step: Step) -> Mapping[str, Any]:
+    """An edit is a new version. It touches no step and changes nothing in the validation. A proposal edits nothing yet."""
+    staged = run.surface.lifecycle is Lifecycle.STAGE
+    return {
+        "version": step.before["version"] + (0 if staged else 1),
+        "affected_nodes": [],
+        "applied_component": LEFT_OUT,
+        "post_call_hints": LEFT_OUT,
+        "validation_delta": LEFT_OUT if staged else NO_DIFFERENCE,
+    }
 
 
 def no_runtime_check_outside_the_web(run: Run, cell: ProofCell, ground: Ground) -> Shown:
@@ -243,6 +259,7 @@ METADATA_RULES: Mapping[str, ClaimRule] = MappingProxyType(
         "metadata_refusal": ClaimRule(RequirementKind.REFUSAL, metadata_refusal),
         "edits_metadata_only": ClaimRule(RequirementKind.EFFECTS, edits_metadata_only),
         "metadata_receipt": ClaimRule(RequirementKind.RESULT, result_rule(_receipt)),
+        "metadata_decides": ClaimRule(RequirementKind.RESULT, decided(_new_version_and_nothing_else)),
         "metadata_never_fills": ClaimRule(
             RequirementKind.RESULT, never_filled("affected_nodes", "applied_component", "post_call_hints", "validation_guidance")
         ),

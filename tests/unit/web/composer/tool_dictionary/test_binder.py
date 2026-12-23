@@ -13,7 +13,7 @@ import pytest
 
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, eligibility_for
-from elspeth.web.composer.tool_dictionary.floor import Presence, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import DECIDED_KEYS, Presence, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     ClaimRef,
@@ -32,9 +32,9 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     ReviewedClaim,
 )
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
-from tests.unit.web.composer.tool_dictionary import carried_envelope, facts
+from tests.unit.web.composer.tool_dictionary import binder, carried_envelope, facts
 from tests.unit.web.composer.tool_dictionary.binder import RULES, check_claim_owner
-from tests.unit.web.composer.tool_dictionary.claim_rules import Ground
+from tests.unit.web.composer.tool_dictionary.claim_rules import Facet, Ground
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_claim, sample_entry, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.mcp_cases import run_mcp_frame
@@ -53,6 +53,7 @@ _CLAIMS = {
     "repeated_read": ("repeat",),
     "carried_unchanged": ("read",),
     "reference_returned": ("read",),
+    "read_decides_nothing": ("read",),
     "read_fills_no_change_keys": ("read",),
     "reference_is_taught": ("read",),
 }
@@ -162,6 +163,20 @@ def test_a_new_response_position_is_owed_until_a_run_shows_it(
     monkeypatch.setattr(facts, "_envelope_leaves", lambda *a, **k: {**derived(*a, **k), ("new_key",): Presence.ALWAYS})
     with pytest.raises(ValueError, match="new_key is missing"):
         _assess(live, runs)
+
+
+def test_the_value_of_a_key_that_the_tool_decides_needs_the_tool_s_own_claim(
+    live: RegistrarSnapshot, runs: tuple[Run, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    without = _entry(runs, {name: cases for name, cases in _CLAIMS.items() if name != "read_decides_nothing"})
+    owed = _owed(_assess(live, runs, without))
+    assert {cell.scenario for cell in owed} == {Scenario.DECIDED}
+    assert {cell.subject[-1] for cell in owed} == DECIDED_KEYS
+    # The assertions that all tools share know no value of one tool, whatever they answer.
+    shared = replace(RULES["carried_unchanged"], check=lambda run, cell, ground: Facet.SHOWN)
+    monkeypatch.setattr(binder, "RULES", {**RULES, "carried_unchanged": shared})
+    with pytest.raises(ValueError, match="a shared assertion cannot say what one tool decides"):
+        _assess(live, runs, without)
 
 
 def test_the_shared_sample_has_to_fill_every_nested_position(

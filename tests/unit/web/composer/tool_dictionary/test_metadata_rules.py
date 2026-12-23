@@ -31,6 +31,7 @@ _CLAIMS: dict[str, tuple[str, ...]] = {
     "metadata_refusal": tuple(REFUSALS),
     "edits_metadata_only": (*EDITS, *REFUSALS),
     "metadata_receipt": tuple(EDITS),
+    "metadata_decides": tuple(EDITS),
     "metadata_never_fills": _SINGLE,
     "no_runtime_check_outside_the_web": _SINGLE,
     "carried_unchanged": ("rename",),
@@ -160,3 +161,22 @@ def test_a_run_that_contradicts_a_metadata_claim_is_an_error(live: RegistrarSnap
     case, variant, change = _ALTERATIONS[name]
     with pytest.raises(ValueError, match=rf"contradicts [a-z_.]+: set_metadata/{case}/{variant}: "):
         _assess(live, altered(runs, case, variant, change))
+
+
+_NEW_ERROR = {"component": "source", "message": "No source."}
+_DECIDED: dict[str, Callable[[dict[str, Any]], None]] = {
+    "version": lambda members: members["updated_state"].update(version=99),
+    "affected_nodes": lambda members: members.update(affected_nodes=["a"]),
+    "applied_component": lambda members: members.update(applied_component={"nodes": [{"id": "a"}]}),
+    "post_call_hints": lambda members: members.update(post_call_hints=[{"text": "x"}]),
+    "validation_delta": lambda members: members["prior_validation"]["errors"].append(_NEW_ERROR),
+}
+
+
+@pytest.mark.parametrize("key", _DECIDED)
+def test_the_tool_s_own_claim_alone_holds_each_key_to_its_value(live: RegistrarSnapshot, runs: tuple[Run, ...], key: str) -> None:
+    changed = altered(runs, "rename", "direct.default", lambda step: _DECIDED[key](step["actual"]["members"]))
+    alone = {"metadata_decides": tuple(EDITS)}
+    _assess(live, runs, alone)
+    with pytest.raises(ValueError, match=rf"contradicts result\.metadata_decides: .*: result/{key}: {key} says"):
+        _assess(live, changed, alone)

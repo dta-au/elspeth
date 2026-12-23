@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
+from pydantic import BaseModel, Field, create_model
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
@@ -21,7 +23,9 @@ from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, should_augme
 from elspeth.web.composer.tools.declarations import ToolKind
 from elspeth.web.composer.tools.generation import get_expression_grammar
 from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
-from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from elspeth.web.composer.tools.prompt_target_responses import PromptTargetsResponse
+from elspeth.web.sessions.schemas import CompositionProposalResponse
+from tests.unit.web.composer.tool_dictionary.facts import _presence, surface_facts
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
 _REFERENCES = ("set_metadata", "inspect_prompt_targets", "get_expression_grammar")
@@ -75,6 +79,30 @@ def test_presence_follows_the_response_types_and_the_deciding_code(live: Registr
     assert _presence_of(live, "get_expression_grammar", "web", "validation") == always
     # Nothing forbids a read to send this key, so its absence is not computed. It needs a reviewed reason.
     assert _presence_of(live, "get_expression_grammar", "web", "applied_component") == optional
+
+
+def _response_models() -> tuple[type[BaseModel], ...]:
+    contracts = [tool.response_contract for tool in _REGISTERED_TOOLS if isinstance(tool.response_contract, MutationResponseContract)]
+    writes = (model for contract in contracts for model in (*contract.success, *contract.failure))
+    return tuple(dict.fromkeys((*writes, PromptTargetsResponse, CompositionProposalResponse)))
+
+
+@pytest.mark.parametrize("model", _response_models(), ids=lambda model: model.__name__)
+def test_a_position_with_a_default_can_be_absent(model: type[BaseModel]) -> None:
+    """Such a position is null until it is filled, so that an answer which writes the default shows it as absent."""
+    presence = _presence(model.model_json_schema())
+    defaulted = {
+        name: field.get_default(call_default_factory=True) for name, field in model.model_fields.items() if not field.is_required()
+    }
+    assert all(value is None for value in defaulted.values())
+    assert all(presence[(name,)] is Presence.OPTIONAL for name in defaulted)
+
+
+@pytest.mark.parametrize("default", [Field(default=0), Field(default_factory=list)], ids=["value", "factory"])
+def test_a_default_that_is_not_null_has_no_known_presence(default: Any) -> None:
+    model = create_model("Answer", count=(Any, default))
+    with pytest.raises(ValueError, match="unsupported response default: count"):
+        _presence(model.model_json_schema())
 
 
 def test_carried_positions_are_the_whole_nested_envelope(live: RegistrarSnapshot) -> None:
@@ -132,6 +160,13 @@ def test_facts_follow_live_owners_for_every_executable_surface(live: RegistrarSn
                 (leaf.projection, *leaf.path, marker) if leaf.presence is impossible else (leaf.projection, *leaf.path)
                 for leaf in fact.result_leaves
             }
+        decided = {cell.subject for cell in mine if cell.scenario is Scenario.DECIDED}
+        projections = {leaf.projection for leaf in fact.result_leaves} - {"approval"}
+        assert decided == {
+            (projection, key)
+            for projection in projections
+            for key in ("affected_nodes", "applied_component", "post_call_hints", "validation_delta", "version")
+        }
         carried = {cell.subject for cell in mine if cell.scenario is Scenario.CARRIED}
         # Every projection that carries the shared result envelope, and no other.
         assert carried == {(leaf.projection,) for leaf in fact.result_leaves if leaf.path == ("affected_nodes",)}
