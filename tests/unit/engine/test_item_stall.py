@@ -89,7 +89,9 @@ def test_a_batch_transform_cannot_wait_longer_than_it_states() -> None:
         name = "unstated"
 
     with pytest.raises(FrameworkBugError, match="waits 3601 s for a row but states a longest call of 3600 s"):
-        _Unstated().init_batch_processing(max_pending=1, output=MagicMock(), batch_wait_timeout=3601.0)
+        batch = _Unstated()
+        batch.init_batch_processing(max_pending=1, output=MagicMock(), batch_wait_timeout=3601.0)
+        batch.shutdown_batch_processing()  # Only reached when it was accepted: its threads would keep the test process alive.
 
 
 _TEN_MINUTES_OF_BYTES = 600 * ASSUMED_SLOWEST_BYTES_PER_SECOND
