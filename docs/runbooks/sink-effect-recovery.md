@@ -159,6 +159,12 @@ claim must share the target transaction. Missing ledger DDL, insufficient
 permissions, or a transaction boundary that cannot prove the effect ID is a
 preflight failure; it is not a reason to fall back to legacy writes.
 
+A row with a field the target table has no column for is refused whole: none of
+its values are written. It is recorded with a reason that names the fields and
+follows the output's `on_write_failure`; the other rows are written. A field
+declared in the output's schema that the table does not have is a configuration
+error: it stops the write, and no row is refused for it.
+
 ### Dataverse
 
 This adapter reconciles durable member sub-effects. Recovery is per member;

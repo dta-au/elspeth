@@ -207,8 +207,9 @@ def test_postgres_constraint_diversion_reasons_carry_no_row_value(postgres_url: 
     engine.dispose()
 
 
+@pytest.mark.parametrize("refused", [False, True], ids=["one-batch", "row-by-row"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["narrow-first", "wide-first"])
-def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url: str, reverse: bool) -> None:
+def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url: str, reverse: bool, refused: bool) -> None:
     engine = create_engine(postgres_url)
     metadata = MetaData()
     target = Table(
@@ -226,12 +227,13 @@ def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url:
     rows: list[dict[str, object]] = [
         {"id": 1},
         {"id": 2, "amount": "two"},
-        {"id": 2, "note": "a duplicate id"},
         {"note": "three", "id": 3},
         {"id": 4, "level": None, "note": "four", "amount": "4"},
     ]
     if reverse:
         rows.reverse()
+    if refused:  # a refused row makes the sink insert the rows one at a time
+        rows.extend(({"id": 4, "note": "a duplicate id"}, {"id": 5, "colour": "no such column"}))
     sink = inject_write_failure(
         DatabaseSink(
             {
@@ -252,8 +254,8 @@ def test_postgres_stores_every_value_of_rows_with_different_fields(postgres_url:
 
     result = sink.commit_effect(plan, _CTX)
 
-    # The second of the two rows with id 2 is refused; every other row is stored whole.
-    assert result.diverted_ordinals == ((3,) if reverse else (2,))
+    assert result.accepted_ordinals == (0, 1, 2, 3)
+    assert result.diverted_ordinals == ((4, 5) if refused else ())
     absent: dict[str, object] = {"amount": None, "note": "no note", "level": 7}
     with engine.connect() as conn:
         stored = conn.execute(select(target).order_by(target.c.written)).mappings().all()
