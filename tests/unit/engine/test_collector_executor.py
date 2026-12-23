@@ -12,6 +12,7 @@ the plan's illustrative "g-1" literals, not a behavioural change).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -587,6 +588,12 @@ def best_effort_env() -> _CollectorEnv:
 
 
 class TestArrivals:
+    def test_a_member_that_was_taken_up_again_begins_its_claim_above_the_recorded_attempts(self, collector_env: _CollectorEnv) -> None:
+        (member, *_others), _group_id = collector_env.seed_group(count=2)
+        collector_env.executor.accept(replace(member, resume_attempt_offset=2, resume_checkpoint_id="cp-0"), "stitch")
+        (state,) = _member_hold_states(collector_env, [member])
+        assert (state["attempt"], state["claim_first_attempt"]) == (2, 2)
+
     def test_members_are_held_until_roster_closes(self, collector_env: _CollectorEnv) -> None:
         env = collector_env
         members, _group_id = env.seed_group(count=3)
@@ -2264,9 +2271,9 @@ class TestRestore:
 
         with env.db.connection() as conn:
             attempts = sorted(
-                row.attempt
+                (row.attempt, row.claim_first_attempt)
                 for row in conn.execute(
-                    select(node_states_table.c.attempt)
+                    select(node_states_table.c.attempt, node_states_table.c.claim_first_attempt)
                     .where(node_states_table.c.run_id == env.run_id)
                     .where(node_states_table.c.node_id == str(env.node_id))
                     .where(node_states_table.c.token_id == record.opener_token_id)
@@ -2277,7 +2284,8 @@ class TestRestore:
         # if silently overwritten, leave only ONE row. Two DISTINCT
         # attempts (the orphaned 0, and the real re-flush's 1) proves both
         # that no collision occurred AND that attempt genuinely advanced.
-        assert attempts == [0, 1]
+        # The re-flush is the first attempt of a later claim.
+        assert attempts == [(0, 0), (1, 1)]
         # Mutant 15 (I-5): the re-flushed members' duration_ms must not be a
         # boot-relative garbage number from a 0.0-seeded arrival_time —
         # restore-time monotonic keeps it small and truthful (post-restore

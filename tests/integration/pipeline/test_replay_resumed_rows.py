@@ -33,6 +33,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_rank import BatchRank
+from elspeth.plugins.transforms.field_mapper import FieldMapper
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from tests.fixtures.generation import completion
 from tests.fixtures.landscape import expire_leader_seat, expire_lease, expire_worker
@@ -166,6 +167,42 @@ def _run_two_batches_until_killed(path: str) -> None:
         _with_a_second_batch(Path(path)).live(_NAMES)
 
 
+def _with_two_routes(path: Path) -> _Pipeline:
+    """The answer of the model sends a row directly to the second fetch, or first to another batch."""
+    pipeline = _pipeline(path, "llm", "")
+    (first,) = pipeline.settings["aggregations"]
+    options = {**first["options"], "output_prefix": "again"}
+    pipeline.settings["aggregations"].append({**first, "name": "rank_again", "input": "held", "on_success": "merged", "options": options})
+    pipeline.settings["gates"] = [
+        {
+            "name": "by_answer",
+            "input": "fetched",
+            "condition": "row['llm_response'] == '7'",
+            "routes": {"true": "merged", "false": "held"},
+        }
+    ]
+    pipeline.settings["queues"] = {"merged": {}}
+    fetch, kept, again = pipeline.settings["transforms"]
+    again.update({"input": "merged", "on_success": "second_done"})
+    kept.update({"input": "second_done", "on_success": "output"})
+    pipeline.settings["transforms"] = [fetch, again, kept]
+    return pipeline
+
+
+def _run_the_direct_route_until_killed(path: str) -> None:
+    """What the killed process runs. It ends behind the second fetch of the second row."""
+    mapped = FieldMapper.process
+
+    def process(self: FieldMapper, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        if row["n"] == 1:
+            _kill()
+        return mapped(self, row, ctx)
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router, patch.object(FieldMapper, "process", process):
+        router.route().mock(side_effect=_answer)
+        _with_two_routes(Path(path)).live(_NAMES)
+
+
 def _run_until_killed(path: str, plugin: str, cut: str) -> None:
     """What the killed process runs."""
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
@@ -227,7 +264,7 @@ def _start_until_killed(path: str, start: int, run_id: str) -> None:
 
 def _killed(call: str) -> None:
     killed = subprocess.run(
-        [sys.executable, "-c", f"from {__name__} import _run_two_batches_until_killed, _run_until_killed, _start_until_killed; {call}"],
+        [sys.executable, "-c", f"import {__name__} as scenarios; scenarios.{call}"],
         cwd=Path(__file__).parents[3],
         capture_output=True,
         text=True,
@@ -239,6 +276,24 @@ def _resume(tmp_path: Path, run_id: str) -> Result:
     with _dns(_NAMES):
         return CliRunner().invoke(
             app, ["--no-dotenv", "resume", run_id, "--settings", str(tmp_path / "settings.yaml"), "--execute", "--format", "json"]
+        )
+
+
+def _output_hashes_of_the_second_row(pipeline: _Pipeline, run_id: str) -> list[str | None]:
+    """What each attempt at the first fetch gave."""
+    with pipeline.database() as db, db.engine.connect() as connection:
+        return list(
+            connection.execute(
+                select(node_states_table.c.output_hash)
+                .join(tokens_table, node_states_table.c.token_id == tokens_table.c.token_id)
+                .join(rows_table, tokens_table.c.row_id == rows_table.c.row_id)
+                .where(
+                    node_states_table.c.run_id == run_id,
+                    rows_table.c.source_row_index == 1,
+                    node_states_table.c.node_id.startswith("transform_fetch_"),
+                )
+                .order_by(node_states_table.c.attempt)
+            ).scalars()
         )
 
 
@@ -362,6 +417,38 @@ def test_a_run_that_was_killed_and_resumed_replays_and_verifies(
             assert pipeline.failures(repeated) == failures
 
 
+@pytest.mark.parametrize("plugin", ["web_scrape", "llm"])
+def test_the_answer_of_the_last_claim_is_the_one_repeated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str) -> None:
+    """The row was asked again after the kill and got another answer. Only that answer counts in replay and verify."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    _killed(f"_run_until_killed({str(tmp_path)!r}, {plugin!r}, 'in-the-next-node')")
+    pipeline = _pipeline(tmp_path, plugin, "in-the-next-node")
+    run_id = pipeline.last_run()
+    _end_the_leases_of(pipeline, run_id)
+
+    def another(request: httpx.Request) -> httpx.Response:
+        if _asked(request) != "/two":
+            return _answer(request)
+        return completion("9") if plugin == "llm" else httpx.Response(200, text="<p>another page</p>", headers=_HTML)
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=another)
+        resumed = _resume(tmp_path, run_id)
+        assert resumed.exit_code == 0, resumed.output
+        lost, decided = _output_hashes_of_the_second_row(pipeline, run_id)
+        assert lost != decided
+        pipeline.settings["replay_from"] = run_id
+        for repeat in (pipeline.replay, lambda: pipeline.verify(_NAMES)):
+            _completed(repeat())
+            assert _output_hashes_of_the_second_row(pipeline, pipeline.last_run()) == [decided]
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=_answer)
+        differs = pipeline.verify(_NAMES)
+    assert differs.exit_code == 2, differs.output
+    assert '"event": "verification_mismatch"' in differs.output
+
+
 def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tmp_path: Path) -> None:
     """The row was taken up again before the batch. A repeating run that leaves out its request behind the batch is refused."""
     _killed(f"_run_two_batches_until_killed({str(tmp_path)!r})")
@@ -386,7 +473,8 @@ def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tm
         assert resumed.exit_code == 0, resumed.output
         assert _visits(pipeline, run_id, "fetch") == sorted([*_WHOLE, (1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)])
         # The first row was waiting at the second batch when the run was killed, so that batch gave it a new attempt.
-        assert _visits(pipeline, run_id, "again") == [(0, 1, 1, "completed", 1), (1, 0, 0, "completed", 1), (2, 0, 0, "completed", 1)]
+        # The second row lost a claim, so all its later work begins above its recorded attempts.
+        assert _visits(pipeline, run_id, "again") == [(0, 1, 1, "completed", 1), (1, 2, 2, "completed", 1), (2, 0, 0, "completed", 1)]
         pipeline.settings["replay_from"] = run_id
         for repeat in (pipeline.replay, lambda: pipeline.verify(_NAMES)):
             with patch.object(WebScrapeTransform, "process", remember):
@@ -395,8 +483,29 @@ def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tm
                 refused = repeat()
             assert refused.exit_code == 4, refused.output
             assert "call verification incomplete: 1 unconsumed source calls" in refused.output
-            assert "choose another run as the source" in refused.output
         assert len(known) == 2
+
+
+def test_a_row_that_took_another_route_after_the_kill_is_repeated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lost claim had fetched the second page directly. The next one got another answer and came there behind a batch."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    _killed(f"_run_the_direct_route_until_killed({str(tmp_path)!r})")
+    pipeline = _with_two_routes(tmp_path)
+    run_id = pipeline.last_run()
+    _end_the_leases_of(pipeline, run_id)
+
+    def another(request: httpx.Request) -> httpx.Response:
+        return completion("9") if _asked(request) == "/two" else _answer(request)
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=another)
+        resumed = _resume(tmp_path, run_id)
+        assert resumed.exit_code == 0, resumed.output
+        assert _visits(pipeline, run_id, "again") == sorted([*_WHOLE, (1, 0, 0, "completed", 1), (1, 2, 2, "completed", 1)])
+        pipeline.settings["replay_from"] = run_id
+        for repeat in (pipeline.replay, lambda: pipeline.verify(_NAMES)):
+            _completed(repeat())
+            assert _visits(pipeline, pipeline.last_run(), "again") == sorted([*_WHOLE, (1, 0, 0, "completed", 1)])
 
 
 def test_a_row_that_was_only_retried_is_repeated_with_its_retry(tmp_path: Path) -> None:

@@ -17,7 +17,7 @@ from sqlalchemy import event, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts import CallStatus, CallType, NodeStateStatus, NodeType, RunMode
-from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, OperationType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -178,6 +178,16 @@ def test_only_the_attempts_of_the_last_claim_are_repeated(visits: Sequence[Visit
     )
 
 
+def test_a_claim_of_the_repeating_run_may_begin_above_the_first_attempt() -> None:
+    """The place of an attempt within its claim counts in both runs, never its number alone."""
+    factory = _runs()
+    source, current = _row(factory, "source"), _row(factory, "current")
+    first, second = (_visit(factory, "source", source, "first", (number, 0, _FAILED)) for number in (0, 1))
+    for number, matched in ((3, first), (4, second)):
+        repeated = _visit(factory, "current", current, "first", (number, 3, _FAILED), call=False)
+        assert _matches(factory, repeated) == (matched, [f"call-of-{matched}"])
+
+
 def test_a_missing_attempt_between_two_others_is_named() -> None:
     factory = _runs()
     source, current = _row(factory, "source"), _row(factory, "current")
@@ -195,7 +205,7 @@ def test_an_attempt_of_an_earlier_claim_after_a_later_one_is_refused() -> None:
     for visit in ((0, 0, _FAILED), (1, 1, _FAILED), (2, 0, _COMPLETED)):
         _visit(factory, "source", source, "first", visit)
     repeated = _visit(factory, "current", current, "first", (0, 0, _OPEN), call=False)
-    with pytest.raises(AuditIntegrityError, match="Attempt 2 of row 0 at node first belongs to an earlier claim than the one before it"):
+    with pytest.raises(AuditIntegrityError, match="Attempt 3 of row 0 at node first belongs to an earlier claim than the one before it"):
         _matches(factory, repeated)
 
 
@@ -234,12 +244,14 @@ def test_a_later_claim_supersedes_what_lies_behind_its_start_and_nothing_before(
     ]
     _visit(factory, "source", ended, "first", (1, 1, _FAILED))
     _visit(factory, "source", went_on, "first", (0, 0, _COMPLETED))
+    # New work of another row at the node of the lost call keeps nothing of the row that ended.
+    _work_begins_at(factory, went_on, "second")
     _visit(factory, "source", went_on, "second", (1, 1, _COMPLETED))
     assert factory.execution.superseded_call_ids(run_id="source") == {f"call-of-{state_id}" for state_id in lost}
 
 
 def test_a_first_claim_behind_a_batch_is_not_superseded() -> None:
-    """The row was taken up again before the batch. The batch and the work behind it begin at attempt 0 as for any row."""
+    """The row was taken up again before the batch. The batch begins at attempt 0, the work behind it above all attempts."""
     scenario_a_first_claim_behind_a_batch_is_not_superseded(_runs())
 
 
@@ -251,7 +263,7 @@ def scenario_a_first_claim_behind_a_batch_is_not_superseded(factory: RecorderFac
         _visit(factory, "source", source, "batch", (0, 0, _COMPLETED)),
     ]
     _work_begins_at(factory, source, "second")
-    counting += [_visit(factory, "source", source, node_id, (0, 0, _COMPLETED)) for node_id in ("second", "third")]
+    counting += [_visit(factory, "source", source, node_id, (2, 2, _COMPLETED)) for node_id in ("second", "third")]
     assert factory.execution.superseded_call_ids(run_id="source") == {f"call-of-{lost}"}
     for node_id, state_id in zip(_STEPS, counting, strict=True):
         assert _matches(factory, _visit(factory, "current", current, node_id, (0, 0, _COMPLETED), call=False))[0] == state_id
@@ -266,9 +278,9 @@ def test_each_piece_of_work_has_its_own_lost_claims() -> None:
     lost.append(_visit(factory, "source", source, "batch", (0, 0, _OPEN)))
     _visit(factory, "source", source, "batch", (2, 2, _COMPLETED))
     _work_begins_at(factory, source, "second")
-    lost += [_visit(factory, "source", source, "second", (0, 0, _COMPLETED)), _visit(factory, "source", source, "third", (0, 0, _OPEN))]
+    lost += [_visit(factory, "source", source, "second", (3, 3, _COMPLETED)), _visit(factory, "source", source, "third", (3, 3, _OPEN))]
     # The claim that took the row up again ended it, so it never came to the third node.
-    _visit(factory, "source", source, "second", (3, 3, _FAILED))
+    _visit(factory, "source", source, "second", (4, 4, _FAILED))
     assert factory.execution.superseded_call_ids(run_id="source") == {f"call-of-{state_id}" for state_id in lost}
 
 
@@ -279,8 +291,36 @@ def test_a_piece_of_work_that_begins_later_does_not_keep_a_lost_node() -> None:
     lost = [_visit(factory, "source", source, "first", (0, 0, _COMPLETED)), _visit(factory, "source", source, "second", (0, 0, _OPEN))]
     _visit(factory, "source", source, "first", (1, 1, _COMPLETED))
     _work_begins_at(factory, source, "third")
-    _visit(factory, "source", source, "third", (0, 0, _COMPLETED))
+    _visit(factory, "source", source, "third", (2, 2, _COMPLETED))
     assert factory.execution.superseded_call_ids(run_id="source") == {f"call-of-{state_id}" for state_id in lost}
+
+
+def test_a_lost_claim_on_another_route_is_superseded_by_the_work_behind_the_batch() -> None:
+    """The lost claim went directly to the third node. The later one went through the batch, and new work came there."""
+    factory = _runs()
+    source, current = _row(factory, "source"), _row(factory, "current")
+    lost = [_visit(factory, "source", source, "first", (0, 0, _COMPLETED)), _visit(factory, "source", source, "third", (0, 0, _OPEN))]
+    _visit(factory, "source", source, "first", (1, 1, _COMPLETED))
+    _visit(factory, "source", source, "batch", (0, 0, _COMPLETED))
+    _work_begins_at(factory, source, "second")
+    _visit(factory, "source", source, "second", (2, 2, _COMPLETED))
+    decided = _visit(factory, "source", source, "third", (2, 2, _COMPLETED))
+    assert factory.execution.superseded_call_ids(run_id="source") == {f"call-of-{state_id}" for state_id in lost}
+    repeated = _visit(factory, "current", current, "third", (0, 0, _COMPLETED), call=False)
+    assert _matches(factory, repeated) == (decided, [f"call-of-{decided}"])
+
+
+def test_work_behind_a_batch_that_was_made_again_may_begin_at_the_first_attempt() -> None:
+    """No claim was lost: the run was cut while the row waited. Another process then did the work behind the batch."""
+    factory = _runs()
+    source = _row(factory, "source")
+    _visit(factory, "source", source, "first", (0, 0, _COMPLETED))
+    lost = _visit(factory, "source", source, "batch", (0, 0, _OPEN))
+    _visit(factory, "source", source, "batch", (1, 1, _COMPLETED))
+    _work_begins_at(factory, source, "second")
+    for node_id in ("second", "third"):
+        _visit(factory, "source", source, node_id, (0, 0, _COMPLETED))
+    assert factory.execution.superseded_call_ids(run_id="source") == {f"call-of-{lost}"}
 
 
 @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
@@ -314,10 +354,18 @@ def test_only_the_archives_of_the_claim_that_decided_the_row_are_needed(
         session()
 
 
-def _check(factory: RecorderFactory, run_id: str, node_id: str, status: str = "completed", *, plugin: str = "llm") -> tuple[str, str]:
+def _check(
+    factory: RecorderFactory,
+    run_id: str,
+    node_id: str,
+    status: str = "completed",
+    *,
+    plugin: str = "llm",
+    operation_type: OperationType = "runtime_preflight",
+) -> tuple[str, str]:
     """A start of the run checks the service of a node: the operation and its one call."""
     operation_id = factory.execution.begin_operation(
-        node_id, "runtime_preflight", input_data={"transform_plugin": plugin}, coordination_token=leader_coordination_token(factory, run_id)
+        node_id, operation_type, input_data={"transform_plugin": plugin}, coordination_token=leader_coordination_token(factory, run_id)
     ).operation_id
     call_id = f"check-{operation_id}"
     with factory._db.write_connection() as conn:
@@ -381,6 +429,8 @@ def test_a_check_that_no_later_start_completed_again_is_needed(mode: RunMode, la
     factory = _runs()
     _operation_id, call_id = _check(factory, "source", "first")
     if later == "other-node":
+        # The occurrences count for each node, so only the second check there has a higher number.
+        _check(factory, "source", "second", plugin="another")
         _check(factory, "source", "second")
     elif later == "other-check":
         _check(factory, "source", "first", plugin="another")
@@ -390,9 +440,8 @@ def test_a_check_that_no_later_start_completed_again_is_needed(mode: RunMode, la
         _check(factory, "current", "first")
         _check(factory, "current", "first")
     elif later == "other-operation":
-        factory.execution.begin_operation(
-            "first", "sink_write", input_data={"transform_plugin": "llm"}, coordination_token=leader_coordination_token(factory, "source")
-        )
+        _check(factory, "source", "first", operation_type="sink_write")
+        _check(factory, "source", "first", operation_type="sink_write")
     assert factory.execution.superseded_call_ids(run_id="source") == frozenset()
     with pytest.raises(AuditIntegrityError, match=r"Source call check-.* has no complete request archive"):
         AuditedCallModeSession(

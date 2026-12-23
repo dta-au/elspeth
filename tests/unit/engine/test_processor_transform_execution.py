@@ -42,7 +42,7 @@ from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
-from elspeth.engine.admission import work_was_prevented
+from elspeth.engine.admission import WorkAdmissionRefused, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.executors.state_guard import stamp_node_state_id
 from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
@@ -1595,12 +1595,15 @@ class TestExecuteTransformWithRetry:
 
         assert attempts == [NodeAttempt(number=2, claim_first=2), NodeAttempt(number=3, claim_first=2)]
 
-    def test_pre_attempt_shutdown_records_state_backed_divert_without_partial_audit(self) -> None:
+    @pytest.mark.parametrize("attempt_offset", [0, 2])
+    @pytest.mark.parametrize("retries", [True, False])
+    def test_pre_attempt_shutdown_records_state_backed_divert_without_partial_audit(self, retries: bool, attempt_offset: int) -> None:
         """A pre-set shutdown must not write transform_error without its DIVERT.
 
         The claim has already run an earlier operation, which is the only
         state in which a claimed transform is refused before its attempt
-        rather than handed back.
+        rather than handed back. The state is the first of its claim, also
+        when the claim begins above an earlier one.
         """
         from elspeth.contracts.config import RuntimeRetryConfig
 
@@ -1609,7 +1612,7 @@ class TestExecuteTransformWithRetry:
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         processor = _make_processor(
             factory,
-            retry_manager=retry_manager,
+            retry_manager=retry_manager if retries else None,
             node_step_map={NodeID("t1"): 1},
             node_to_plugin={NodeID("t1"): transform},
         )
@@ -1644,16 +1647,18 @@ class TestExecuteTransformWithRetry:
         )
         ctx.shutdown_event = shutdown_event
 
-        with patch.object(processor._transform_executor, "execute_transform") as execute_transform:
+        refusal = WorkAdmissionRefused("shutdown requested before retry attempt")
+        with patch.object(processor._transform_executor, "execute_transform", side_effect=refusal) as execute_transform:
             result, _out_token, error_sink = processor._execute_transform_with_retry(
                 transform=transform,
                 token=token,
                 ctx=ctx,
-                attempt_offset=0,
+                attempt_offset=attempt_offset,
                 claim_progress=ClaimProgress.STARTED,
             )
 
-        execute_transform.assert_not_called()
+        # Without retries the executor itself refuses the attempt before it records a state.
+        assert execute_transform.call_count == (0 if retries else 1)
         assert result.status == "error"
         assert result.reason == {"reason": "cancelled_after_partial_work", "error": "shutdown requested before retry attempt"}
         assert result.retryable is False
@@ -1671,7 +1676,7 @@ class TestExecuteTransformWithRetry:
         assert state is not None
         assert state.status is NodeStateStatus.FAILED
         assert state.node_id == "t1"
-        assert state.attempt == 0
+        assert (state.attempt, state.claim_first_attempt) == (attempt_offset, attempt_offset)
         assert state.error_json is not None
         assert json.loads(state.error_json)["phase"] == "retry_pre_attempt_shutdown"
 

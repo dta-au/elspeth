@@ -744,9 +744,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   killed and resumed. They repeat the attempts that decided the row, and leave out those that the interruption cut
   off. Each start of a run asks its model services for a short reply before the first row; the reply to the last start
   is the one that is repeated. Earlier releases ended with exit code 4 on such a run and said that the row had no request.
+  Known limit: replay and verify can still end with exit code 4 if an interrupted row took another route when the run was
+  resumed and went there from one batch, collector or join directly to the next.
 - When a repeated row needs an attempt that the recorded run does not have, the error of replay and verify names that
   attempt and the recorded ones. It said that the state of the row was missing or ambiguous.
-- When a replay or verify did not repeat all calls of the recorded run, the error says what to do.
 - Before a replay or verify starts, its stored payloads are checked in pages of 100 and no longer one by one.
 - The start of a run checks its payloads and prepares their records before it takes the write lock of the audit database,
   so other writers wait for less time.

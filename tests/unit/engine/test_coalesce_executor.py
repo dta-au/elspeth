@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts import TokenInfo
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.barrier_scalars import CoalescePendingScalars
 from elspeth.contracts.coalesce_enums import CoalescePolicy, MergeStrategy
 from elspeth.contracts.coordination import CoordinationToken
@@ -1029,6 +1031,18 @@ class TestLateArrival:
 
         # Must NOT record the terminal token outcome itself anymore.
         assert data_flow.record_token_outcome_leader.call_count == 0
+
+    def test_a_row_that_was_taken_up_again_begins_its_claim_above_the_recorded_attempts(self):
+        executor, execution, _, _, _ = _make_executor()
+        executor.register_coalesce(_settings(), "node_1")
+        for branch_name, recorded in (("a", 2), ("b", 0), ("a", 3)):
+            token = replace(
+                _make_token(branch_name=branch_name, token_id=f"t{recorded}"), resume_attempt_offset=recorded, resume_checkpoint_id="cp-0"
+            )
+            executor.accept(token, "merge", coordination_token=_COORDINATION_TOKEN)
+        # The last one came after the merge, so its state is that of a late arrival.
+        attempts = [call.kwargs["attempt"] for call in execution.begin_node_state.call_args_list]
+        assert attempts == [NodeAttempt(number=number, claim_first=number) for number in (2, 0, 3)]
 
     def test_late_arrival_consumed_tokens(self):
         executor, _, _, _, _ = _make_executor()

@@ -1695,7 +1695,7 @@ class CallAuditRepository:
             for parent in source_parents:
                 if parent.token_id in last_claims and parent.claim_first_attempt < last_claims[parent.token_id]:
                     raise AuditIntegrityError(
-                        f"Attempt {parent.attempt} of row {source_row_index} at node {node_id} belongs to an earlier claim than the one before it"
+                        f"Attempt {parent.attempt + 1} of row {source_row_index} at node {node_id} belongs to an earlier claim than the one before it"
                     )
                 last_claims[parent.token_id] = parent.claim_first_attempt
             attempts: dict[str, dict[int, str]] = {}
@@ -1863,12 +1863,15 @@ class CallAuditRepository:
 
         For a row these are the calls of attempts whose claim lost the row. The
         later claim began at the same node, or it began before it and did that
-        piece of work again or ended the row on the way. A piece of work ends
-        where the row waits for others, and what follows begins at attempt 0
-        again: neither the node that waited nor the work behind it was lost
-        with a claim before it. A resumed run also checks its services again,
-        so an earlier check does not count once a later start completed the
-        same one.
+        piece of work again, took another route or ended the row on the way.
+        After a lost claim all further work of the row begins above every
+        recorded attempt, so it supersedes the lost claim too. The attempts of
+        a node where rows wait for others have their own numbers: that node was
+        not lost with a claim before it, and when its state was made again, the
+        work behind it can still begin at attempt 0 in another process.
+
+        A resumed run also checks its services again, so an earlier check does
+        not count once a later start completed the same one.
         """
         later = node_states_table.alias("later")
         # Another piece of work of the row, which began behind the later claim's node and not behind this one.
