@@ -1149,9 +1149,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Known limits
 
-- If a run is cut after an output has finished a write and before the rows it
+- If a run is cut after an output has planned a write and before the rows it
   refused are recorded, the resumed run records the hash of each reason instead
-  of its text.
+  of its text. This also holds when the output had not written anything yet.
 
 ### Dependencies
 
