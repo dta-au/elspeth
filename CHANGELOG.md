@@ -27,6 +27,7 @@ or an image.
 
 ### Upgrade notes
 
+- **Keep chat messages within 10,000 characters.** Longer ones are refused.
 - **Finish or cancel running runs before you change the allowed plugins, their
   credentials or the rate limits.** A run that is interrupted across such a
   change ends, also when it does not use the changed plugin or credential. Run
@@ -695,6 +696,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- With a prompt guard, a chat message near 10,000 characters, or a shorter one with
+  many quotes and line breaks, no longer stops the later messages of its session.
 - A run interrupted by the loss of its server continues when the next server
   has the same installation on another host. The kernel release and the name of
   the host no longer count as a change of the runtime. Another Python version,

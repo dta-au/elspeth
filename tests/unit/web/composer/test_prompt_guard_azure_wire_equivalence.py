@@ -140,11 +140,6 @@ def _tool(content: str) -> dict[str, str]:
     return {"role": "tool", "content": content}
 
 
-def _at_limit_content(extra: int) -> str:
-    overhead = len(json.dumps(_tool(""), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-    return "x" * (10_000 - overhead + extra)
-
-
 def _large(count: int) -> tuple[dict[str, str], ...]:
     return tuple(_tool(chr(65 + index) * _SIX_THOUSAND) for index in range(count))
 
@@ -158,8 +153,9 @@ CHECK_SCENARIOS: dict[str, CheckScenario] = {
     "attack_on_second_document_call_stops_later_calls": CheckScenario(
         _large(6), "", 2, ("blocked", "policy_blocked"), answer_mode="attack_on_second"
     ),
-    "document_at_limit_is_sent": CheckScenario((_tool(_at_limit_content(0)),), "", 1, ("allow", "clean")),
-    "document_over_limit_is_refused": CheckScenario((_tool(_at_limit_content(1)),), "", 0, ("unavailable", "unsupported_input")),
+    # The text fills one document, so the message's other fields take a second call.
+    "document_at_limit_is_sent": CheckScenario((_tool("x" * 10_000),), "", 2, ("allow", "clean")),
+    "document_over_limit_is_refused": CheckScenario((_tool("x" * 10_001),), "", 0, ("unavailable", "unsupported_input")),
     "oversize_unit_enforced": CheckScenario(
         (_tool("x" * 10_001), {"role": "user", "content": _PROMPT}), _PROMPT, 0, ("unavailable", "unsupported_input")
     ),

@@ -13,10 +13,12 @@ import { useSessionStore } from "@/stores/sessionStore";
 import { uploadRefusalMessage, useBlobStore } from "@/stores/blobStore";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { PREFILL_CHAT_INPUT_EVENT } from "@/components/catalog/PluginCard";
+import { MessageLengthNotice } from "@/components/chat/MessageLengthNotice";
 import {
   characterisePendingControls,
   pendingControlsInstruction,
 } from "@/components/chat/acknowledgementLabels";
+import { isMessageTooLong, messageLengthCount } from "@/lib/messageLength";
 import type { InterpretationEvent } from "@/types/interpretation";
 import {
   COMPOSE_LOADING_SESSION_MESSAGE,
@@ -162,7 +164,6 @@ interface ChatInputProps {
   value?: string;
   /** Controlled mode: callback when value changes */
   onChange?: (value: string) => void;
-  maxLength?: number;
   placeholder?: string;
 }
 
@@ -186,7 +187,6 @@ export function ChatInput({
   onBlobUploadRejected,
   value: controlledValue,
   onChange: controlledOnChange,
-  maxLength,
   placeholder,
 }: ChatInputProps) {
   // Stable id for the keyboard-hint element, wired into the textarea's
@@ -195,6 +195,7 @@ export function ChatInput({
   // unique per ChatInput instance.
   const hintId = useId();
   const blockedReasonId = useId();
+  const lengthId = useId();
   // Support both controlled and uncontrolled modes
   const [internalText, setInternalText] = useState("");
   const isControlled = controlledValue !== undefined;
@@ -313,7 +314,7 @@ export function ChatInput({
     const trimmed = text.trim();
     // awaitingComposeTimeout gates the Enter-key path too, not just the
     // button: no send may start before a known-good abort ceiling exists.
-    if (!trimmed || disabled || composeBlocked) return;
+    if (!trimmed || disabled || composeBlocked || isMessageTooLong(trimmed)) return;
     onSend(trimmed);
     // Clear input after send
     if (isControlled) {
@@ -390,7 +391,9 @@ export function ChatInput({
     }
   }
 
-  const canSend = !disabled && !composeBlocked && text.trim().length > 0;
+  // The send takes the trimmed text, so that is the text to count.
+  const message = text.trim();
+  const canSend = !disabled && !composeBlocked && message.length > 0 && !isMessageTooLong(message);
 
   const isEmptyState = messageCount === 0 && compositionVersion === 0;
   const defaultPlaceholder = isEmptyState
@@ -415,6 +418,7 @@ export function ChatInput({
       ) : awaitingComposeTimeout && !disabled && (
         <div role="status" className="chat-input-bootstrapping">{COMPOSE_LOADING_SESSION_MESSAGE}</div>
       )}
+      <MessageLengthNotice id={lengthId} text={message} />
       <div className="chat-input-row" role="group" aria-label="Message composition">
         <textarea
           ref={inputRef}
@@ -423,9 +427,8 @@ export function ChatInput({
           onChange={(e) => setText(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={effectivePlaceholder}
-          maxLength={maxLength}
           aria-label="Message input"
-          aria-describedby={blockedReason === null ? hintId : blockedReasonId}
+          aria-describedby={blockedReason !== null ? blockedReasonId : messageLengthCount(message) === null ? hintId : `${hintId} ${lengthId}`}
           disabled={earlierReleaseConversation !== null}
           rows={4}
           className="chat-input-textarea"

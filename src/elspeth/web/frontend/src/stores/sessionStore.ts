@@ -32,6 +32,7 @@ import {
 } from "@/config/composer";
 import { useBlobStore } from "./blobStore";
 import { componentOptionsById } from "@/lib/blobBindings";
+import { isMessageTooLong, MESSAGE_TOO_LONG } from "@/lib/messageLength";
 import { useExecutionStore } from "./executionStore";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import { requestValidateAfterResolve } from "./validationRequests";
@@ -1363,6 +1364,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   async sendMessage(content: string, signal?: AbortSignal, retryLocalMessageId?: string) {
     const state = get();
     if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.unavailableCompositionHead || state.earlierReleaseConversation !== null) return;
+    if (isMessageTooLong(content)) { set({ error: MESSAGE_TOO_LONG }); return; }
     const scope = composerCustodyScope();
     if (scope === null) { set({ error: "Authenticate before composing." }); return; }
     const operationId = crypto.randomUUID();
@@ -1858,6 +1860,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   async forkFromMessage(messageId: string, newContent: string) {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
+    if (isMessageTooLong(newContent)) { set({ error: MESSAGE_TOO_LONG }); return; }
 
     clearComposerProgressPollTimer();
     clearInflightMessagesPollTimer();

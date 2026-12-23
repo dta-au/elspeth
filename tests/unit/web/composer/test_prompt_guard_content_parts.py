@@ -168,24 +168,40 @@ def test_size_policy_changes_request_binding_without_changing_complete_documents
     strict, strict_supported = _prepare(messages)
     debug, debug_supported = _prepare(messages, enforce_azure_character_limits=False)
     assert not strict_supported and debug_supported
-    assert strict.documents == debug.documents and "x" * 10_001 in debug.documents[0]
+    assert strict.documents == debug.documents and any("x" * 10_001 in document for document in debug.documents)
     assert strict.request_hash != debug.request_hash
 
 
-@pytest.mark.parametrize("overhead_delta", [-1, 0, 1])
-def test_size_policy_counts_wrapped_decoded_unicode_without_changing_escaped_wire(overhead_delta):
-    prefix = "Message 0, content part 0:\n"
-    decoded = "界" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS - len(prefix) + overhead_delta)
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_size_policy_counts_a_text_without_its_label(delta):
+    decoded = "界" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + delta)
     serialized = json.dumps(decoded)
     part = PromptGuardContentPart(serialized, inspection_text=decoded)
     messages = [{"role": "tool", "content": serialized}]
     strict, supported = _prepare(messages, content_parts=((part,),))
     debug, debug_supported = _prepare(messages, content_parts=((part,),), enforce_azure_character_limits=False)
     assert len(serialized) > PROMPT_GUARD_MAX_TEXT_CHARACTERS
-    assert max(map(len, strict.documents)) == PROMPT_GUARD_MAX_TEXT_CHARACTERS + overhead_delta
-    assert supported is (overhead_delta <= 0) and debug_supported
-    assert strict.documents == debug.documents and prefix + decoded in debug.documents
+    assert supported is (delta <= 0) and debug_supported
+    assert strict.documents == debug.documents and any(decoded in document for document in strict.documents)
     assert part.text == messages[0]["content"] == serialized and part.trust is None
+
+
+@pytest.mark.parametrize("room", [0, 1])
+def test_a_label_is_left_out_only_where_it_would_pass_the_limit(room):
+    label = "Message 0, content part 0:\n"
+    text = "x" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS - len(label) + 1 - room)
+    request, supported = _prepare([{"role": "assistant", "content": text}])
+    assert supported
+    given = "\n".join(request.documents)
+    assert text in given and (label + text in given) is bool(room)
+
+
+@pytest.mark.parametrize("role", ["user", "assistant", "system", "tool"])
+def test_plain_history_text_is_one_unit(role):
+    text = 'a,"b ""c"""\r\n😀' * 700
+    request, supported = _prepare([{"role": role, "content": text}])
+    assert supported and any(text in document for document in request.documents)
+    assert json.dumps({"role": role}, separators=(",", ":")) in request.documents[0]
 
 
 @pytest.mark.parametrize("invalid", [None, 0, 1, "false"])
@@ -256,7 +272,9 @@ async def test_long_history_is_packed_losslessly_and_sent_to_actual_azure_adapte
     messages = [{"role": role, "content": f"{turn}:{role}"} for turn in range(turns) for role in ("user", "assistant")]
     request, supported = _prepare(messages)
     assert supported
-    expected = "\n".join(json.dumps(message, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for message in messages)
+    expected = "\n".join(
+        f'{{"role":"{message["role"]}"}}\nMessage {index}, content part 0:\n{message["content"]}' for index, message in enumerate(messages)
+    )
     assert "\n".join(request.documents) == expected
     observed = []
 

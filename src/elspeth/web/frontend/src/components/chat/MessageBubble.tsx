@@ -8,7 +8,9 @@ import type {
 } from "@/types/api";
 import { Button, Icon } from "@/components/ui";
 import { isComposePermanentRefusal, isComposeRefreshOnlyFailureCode } from "@/config/composer";
+import { isMessageTooLong } from "@/lib/messageLength";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { MessageLengthNotice } from "./MessageLengthNotice";
 import { ToolCallCard } from "./ToolCallCard";
 import { InlineSourceCreatedTurn } from "./InlineSourceCreatedTurn";
 import { PENDING_REVIEW_NOTICE } from "./pendingReviewNotice";
@@ -111,8 +113,9 @@ export function MessageBubble({
   }, [message.content]);
 
   const handleForkSubmit = useCallback(() => {
-    if (onFork && editContent.trim()) {
-      onFork(message.id, editContent.trim());
+    const edited = editContent.trim();
+    if (onFork && edited && !isMessageTooLong(edited)) {
+      onFork(message.id, edited);
       setIsEditing(false);
     }
   }, [onFork, message.id, editContent]);
@@ -209,6 +212,7 @@ export function MessageBubble({
               rows={Math.min(10, Math.max(4, editContent.split("\n").length + 1))}
               className="message-edit-textarea"
             />
+            <MessageLengthNotice text={editContent.trim()} />
             <div className="message-edit-actions">
               <Button
                 variant="bare"
@@ -220,7 +224,7 @@ export function MessageBubble({
               <Button
                 variant="bare"
                 onClick={handleForkSubmit}
-                disabled={!editContent.trim()}
+                disabled={!editContent.trim() || isMessageTooLong(editContent.trim())}
                 className="message-edit-fork"
               >
                 Fork

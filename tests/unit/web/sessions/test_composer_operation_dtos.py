@@ -249,7 +249,7 @@ def test_failure_projection_rejects_unknown_vs_zero_and_private_shape_corruption
         {"state_id": str(SID).replace("-", "")},
         {"state_id": 3},
         {"extra": True},
-        {"content": "x" * 65537},
+        {"content": "x" * 10_001},
     ],
 )
 def test_request_refuses_noncanonical_coercion_extras_and_bad_content(changes) -> None:
@@ -269,11 +269,11 @@ def test_recompose_is_strict_and_base_omission_is_null() -> None:
 
 
 def test_worst_case_json_escape_and_utf8_bounds() -> None:
-    request = SendMessageRequest(operation_id=OP, content="😀" * 65536, state_id=SID)
+    request = SendMessageRequest(operation_id=OP, content="😀" * 10_000, state_id=SID)
     ascii_json = json.dumps(request.model_dump(mode="json"), ensure_ascii=True)
     utf8_json = request.model_dump_json()
-    assert len(ascii_json.encode("utf-8")) == 786555
-    assert len(utf8_json.encode("utf-8")) == 262262
+    assert len(ascii_json.encode("utf-8")) == 120123
+    assert len(utf8_json.encode("utf-8")) == 40118
     assert len(ascii_json.encode("utf-8")) <= COMPOSER_OPERATION_REQUEST_JSON_MAX_LENGTH
     validate_composer_operation_request_json(ascii_json)
     validate_composer_operation_request_json(utf8_json)
