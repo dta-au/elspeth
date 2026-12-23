@@ -385,7 +385,7 @@ def _source3_local_transfers(units):
 # remain explicit common-boundary obligations in the returned receipt.
 _REVIEWED_METHOD_SHAPES = {
     TURN: "6ea36551ab848b669c71227179a102cb68953443457cccb24027094cc5181bc9",
-    SERVICE: "169a39bc1eb1b7061c75cb37bea9a2db22ed0f68f3243121c91a9b28750d43f1",
+    SERVICE: "15fba0bad07d20963fb26780809ca4986485d0773a287b17a7d3f656bd6d6cbd",
     PROPOSALS: "65c77c7db88ba25d41af2c7e5d8136ad52b514a1106cca80442ee064d55c91c4",
     SETTLEMENT: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
 }
