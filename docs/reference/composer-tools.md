@@ -751,17 +751,17 @@ The Composer has 55 tools. 0 of them have a verified contract: every rule of the
 executed test on every path that can call it. For the others this proof is not complete. That alone does not mean that
 a fault is known.
 
-| Tool | What it does | Effect | Paths | Contract |
+| Tool | First sentence of what a model is told | Effect | Paths | Contract |
 |---|---|---|---|---|
 | `change_substring` | Change exact text in one LLM prompt target. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
 | `clear_source` | Clear a source. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
 | `create_blob` | Create a new file (blob) from inline content. | Changes files or their use | direct, web.none, web.openai_strict | Not yet verified: its rules are not reviewed |
 | `delete_blob` | Delete a blob (file) and its storage. | Changes files or their use | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
-| `delete_session` | Delete a saved composition session. | Manages saved sessions | mcp | Not yet verified: its rules are not reviewed |
+| `delete_session` | Delete a saved composition session. | Changes saved sessions | mcp | Not yet verified: its rules are not reviewed |
 | `diff_pipeline` | Compare with the newest validated state other than the working state. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `emit_pipeline_proposal` | Return one complete canonical pipeline proposal for server validation, alone in its tool-call turn. | Ends the turn | planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
 | `explain_validation_error` | Get a human-readable explanation of a validation error with suggested fixes. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
-| `generate_yaml` | Generate ELSPETH pipeline YAML from the current composition state. | Manages saved sessions | mcp | Not yet verified: its rules are not reviewed |
+| `generate_yaml` | Generate ELSPETH pipeline YAML from the current composition state. | Reads | mcp | Not yet verified: its rules are not reviewed |
 | `get_audit_info` | Return facts about ELSPETH's Landscape audit trail. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `get_blob_content` | Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and UTF-8 decoded `content`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
 | `get_blob_metadata` | Get metadata for a specific blob (file) by ID: `id`, `filename`, `mime_type`, `size_bytes`, `content_hash`, and `status`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
@@ -776,12 +776,12 @@ a fault is known.
 | `list_composer_blobs` | List ready blobs available for audited inline-content authoring. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
 | `list_models` | List available LLM model identifiers. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `list_secret_refs` | List available secret references (API keys, credentials). | Reads secret names | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
-| `list_sessions` | List all saved composition sessions. | Manages saved sessions | mcp | Not yet verified: its rules are not reviewed |
+| `list_sessions` | List all saved composition sessions. | Reads | mcp | Not yet verified: its rules are not reviewed |
 | `list_sinks` | List available sink plugins. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `list_sources` | List available source plugins. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `list_transforms` | List available transform plugins as a selection index: each entry carries only `name`, `description`, `capability_tags`, `web_config_authority` and `policy_capabilities` (`capability`, `control_role`, `blocks_positive_detection`), with no configuration. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
-| `load_session` | Load a previously saved composition session. | Manages saved sessions | mcp | Not yet verified: its rules are not reviewed |
-| `new_session` | Create a new empty composition session. | Manages saved sessions | mcp | Not yet verified: its rules are not reviewed |
+| `load_session` | Load a previously saved composition session. | Changes the draft | mcp | Not yet verified: its rules are not reviewed |
+| `new_session` | Create a new empty composition session. | Changes saved sessions and the draft | mcp | Not yet verified: its rules are not reviewed |
 | `patch_node_options` | Apply a shallow merge-patch to a node's options. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
 | `patch_output_options` | Apply a shallow merge-patch to an output's options. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
 | `patch_source_options` | Apply a shallow merge-patch to a named source's options. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
@@ -794,7 +794,7 @@ a fault is known.
 | `request_advisor_hint` | ESCAPE HATCH — use cannot_complete as soon as missing or contradictory information, an unavailable capability, or an unreasonable requirement prevents a faithful result. | Asks an advisor or the user | web.none, web.openai_strict | Not yet verified: its rules are not reviewed |
 | `request_interpretation_review` | Ask the user to review an LLM-authored assumption before it is finalised into the pipeline. | Asks an advisor or the user | web.none, web.openai_strict | Not yet verified: its rules are not reviewed |
 | `restore_parked_graph` | Restore the exact advertised parked graph and end this turn with your message. | Ends the turn | web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
-| `save_session` | Save the current composition state to a session file. | Manages saved sessions | mcp | Not yet verified: its rules are not reviewed |
+| `save_session` | Save the current composition state to a session file. | Changes saved sessions | mcp | Not yet verified: its rules are not reviewed |
 | `set_metadata` | Update pipeline metadata (name and description only). | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
 | `set_output` | Add or replace a pipeline output (sink). | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
 | `set_pipeline` | Atomically create or fully rebuild a pipeline. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay, canonical-commit, frozen-retry | Not yet verified: its rules are not reviewed |

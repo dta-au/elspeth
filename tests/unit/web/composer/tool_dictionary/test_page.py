@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 from scripts.cicd import composer_tool_page as page
 
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES
 from elspeth.web.composer.tool_dictionary.checker import inventory_records
 from elspeth.web.composer.tool_dictionary.records import (
     ClaimRef,
@@ -50,6 +51,20 @@ def test_public_page_lists_every_live_tool_and_all_its_arguments(inventory: _Inv
 
 def _find(block: str, name: str) -> list[str]:
     return [line for line in block.splitlines() if f"`{name}`" in line]
+
+
+def test_the_page_takes_the_effect_of_a_session_tool_from_its_declaration(inventory: _Inventory) -> None:
+    block = page.render_block(*inventory)
+    effects = {name: _row(block, name).split(" | ")[2] for name in SESSION_TOOL_NAMES}
+    assert effects == {
+        "new_session": "Changes saved sessions and the draft",
+        "save_session": "Changes saved sessions",
+        "load_session": "Changes the draft",
+        "list_sessions": "Reads",
+        "delete_session": "Changes saved sessions",
+        "generate_yaml": "Reads",
+    }
+    assert "| Tool | First sentence of what a model is told | Effect |" in block
 
 
 def test_a_tool_cannot_be_missing_from_the_page(inventory: _Inventory) -> None:

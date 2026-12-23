@@ -7,7 +7,7 @@ from typing import TypedDict
 
 from pydantic import JsonValue, TypeAdapter
 
-from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS, SESSION_TOOL_EFFECTS
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer.pipeline_planner import planner_terminal_tool_definition
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
@@ -30,7 +30,6 @@ _EFFECT = {
     (Registrar.DECLARED, ToolKind.BLOB_MUTATION): "Changes files or their use",
     (Registrar.DECLARED, ToolKind.SECRET_MUTATION): "Changes the draft",
     (Registrar.ASYNC, None): "Asks an advisor or the user",
-    (Registrar.MCP_MANAGEMENT, None): "Manages saved sessions",
     (Registrar.PLANNER_CONTROL, None): "Ends the turn",
 }
 _PATHS = {
@@ -114,6 +113,15 @@ def _member(member: EntryMember) -> str:
     return member.path.value if member.dialect is None else f"{member.path.value}.{member.dialect.value}"
 
 
+def _effect(record: InventoryRecord) -> str:
+    """The MCP session tools share one registrar and no effect, so that each of them declares its own."""
+    if record.registrar is not Registrar.MCP_MANAGEMENT:
+        return _EFFECT[record.registrar, record.kind]
+    effect = SESSION_TOOL_EFFECTS[record.tool.value]
+    changed = [text for text, changes in (("saved sessions", effect.saved_sessions), ("the draft", effect.draft)) if changes]
+    return f"Changes {' and '.join(changed)}" if changed else "Reads"
+
+
 def _contract(verdict: ComputedInventoryVerdict) -> str:
     if verdict.verdict is InventoryVerdict.VERIFIED:
         text = f"Verified: one argument contract on {len(verdict.entry_members)} paths"
@@ -141,14 +149,14 @@ def render_block(records: tuple[InventoryRecord, ...], verdicts: tuple[ComputedI
         "executed test on every path that can call it. For the others this proof is not complete. That alone does not mean that",
         "a fault is known.",
         "",
-        "| Tool | What it does | Effect | Paths | Contract |",
+        "| Tool | First sentence of what a model is told | Effect | Paths | Contract |",
         "|---|---|---|---|---|",
     ]
     for record, verdict in zip(records, verdicts, strict=True):
         name = record.tool.value
         summary = re.split(r"(?<=[.!?])\s", " ".join(definitions[name]["description"].split()), maxsplit=1)[0]
         paths = ", ".join(_member(member) for member in record.members)
-        lines.append(f"| `{name}` | {_cell(summary)} | {_EFFECT[record.registrar, record.kind]} | {paths} | {_contract(verdict)} |")
+        lines.append(f"| `{name}` | {_cell(summary)} | {_effect(record)} | {paths} | {_contract(verdict)} |")
     lines += ["", "The paths are:", ""]
     lines += [f"- `{path.value}`: {label}" for path, label in _PATHS.items()]
     lines += [

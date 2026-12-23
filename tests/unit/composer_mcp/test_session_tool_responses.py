@@ -9,11 +9,16 @@ from typing import Any
 
 import pytest
 from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
-from pydantic import TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from elspeth.composer_mcp.server import SESSION_TOOL_RESPONSES, SessionCheckoutMismatchResponse, create_server
-from elspeth.composer_mcp.session import SessionManager
-from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES
+from elspeth.composer_mcp.server import (
+    SESSION_TOOL_RESPONSES,
+    SessionCheckoutMismatchResponse,
+    _dispatch_session_tool,
+    create_server,
+)
+from elspeth.composer_mcp.session import SessionCheckout, SessionManager
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_EFFECTS, SESSION_TOOL_NAMES, SessionToolEffect
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.web.composer.state import CompositionState, OutputSpec
 from tests.unit.composer_mcp.test_server import _empty_state, _mock_catalog, _valid_state_with_no_edge_contracts
@@ -98,3 +103,27 @@ def test_an_undeclared_or_missing_key_is_not_admitted() -> None:
     with pytest.raises(ValueError, match="unpack"):
         _shape_of("save_session", {"success": False, "error": "no reason"})
     assert SessionCheckoutMismatchResponse in SESSION_TOOL_RESPONSES["save_session"]
+
+
+@pytest.mark.parametrize("tool", sorted(SESSION_TOOL_NAMES))
+def test_every_session_tool_changes_what_it_declares_and_nothing_else(tmp_path: Path, tool: str) -> None:
+    manager = SessionManager(tmp_path)
+    other = _store(manager, _valid_state_with_no_edge_contracts())
+    current, stored = manager.new_session(name="current")
+    token = manager.save_if_current(current, stored, expected_token=None).token
+    # The draft holds an edit that is not on disk yet, so that a save has something to write.
+    draft = _valid_state_with_no_edge_contracts().with_metadata({"name": "Edited"})
+    checkout: list[SessionCheckout | None] = [SessionCheckout(current, draft, token)]
+    selected = {"save_session": current, "load_session": other, "delete_session": other}
+    arguments: dict[str, JsonValue] = {"session_id": selected[tool]} if tool in selected else {}
+
+    def saved() -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    before = saved()
+    assert before
+    assert _dispatch_session_tool(tool, arguments, draft, manager, checkout)["success"] is True
+    (after,) = checkout
+    assert after is not None
+    assert SessionToolEffect(saved_sessions=saved() != before, draft=after.state != draft) == SESSION_TOOL_EFFECTS[tool]
+    assert SESSION_TOOL_EFFECTS.keys() == SESSION_TOOL_NAMES
