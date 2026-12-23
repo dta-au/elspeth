@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import delete, func, select, update
 
 from elspeth.contracts import CallType, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -254,7 +255,7 @@ def test_new_attempt_state_witness_is_resolved_not_part_of_identity(
         node_id=effect.sink_node_id,
         step_index=0,
         input_data={"ordinal": 0},
-        attempt=1,
+        attempt=NodeAttempt(number=1, claim_first=0),
         member_token=leader_coordination_token(factory, effect.run_id).membership,
     )
 

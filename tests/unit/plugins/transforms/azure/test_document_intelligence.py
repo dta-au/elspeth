@@ -513,6 +513,23 @@ def test_operation_location_host_mismatch_suppresses_get() -> None:
     assert fake.get_calls == 0  # api-key never sent to the attacker host
 
 
+@respx.mock
+@pytest.mark.parametrize("values", [(OP, OP), (f"{OP}, https://other.example/",), (f"{OP} https://other.example/",)])
+def test_two_operation_locations_suppress_get(values: tuple[str, ...]) -> None:
+    transform = _t_for_lro()
+    recorder = Mock(spec=ExecutionRepository)
+    recorder.record_call = Mock(spec_set=lambda *args, **kwargs: None)
+    transform._recorder, transform._run_id, transform._telemetry_emit = recorder, "run-1", lambda _: None
+    transform._poll_interval_seconds = 0.0
+    submit = respx.post(url__regex=r".*").mock(
+        return_value=httpx.Response(202, headers=[("operation-location", value) for value in values])
+    )
+    poll = respx.get(url__regex=r".*").mock(return_value=httpx.Response(500))
+    result = transform._process_single_with_state(_row(), "s-two", ctx=make_context(run_id="run-1"), token_id=None)
+    assert result.reason == {"reason": "operation_location_untrusted"}
+    assert (submit.call_count, poll.call_count) == (1, 0)
+
+
 @pytest.mark.parametrize("port", ["invalid", "65536", "-1"])
 def test_operation_location_malformed_port_suppresses_get(port: str) -> None:
     """Malformed lazy port parsing fails closed before the API key can be sent."""

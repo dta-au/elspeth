@@ -7,11 +7,13 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import RunStatus
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadRunMode
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.contracts.run_start import RunStartPermitBinding
+from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, TakeoverEntryPoint
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.core.landscape.schema import (
@@ -181,10 +183,13 @@ def test_mismatched_permit_and_configuration_refuse_without_mutation(tmp_path: P
             factory.run_lifecycle.begin_run(
                 {}, "v1", run_id=binding.run_id, run_start_permit=replace(binding, subject_hash="b" * 64), payload_admission=payload
             )
-        with pytest.raises(AuditIntegrityError, match="changed immutable run configuration"):
+        with pytest.raises(AuditIntegrityError, match="changed canonical version"):
+            factory.run_lifecycle.begin_run({}, "v2", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
+        with pytest.raises(NonResumableRunError) as refused:
             factory.run_lifecycle.begin_run(
                 {"changed": True}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload
             )
+        assert refused.value.cause is ResumeRefusalCause.RUN_SETTINGS_CHANGED
         with db.engine.connect() as conn:
             assert conn.execute(select(run_coordination_events_table)).all() == before
 

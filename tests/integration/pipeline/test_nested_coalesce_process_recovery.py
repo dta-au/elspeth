@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT
 from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode, error_edge_label
 from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.identity import LineageFrame, lineage_path_from_json
@@ -191,7 +192,7 @@ def test_nested_committed_merge_recovers_the_same_ready_cursor(monkeypatch: pyte
         work_item=leased,
     )
     transform.on_start(ctx)
-    result, failed, destination = resumed._transform_executor.execute_transform(transform, recovered.token, ctx, attempt=0)
+    result, failed, destination = resumed._transform_executor.execute_transform(transform, recovered.token, ctx, attempt=FIRST_NODE_ATTEMPT)
     assert destination == "errors"
     assert result.recorded_reason is not None and result.pending_decision is not None
     error = FailureInfo.from_recorded(result.recorded_reason)

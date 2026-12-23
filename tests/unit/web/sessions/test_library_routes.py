@@ -336,6 +336,9 @@ def test_publishing_a_null_metadata_head_stops_before_any_library_write(
         'sources:\n  PRIVATE_SOURCE_MARKER:\n    plugin: "null"\n    on_success: out\n    options: {}\n',
         "sources: [PRIVATE_YAML_MARKER]\n",
         *[_ordinary_failure_yaml(kind, route) for kind in ("transforms", "aggregations", "sinks") for route in (None, "", "   ")],
+        # A number and a text that no saved pipeline can hold exactly.
+        "sinks:\n  totals: {plugin: json, on_write_failure: discard, options: {path: out.jsonl, note: 100000000000000000000}}\n",
+        'sinks:\n  totals: {plugin: json, on_write_failure: discard, options: {path: out.jsonl, note: "\\ud800"}}\n',
     ],
 )
 def test_fork_invalid_yaml_refuses_before_session_creation_without_private_echo(library_client, monkeypatch, document):

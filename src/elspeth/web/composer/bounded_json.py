@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final
 
+from pydantic import JsonValue
+
 JSON_MAX_DEPTH: Final[int] = 64
 JSON_MAX_ITEMS: Final[int] = 10_000
 JSON_MAX_STRING_CHARS: Final[int] = 65_536
@@ -159,6 +161,23 @@ def bounded_json_loads(
         raise JsonBoundaryError(f"{label} exceeds the JSON decoder recursion limit") from exc
     _validate_decoded_json(value, label=label)
     return value
+
+
+def bounded_tool_arguments(raw: str, *, label: str) -> JsonValue:
+    """Decode the argument text of one tool call, the same way for every reader of it.
+
+    An object that repeats a member name has no single meaning, so it is not
+    well formed: ``ValueError``, like any other malformed argument text.
+    """
+
+    def unique_members(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+        members = dict(pairs)
+        if len(members) != len(pairs):
+            raise ValueError(f"{label} repeat a member name in one object")
+        return members
+
+    decoded: JsonValue = bounded_json_loads(raw, label=label, object_pairs_hook=unique_members)
+    return decoded
 
 
 def require_bounded_text(value: object, *, label: str) -> str:

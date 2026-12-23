@@ -58,7 +58,6 @@ _REVIEWED = {
     _STATE_REPO + "_completion_readback": (_STATES,),
     _STATE_REPO + "_complete_on": ("completion.error_json",),
     _STATE_REPO + "_complete_node_states_many": (_STATES, "row.error_json"),
-    "core/landscape/execution/sink_effect_reservation.py:SinkEffectReservation._lock_and_validate_pipeline_witness": (_STATES,),
     "core/landscape/execution/sink_effect_finalization.py:SinkEffectFinalization._resolve_current_states": (_STATES,),
     # Collector holds compare exact expected bytes. Failure holds use a separate parser.
     "core/landscape/collector_success.py:validate_collector_on": (_STATES, "row.error_json"),

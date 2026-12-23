@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import func, select
 
 from elspeth.contracts import AggregationResultMember, BatchStatus, NodeStateStatus, NodeType, OutputMode, TriggerType
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.enums import AggregationMemberAction, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.node_state_context import AggregationFlushContext
@@ -211,7 +211,13 @@ def test_completion_accepts_original_batch_acceptances_on_a_retry_batch() -> Non
     assert retry.retry_of_batch_id == "batch-1"
 
     resume_state = execution.begin_node_state(
-        "tok-0", "agg-1", 0, {"value": 1}, state_id="state-2", attempt=1, member_token=setup.coordination_token.membership
+        "tok-0",
+        "agg-1",
+        0,
+        {"value": 1},
+        state_id="state-2",
+        attempt=NodeAttempt(number=1, claim_first=0),
+        member_token=setup.coordination_token.membership,
     )
     execution.update_batch_status(
         retry.batch_id, BatchStatus.EXECUTING, state_id=resume_state.state_id, coordination_token=setup.coordination_token

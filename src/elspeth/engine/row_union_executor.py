@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from elspeth.contracts import TokenInfo
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import NodeStateStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import OrchestrationInvariantError, RowUnionFailureReason
@@ -472,7 +472,7 @@ class RowUnionExecutor:
             member_token=coordination_token.membership,
             step_index=step,
             input_data=token.row_data.to_dict(),
-            attempt=token.resume_attempt_offset,
+            attempt=NodeAttempt.begins_claim(token.resume_attempt_offset),
             resume_checkpoint_id=token.resume_checkpoint_id,
         )
         pending.branches[token.branch_name] = _BranchEntry(token=token, arrival_time=now, state_id=state.state_id)
@@ -635,7 +635,7 @@ class RowUnionExecutor:
             member_token=coordination_token.membership,
             step_index=step,
             input_data=token.row_data.to_dict(),
-            attempt=token.resume_attempt_offset,
+            attempt=NodeAttempt.begins_claim(token.resume_attempt_offset),
             resume_checkpoint_id=token.resume_checkpoint_id,
         )
         error = RowUnionFailureReason(

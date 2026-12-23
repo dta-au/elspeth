@@ -84,7 +84,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4f485f9bdf8d31c8"
+    source_file_hash: str | None = "sha256:ac47e20abd23186d"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -277,7 +277,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan, replaces_target=self._replaces_target())
+        return reconcile_local_effect(plan, plugin_name=self.name, replaces_target=self._replaces_target())
 
     def _replaces_target(self) -> bool:
         return self._mode != "append" and self._collision_policy != "fail_if_exists"

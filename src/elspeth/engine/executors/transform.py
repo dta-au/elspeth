@@ -1,5 +1,6 @@
 """TransformExecutor - wraps transform.process() with audit recording."""
 
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from elspeth.contracts import (
     TransformProtocol,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.declaration_contracts import (
     AggregateDeclarationContractViolation,
     DeclarationContractViolation,
@@ -46,7 +47,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
 from elspeth.contracts.field_spelling import DeclaredSpellings
-from elspeth.contracts.limiter_wait import exclude_limiter_waits, renew_claim_during_limiter_waits
+from elspeth.contracts.limiter_wait import cancel_limiter_waits_on, exclude_limiter_waits, renew_claim_during_limiter_waits
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -74,8 +75,9 @@ from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformErrorReason
+    from elspeth.contracts.coordination import WorkerMembershipToken
     from elspeth.contracts.evidence_fields_complete import CompleteFields
-    from elspeth.contracts.schema_contract import PipelineRow
+    from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.engine.batch_adapter import SharedBatchAdapter
 
 
@@ -194,6 +196,11 @@ def _no_bound_member(token: TokenInfo, reason: str) -> tuple[GroupLossSpec, ...]
     return ()
 
 
+# Contracts of one node that a worker remembers as recorded. Rows with ever
+# different field sets go past it: their further contracts are recorded again.
+_MAX_RECORDED_CONTRACTS = 64
+
+
 class TransformExecutor:
     """Executes transforms with audit recording.
 
@@ -272,6 +279,8 @@ class TransformExecutor:
         # of the transform's config, fixed once construction finishes, so the
         # preflight pays only the predicate's membership legs per row.
         self._spelling_surfaces: dict[str, _NodeSpellingSurface] = {}
+        # The output contracts this worker has recorded for each node of its run.
+        self._recorded_contracts: dict[tuple[WorkerMembershipToken, str], set[SchemaContract]] = {}
         # The build's declared-input proof, and each node's verified entry,
         # resolved on the node's first row (a pure function of the build).
         self._declared_input_proof = declared_input_proof
@@ -629,11 +638,17 @@ class TransformExecutor:
             # The engine waits for this row. Its worker can fan out into many
             # queries, so establish the shared budget before submitting work.
             # Provider time and AIMD backoff still count toward the timeout.
-            with exclude_limiter_waits() as waits:
-                # Snapshot claim authority. A timed-out worker can finish after
-                # the scheduler restores this context or starts another claim.
-                batch_runtime.accept(token.row_data, ctx.for_contract(ctx.contract))
-                result = waiter.wait(timeout=batch_runtime.batch_wait_timeout, shutdown_event=ctx.shutdown_event, waits=waits)
+            wait_ended = threading.Event()
+            with exclude_limiter_waits() as waits, cancel_limiter_waits_on(wait_ended):
+                try:
+                    # Snapshot claim authority. A timed-out worker can finish after
+                    # the scheduler restores this context or starts another claim.
+                    batch_runtime.accept(token.row_data, ctx.for_contract(ctx.contract))
+                    result = waiter.wait(timeout=batch_runtime.batch_wait_timeout, shutdown_event=ctx.shutdown_event, waits=waits)
+                finally:
+                    # Nobody takes this attempt's result any more. A worker that
+                    # still waits for the limiter ends there and sends nothing.
+                    wait_ended.set()
         else:
             # Regular transform: synchronous process()
             result = transform.process(token.row_data, ctx)
@@ -810,15 +825,29 @@ class TransformExecutor:
             output_contract = result.rows[0].contract
 
         if output_contract is not None and output_contract is not token.row_data.contract:
-            if self._data_flow is None:
-                raise OrchestrationInvariantError("TransformExecutor.data_flow is None but contract evolution requires DataFlowRepository")
-            self._data_flow.update_node_output_contract(
-                member_token=ctx.require_member_token(),
-                node_id=node_id,
-                contract=output_contract,
-            )
+            self._record_output_contract(ctx.require_member_token(), node_id, output_contract)
 
         return output_data
+
+    def _record_output_contract(self, member_token: WorkerMembershipToken, node_id: str, contract: SchemaContract) -> None:
+        """Fold an emitted contract into the node's record, once for each contract that this worker emits there.
+
+        The record only grows by such folds, whichever worker makes them, and
+        folding a contract a second time changes nothing. So what this worker
+        has recorded need not be recorded again for every row. Only its own
+        record counts: a worker that joined the run and emits another contract
+        meets the record with its own first emission and is refused there if
+        the types differ. A worker that is no longer a member of the run is
+        refused by the completion of the node state, which follows at once.
+        """
+        if self._data_flow is None:
+            raise OrchestrationInvariantError("TransformExecutor.data_flow is None but contract evolution requires DataFlowRepository")
+        recorded = self._recorded_contracts.setdefault((member_token, node_id), set())
+        if contract in recorded:
+            return
+        self._data_flow.update_node_output_contract(member_token=member_token, node_id=node_id, contract=contract)
+        if len(recorded) < _MAX_RECORDED_CONTRACTS:
+            recorded.add(contract)
 
     def execute_transform(
         self,
@@ -826,7 +855,7 @@ class TransformExecutor:
         token: TokenInfo,
         ctx: PluginContext,
         *,
-        attempt: int,
+        attempt: NodeAttempt,
     ) -> tuple[TransformResult, TokenInfo, str | None]:
         """Execute a transform with full audit recording and error routing.
 
@@ -865,7 +894,7 @@ class TransformExecutor:
             token: Current token with row data; token.resume_attempt_offset and
                 token.resume_checkpoint_id carry the resume state for this token.
             ctx: Plugin context
-            attempt: Attempt number for retry tracking (0-indexed, default 0)
+            attempt: Attempt within the token's work, with the one at which this claim began
 
         Returns:
             Tuple of (TransformResult with audit fields, updated TokenInfo, error_sink)
@@ -924,8 +953,8 @@ class TransformExecutor:
                 step_index=step,
                 input_data=input_dict,
                 # resume_attempt_offset is the generation base (run-1 max+1 for a re-driven token;
-                # 0 for run-1 tokens); `attempt` is the tenacity retry index within this generation.
-                attempt=token.resume_attempt_offset + attempt,
+                # 0 for run-1 tokens); `attempt` counts the claim and its retries within this generation.
+                attempt=attempt.raised_by(token.resume_attempt_offset),
                 resume_checkpoint_id=token.resume_checkpoint_id,
                 auto_fail_phase="transform_execution",
             ) as guard,

@@ -2,7 +2,8 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Engine, delete, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
@@ -35,7 +36,16 @@ from elspeth.web.execution.recovery import (
     _interruption_entry_point,
 )
 from elspeth.web.execution.service import ExecutionServiceImpl, WorkerRecoveryRefusalResult
-from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ, stored_recovery_settlement
+from elspeth.web.execution.settlement import (
+    BUILD_CHANGED_IMPLEMENTATION,
+    ENDED_IN_AUDIT,
+    MID_READ,
+    POLICY_CHANGED,
+    PROGRESS_UNUSABLE,
+    RATE_LIMITS_CHANGED,
+    RecoverySettlement,
+    stored_recovery_settlement,
+)
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table, runs_table, session_operation_fences_table, sessions_table
@@ -45,6 +55,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.recovery_doubles import execution_service_double
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
@@ -118,7 +129,7 @@ def world_factory(tmp_path: Path) -> Iterator[Callable[..., Awaitable[_World]]]:
             side_effect=error_type("storage reconcile refused") if finalize_fails else None,
             return_value=BlobFinalizationResult(finalized=(), errors=()),
         )
-        execution = Mock(spec=ExecutionServiceImpl)
+        execution = execution_service_double()
         landscape_url = f"sqlite:///{tmp_path / 'l.db'}"
         coordinator = RunRecoveryCoordinator(sessions, execution, blobs, landscape_url=landscape_url, create_tables=True)
         lease = Mock(spec=SessionOperationLease)
@@ -843,13 +854,14 @@ async def test_sessions_landscape_contradiction_sets_the_run_aside_unchanged(wor
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history", ["owner-interrupted", "operator-abandoned"])
-async def test_interrupted_complete_run_takes_base_reconcile_without_drift_check(
+async def test_interrupted_complete_run_takes_the_terminal_reconcile_without_drift_check(
     world_factory, monkeypatch: pytest.MonkeyPatch, history: str
 ) -> None:
-    """An already-interrupted run with complete sources keeps base's plain terminal reconcile, even with drift.
+    """An already-interrupted run with complete sources takes the terminal reconcile, even with drift.
 
     ``operator-abandoned`` is what the operator CLI's ``elspeth abandon`` leaves
-    in Landscape; that workflow keeps base's outcome.
+    in Landscape; that run ends with the neutral message, an owner's own
+    interruption with none.
     """
     world = await world_factory(status="running", finalize_fails=False)
     if history == "owner-interrupted":
@@ -861,18 +873,22 @@ async def test_interrupted_complete_run_takes_base_reconcile_without_drift_check
     await _recover_once(world, monkeypatch, RecoveryObservation(RunStatus.INTERRUPTED, False, _fanout_accounting(), sources_complete=True))
 
     row = world.row()
-    assert (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason) == (
-        "cancelled",
-        "terminal",
-        None,
-        None,
-        None,
-    )
-    assert stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source) is None
+    outcome = (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason)
+    settlement = stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source)
+    if history == "owner-interrupted":
+        assert outcome == ("cancelled", "terminal", None, None, None)
+        assert settlement is None
+    else:
+        assert outcome == ("cancelled", "terminal", ENDED_IN_AUDIT.message, "reconciler", "unknown")
+        assert settlement == "stopped_by_system"
     assert world.event_count() == 1
     world.execution.recover_run.assert_not_awaited()
-    world.blobs.finalize_run_output_blobs.assert_awaited_once()
-    assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
+    if history == "operator-abandoned":
+        # What the run has written is kept, as its message says.
+        world.blobs.finalize_run_output_blobs.assert_not_awaited()
+    else:
+        world.blobs.finalize_run_output_blobs.assert_awaited_once()
+        assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
 
 
 @pytest.mark.asyncio
@@ -1161,21 +1177,22 @@ def test_unparseable_leadership_event_context_is_an_integrity_failure(tmp_path: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("history", "later_leaderships", "settles"),
+    ("history", "later_leaderships", "settlement"),
     [
-        pytest.param("owner-drained", 0, True, id="owner-drained"),
-        pytest.param("owner-drained", _INTERRUPTION_LOOKUP_LEADERSHIPS - 1, True, id="owner-drained-within-lookup"),
-        pytest.param("owner-drained", _INTERRUPTION_LOOKUP_LEADERSHIPS, False, id="owner-drained-past-lookup"),
-        pytest.param("operator-abandoned", 0, False, id="operator-abandoned"),
+        pytest.param("owner-drained", 0, MID_READ, id="owner-drained"),
+        pytest.param("owner-drained", _INTERRUPTION_LOOKUP_LEADERSHIPS - 1, MID_READ, id="owner-drained-within-lookup"),
+        pytest.param("owner-drained", _INTERRUPTION_LOOKUP_LEADERSHIPS, None, id="owner-drained-past-lookup"),
+        pytest.param("operator-abandoned", 0, ENDED_IN_AUDIT, id="operator-abandoned"),
     ],
 )
-async def test_interrupted_mid_read_run_settles_only_when_its_owner_interrupted_it(
-    world_factory, monkeypatch: pytest.MonkeyPatch, history: str, later_leaderships: int, settles: bool
+async def test_interrupted_mid_read_run_ends_as_its_interruption_shows(
+    world_factory, monkeypatch: pytest.MonkeyPatch, history: str, later_leaderships: int, settlement: RecoverySettlement | None
 ) -> None:
-    """An interrupted mid-read run settles only when Landscape positively shows its owner's interruption; otherwise base's plain cancel.
+    """An interrupted mid-read run says so only when Landscape positively shows its owner's interruption.
 
     ``operator-abandoned`` is what the operator CLI's ``elspeth abandon`` leaves
-    on a run that died mid-read; that workflow keeps base's outcome.
+    on a run that died mid-read; that run ends with the neutral message. An
+    interruption that the lookup does not find is a plain cancel.
     """
     world = await world_factory(status="running", finalize_fails=False)
     if history == "owner-drained":
@@ -1187,33 +1204,39 @@ async def test_interrupted_mid_read_run_settles_only_when_its_owner_interrupted_
 
     row = world.row()
     outcome = (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason)
-    if settles:
-        assert outcome == ("cancelled", "terminal", MID_READ.message, "reconciler", "incomplete_source")
-    else:
+    stored = stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source)
+    if settlement is None:
         assert outcome == ("cancelled", "terminal", None, None, None)
-        assert stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source) is None
+        assert stored is None
+    else:
+        assert outcome == ("cancelled", "terminal", settlement.message, "reconciler", settlement.reason.value)
+        assert stored == "stopped_by_system"
     assert world.event_count() == 1
-    world.blobs.finalize_run_output_blobs.assert_awaited_once()
-    assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
+    if settlement is ENDED_IN_AUDIT:
+        # What the run has written is kept, as its message says.
+        world.blobs.finalize_run_output_blobs.assert_not_awaited()
+    else:
+        world.blobs.finalize_run_output_blobs.assert_awaited_once()
+        assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("entry_point", "settles"),
+    ("entry_point", "settlement"),
     [
-        ("prepared-restart", True),
-        ("resume", True),
-        ("cancel-prepared", False),
-        ("orphan-finalize", False),
-        ("web-durable-cancel", False),
-        ("web-admission-refusal", False),
-        ("abandon", False),
+        pytest.param("prepared-restart", MID_READ, id="prepared-restart"),
+        pytest.param("resume", MID_READ, id="resume"),
+        pytest.param("cancel-prepared", None, id="cancel-prepared"),
+        pytest.param("orphan-finalize", None, id="orphan-finalize"),
+        pytest.param("web-durable-cancel", None, id="web-durable-cancel"),
+        pytest.param("web-admission-refusal", None, id="web-admission-refusal"),
+        pytest.param("abandon", ENDED_IN_AUDIT, id="abandon"),
     ],
 )
-async def test_interrupted_mid_read_run_settles_only_under_an_owner_leadership(
-    world_factory, monkeypatch: pytest.MonkeyPatch, entry_point: str, settles: bool
+async def test_interrupted_mid_read_run_ends_as_its_last_leadership_shows(
+    world_factory, monkeypatch: pytest.MonkeyPatch, entry_point: str, settlement: RecoverySettlement | None
 ) -> None:
-    """Only a leadership under which the owner executes the run positively shows its own interruption; every other status-changing leadership takes base's plain cancel."""
+    """Only a leadership under which the owner executes the run shows its own interruption; an abandon ends with the neutral message, every other one with a plain cancel."""
     from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
     from elspeth.core.landscape.database import LandscapeDB
     from tests.fixtures.landscape import leader_token_for, make_factory
@@ -1237,10 +1260,10 @@ async def test_interrupted_mid_read_run_settles_only_under_an_owner_leadership(
 
     row = world.row()
     outcome = (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason)
-    if settles:
-        assert outcome == ("cancelled", "terminal", MID_READ.message, "reconciler", "incomplete_source")
-    else:
+    if settlement is None:
         assert outcome == ("cancelled", "terminal", None, None, None)
+    else:
+        assert outcome == ("cancelled", "terminal", settlement.message, "reconciler", settlement.reason.value)
 
 
 @pytest.mark.asyncio
@@ -1293,7 +1316,7 @@ async def test_owner_failure_racing_a_drift_refusal_keeps_its_own_outcome(
         assert (row.status, row.cancellation_source) == ("failed", None)
         return
 
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = world.sessions
     execution._blob_service = world.blobs
     execution._settings = Mock(spec=WebSettings)
@@ -1345,7 +1368,7 @@ async def test_engine_refusal_on_an_ended_run_defers_and_on_a_missing_run_declin
             factory.run_lifecycle.complete_run(landscape_status, coordination_token=owner)
             factory.run_coordination.release_seat(token=owner)
 
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = world.sessions
     execution._blob_service = world.blobs
     execution._settings = Mock(spec=WebSettings)
@@ -1428,7 +1451,7 @@ async def test_owner_failure_inside_the_abandon_window_stays_failed(
         return preflight
 
     monkeypatch.setattr(abandon_module, "inspect_leaderless_run", inspect_then_owner_fails)
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = world.sessions
     execution._blob_service = world.blobs
     execution._settings = Mock(spec=WebSettings)
@@ -1523,7 +1546,7 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
     monkeypatch.setattr(
         service_module, "open_landscape_db", lambda _settings: LandscapeDB.from_url(world.landscape_url, create_tables=False)
     )
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = sessions
     execution._settings = Mock(spec=WebSettings)
     execution._settings.get_payload_store_path.return_value = tmp_path / "payloads"
@@ -1644,7 +1667,7 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
     monkeypatch.setattr(
         service_module, "open_landscape_db", lambda _settings: LandscapeDB.from_url(world.landscape_url, create_tables=False)
     )
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = sessions
     execution._settings = Mock(spec=WebSettings)
 
@@ -1661,25 +1684,33 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("sources_complete", "admission_prepared", "settles"),
+    ("sources_complete", "admission_prepared"),
     [
-        # Admitted but never started: its effects never began, so base
-        # restarts it on the current build. Drift is not consulted.
-        pytest.param(False, True, False, id="prepared-restarts"),
-        # Every source finished reading, and the build can no longer resume it.
-        pytest.param(True, False, True, id="sources-complete-settles"),
+        # Admitted, and no effect begun: it has read nothing, so it is not an interrupted read.
+        pytest.param(False, True, id="prepared"),
+        pytest.param(True, False, id="sources-complete"),
     ],
 )
-async def test_drift_settles_a_running_run_only_once_its_sources_are_complete(
-    world_factory, monkeypatch: pytest.MonkeyPatch, sources_complete: bool, admission_prepared: bool, settles: bool
+@pytest.mark.parametrize(
+    ("reason", "settlement"),
+    [
+        (EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, BUILD_CHANGED_IMPLEMENTATION),
+        (EnvelopeRecoveryReason.POLICY_CHANGED, POLICY_CHANGED),
+        (EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE, None),
+    ],
+)
+async def test_a_refused_envelope_ends_a_running_run_or_leaves_it_to_wait(
+    world_factory,
+    monkeypatch: pytest.MonkeyPatch,
+    sources_complete: bool,
+    admission_prepared: bool,
+    reason: EnvelopeRecoveryReason,
+    settlement: RecoverySettlement | None,
 ) -> None:
-    """A running run that is not settled mid-read reaches the drift verdict only with complete sources."""
+    """The cause decides for every running run that was not interrupted while it read its input."""
     world = await world_factory(status="running", finalize_fails=False)
     _admitted_input(world, monkeypatch)
-    if settles:
-        _envelope_refusing_recover_run(world, EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
-    else:
-        world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, return_value=False)
+    _envelope_refusing_recover_run(world, reason)
     settle = AsyncMock(spec=world.coordinator._settle_recovery)
     monkeypatch.setattr(world.coordinator, "_settle_recovery", settle)
 
@@ -1690,13 +1721,67 @@ async def test_drift_settles_a_running_run_only_once_its_sources_are_complete(
     )
 
     world.execution.recover_run.assert_awaited_once()
-    if settles:
-        settle.assert_awaited_once()
-        assert settle.await_args.args[3] is BUILD_CHANGED_IMPLEMENTATION
+    assert world.execution.recover_run.await_args.kwargs["resume_existing"] is True
+    assert [call.args[3] for call in settle.await_args_list] == ([] if settlement is None else [settlement])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "logged"),
+    [
+        ("session-in-use", []),
+        ("pass-failed", []),
+        ("damaged", []),
+        ("no-candidate-and-open", []),
+        ("no-candidate-and-damaged", []),
+        ("no-candidate-and-ended", ["run_recovery_no_longer_deferred"]),
+        ("no-candidate-and-gone", ["run_recovery_no_longer_deferred"]),
+        ("looked-at", ["run_recovery_no_longer_deferred"]),
+    ],
+)
+async def test_only_a_pass_that_decides_a_waiting_run_ends_its_logged_wait(
+    world_factory, monkeypatch: pytest.MonkeyPatch, case: str, logged: list[str]
+) -> None:
+    """The wait of a run for its credential is logged once, whatever keeps a pass from looking at it."""
+    from structlog.testing import capture_logs
+
+    from elspeth.web.coordination.repository import SessionOperationConflictError
+    from elspeth.web.sessions.protocol import DamagedRunRecordError
+
+    world = await world_factory(status="running", finalize_fails=False)
+    run = await world.sessions.get_run(world.run_id)
+    damage = DamagedRunRecordError(str(world.run_id), error_type="AuditIntegrityError")
+    world.coordinator._logged_secret_away = {str(world.run_id)}
+    monkeypatch.setattr(
+        world.sessions,
+        "list_recoverable_run_records",
+        AsyncMock(
+            spec=SessionServiceImpl.list_recoverable_run_records,
+            return_value=() if case.startswith("no-candidate") else (damage,) if case == "damaged" else (run,),
+        ),
+    )
+    read_again = {
+        "no-candidate-and-ended": replace(run, status="cancelled", finished_at=run.started_at),
+        "no-candidate-and-gone": None,
+        "no-candidate-and-damaged": damage,
+    }
+    monkeypatch.setattr(
+        world.sessions,
+        "read_recoverable_run_record",
+        AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, side_effect=[read_again.get(case, run)]),
+    )
+    if case == "looked-at":
+        monkeypatch.setattr(world.coordinator, "_recover_candidate", AsyncMock(spec=world.coordinator._recover_candidate))
     else:
-        settle.assert_not_awaited()
-        # No settle callback: an envelope refusal here is recorded exactly as base records it.
-        assert world.execution.recover_run.await_args.kwargs == {"resume_existing": True}
+        failure = OSError("no answer") if case == "pass-failed" else SessionOperationConflictError()
+        world.execution.execution_lease_release_registry = Mock(spec=ExecutionLeaseReleaseRegistry)
+        monkeypatch.setattr(SessionOperationLease, "acquire", AsyncMock(spec=SessionOperationLease.acquire, side_effect=failure))
+
+    with capture_logs() as logs:
+        await world.coordinator.recover()
+
+    assert [entry["event"] for entry in logs if "deferred" in entry["event"]] == logged
+    assert world.coordinator._logged_secret_away == (set() if logged else {str(world.run_id)})
 
 
 # Each cross-thread wait in the worker tests ends here, above the execution
@@ -1770,7 +1855,6 @@ async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, re
 
 def _leaderless_checkpoint(world: _World, execution: ExecutionServiceImpl, tmp_path: Path) -> tuple[str, CoordinationToken]:
     """Leave an admissible checkpoint and return its former owner's identity."""
-    from contextlib import nullcontext
 
     from elspeth.config_loading import load_settings_from_yaml_string
     from elspeth.contracts import NodeType
@@ -1887,7 +1971,6 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
 ) -> None:
     """Run through the orchestrator, losing the current seat at the first source."""
     import threading
-    from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -2000,6 +2083,48 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
 
 
 @pytest.mark.asyncio
+async def test_a_run_whose_saved_progress_is_gone_ends_with_its_message(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
+) -> None:
+    """The real worker finds no checkpoint, and the run ends instead of staying recovery-required."""
+    import threading
+    from types import SimpleNamespace
+
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.schema import checkpoints_table
+
+    world = await _admitted_world(world_factory)
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    pipeline_yaml, _owner = _leaderless_checkpoint(world, execution, tmp_path)
+    run_id = str(world.run_id)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db, db.engine.begin() as conn:
+        assert conn.execute(delete(checkpoints_table).where(checkpoints_table.c.run_id == run_id)).rowcount == 1
+
+    async with asyncio.timeout(_WORKER_TEST_DEADLINE_SECONDS):
+        result = await asyncio.to_thread(
+            execution._run_pipeline,
+            run_id,
+            pipeline_yaml,
+            threading.Event(),
+            session_operation_lease=world.lease,
+            durable_admission=True,
+            resume_existing=True,
+            restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+        )
+
+    assert result is None
+    row = world.row()
+    assert (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason) == (
+        "cancelled",
+        "terminal",
+        PROGRESS_UNUSABLE.message,
+        "reconciler",
+        PROGRESS_UNUSABLE.reason.value,
+    )
+    assert recovery_module.observe_run(world.landscape_url, run_id, create_tables=False).status is RunStatus.INTERRUPTED
+
+
+@pytest.mark.asyncio
 async def test_engine_release_refusal_marks_recovery_required_when_settlement_declines(
     world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
 ) -> None:
@@ -2108,6 +2233,56 @@ async def test_each_worker_refusal_arm_takes_the_refusal_decision(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cause", "settlement"),
+    [
+        (ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED, RATE_LIMITS_CHANGED),
+        (ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING, PROGRESS_UNUSABLE),
+        (ResumeRefusalCause.GROUP_UNSATISFIABLE, PROGRESS_UNUSABLE),
+        (ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT, None),
+    ],
+)
+async def test_an_engine_refusal_ends_the_run_or_holds_it_for_its_user(
+    world_factory,
+    execution_fixture: ExecutionTestCustody,
+    tmp_path: Path,
+    cause: ResumeRefusalCause,
+    settlement: RecoverySettlement | None,
+) -> None:
+    """A run still running that the engine refuses is ended with its own message, in both stores.
+
+    An effect outside that may have happened is the exception: that run is held for its user.
+    """
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.landscape.database import LandscapeDB
+    from tests.fixtures.landscape import leader_token_for, make_factory
+
+    world = await _admitted_world(world_factory)
+    run_id = str(world.run_id)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        factory = make_factory(db)
+        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id)
+        factory.run_coordination.release_seat(token=leader_token_for(db, run_id))
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+
+    assert await _run_refused_resume(execution, world, NonResumableRunError(run_id, "refused", cause=cause)) is None
+
+    row = world.row()
+    landscape = recovery_module.observe_run(world.landscape_url, run_id, create_tables=False).status
+    if settlement is None:
+        assert (row.status, row.saga_state, row.error, landscape) == ("running", "recovery_required", None, RunStatus.RUNNING)
+    else:
+        assert (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason, landscape) == (
+            "cancelled",
+            "terminal",
+            settlement.message,
+            "reconciler",
+            settlement.reason.value,
+            RunStatus.INTERRUPTED,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["no-cancel", "cancel-after-the-decision", "cancel-then-envelope-refused"])
 async def test_the_worker_recovery_required_write_yields_to_a_user_cancel_after_the_decision(
     world_factory,
@@ -2117,7 +2292,7 @@ async def test_the_worker_recovery_required_write_yields_to_a_user_cancel_after_
 ) -> None:
     """The worker's own recovery-required write never overwrites a user cancel that lands after its decision.
 
-    The seam: the precheck refusal (missing baseline) is raised at the
+    The seam: the precheck refusal (incomplete source) is raised at the
     worker's first Landscape read, on a run still running in Landscape with no
     live leader. The decision and the cancel are the real ones; the cancel is
     committed through the real session store after the decision returns and
@@ -2170,13 +2345,13 @@ async def test_the_worker_recovery_required_write_yields_to_a_user_cancel_after_
 
     execution._settle_worker_recovery_refusal = decide_then_cancel
     execution._materialize_durable_cancellation = record_materialization
-    assert await _run_refused_resume(execution, world, _RunRecoveryRequired(RecoveryRequiredReason.MISSING_BASELINE)) is None
+    assert await _run_refused_resume(execution, world, _RunRecoveryRequired(RecoveryRequiredReason.INCOMPLETE_SOURCE)) is None
 
     row = world.row()
     if case == "no-cancel":
         assert decisions == ["DECLINED"], decisions
         assert materialized == []
-        assert (row.status, row.saga_state, row.recovery_required_reason) == ("running", "recovery_required", "missing_baseline")
+        assert (row.status, row.saga_state, row.recovery_required_reason) == ("running", "recovery_required", "incomplete_source")
         return
     assert row.cancel_requested_at is not None
     assert materialized == [(world.run_id, True)]
@@ -2210,7 +2385,7 @@ async def test_a_yielded_recovery_required_write_is_retaken_at_most_once() -> No
     """
     from elspeth.web.coordination.contracts import RecoveryRequiredReason
 
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     run_id = uuid4()
     lease = Mock(spec=SessionOperationLease)
     calls: list[str] = []

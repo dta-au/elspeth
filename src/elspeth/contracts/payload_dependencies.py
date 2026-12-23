@@ -165,3 +165,12 @@ class DependencyManifest:
         if type(sha256) is not str or type(reason_bytes) is not bytes or hashlib.sha256(reason_bytes).hexdigest() != sha256:
             raise AuditIntegrityError("Routing reason ref differs from its canonical reason")
         return cls((PayloadDependency(sha256, node_id, "reason_ref", DependencyKind.ROUTING),))
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedRef:
+    """A reference in a source run's records, which its owner must have published under this field."""
+
+    owner_key: str
+    field_name: str
+    ref: str | None

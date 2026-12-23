@@ -104,7 +104,7 @@ def test_no_content_preserves_representation_length_during_replay(method: str, s
 
 @pytest.mark.parametrize("filtered", ["url", "header", "coding"])
 def test_decoding_never_enables_replay_of_filtered_evidence(filtered: str) -> None:
-    url = "https://example.test/" + ("#private" if filtered == "url" else "")
+    url = f"https://{'private@' if filtered == 'url' else ''}example.test/"
     headers = [(b"content-encoding", b"gzip")]
     if filtered == "header":
         headers.append((b"set-cookie", b"session=private"))
@@ -174,6 +174,19 @@ def test_link_header_replay_transport_requires_audit_safe_exact_value() -> None:
     unsafe = httpx.Response(200, content=b"ok", headers={"Link": '<https://example.test/search?token=SECRET>; rel="next"'}, request=request)
     assert client._build_replay_transport(safe, logical_url="https://example.test/search") is not None
     assert client._build_replay_transport(unsafe, logical_url="https://example.test/search") is None
+
+
+@pytest.mark.parametrize(
+    ("request_url", "logical_url", "kept"),
+    [
+        ("https://192.0.2.1/p?a=1", "https://example.test/p?a=1", True),
+        ("https://192.0.2.1/p?a=1", "https://example.test/p?token=value-1", False),
+        ("https://192.0.2.1/p?token=value-1", "https://example.test/p?a=1", False),
+    ],
+)
+def test_a_response_is_kept_only_if_both_addresses_have_nothing_hidden(request_url: str, logical_url: str, kept: bool) -> None:
+    response = httpx.Response(200, content=b"ok", request=httpx.Request("GET", request_url))
+    assert (_make_client()._build_replay_transport(response, logical_url=logical_url) is not None) is kept
 
 
 @pytest.mark.parametrize(

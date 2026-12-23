@@ -29,6 +29,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
+from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast
@@ -54,11 +55,13 @@ from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
+    AbandonRefusedError,
     AuditIntegrityError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
     RunMembershipLostError,
     RunWorkerEvictedError,
+    WriteLockHeldError,
 )
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
@@ -139,7 +142,7 @@ from elspeth.web.coordination.approval_authority import (
 )
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.quota_authority import TokenUsageEntry
+from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
 from elspeth.web.execution._validation_materialization import (
@@ -927,6 +930,31 @@ async def close_execute_lease_before_transfer(
     _raise_lifecycle_originals(cancellations, failures)
 
 
+async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Callable[[], T], *, name: str) -> T:
+    """Run blocking work for one run as a lease-owned task, and raise its failure here, not in the task.
+
+    The lease joins the task before it gives up its fence, and it records a
+    task that raised as a failure of this server's own, which ends the server.
+    A failure of the work belongs to its run, so only the caller gets it.
+
+    The work has a thread of its own, outside the bounded shared worker pool:
+    it waits for Sessions and blob work on that pool.
+    """
+    failures: list[Exception] = []
+
+    def keep_failure() -> T | None:
+        try:
+            return work()
+        except Exception as failure:
+            failures.append(failure)
+            return None
+
+    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))
+    if failures:
+        raise failures.pop()
+    return cast(T, value)
+
+
 def _sanitize_error_for_client(exc: BaseException) -> str:
     """Return a client-safe error message for a pipeline failure.
 
@@ -1168,7 +1196,9 @@ _RUN_RESULT_STATUS_TO_SESSION_STATUS: dict[RunStatus, SessionRunStatus] = {
 }
 
 
-def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str) -> tuple[TokenUsageEntry, ...]:
+def _run_token_usage_entries(
+    landscape_db: LandscapeDB, *, landscape_run_id: str, call_id: str | None = None
+) -> tuple[TokenUsageEntry, ...]:
     """The run's LLM calls in creation order, as token-ledger entries (Task I1 run adapter).
 
     Reads the Landscape ``calls`` token columns (epoch 40): ``call_type='llm'``
@@ -1178,7 +1208,13 @@ def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str
     returned model use node configuration, then plugin name. Missing usage stays
     unknown even for errors: a dispatched timeout may already have been billed.
     Call identity and creation time preserve replay and UTC-day attribution.
+
+    With ``call_id`` only that call is read, so settling a call as it returns
+    costs the same however many calls the run has already made.
     """
+    wanted = [calls_table.c.call_type == CallType.LLM.value]
+    if call_id is not None:
+        wanted.append(calls_table.c.call_id == call_id)
     measures = (
         calls_table.c.call_id,
         calls_table.c.created_at,
@@ -1200,7 +1236,7 @@ def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str
                     and_(nodes_table.c.node_id == node_states_table.c.node_id, nodes_table.c.run_id == node_states_table.c.run_id),
                 )
             )
-            .where(node_states_table.c.run_id == landscape_run_id, calls_table.c.call_type == CallType.LLM.value)
+            .where(node_states_table.c.run_id == landscape_run_id, *wanted)
         ).all()
         operation_calls = conn.execute(
             select(*measures)
@@ -1210,7 +1246,7 @@ def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str
                     and_(nodes_table.c.node_id == operations_table.c.node_id, nodes_table.c.run_id == operations_table.c.run_id),
                 )
             )
-            .where(operations_table.c.run_id == landscape_run_id, calls_table.c.call_type == CallType.LLM.value)
+            .where(operations_table.c.run_id == landscape_run_id, *wanted)
         ).all()
     entries: list[TokenUsageEntry] = []
     for row in sorted([*state_calls, *operation_calls], key=lambda call: (call.created_at, call.call_id)):
@@ -1556,6 +1592,9 @@ class ExecutionServiceImpl:
         # Runs whose stored record recovery last found damaged, with the
         # failure that showed it; replaced as a whole.
         self._damaged_runs: Mapping[str, str] = {}
+        # Runs whose worker failed without an ending, with the failure that was
+        # logged. Each recovery pass may start such a run again.
+        self._left_open: dict[str, tuple[str, ...]] = {}
         self._lease_completion_futures: set[Future[None]] = set()
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
@@ -2247,6 +2286,15 @@ class ExecutionServiceImpl:
     def set_damaged_runs(self, damaged_runs: Mapping[str, str]) -> None:
         """Take over from recovery which runs have a damaged stored record now, each with the error type that showed it."""
         self._damaged_runs = damaged_runs
+
+    def get_left_open_runs(self) -> frozenset[str]:
+        """The runs that a worker of this server left open, with their failure in the log."""
+        return frozenset(self._left_open)
+
+    def forget_left_open_runs(self, run_ids: frozenset[str]) -> None:
+        """Forget the logged failure of runs that recovery no longer has to look at."""
+        for run_id in run_ids:
+            self._left_open.pop(run_id, None)
 
     def get_damaged_run_ids(self) -> frozenset[str]:
         """Return the runs whose stored record this process last found damaged."""
@@ -3446,7 +3494,8 @@ class ExecutionServiceImpl:
             # keeps the caller's recovery-required handling.
             return WorkerRecoveryRefusalResult.DECLINED
         settlement = select_recovery_settlement(
-            sources_complete=observation.sources_complete,
+            # A prepared run has not begun to read, so its read was not interrupted.
+            sources_complete=None if observation.admission_prepared else observation.sources_complete,
             cause=cause,
             user_intent=False,
         )
@@ -3664,6 +3713,64 @@ class ExecutionServiceImpl:
             return None
         return require_ready_payload_root(db, self._settings.get_payload_store_path())
 
+    def _end_audit_record_left_running(
+        self, db: LandscapeDB, run_id: str, failure: BaseException, *, may_start_again: bool, may_resume_again: bool, logged: bool
+    ) -> bool:
+        """End the audit record of a failed run that nobody leads, before the session records the failure.
+
+        The engine ends the record of a run that it leads. A restart that fails
+        before it takes the seat leaves the record running. Returns False when
+        that record could not be ended and the run has not begun any effect, so
+        it can start again; the caller then records no ending either.
+        ``may_start_again`` stands while the audit store does not answer.
+        ``may_resume_again`` says that a resume failed before the engine had the run.
+        ``logged`` says that this failure of the run is in the log already.
+
+        Damage to the run's own record, met here or shown by ``failure``, and a
+        payload store that cannot be used give no run an ending, whether or not
+        it has begun: the run waits for the repair or for its store.
+        """
+        from elspeth.contracts.enums import RunStatus
+        from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
+        from elspeth.web.execution.recovery import observe_run
+
+        try:
+            run = RecorderFactory(db).run_lifecycle.get_run(run_id)
+            if run is None or run.status is not RunStatus.RUNNING:
+                return True
+            may_start_again = observe_run(
+                self._settings.get_landscape_url(), run_id, create_tables=False, passphrase=self._settings.landscape_passphrase
+            ).admission_prepared
+            if may_start_again and isinstance(failure, AuditIntegrityError):
+                raise failure
+            if may_resume_again and isinstance(failure, PayloadLedgerError):
+                # The store may be back by now, and nothing was done with the run.
+                raise failure
+            abandon_leaderless_run(db, run_id, payload_binding=self.recovery_payload_binding(db, run_id), ending=RunStatus.FAILED)
+        except (
+            AuditIntegrityError,
+            PayloadLedgerError,
+            AbandonRefusedError,
+            NonResumableRunError,
+            WriteLockHeldError,
+            SQLAlchemyError,
+            OSError,
+        ) as refused:
+            left_open = may_start_again or isinstance(refused, (AuditIntegrityError, PayloadLedgerError))
+            if not (left_open and logged):
+                slog.warning(
+                    "run_failure_audit_record_not_ended",
+                    run_id=run_id,
+                    exc_class=type(refused).__name__,
+                    run_deferred=left_open,
+                    operator_action="none; the next recovery pass looks at this run again"
+                    if left_open
+                    else "check the audit record of this run and repair it if it is damaged, then end it with `elspeth abandon <run>`; "
+                    "its session records the failure",
+                )
+            return not left_open
+        return True
+
     async def _settle_admission_refusal(self, run_id: UUID, lease: SessionOperationLease) -> None:
         """Reconcile refused work before removing its durable recovery candidacy."""
         from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
@@ -3771,10 +3878,7 @@ class ExecutionServiceImpl:
                     repositories.run_coordination.release_seat(token=reconciliation_token)
                 return None
 
-        # The lock owner must not occupy the shared pool used by the awaited
-        # Sessions/blob operations. Keep the task alive until authority releases.
-        task = lease.create_task(asyncio.to_thread(reconcile_landscape), name="admission-refusal-reconciliation")
-        deferred_cause = await asyncio.shield(task)
+        deferred_cause = await run_lease_owned_in_thread(lease, reconcile_landscape, name="admission-refusal-reconciliation")
         if deferred_cause is not None:
             # Sessions are untouched, so the refused run stays a recovery
             # candidate. A refusal at the reconciliation seat can follow a
@@ -3909,6 +4013,9 @@ class ExecutionServiceImpl:
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
             secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
+            configured_profiles=frozenset()
+            if self._operator_profile_registry is None
+            else self._operator_profile_registry.configured_profiles,
             blob_verifier=verify_blob,
         )
 
@@ -5224,8 +5331,6 @@ class ExecutionServiceImpl:
             with output_admission:
                 if resume_existing:
                     assert checkpoint_manager is not None
-                    if checkpoint_manager.get_latest_checkpoint(run_id) is None:
-                        raise _RunRecoveryRequired(RecoveryRequiredReason.MISSING_BASELINE)
                     lifecycle = check_source_lifecycle_resumable(landscape_db, run_id)
                     if not lifecycle.check.can_resume:
                         raise _RunRecoveryRequired(RecoveryRequiredReason.INCOMPLETE_SOURCE)
@@ -5566,7 +5671,9 @@ class ExecutionServiceImpl:
                     operator_action="none; the reviving process or the next recovery pass settles this run",
                 )
                 return None
-            if resume_existing:
+            # A prepared run starts again rather than resumes; its refusal is decided alike.
+            recovers = resume_existing or prepared_start
+            if recovers:
                 # An engine refusal and a precheck refusal take the same
                 # decision. It runs inside this handler, so the sibling
                 # handlers above do not see what it raises. An envelope
@@ -5592,7 +5699,7 @@ class ExecutionServiceImpl:
                 repositories = RecorderFactory(landscape_db)
                 if repositories.run_coordination.live_leader(run_id=run_id) is not None:
                     return None
-            if resume_existing:
+            if recovers:
                 # A user cancel committed after the decision is never
                 # overwritten: the write yields and the decision is taken once more.
                 with _preserve_original_on_drain(exc, run_id=run_id, step="recovery_resume_record"):
@@ -5720,8 +5827,11 @@ class ExecutionServiceImpl:
             exc_is_signal = isinstance(exc, (KeyboardInterrupt, SystemExit))
             failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
             # Before any guarded step below. Signals skip it, as they skip the
-            # status write: the event loop is shutting down.
-            if not exc_is_signal and exc is not diagnosed_failure:
+            # status write: the event loop is shutting down. A run that was
+            # left open fails again in each pass, and is logged once for that.
+            class_chain = tuple(_exception_class_chain(exc))
+            logged = self._left_open.get(run_id) == class_chain
+            if not exc_is_signal and exc is not diagnosed_failure and not logged:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             if durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError)):
                 reason = (
@@ -5750,6 +5860,22 @@ class ExecutionServiceImpl:
             # B7 fix: Catch BaseException (not Exception) to handle
             # KeyboardInterrupt, SystemExit, and OOM-triggered exceptions.
             # Without this, the Run record stays in 'running' forever.
+
+            if durable_admission and landscape_db is not None and not exc_is_signal:
+                with _preserve_original_on_drain(exc, run_id=run_id, step="failure_audit_record"):
+                    session_operation_lease.guard_external_effect()
+                    ended = self._end_audit_record_left_running(
+                        landscape_db,
+                        run_id,
+                        exc,
+                        may_start_again=prepared_start,
+                        may_resume_again=resume_existing and not handed_to_engine,
+                        logged=logged,
+                    )
+                if not ended:
+                    # Nothing is written for the run: the next pass looks at it again.
+                    self._left_open[run_id] = class_chain
+                    return None
 
             # Finalize blobs first — before any terminal event surfaces.
             with _preserve_original_on_drain(exc, run_id=run_id, step="failure_finalize"):
@@ -6075,10 +6201,8 @@ class ExecutionServiceImpl:
     ) -> None:
         """Settle one pending attempt using its committed Landscape outcome."""
         session_operation_lease.guard_external_effect()
-        entries = tuple(
-            entry for entry in _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id) if entry.call_id == call_id
-        )
-        if len(entries) != 1:
+        entries = _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id, call_id=call_id)
+        if len(entries) != 1 or entries[0].call_id != call_id:
             raise AuditIntegrityError(f"Run {run_uuid} provider outcome must identify exactly one durable LLM call")
         self._session_service.settle_run_provider_attempt_sync(
             session_operation_context=session_operation_lease.context,
@@ -6094,21 +6218,36 @@ class ExecutionServiceImpl:
         landscape_db: LandscapeDB | None,
         landscape_run_id: str,
     ) -> None:
-        """Charge the run's LLM calls to the run owner's token ledger under the run's EXECUTE authority (R14)."""
+        """Charge the run's LLM calls to the run owner's token ledger under the run's EXECUTE authority (R14).
+
+        One bridged call finds the calls that are not settled yet: one read of
+        the run's ledger rows, whose time grows slowly and evenly with the
+        number of calls. One more bridged call charges each page, so the time a
+        page waits and holds the session lock does not grow with the run.
+        """
         if landscape_db is None:
             return
         entries = _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id)
         if not entries:
             return
         session_operation_lease.guard_external_effect()
-        self._call_async(
-            self._session_service.record_token_usage(
+        unsettled = self._call_async(
+            self._session_service.unsettled_run_token_usage(
                 session_operation_context=session_operation_lease.context,
-                source="run",
                 run_id=run_uuid,
                 entries=entries,
             )
         )
+        for page in batched(unsettled, RUN_TOKEN_USAGE_PAGE, strict=False):
+            session_operation_lease.guard_external_effect()
+            self._call_async(
+                self._session_service.record_token_usage(
+                    session_operation_context=session_operation_lease.context,
+                    source="run",
+                    run_id=run_uuid,
+                    entries=page,
+                )
+            )
 
     def _persist_failed_run_status(
         self,

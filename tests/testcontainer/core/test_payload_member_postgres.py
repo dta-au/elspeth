@@ -1,6 +1,6 @@
 """PostgreSQL membership, holder and item contention proofs."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
 from uuid import uuid4
@@ -15,6 +15,7 @@ from tests.unit.core.payload_ledger.test_inline import _prepare
 from tests.unit.core.payload_ledger.test_member import MemberCases, _claimed_item, _writers
 
 from elspeth.contracts.coordination import mint_worker_id
+from elspeth.contracts.errors import RunMembershipLostError
 from elspeth.contracts.payload_admission import ClaimRequest
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
@@ -69,6 +70,49 @@ class TestPostgresMember(MemberCases):
         with ledger_db.read_only_connection() as conn:
             assert conn.scalar(select(payload_attempts_table.c.state)) == PayloadAttemptState.SEALED
         assert scoped.retrieve(ref) == b"claimed"
+
+    @pytest.mark.parametrize("first", ["the registration", "the sign-off"])
+    def test_a_registration_and_the_sign_off_of_its_worker_exclude_each_other(
+        self, ledger_db: LandscapeDB, tmp_path: Path, first: str
+    ) -> None:
+        """The one that comes second waits. Payloads registered before the sign-off stay; none is registered after it."""
+        _, writer, member = _writers(ledger_db, tmp_path)
+        item = _claimed_item(ledger_db, member)
+        scoped = for_claim(writer, member_token=member, work_item=item)
+        ref = scoped.store(b"claimed")
+        publication = _prepare(scoped, ref)
+        pids: Queue[int] = Queue()
+        second: list[Future[None]] = []
+
+        def register() -> None:
+            with fenced_item_transaction(ledger_db.engine, member_token=member, work_item=item, verb="payload_test") as conn:
+                publication.publish_on(conn)
+
+        def sign_off() -> None:
+            RunCoordinationRepository(ledger_db.engine).depart_worker(member_token=member)
+
+        order = (register, sign_off) if first == "the registration" else (sign_off, register)
+
+        def at_commit(holder: Connection) -> None:
+            blocker = holder.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            event.listen(
+                ledger_db.engine, "begin", lambda conn: pids.put(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()), once=True
+            )
+            second.append(pool.submit(order[1]))
+            _wait_for_blocker(ledger_db, waiter=pids.get(timeout=5), blocker=blocker)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            event.listen(ledger_db.engine, "commit", at_commit, once=True)
+            order[0]()
+            if first == "the registration":
+                second[0].result(timeout=15)
+            else:
+                with pytest.raises(RunMembershipLostError):
+                    second[0].result(timeout=15)
+        with ledger_db.read_only_connection() as conn:
+            states = conn.scalars(select(payload_attempts_table.c.state)).all()
+            assert conn.scalar(select(run_workers_table.c.status).where(run_workers_table.c.worker_id == member.worker_id)) == "departed"
+        assert states == ([PayloadAttemptState.SEALED] if first == "the registration" else [])
 
     def test_takeover_without_binding_waits_for_member_attempt(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, writer, _ = _writers(ledger_db, tmp_path)

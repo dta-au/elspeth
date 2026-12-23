@@ -829,6 +829,7 @@ class TestLineageTextFormatter:
                     node_id="transform-1",
                     step_index=2,
                     attempt=0,
+                    claim_first_attempt=0,
                     status=NodeStateStatus.COMPLETED,
                     input_hash="input-hash",
                     output_hash="output-hash",

@@ -148,6 +148,7 @@ class TestTokenResumeOffsetReachesSinkNodeState:
             f"Expected attempt=1 (from token.resume_attempt_offset), got attempt={ns_row.attempt}. "
             "This means the per-token resume offset is not reaching begin_node_state in SinkExecutor."
         )
+        assert ns_row.claim_first_attempt == 1
         assert ns_row.resume_checkpoint_id == checkpoint_id, (
             f"Expected resume_checkpoint_id={checkpoint_id!r} (from token.resume_checkpoint_id), "
             f"got {ns_row.resume_checkpoint_id!r}. "

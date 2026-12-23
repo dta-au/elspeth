@@ -61,10 +61,14 @@ def _parent_error(pipeline: _Pipeline, run_id: str) -> dict[str, Any]:
     return error
 
 
-def _routes(router: respx.MockRouter, *, status: int = 302, location: str | bytes) -> None:
+def _routes(router: respx.MockRouter, *, status: int = 302, location: str | bytes | tuple[str, ...]) -> None:
+    fields = location if isinstance(location, tuple) else (location,)
     router.get(f"https://{_IP}:443/last").respond(200, text="<p>last</p>", headers=_HTML)
-    router.get(f"https://{_IP}:443/page").mock(return_value=httpx.Response(status, headers=[(b"location", _raw(location))]))
+    router.get(f"https://{_IP}:443/page").mock(
+        return_value=httpx.Response(status, headers=[(b"location", _raw(field)) for field in fields])
+    )
     router.get(f"https://{_OTHER_IP}:443/hop").respond(301, headers={"location": "https://other.example/x"})
+    router.get(f"https://{_OTHER_IP}:443/twice").mock(return_value=httpx.Response(302, headers=[("location", "/x"), ("location", "/y")]))
     router.get(f"https://{_OTHER_IP}:443/refuse").mock(side_effect=httpx.ConnectError("connection refused"))
     router.get(f"https://{_OTHER_IP}:443/bad").mock(return_value=httpx.Response(302, headers=[(b"location", b"/caf\xe9")]))
 
@@ -89,17 +93,32 @@ def server() -> Any:
         ("ftp://other.example/x", _OTHER_IP, {"type": "SSRFBlockedError", "url_refusal": "forbidden_scheme"}),
         (b"/caf\xe9", _OTHER_IP, {"type": "SSRFBlockedError", "url_refusal": "malformed_url"}),
         ("https://hop.example/bad", _OTHER_IP, {"type": "SSRFBlockedError", "url_refusal": "malformed_url"}),
+        (("https://hop.example/x", "https://other.example/y"), _OTHER_IP, {"type": "SSRFBlockedError", "url_refusal": "malformed_url"}),
+        ("https://hop.example/x, https://other.example/y", _OTHER_IP, {"type": "SSRFBlockedError", "url_refusal": "malformed_url"}),
+        ("https://hop.example/twice", _OTHER_IP, {"type": "SSRFBlockedError", "url_refusal": "malformed_url"}),
         ("https://hop.example/refuse", _OTHER_IP, {"type": "ConnectError"}),
         ("/page", _OTHER_IP, {"type": "TooManyRedirects"}),
     ],
-    ids=["private", "unknown", "second-hop", "scheme", "malformed", "malformed-second", "no-connection", "too-many"],
+    ids=[
+        "private",
+        "unknown",
+        "second-hop",
+        "scheme",
+        "malformed",
+        "malformed-second",
+        "two-targets",
+        "two-targets-in-one-field",
+        "two-targets-second",
+        "no-connection",
+        "too-many",
+    ],
 )
 def test_failed_redirect_replays_and_verifies_as_the_same_failure(
     tmp_path: Path,
     server: respx.MockRouter,
     plugin: str,
     options: dict[str, object],
-    location: str | bytes,
+    location: str | bytes | tuple[str, ...],
     other: str | OSError,
     error: dict[str, str],
 ) -> None:

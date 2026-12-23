@@ -105,10 +105,10 @@ checkpoint:
   checkpoint_interval: 100
 ```
 
-That setting is the intended durability/performance balance for this high-cardinality
-local benchmark. When comparing `every_row`, `every_n`, `aggregation_only`, or
-disabled checkpointing, record the checkpoint policy with the timing results; do
-not rely on runtime defaults.
+An output write makes at most one checkpoint, whatever the frequency, and the
+frequency does not change which rows a resume repeats. When comparing
+`every_row`, `every_n`, `aggregation_only`, or disabled checkpointing, record the
+checkpoint policy with the timing results; do not rely on runtime defaults.
 
 ## Performance Expectations
 

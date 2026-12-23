@@ -1593,6 +1593,17 @@ class OperatorProfileRegistry:
             )
         if settings.azure_search_profiles:
             self._resolvers[PluginId("transform", "azure_ai_search")] = _AzureSearchProfileResolver(settings.azure_search_profiles)
+        # Every profile in the operator's settings, whether it can be used now or not.
+        self.configured_profiles: frozenset[tuple[PluginId, str]] = frozenset(
+            [
+                *((PluginId("source", "llm"), alias) for alias, _profile in settings.llm_profiles),
+                *((PluginId("transform", "llm"), alias) for alias, _profile in settings.llm_profiles),
+                *((PluginId("transform", profile.plugin), profile.alias) for profile in settings.bedrock_guardrail_profiles),
+                *((PluginId("source", "aws_s3"), profile.alias) for profile in settings.aws_s3_source_profiles),
+                *((PluginId("transform", "aws_textract_document_analysis"), profile.alias) for profile in settings.aws_textract_profiles),
+                *((PluginId("transform", "azure_ai_search"), profile.alias) for profile in settings.azure_search_profiles),
+            ]
+        )
 
     def public_schema(
         self,

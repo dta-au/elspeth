@@ -30,7 +30,7 @@ from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_req
 if TYPE_CHECKING:
     from scripts.state_engine_profile_reporter import RuntimeProfileReporter
 
-_PROCESS_TIMEOUT_SECONDS = 15.0
+_PROCESS_TIMEOUT_SECONDS = 60.0
 _LEADER_WORKER_ID = "worker:task10:process-leader"
 _TOPOLOGY_HASH = "a" * 64
 

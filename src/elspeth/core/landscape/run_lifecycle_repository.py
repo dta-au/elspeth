@@ -29,7 +29,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.auth import AuthProviderType
-from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_run_mode_resumable
+from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy, check_stored_run_mode_resumable
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationToken,
@@ -91,8 +91,9 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from elspeth.core.payload_ledger.admission import admit_run_on, matches_admission_on, run_header_publication_keys
+from elspeth.core.payload_ledger.admission_check import check_admission
 from elspeth.core.payload_ledger.durability import durable_transaction
-from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_receipt, publish_staging_on
+from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_staging, publish_staging_on, store_staged_rows_on
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -463,7 +464,7 @@ class RunLifecycleRepository:
         if isinstance(payload_admission, RunPayloadAdmission) and not cancelled:
             stage = payload_admission.staging
             publication_id, operation_id = run_header_publication_keys(stage.reservation_id)
-            publication = prepare_receipt(
+            publication = prepare_staging(
                 payload_admission.binding,
                 stage,
                 publication_id=publication_id,
@@ -472,7 +473,6 @@ class RunLifecycleRepository:
                 owner_key=run.run_id,
                 seals=payload_admission.sealed,
                 associations=payload_associations,
-                source_load=None,
             )
 
         def observe(conn: Connection) -> Run | None:
@@ -502,7 +502,7 @@ class RunLifecycleRepository:
             return (
                 matches_admission_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit)
                 and observe(conn) is not None
-                and (publication is None or matches_publication_on(conn, publication))
+                and (publication is None or matches_publication_on(conn, publication.receipt))
             )
 
         # Epoch 21 (ADR-030 §B.4 closing line): "begin_run creates the
@@ -518,13 +518,25 @@ class RunLifecycleRepository:
         # transaction would attempt BEGIN-within-BEGIN.
         coordination = self._coordination_repo
         try:
+            # Everything that grows with the payloads and cannot change any more is checked before the writer opens.
+            checked = check_admission(self._db, payload_admission, permit=run_start_permit)
             with durable_transaction(self._db, confirm=confirm) as conn:
-                with admit_run_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit) as admitted:
+                if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
+                    store_staged_rows_on(
+                        conn,
+                        payload_admission.binding,
+                        payload_admission.staging,
+                        publication,
+                        source_pin=payload_admission.source_pin,
+                    )
+                with admit_run_on(
+                    conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit, checked=checked
+                ) as admitted:
                     if admitted.existing:
                         if isinstance(payload_admission, AuditOnlyAdmission):
                             raise LandscapeRecordError("begin_run — audit record already exists")
                         existing = observe(conn)
-                        if existing is None or (publication is not None and not matches_publication_on(conn, publication)):
+                        if existing is None or (publication is not None and not matches_publication_on(conn, publication.receipt)):
                             raise AuditIntegrityError("RUN retry changed staged payload evidence")
                         return existing
                     conn.execute(
@@ -608,13 +620,7 @@ class RunLifecycleRepository:
                             payload_admission.binding,
                             payload_admission.staging,
                             admission=admitted,
-                            publication_id=publication.publication_id,
-                            operation_id=publication.operation_id,
-                            owner_table=publication.owner_table,
-                            owner_key=publication.owner_key,
-                            seals=payload_admission.sealed,
-                            associations=publication.associations,
-                            source_load=None,
+                            publication=publication,
                         )
                 # Promotion can wait on locks. Set the final deadline after it
                 # returns, while the same writer still owns the new seat.
@@ -660,7 +666,14 @@ class RunLifecycleRepository:
         ``run_prompt_inputs=None`` is reserved for cancellation, which records
         no prompt evidence of its own and preserves whatever the header's
         transaction stored; every start or retry passes its exact evidence.
+
+        The operator can change the server's settings while a prepared run
+        waits, so a difference there is a refusal with its cause. Everything
+        else in the header follows from the permit, and a difference is
+        corruption.
         """
+        from elspeth.core.checkpoint.recovery import NonResumableRunError
+
         row = conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).one_or_none()
         if row is None:
             return None
@@ -668,15 +681,20 @@ class RunLifecycleRepository:
             raise AuditIntegrityError("A purged run cannot be admitted again")
         if binding is not None and RunStartAdmissionRepository.observe_on(conn, binding) is None:
             raise AuditIntegrityError("Existing legacy run has no permit-bound baseline")
-        if (row.config_hash, row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (
-            config_hash,
+        if (row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (
             canonical_version,
             openrouter_catalog_sha256,
             openrouter_catalog_source,
         ):
-            raise AuditIntegrityError("Permit retry changed immutable run configuration or catalog")
-        if row.rate_limit_policy_json != rate_limit_policy_json:
-            raise AuditIntegrityError("Permit retry changed rate limit policy")
+            raise AuditIntegrityError("Permit retry changed canonical version or catalog")
+        if row.config_hash != config_hash:
+            raise NonResumableRunError(
+                run_id, "The settings recorded with the run differ from the present ones.", cause=ResumeRefusalCause.RUN_SETTINGS_CHANGED
+            )
+        rate_limits = check_stored_rate_limit_policy(row.rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))
+        if not rate_limits.can_resume:
+            assert rate_limits.reason is not None and rate_limits.cause is not None
+            raise NonResumableRunError(run_id, rate_limits.reason, cause=rate_limits.cause)
         attribution = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == run_id)).one_or_none()
         actual_attribution = (None, None) if attribution is None else (attribution.initiated_by_user_id, attribution.auth_provider_type)
         if actual_attribution != (initiated_by_user_id, auth_provider_type):

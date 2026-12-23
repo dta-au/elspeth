@@ -369,17 +369,28 @@ class GrantCases:
                 request_id="another",
                 expires_at=grant.expires_at,
             )
+        # Short enough that the end can move and still lie before the end of the grant.
+        monkeypatch.setattr(module, "_PIN_DURATION", timedelta(minutes=1))
         with service.hold(grant, owner_id="worker") as held:
-            with service.db.connection() as conn:
-                deadline = conn.execute(select(pins.c.expires_at)).scalar_one().replace(tzinfo=UTC)
-            assert deadline < grant.expires_at
-            monkeypatch.setattr(module, "read_landscape_decision_time", lambda _: deadline)
-            monkeypatch.setattr(custody, "read_landscape_decision_time", lambda _: deadline)
-            with pytest.raises(PayloadPinError):
-                held.retrieve(_DIGEST)
+
+            def reach_the_end() -> datetime:
+                with service.db.connection() as conn:
+                    end = conn.execute(select(pins.c.expires_at)).scalar_one().replace(tzinfo=UTC)
+                for source in (module, custody):
+                    monkeypatch.setattr(source, "read_landscape_decision_time", lambda _: end)
+                return end
+
+            # At its end the pin is still held, so a reader that goes on moves the end, and cleanup leaves the pin alone.
+            first = reach_the_end()
+            held.retrieve(_DIGEST)
+            assert service.cleanup(limit=1) == 0
+            deadline = reach_the_end()
+            assert first < deadline < grant.expires_at
             with service.db.connection() as conn:
                 assert set(conn.scalars(select(members.c.released_at))) == {None}
             assert service.cleanup(limit=1) == 1
+            with pytest.raises(PayloadPinError):
+                held.retrieve(_DIGEST)
             with service.db.connection() as conn:
                 assert {v.replace(tzinfo=UTC) for v in conn.scalars(select(members.c.released_at))} == {deadline}
                 assert conn.execute(select(grants.c.closed_at)).scalar_one() is None

@@ -114,10 +114,10 @@ def test_waiting_retirement_rechecks_newly_committed_source_pin(ledger_db: Lands
     from datetime import timedelta
 
     from psycopg import Connection as PostgresConnection
+    from tests.helpers.payload_pins import issue_source_pin_on
 
     from elspeth.contracts.payload_identity import PinMember
     from elspeth.core.landscape.run_coordination_repository import verify_and_extend_leader_fence
-    from elspeth.core.payload_ledger.pins import issue_source_pin_on
 
     writer = _writer(ledger_db, tmp_path)
     seal = writer.seal(X)

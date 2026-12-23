@@ -5,10 +5,12 @@ from __future__ import annotations
 import errno
 import multiprocessing
 import os
+import stat
+from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event, current_thread, get_ident
@@ -65,7 +67,8 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger import arbitration, closure, files, inline, protection
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadDurabilityError
 from elspeth.core.payload_ledger.member import for_claim
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
+from elspeth.core.payload_ledger.runtime import JournalHold, RunPayloadPublication, RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_ledger.transitions import DigestVersion
 from tests.fixtures.landscape import expire_leader_seat
@@ -104,6 +107,11 @@ def _publish(store: RunPayloadStore, token: CoordinationToken, ref: str, name: s
     with _leading(store, token) as conn:
         publication.publish_on(conn)
     return publication
+
+
+def _holds(store: RunPayloadStore, contents: dict[str, bytes]) -> dict[str, JournalHold]:
+    """Acquire the payloads of one output write together."""
+    return store.journal_holds(contents, contents.__getitem__)
 
 
 def _all(db: LandscapeDB, table: Table) -> list[Any]:
@@ -331,6 +339,7 @@ def _counting(db: LandscapeDB, statement: object) -> Iterator[list[int]]:
 # What the transition of one member that joins another writer's first install sends, on SQLite and PostgreSQL: the
 # namespace and the store identity, a savepoint, the update, the clock, the audit decision and the release.
 _JOIN_STATEMENTS = 7
+_WRITE_DEATHS = ("first_file_synced", "first_renamed", "all_renamed", "first_directory_synced", "directories_synced", "staged")
 _DEATHS = ("temp_written", "renamed", "staged", "registered", "commit", "committed")
 
 
@@ -384,6 +393,77 @@ class InlineCases:
             publication.publish_on(conn)
         assert _attempts(ledger_db) == before | {_seal(store, ref).attempt_id}
         assert store.retrieve(ref) == _DATA
+
+    def test_a_publication_without_a_payload_asks_only_for_the_clock_the_prior_one_and_the_route(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        dialect = ledger_db.engine.dialect.name
+
+        def empty(owner_key: str) -> RunPayloadPublication:
+            return store.prepare((), operation_id="rows:empty", publication_id="empty", owner_table="rows", owner_key=owner_key)
+
+        first, other = empty("first"), empty("other")
+        with (
+            _counting(ledger_db, inline._inside_view(dialect)) as full,
+            _counting(ledger_db, inline._inside_view(dialect, payloads=False)) as small,
+        ):
+            for _ in range(2):
+                with _leading(store, token) as conn:
+                    first.publish_on(conn)
+            # The second is found as the prior one. Another owner under its identity is refused.
+            with pytest.raises(PayloadPublicationDiscrepancy), _leading(store, token) as conn:
+                other.publish_on(conn)
+            assert (full, small) == ([0], [3])
+            _publish(store, token, store.store(_DATA))
+            assert (full, small) == ([1], [3])
+        (row,) = [row for row in _all(ledger_db, payload_publications_table) if row.publication_id == "empty"]
+        assert (row.owner_key, row.member_count) == ("first", 0)
+        assert abs(row.published_at.replace(tzinfo=UTC) - datetime.now(UTC)) < timedelta(minutes=5)
+        if dialect == "postgresql":
+            with pytest.raises(PayloadDurabilityError), _leading(store, token) as conn:
+                conn.exec_driver_sql("SET LOCAL synchronous_commit = off")
+                first.publish_on(conn)
+
+    def test_a_payload_staged_by_this_writer_is_prepared_for_its_record_without_a_read(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        """The transaction that records it checks the writer, the digest rows and the file. A changed file is refused at once."""
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        with patch.object(inline, "_outside", wraps=inline._outside) as reads:
+            publication = _prepare(store, ref)
+            assert reads.call_count == 0
+            with _leading(store, token) as conn:
+                publication.publish_on(conn)
+            # A row backs the seal now, and retention can end that. It is read.
+            _prepare(store, ref, "two")
+            assert reads.call_count == 1
+            other = store.store(b"other")
+            reads.reset_mock()
+            _path(store, other).unlink()
+            with pytest.raises(PayloadAttemptError):
+                _prepare(store, other, "three")
+            assert reads.call_count == 0
+
+    def test_a_payload_changed_or_a_seat_lost_after_the_preparation_is_refused_by_the_transaction(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        before = _attempts(ledger_db)
+        gone, kept = store.store(b"gone"), store.store(b"kept")
+        first, second = _prepare(store, gone, "first"), _prepare(store, kept, "second")
+        _path(store, gone).unlink()
+        with pytest.raises(inline.PayloadRegistrationRace), _leading(store, token) as conn:
+            first.publish_on(conn)
+        expire_leader_seat(ledger_db, _RUN)
+        RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
+            run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=300, entry_point="resume", payload_binding=store.binding
+        )
+        with pytest.raises(RunLeadershipLostError), _leading(store, token) as conn:
+            second.publish_on(conn)
+        assert _attempts(ledger_db) == before
+        assert {row.owner_key for row in _all(ledger_db, payload_publications_table)}.isdisjoint({"first", "second"})
 
     def test_a_registered_seal_is_reused_without_another_attempt(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)
@@ -1757,6 +1837,218 @@ class InlineCases:
         (claim,) = [row for row in _all(ledger_db, payload_claims_table) if row.sha256 == theirs and row.holder_id == _RUN]
         assert claim.state == "SEALED" and claim.protection_ended_by is None
 
+    def test_a_page_of_payloads_is_staged_with_one_read_and_as_each_would_be_alone(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """An output write holds the payloads of all its rows. Each keeps an attempt of its own."""
+        store, token = _leader(ledger_db, tmp_path)
+        contents = {sha256(data).hexdigest(): data for data in (f"payload {index}".encode() for index in range(230))}
+        published, staged_before, theirs, leftover, *new = list(contents)
+        _publish(store, token, store.store(contents[published]))
+        first = _seal(store, store.store(contents[staged_before]))
+        assert staged(ledger_db, tmp_path, run_id="other").store.store(contents[theirs]) == theirs
+        assert _leftover(store.binding.root, contents[leftover]) == leftover
+        before = _attempts(ledger_db)
+        with (
+            patch.object(inline, "_outside", wraps=inline._outside) as reads,
+            patch.object(inline, "_settle", wraps=inline._settle) as transactions,
+            patch.object(LedgerStore, "acquire", autospec=True, side_effect=LedgerStore.acquire) as alone,
+        ):
+            holds = _holds(store, contents)
+        # A read for each page, and two more for the payload with an earlier attempt that no claim backs yet.
+        assert [len(call.args[1]) for call in reads.call_args_list if len(call.args[1]) > 1] == [100, 100, 30]
+        assert [call.args[1] for call in alone.call_args_list] == [contents[staged_before]]
+        seals = {key: hold.sealed for key, hold in holds.items()}
+        assert list(seals) == list(contents)
+        assert all([member.sha256 for member in sealed.members] == [key] for key, sealed in seals.items())
+        assert len({sealed.attempt_id for sealed in seals.values()}) == len(contents)
+        # A file that a removal could still take has its claim already. No other payload has.
+        assert _attempts(ledger_db) == before | {first.attempt_id, seals[theirs].attempt_id, seals[leftover].attempt_id}
+        assert sum(len(call.args[2]) for call in transactions.call_args_list) == 3
+        for key in (published, staged_before, theirs, leftover, new[0], new[-1]):
+            _publish(store, token, key, f"row-{key[:8]}")
+            assert _seal(store, key) == seals[key] and store.retrieve(key) == contents[key]
+
+    def test_a_page_whose_registration_is_refused_starts_again_one_by_one(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        contents = {sha256(data).hexdigest(): data for data in (b"one", b"two", b"three")}
+        exposed, gone, _new = contents
+        for key in (exposed, gone):
+            _leftover(store.binding.root, contents[key])
+        register = inline._register_page
+
+        def after_a_removal(ledger: LedgerStore, page: list[inline.Staged], *, deadline: float) -> bool:
+            _path(store, gone).unlink()
+            return register(ledger, page, deadline=deadline)
+
+        before = _attempts(ledger_db)
+        with patch.object(inline, "_register_page", after_a_removal):
+            seals = {key: hold.sealed for key, hold in _holds(store, contents).items()}
+        # The payload whose file was removed is written again, and nothing of the refused page is left behind.
+        assert _attempts(ledger_db) == before | {seals[exposed].attempt_id}
+        assert set(store._ledger.staging.entries) >= {sealed.attempt_id for sealed in seals.values()}
+        assert sum(entry.sealed.members[0].sha256 in contents for entry in store._ledger.staging.entries.values()) == 3
+        for key, data in contents.items():
+            _publish(store, token, key, f"row-{key[:8]}")
+            assert store.retrieve(key) == data
+
+    def test_a_page_after_a_takeover_gets_the_refusal_of_one_payload(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        expire_leader_seat(ledger_db, _RUN)
+        RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
+            run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=300, entry_point="resume", payload_binding=store.binding
+        )
+        before = _attempts(ledger_db)
+        with pytest.raises(RunLeadershipLostError) as alone:
+            store.store(b"one")
+        with pytest.raises(RunLeadershipLostError) as paged:
+            _holds(store, {sha256(data).hexdigest(): data for data in (b"one", b"two")})
+        assert str(paged.value) == str(alone.value)
+        assert _attempts(ledger_db) == before and list(store._ledger.staging.entries) == []
+
+    def test_a_page_with_a_payload_under_removal_is_left_to_the_wait_of_one_payload(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        being_removed(ledger_db, store, b"two")
+        contents = {sha256(data).hexdigest(): data for data in (b"one", b"two")}
+        assert store._ledger.acquire_each([contents], deadline=lambda: monotonic() + 0.4) == {}
+        with (
+            patch.object(type(store._policy), "deadline", lambda _policy: monotonic() + 0.4),
+            pytest.raises(PayloadAttemptError) as refused,
+        ):
+            _holds(store, contents)
+        assert refused.value.args == (REMOVAL_STOPPED,)
+
+    def test_a_page_accepts_only_bytes_under_their_own_digest(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        with pytest.raises(PayloadAttemptError, match="under their own digests"):
+            _holds(store, {sha256(b"one").hexdigest(): b"one", sha256(b"three").hexdigest(): b"four"})
+        assert not _path(store, sha256(b"one").hexdigest()).exists()
+
+    def test_an_output_write_syncs_each_file_and_each_directory_once_and_only_then_records_a_payload(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        root = store.binding.root
+        contents = {sha256(data).hexdigest(): data for data in (f"row {index}".encode() for index in range(230))}
+        leftover = _leftover(root, b"left behind")
+        # A small map registers attempts during the acquisition, and so does the file that a removal could still take.
+        store._ledger.staging.capacity = 40
+        steps: list[tuple[str, str]] = []
+        sync, rename = os.fsync, os.replace
+
+        def synced(fd: int) -> None:
+            sync(fd)
+            steps.append(("sync", Path(os.readlink(f"/proc/self/fd/{fd}")).name))
+
+        def renamed(source: str, target: str, **kwargs: Any) -> None:
+            rename(source, target, **kwargs)
+            steps.append(("rename", target))
+
+        def recorded(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+            if statement.startswith(("INSERT INTO payload_digests", "INSERT INTO payload_claims")):
+                steps.append(("record", ""))
+
+        event.listen(ledger_db.engine, "before_cursor_execute", recorded)
+        try:
+            with patch.object(os, "fsync", synced), patch.object(os, "replace", renamed):
+                holds = _holds(store, contents | {leftover: b"left behind"})
+        finally:
+            event.remove(ledger_db.engine, "before_cursor_execute", recorded)
+        syncs = Counter(name for kind, name in steps if kind == "sync")
+        shards = {key[:2] for key in contents}
+        assert sorted(name for kind, name in steps if kind == "rename") == sorted(contents)
+        assert sorted(name.split(".")[1] for name in syncs if name.endswith(".tmp")) == sorted(contents)
+        # The file that was there already is synced as before, with its own directories.
+        assert {
+            name: count - (name == leftover[:2]) for name, count in syncs.items() if len(name) == 2 and name in shards
+        } == dict.fromkeys(shards, 1)
+        assert (syncs[leftover], syncs[root.name]) == (1, 2)
+        place = {step: index for index, step in enumerate(steps)}
+        for name in (name for name in syncs if name.endswith(".tmp")):
+            key = name.split(".")[1]
+            assert steps.index(("sync", name)) < place["rename", key] < place["sync", key[:2]]
+        records = [index for index, (kind, _) in enumerate(steps) if kind == "record"]
+        assert len(records) > 2 and min(records) > max(place["sync", name] for name in (*shards, root.name))
+        for key in (leftover, *list(contents)[:3]):
+            _publish(store, token, key, f"row-{key[:8]}")
+        assert store.retrieve(leftover) == b"left behind" and set(holds) == {*contents, leftover}
+
+    def test_an_output_write_whose_directory_sync_fails_records_nothing_and_the_retry_completes(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        contents = {sha256(data).hexdigest(): data for data in (b"one", b"two", b"three")}
+        before = _attempts(ledger_db)
+        entries = list(store._ledger.staging.entries)
+        sync = os.fsync
+
+        def failing(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "injected")
+            sync(fd)
+
+        with patch.object(os, "fsync", failing), pytest.raises(files.PayloadUnavailableError):
+            _holds(store, contents)
+        assert _attempts(ledger_db) == before and list(store._ledger.staging.entries) == entries
+        assert store._ledger.staging.shards.isdisjoint(key[:2] for key in contents)
+        _holds(store, contents)
+        for key, data in contents.items():
+            _publish(store, token, key, f"row-{key[:8]}")
+            assert store.retrieve(key) == data
+
+    def test_an_output_write_leaves_a_payload_that_another_writer_staged_meanwhile_to_the_single_acquisition(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        contents = {sha256(data).hexdigest(): data for data in (b"one", b"two", b"three")}
+        shared = next(iter(contents))
+        sync_shards = inline._sync_shards
+        others: list[SealedAttempt] = []
+
+        def meanwhile(*args: Any, **kwargs: Any) -> None:
+            assert store.store(contents[shared]) == shared
+            others.append(_seal(store, shared))
+            sync_shards(*args, **kwargs)
+
+        before = _attempts(ledger_db)
+        with patch.object(inline, "_sync_shards", meanwhile):
+            holds = _holds(store, contents)
+        (other,) = others
+        # The other attempt was registered before this one, so one digest never has two unregistered attempts.
+        assert holds[shared].sealed.attempt_id != other.attempt_id
+        assert other.attempt_id in _attempts(ledger_db) - before
+        for key in contents:
+            _publish(store, token, key, f"row-{key[:8]}")
+
+    @pytest.mark.timing_sensitive
+    @pytest.mark.parametrize("point", _WRITE_DEATHS)
+    def test_a_process_that_dies_while_it_acquires_an_output_write_leaves_only_files_without_a_record(
+        self, ledger_db: LandscapeDB, tmp_path: Path, point: str
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        before = _attempts(ledger_db)
+        url = ledger_db.engine.url.render_as_string(hide_password=False)
+        process = multiprocessing.get_context("spawn").Process(target=_die_in_a_write, args=(url, store.binding, token, point))
+        process.start()
+        process.join(timeout=120)
+        assert process.exitcode == 73
+
+        contents = {sha256(data).hexdigest(): data for data in _WRITE}
+        found = {path.name for path in store.binding.root.rglob("*") if path.is_file() and len(path.parent.name) == 2}
+        named = {name for name in found if not name.startswith(".")} & set(contents)
+        temps = [name for name in found if name.startswith(".")]
+        assert len(named) == {"first_file_synced": 0, "first_renamed": 1}.get(point, len(contents))
+        assert len(temps) == (point == "first_file_synced")
+        assert _attempts(ledger_db) == before
+        assert [row for row in _all(ledger_db, payload_digests_table) if row.sha256 in contents] == []
+        # The files are what a single install leaves between its rename and its record. A resume verifies and records them.
+        with _another_process(ledger_db) as other:
+            resumed = RunPayloadStore.resume(other, binding=store.binding, token=token)
+            _holds(resumed, contents)
+            for key, data in contents.items():
+                _publish(resumed, token, key, f"row-{key[:8]}")
+                assert resumed.retrieve(key) == data
+            assert _execute(other, store.binding).physical_removals == 0
+            assert all(resumed.retrieve(key) == data for key, data in contents.items())
+
     def test_the_map_is_bounded_and_a_dropped_seal_is_still_good(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)
         staging = store._ledger.staging
@@ -1787,9 +2079,10 @@ class InlineCases:
                 seals.append(_seal(store, ref))
                 _publish(store, token, ref, f"row-{index}")
                 assert len(staging.entries) <= 130
-        # Staging and the hold check read once each for a payload. The map adds one read at payloads 131, 231 and 331.
+        # Staging reads once for a payload. The hold check before its record asks only for its file, because the
+        # transaction reads the ledger under its locks. The map adds one read at payloads 131, 231 and 331.
         assert settled.call_count == 0
-        assert reads.call_count == 2 * 400 + 3
+        assert reads.call_count == 400 + 3
         assert [len(call.args[2]) for call in reads.call_args_list if len(call.args[2]) > 1] == [100, 100, 100]
         assert {seal.attempt_id for seal in seals} <= _attempts(ledger_db)
         assert len(staging.newest) == len(staging.entries)
@@ -2087,6 +2380,43 @@ def _die_at(url: str, binding: PayloadBinding, token: CoordinationToken, point: 
                 event.listen(db.engine, "commit", lambda _conn: os._exit(73))
         # Reaching the end at any point but the last means the boundary was never met.
         os._exit(73 if point == "committed" else 1)
+
+
+_WRITE = tuple(f"row {index} of the write".encode() for index in range(6))
+
+
+def _die_in_a_write(url: str, binding: PayloadBinding, token: CoordinationToken, point: str) -> None:
+    """Acquire the payloads of one output write in this process, and die at the named boundary."""
+    with LandscapeDB.from_url(url, create_tables=False) as db:
+        store = RunPayloadStore.resume(db, binding=binding, token=token)
+        contents = {sha256(data).hexdigest(): data for data in _WRITE}
+        sync, rename = os.fsync, os.replace
+        renames, directories = 0, 0
+
+        def synced(fd: int) -> None:
+            nonlocal directories
+            directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+            if directory and point == "all_renamed" and renames == len(contents):
+                os._exit(73)
+            sync(fd)
+            directories += directory
+            if (point == "first_file_synced" and not directory) or (point == "first_directory_synced" and directories == 1):
+                os._exit(73)
+
+        def renamed(*args: Any, **kwargs: Any) -> None:
+            nonlocal renames
+            rename(*args, **kwargs)
+            renames += 1
+            if point == "first_renamed":
+                os._exit(73)
+
+        def remembered(_map: inline.StagedMap, _entry: inline.Staged) -> bool:
+            os._exit(73)
+
+        remembering = patch.object(inline.StagedMap, "add_first", remembered) if point == "directories_synced" else nullcontext()
+        with patch.object(os, "fsync", synced), patch.object(os, "replace", renamed), remembering:
+            _holds(store, contents)
+        os._exit(73 if point == "staged" else 1)
 
 
 class _Abandon(Exception):

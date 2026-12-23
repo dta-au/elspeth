@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse
-from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads
+from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_tool_arguments
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
@@ -112,7 +112,7 @@ def parse_recovery_tool_batch(batch: _AdmittedToolBatch) -> GraphRecoveryIntent 
     if len(batch.calls) != 1:
         raise UnusableModelResponse(f"{name} must be the only tool call in its response")
     try:
-        arguments = bounded_json_loads(call.function.arguments, label=f"{name} arguments")
+        arguments = bounded_tool_arguments(call.function.arguments, label=f"{name} arguments")
     except (ValueError, JsonBoundaryError) as exc:
         raise UnusableModelResponse(f"{name} arguments are not valid JSON within the size and nesting limits") from exc
     return parse_recovery_tool_call(name, arguments, call.id)

@@ -34,9 +34,10 @@ reconnect, renewable Composer request leases with saved progress and current
 inflight accounting, and shared budgets for auth, writes and Composer/execution
 work. An interrupted provider request is not automatically resumed. Automatic
 run handoff covers durable admission, permit-bound PREPARED initialization and
-eligible checkpoint resume, using fresh web and Landscape authority. Unsafe
-effects, incomplete sources and identity/compatibility failures remain
-`recovery_required`; see the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
+eligible checkpoint resume, using fresh web and Landscape authority. A run that
+the next server cannot continue ends with a message for its user; unsafe
+effects, unavailable inputs and identity failures remain `recovery_required`.
+See the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
 Integrated verification is recorded in the
 [ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification).
 Evidence remains limited to
@@ -116,7 +117,7 @@ Analytics evidence replaces the Landscape audit record.
 - Azure CLI with the `containerapp` extension, the pinned Bicep CLI
   (facts §1.1), `jq`, `curl`, `psql`, `cosign`, Node 24/npm 11 and Playwright
   Chromium installed from reviewed locks before mutation.
-- The exact published candidate image digest (session epoch 84, Landscape epoch 54), once available, in the registry.
+- The exact published candidate image digest (session epoch 84, Landscape epoch 55), once available, in the registry.
   The epoch literals in this runbook are byte-bound to the live constants by
   `tests/unit/web/test_azure_container_apps_runbook_contract.py`.
 - 6b-2's membership writer merged, or P3 is recorded as unreachable rather
@@ -482,7 +483,7 @@ RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
   owned `1654:1654`, mode `0700`.
 - `doctor-schema-init` runs `elspeth doctor deployment --init-schema --json`
   with the schema-owner URLs and initializes both fresh schemas at session epoch 84
-  and Landscape epoch 54. Existing stores must be preserved and refused.
+  and Landscape epoch 55. Existing stores must be preserved and refused.
   Keep the prior payload store with its database and use a new, empty payload
   directory for the candidate.
 - `doctor-runtime-a` / `doctor-runtime-b` run `elspeth doctor deployment --json`
@@ -497,7 +498,7 @@ RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
 
 > **LIVE:** for 0.8.21 acceptance, run the Jobs with the candidate digest and
 > require both schema checks to pass after initial creation at session epoch 84
-> and Landscape epoch 54. Record the execution names. Any no-schema dry run
+> and Landscape epoch 55. Record the execution names. Any no-schema dry run
 > against a `release/0.8.0` image is predecessor-only wiring evidence; it
 > cannot establish the candidate's schema compatibility or acceptance.
 
@@ -570,7 +571,7 @@ parity test feeds one corpus through both).
   "rollback_doctor_job_sha256": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 84, "landscape_epoch": 54, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 84, "landscape_epoch": 55, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",

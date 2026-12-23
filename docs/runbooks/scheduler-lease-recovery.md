@@ -77,17 +77,46 @@ meanings:
 
 A dead worker is one whose **run heartbeat** has expired. A worker stuck in a
 long LLM call is *slow*, not dead: its item lease may expire while its run
-heartbeat stays live. `recover_expired_leases` therefore reaps an expired item
-lease only when **both signals are stale** — the lease has expired **and** the
-owner's `run_workers` row is absent, `evicted`, `departed`, or `active` but
-heartbeat-expired past a grace window — **or** the lease has been expired
-longer than the hard stall budget: `600s` (2 × the 300s item lease) plus the
-longest time that a transform of the pipeline states for one row
-(`engine/item_stall.py`). An LLM transform states at least 3600 s. The
-stall-budget arm covers the
+heartbeat stays live. While the owner has not left the run,
+`recover_expired_leases` therefore reaps an expired item lease only when
+**both signals are stale** — the lease has expired **and** the owner's
+`run_workers` row is absent, or `active` but heartbeat-expired past a grace
+window — **or** the lease has been expired longer than the hard stall budget
+of `600s` (2 × the 300s item lease) plus the longest time that a transform of
+the pipeline states for one row (`engine/item_stall.py`). An LLM transform
+states at least 3600 s. The stall-budget arm covers the
 heartbeat-thread-alive-but-drain-wedged pathology and writes a `worker_stalled`
 coordination event in the same transaction as the attempt rotation, so the
 rotation is reconstructable from the ledger.
+
+A worker that has **left the run** (`run_workers.status` is `departed` or
+`evicted`) never becomes active again and can no longer write to the audit
+database, so its item
+leases end with its membership, whatever time is left on them. A leader that
+ends with an error departs together with its seat, and a resume that takes the
+seat of a dead leader evicts it. The first sweep of the next leader therefore
+returns every row the former leader held, and a retry does not wait for them.
+
+An output write that is not finished can only be finished with all of its rows.
+If the registration of the worker that holds some of them is missing, a resume
+waits at its start until the time of those leases has run out, and then goes
+on with all rows. It logs this once, with the longest time it can take:
+
+```text
+The resume waits for rows of a worker that has ended, because an output write needs all of its rows. It waits for at most 240 s.
+```
+
+A stop request ends this wait. The rows that a joined worker processes neither
+start nor extend it.
+
+The write itself has a lease too, and it ends by its time only. When the writer
+ended inside the write, the resume takes the rows at once and then waits for
+that lease, up to five minutes. It logs this once as well, and a stop request
+ends this wait too:
+
+```text
+The run waits for at most 285 s for an output write that a worker which may have ended still holds.
+```
 
 In N>1, `recover_expired_leases` is **leader-only and epoch-fenced**
 (`scheduler/leases.py:439`, reached through the `scheduler_repository.py:380`
@@ -225,7 +254,8 @@ sqlite3 <DB> "
 "
 ```
 
-Any row returned is a candidate for `recover_expired_leases`. Note the
+Any row returned is a candidate for `recover_expired_leases`, as is any
+`leased` row whose owner is `departed` or `evicted` in `run_workers`. Note the
 `lease_owner` values — if all expired leases belong to a single
 `worker:<run_id>:<uuid>`, that worker is dead. If they span multiple owners,
 multiple workers died (or are partitioned from the database). **At N>1,
@@ -256,9 +286,11 @@ fields.
 ## Step 4: Recover stuck leases by restarting the run
 
 The supported recovery path is `elspeth resume`. The resume command starts
-a fresh leader `RowProcessor` whose drain loop calls `recover_expired_leases`
-on every iteration; expired leases owned by dead/evicted/departed workers (or
-past the stall budget) are reaped automatically.
+a fresh leader `RowProcessor`. While it takes the rows that wait for an output,
+it calls `recover_expired_leases` before the first row, at most every five
+seconds, and once more when no row is left. Every lease of an evicted or
+departed worker, and expired leases of dead workers (or past the stall budget),
+are reaped automatically.
 
 ```bash
 elspeth resume <RUN_ID>          # Dry run — check resume readiness
@@ -275,7 +307,7 @@ one — Tier-1 evidence corruption.
 If for some reason the resume command cannot be used (e.g. the host that owns
 the audit DB is partitioned from the operator's environment), the only
 defensible manual recovery is to wait for the lease window to elapse and let
-the leader's next drain iteration sweep the row. The `attempt` rotation
+the leader's next sweep take the row. The `attempt` rotation
 happens inside `recover_expired_leases`; there is no manual equivalent that
 preserves it.
 
@@ -290,9 +322,11 @@ OrchestrationInvariantError: Scheduler has <N> in-memory continuations
 for run <RUN_ID> but no READY work item could be claimed
 ```
 
-This is a Tier-1 SCREAM (`engine/processor.py` drain loop). It means the
+This is a Tier-1 SCREAM (the drain loop in `engine/scheduler_drain.py`). It means the
 worker's in-memory `pending_items` cache references work the scheduler row
-does not know about. Causes:
+does not know about, or that this worker failed itself. A row that another
+worker claimed is no cause, also when that worker failed it: the leader takes
+such a row back at the end of its input. Causes:
 
 - A code path enqueued a `WorkItem` in memory without writing the durable
   row first (engine bug — file P0).
@@ -691,7 +725,16 @@ still holds a live lease, is a benign skip (rowcount 0).
 re-attach capacity with `elspeth join` (a *new* worker under a fresh identity —
 single-use identity means the dead row never returns).
 
-**Distinguish the two follower exits.** When a follower process itself exits,
+**A row that a follower gave up.** A follower that ends on an error in a row
+leaves the row's item `failed` with no outcome. At the end of its input the
+leader waits until that worker has left the run, returns the row to the queue
+(a `resume_requeue_failed` scheduler event) and processes it. The row may
+therefore be processed again, with one more model call. An error that the row
+raises in the leader as well ends the run. While that worker is still closing,
+the leader waits and names it in the log now and then: `The run waits for … to
+end: it stopped on a row and is still running.` The wait never ends the run.
+
+**Distinguish the follower exits.** When a follower process itself exits,
 read its exit code and the ledger:
 
 - **Finalize-departure** — the run reached a terminal state and the follower
@@ -701,6 +744,14 @@ read its exit code and the ledger:
   `RunWorkerEvictedError`, CLI **exit 3** (`cli.py:2572-2590`). The follower
   abandoned in-flight work without emitting (the lease-lost discipline). Its
   identity is spent; re-admit a fresh one if you want the capacity back.
+- **An error in a row** — a step raised an unexpected error in the follower:
+  CLI **exit 4**. The run goes on, and the leader processes the row (see "A row
+  that a follower gave up" above). Read the follower's error: if its cause is in
+  the pipeline and not in that machine, the leader meets it too.
+- **Another leader** — an `elspeth resume` took the run over while the follower
+  worked on a row: `RunTakenOverError`, CLI **exit 1**. The new leader
+  processes the row. Re-attach with `elspeth join` if you want the capacity
+  back.
 
 (For completeness: `FollowerSeatDeadError` is **exit 2** — no live leader
 seat while the run is still running, resume required; SIGINT is **exit 3**; a Tier-1

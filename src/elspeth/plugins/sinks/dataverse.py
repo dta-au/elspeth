@@ -45,6 +45,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
+    SinkEffectTargetUnavailableError,
 )
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.core.canonical import canonical_json
@@ -121,6 +122,24 @@ def _member_authority(ctx: RestrictedSinkEffectContext) -> Callable[[], None]:
     if ctx.before_send is None:
         raise FrameworkBugError("Dataverse member effect requires dispatch authority")
     return ctx.before_send
+
+
+# Dataverse refuses a PATCH with one of these before it changes the record. 408
+# and 425 are left out: they say nothing certain about the request.
+_WRITE_REFUSED_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 409, 412, 413, 429})
+
+
+def _unhelpful_lookup_answer(error: DataverseClientError) -> str:
+    """Name the answer by its status alone, never by the provider's text."""
+    if error.status_code == 400:
+        return "HTTP 400; check the key and column names"
+    return f"HTTP {error.status_code}" + (" without a readable record" if error.status_code == 200 else "")
+
+
+def _lookup_was_not_answered(error: DataverseClientError) -> bool:
+    """No response, no access, or a busy service: nothing was said about the record."""
+    status = error.status_code
+    return status is None or status in (401, 403, 408, 429) or status >= 500
 
 
 def _is_row_attributable_write_error(error: DataverseClientError) -> bool:
@@ -391,11 +410,11 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:19aed3097a2eb47f"
+    source_file_hash: str | None = "sha256:0c114c659c2571ba"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
-    supports_resume = False  # Dataverse writes are not locally staged
+    supports_resume = True  # Each row is recorded and looked up by itself, so a resume sends only what is missing
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
     supported_effect_modes = frozenset({"upsert"})
@@ -900,6 +919,9 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
     ) -> SinkEffectReconcileResult:
         return self._reconcile_member_lookup(plan, member, effect_input, ctx, fresh=False)
 
+    def write_was_refused(self, statuses: tuple[int, ...]) -> bool:
+        return all(status in _WRITE_REFUSED_STATUS_CODES for status in statuses)
+
     def reconcile_fresh_member_effect(
         self,
         plan: SinkEffectPlan,
@@ -931,6 +953,11 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         except DataverseClientError as exc:
             if exc.status_code == 404:
                 return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))
+            if _lookup_was_not_answered(exc):
+                raise SinkEffectTargetUnavailableError(self.name, exc) from exc
+            if fresh:
+                # No write of this row can have been applied, so nothing is uncertain: the next resume asks again.
+                raise SinkEffectTargetUnavailableError(self.name, exc, answer=_unhelpful_lookup_answer(exc)) from exc
             return SinkEffectReconcileResult.unknown(evidence=self._member_group_evidence(plan, "unverifiable"))
         if len(response.rows) == 0:
             return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))
@@ -957,6 +984,9 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx
         raise RuntimeError("DataverseSink publication requires the recoverable sink effect coordinator") from None
+
+    def configure_for_resume(self) -> None:
+        """Nothing to change: upsert is the only mode, and delivered rows come back from the effect records."""
 
     def flush(self) -> None:
         """No-op — Dataverse writes are immediate, no local staging buffer."""

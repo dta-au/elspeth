@@ -38,12 +38,13 @@ from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadSto
 from elspeth.core.replay_payload_store import (
     SourceBoundPayloadStore,
     SourceRefusals,
-    _require_declaration,
+    _Declarations,
     collect_source_payload_refs,
     require_call_payload,
     require_published_ref,
 )
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.orchestrator import call_mode_session as call_mode_module
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
 from elspeth.plugins.sinks.csv_sink import CSVSink
@@ -190,9 +191,8 @@ def test_source_row_may_only_lack_a_reference_that_a_step_reads(tmp_path: Path) 
         def declare(kind: DependencyKind) -> frozenset[str]:
             rejection = DependencyRejection("reader", "blob_ref", kind, DependencyFailure.INVALID_BLOB_REF)
             direct = frozenset({"source_data_ref"})
-            return _require_declaration(
-                store, "origin", "rows", "origin-0", DependencyManifest((), (rejection,)), direct=direct, row_id="origin-0"
-            )
+            declarations = _Declarations(store, "origin", "rows", {"origin-0": frozenset()})
+            return declarations.match("origin-0", DependencyManifest((), (rejection,)), direct=direct, row_id="origin-0")
 
         assert declare(DependencyKind.SCALAR) == frozenset()
         for kind in (DependencyKind.FETCH, DependencyKind.PDF):
@@ -274,6 +274,7 @@ def test_local_request_does_not_establish_source_call_ownership(tmp_path: Path, 
         context = RunPayloadContext.stage(db, root=tmp_path / "payload", run_id="current")
         factory.payload_store = context.store
         call.request_ref = call.request_hash = context.store.store_as(b"{}", field_name="request_ref", critical=False)
+        call.response_ref = call.response_hash = None
         with pytest.raises(AuditIntegrityError, match="request_ref"):
             AuditedCallModeSession(factory, current_run_id="current", source_run_id="source", mode=mode, coordination_token=_CURRENT_TOKEN)
         factory.execution.get_call_request_data.assert_not_called()
@@ -509,6 +510,27 @@ def exercise_replayed_calls(url: str, tmp_path: Path, mode: RunMode) -> None:
             )
         with pytest.raises(AuditIntegrityError, match="response_ref publication"):
             preflight()
+        # What the preflight proved holds for that record only.
+        changed = replace(call, response_ref=call.request_ref, response_hash=call.request_hash)
+        with pytest.raises(AuditIntegrityError, match="response_ref publication"):
+            session._archived_response(changed)
+        with run.db.write_connection() as conn:
+            conn.execute(
+                calls_table.update()
+                .where(calls_table.c.call_id == call.call_id)
+                .values(response_ref=call.response_ref, response_hash=call.response_hash)
+            )
+        # The pin and every hold of the source run have ended. The hold of this run carries the read.
+        with patch.object(call_mode_module, "require_call_payload") as proof:
+            assert session._archived_request(call).data == {"prompt": 1}
+            assert session._archived_response(call).data == {"answer": 2}
+        proof.assert_not_called()
+        # Without that hold the earlier proof is worth nothing, although the file is still there.
+        make_factory(run.db).run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=token)
+        for read in (session._archived_request, session._archived_response):
+            with pytest.raises(AuditIntegrityError, match=r"payload retrieval failed|Payload integrity check failed") as refused:
+                read(call)
+            assert isinstance(refused.value.__cause__, PayloadLedgerError)
 
 
 def test_blob_rows_source_declaration_proves_only_existence_before_any_row(tmp_path: Path) -> None:

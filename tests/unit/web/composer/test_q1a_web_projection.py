@@ -244,6 +244,12 @@ async def test_canonicalization_refusal_precedes_schema(
     [
         ("{", "JSONDecodeError", ToolArgumentErrorCategory.WIRE_JSON_INVALID, "Invalid JSON in arguments: "),
         (
+            '{"PRIVATE": 1, "PRIVATE": 2}',
+            "ValueError",
+            ToolArgumentErrorCategory.WIRE_JSON_INVALID,
+            "Invalid JSON in arguments: list_sources arguments repeat a member name in one object",
+        ),
+        (
             "[]",
             "ToolArgumentError",
             ToolArgumentErrorCategory.WIRE_NOT_OBJECT,
@@ -267,4 +273,5 @@ async def test_web_framing_still_returns_feedback_before_another_provider_call(
     body = json.loads(sent["content"])
     assert tuple(body) == ("error",)
     assert body["error"].startswith(message)
+    assert len(llm.requests) == 2 and "PRIVATE" not in "".join(llm.requests)
     _check_refusal(fake_composer_service, result_session_id, turn, llm, body, category, error_class)

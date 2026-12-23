@@ -277,7 +277,7 @@ def test_reconcile_records_the_measured_staging_state(tmp_path: Path) -> None:
     plan = _prepare(tmp_path / "audit")
     shutil.rmtree(_stage(plan))
 
-    result = bundle_effects.reconcile_audit_export_bundle(plan)
+    result = bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv")
 
     assert result.kind is SinkEffectReconcileKind.UNKNOWN
     assert dict(result.evidence) == {"staging": "absent", "target": "absent"}
@@ -290,7 +290,7 @@ def test_reconcile_still_reports_a_compared_divergent_staging_tree(tmp_path: Pat
     plan = _prepare(tmp_path / "audit")
     (_stage(plan) / "extra.csv").write_text("unexpected", encoding="utf-8")
 
-    result = bundle_effects.reconcile_audit_export_bundle(plan)
+    result = bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv")
 
     assert result.kind is SinkEffectReconcileKind.UNKNOWN
     assert dict(result.evidence) == {"staging": "divergent", "target": "absent"}

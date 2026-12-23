@@ -308,6 +308,14 @@ def read_held(binding: PayloadBinding, member: VerifiedMember, *, policy: Reopen
         return _read_receipted(root_fd, binding, member, attempt_id=member.attempt_id, policy=policy, collect=True, max_bytes=max_bytes)
 
 
+def content_bytes(binding: PayloadBinding, sha256: str) -> int:
+    """The size of a stored payload, to plan the work. It proves nothing. A file that cannot be seen counts as empty."""
+    try:
+        return os.stat(binding.root / sha256[:2] / sha256, follow_symlinks=False).st_size
+    except OSError:
+        return 0
+
+
 def _check_acquisition(pending: PendingAttempt, member: AcquiredMember, content: bytes | None) -> None:
     if not isinstance(pending, PendingAttempt):
         raise PayloadAttemptError("Expected a pending payload attempt")

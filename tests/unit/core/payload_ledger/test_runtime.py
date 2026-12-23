@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import FrozenInstanceError, replace
-from datetime import timedelta
+from datetime import UTC, timedelta
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
@@ -30,20 +31,22 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
-from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, runs_table
+from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, payload_holders_table, runs_table
 from elspeth.core.payload_ledger import files, inline, runtime
 from elspeth.core.payload_ledger.admission import admit_run_on, run_header_publication_keys
+from elspeth.core.payload_ledger.admission_check import check_admission
 from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
 from elspeth.core.payload_ledger.permit import stage_for_permit
-from elspeth.core.payload_ledger.pins import issue_source_pin_on, release_pin_on, require_source_pin_on
-from elspeth.core.payload_ledger.publication import publish_staging_on
+from elspeth.core.payload_ledger.pins import release_pin_on, require_source_pin_page_on
+from elspeth.core.payload_ledger.publication import prepare_staging, publish_staging_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadRequest, RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import leader_token_for, make_factory, register_test_node
+from tests.helpers.payload_pins import header_rows_on, issue_source_pin_on
 from tests.unit.core.payload_ledger.test_admission import _PERMIT, _RUN, _header, _seat
 
 _DATA = b"runtime payload"
@@ -67,23 +70,26 @@ def staged(db: LandscapeDB, tmp_path: Path, *, run_id: str = _RUN, permit: RunSt
 def promoted(context: RunPayloadContext, *, permit: RunStartPermitBinding | None = None) -> CoordinationToken:
     db, admission, associations = context.db, context.admission, context.associations
     source = admission.source_pin
-    with db.write_connection() as conn, admit_run_on(conn, run_id=context.run_id, admission=admission, permit=permit) as created:
+    checked = check_admission(db, admission, permit=permit)
+    publication_id, operation_id = run_header_publication_keys(admission.staging.reservation_id)
+    publication = prepare_staging(
+        admission.binding,
+        admission.staging,
+        publication_id=publication_id,
+        operation_id=operation_id,
+        owner_table="runs",
+        owner_key=context.run_id,
+        seals=admission.sealed,
+        associations=associations,
+    )
+    with (
+        db.write_connection() as conn,
+        header_rows_on(conn, admission, publication),
+        admit_run_on(conn, run_id=context.run_id, admission=admission, permit=permit, checked=checked) as created,
+    ):
         _header(conn, created, permit=permit, run_id=context.run_id, replay_from_run_id=None if source is None else source.holder.holder_id)
         token = _seat(conn, RunCoordinationRepository(db.engine), run_id=context.run_id)
-        publication_id, operation_id = run_header_publication_keys(admission.staging.reservation_id)
-        publish_staging_on(
-            conn,
-            admission.binding,
-            admission.staging,
-            admission=created,
-            publication_id=publication_id,
-            operation_id=operation_id,
-            owner_table="runs",
-            owner_key=context.run_id,
-            seals=admission.sealed,
-            associations=associations,
-            source_load=None,
-        )
+        publish_staging_on(conn, admission.binding, admission.staging, admission=created, publication=publication)
     return token
 
 
@@ -327,10 +333,11 @@ class RuntimeCases:
                 owner_id=target.store.authority.reservation_id,
                 duration=timedelta(minutes=1),
             )
-        with patch.object(runtime, "require_source_pin_on", wraps=require_source_pin_on) as full_check:
+        with patch.object(runtime, "require_source_pin_page_on", wraps=require_source_pin_page_on) as checks:
             copy = target.inherit(pin)
+            # The pages of the pin are complete: here one page with its one member.
+            assert [check.kwargs["page"] for check in checks.call_args_list] == [pin.members]
             assert copy.store.retrieve(_KEY) == _DATA
-            full_check.assert_called_once()
         assert copy is not target
         assert copy.store.retrieve(_KEY) == _DATA
         assert copy.admission.source_pin == pin
@@ -367,11 +374,17 @@ class RuntimeCases:
         assert stage.store.store(_DATA) == _KEY
         with pytest.raises(PayloadAdmissionError):
             RunPayloadContext.stage(ledger_db, root=tmp_path / "payload", run_id=_RUN, request=request)
-        with patch("elspeth.core.payload_ledger.store.read_landscape_decision_time", return_value=request.expires_at):
-            with pytest.raises(PayloadLedgerError):
-                stage.store.retrieve(_KEY)
-            with pytest.raises(PayloadLedgerError):
-                stage.store.store(_DATA)
+        # The stored payload was progress and moved the end past the one requested. The end alone stops nothing.
+        with ledger_db.read_only_connection() as conn:
+            end = conn.execute(select(payload_holders_table.c.expires_at)).scalar_one().replace(tzinfo=UTC)
+        assert end > request.expires_at
+        with patch("elspeth.core.payload_ledger.authority.read_landscape_decision_time", return_value=end):
+            assert stage.store.retrieve(_KEY) == _DATA
+            assert stage.store.store(_DATA) == _KEY
+        stage.retire_staging()
+        for use in (partial(stage.store.retrieve, _KEY), partial(stage.store.store, _DATA), partial(stage.store.store, b"more")):
+            with pytest.raises(PayloadLedgerError, match="a purge gave up the stored content"):
+                use()
 
     def test_caller_connection_and_hold_boundaries(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         context = staged(ledger_db, tmp_path)
