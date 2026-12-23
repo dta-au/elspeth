@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import update
 
 from elspeth.contracts import CallType, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts.audit import SinkEffect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
@@ -50,6 +51,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectExecutionSeam,
     SinkEffectInjectedFault,
     SinkEffectLeaseHeld,
+    SinkEffectPredecessorPending,
 )
 from elspeth.plugins.sinks import _local_file_effects as local_effects
 from elspeth.plugins.sinks.csv_sink import CSVSink
@@ -1185,6 +1187,60 @@ def test_a_cyclic_predecessor_chain_is_refused_before_sink_io() -> None:
 
         assert sink.commit_calls == 3
         assert len(target.published_rows) == 3
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("walk", ["wait", "snapshot", "descriptor"])
+def test_every_predecessor_walk_ends_at_a_repeated_effect(monkeypatch: pytest.MonkeyPatch, walk: str) -> None:
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 3)
+        sink = _CumulativeObservableSink(_CumulativeTarget())
+        coordinator = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+        finalized = [coordinator.execute(_execution_request(run_id, sink_id, members[index : index + 1]), sink) for index in range(3)]
+        with db.engine.begin() as connection:
+            connection.execute(
+                update(sink_effects_table)
+                .where(sink_effects_table.c.effect_id == finalized[1].effect.effect_id)
+                .values(predecessor_effect_id=finalized[2].effect.effect_id)
+            )
+        effects = coordinator._effects
+        read = effects.get_effect
+        reads = 0
+
+        def counted(effect_id: str) -> SinkEffect | None:
+            nonlocal reads
+            reads += 1
+            assert reads < 20, "the walk does not end"
+            return read(effect_id)
+
+        monkeypatch.setattr(effects, "get_effect", counted)
+        last = read(finalized[2].effect.effect_id)
+        assert last is not None
+
+        with pytest.raises(LandscapeRecordError, match="predecessor chain is cyclic"):
+            if walk == "wait":
+                coordinator._wait_until_predecessor_finalized(
+                    effect_id=last.effect_id, deadline=None, original_error=SinkEffectPredecessorPending("not the cause")
+                )
+            elif walk == "snapshot":
+                coordinator._target_snapshot_members(last, (), known_members={})
+            else:
+                # This walk ends at the last effect that wrote to its target, so none of them did.
+                artifacts = [
+                    replace(item, publication_performed=False, publication_evidence_kind="virtual")
+                    for item in factory.execution.get_artifacts(run_id)
+                ]
+                monkeypatch.setattr(factory.execution, "get_artifacts", lambda *_args, **_kwargs: artifacts)
+                plan = replace(
+                    coordinator._load_plan(last),
+                    descriptor_mode=SinkEffectDescriptorMode.NO_PUBLICATION,
+                    safe_evidence={"publication_kind": "virtual"},
+                )
+                monkeypatch.setattr(coordinator, "_load_plan", lambda _effect: plan)
+                coordinator._predecessor_descriptor(last)
     finally:
         db.close()
 

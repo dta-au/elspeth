@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING
+from itertools import batched
+from typing import TYPE_CHECKING, NamedTuple
 
 from sqlalchemy import func, select
 
@@ -41,7 +42,7 @@ from elspeth.core.payload_ledger.publication import (
     matches_publication_page_on,
 )
 from elspeth.core.payload_ledger.row_references import RowReferences, require_dependency_roles_on
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore, publish_page_on, require_prior_page_on
 
 if TYPE_CHECKING:
     from sqlalchemy import Connection
@@ -155,6 +156,15 @@ def _sink_key(effect_id: str, ordinal: int, member_id: str | None) -> str:
     return canonical_json((effect_id, ordinal))
 
 
+class SinkMemberPayload(NamedTuple):
+    """The payload of one member at its place in the effect."""
+
+    effect_id: str
+    ordinal: int
+    member_id: str | None
+    digest: str
+
+
 @dataclass(frozen=True, slots=True)
 class SinkPayloads:
     """Prepare by digest, then bind to the final dense ordinal assigned under the stream lock."""
@@ -186,21 +196,26 @@ class SinkPayloads:
                 holds[digest] = writer.journal_hold(refs=(digest,), supplied=supplied)
         return cls(writer, holds)
 
-    def publish_on(self, conn: Connection, *, effect_id: str, ordinal: int, member_id: str | None, digest: str, prior: bool) -> None:
-        key = _sink_key(effect_id, ordinal, member_id)
+    def publish_on(self, conn: Connection, members: Sequence[SinkMemberPayload], *, prior: bool) -> None:
+        """Publish every member of one reservation, or confirm the earlier publication of each when ``prior``."""
+        for page in batched(members, PUBLICATION_RECEIPT_PAGE_SIZE, strict=False):
+            evidence = tuple(self._prepare(member) for member in page)
+            if prior:
+                require_prior_page_on(conn, evidence)
+            else:
+                publish_page_on(conn, evidence)
+
+    def _prepare(self, member: SinkMemberPayload) -> RunPayloadPublication:
+        key = _sink_key(member.effect_id, member.ordinal, member.member_id)
         identity = stable_hash((self.store.run_id, "sink_effect_members", key))
-        evidence = self.store.prepare(
-            (PayloadAssociation("payload_hash", digest, False),),
-            hold=self.holds[digest],
+        return self.store.prepare(
+            (PayloadAssociation("payload_hash", member.digest, False),),
+            hold=self.holds[member.digest],
             owner_table="sink_effect_members",
             owner_key=key,
             publication_id=identity,
             operation_id=f"sink_effect_members:{identity}",
         )
-        if prior:
-            evidence.require_prior_on(conn)
-        else:
-            evidence.publish_on(conn)
 
 
 def _confirmed_members(

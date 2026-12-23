@@ -775,6 +775,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   rows are in source order. Rows that reach one output by different routes are written route by route.
 - The number of rows in one write of an output is not limited by the size of the write's audit record. Each accepted and
   each refused row is recorded.
+- A write of many rows to one output reserves its rows in pages of 100, with a fixed number of database statements per page.
 
 ### Dependencies
 

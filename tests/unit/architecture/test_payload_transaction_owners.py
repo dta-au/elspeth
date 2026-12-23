@@ -81,7 +81,10 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
             "from elspeth.core.payload_ledger.admission import resolve_run_authority_on",
             "from foreign import resolve_run_authority_on",
         ),
-        ("publication", "require_seal_on(conn, binding, seal)", "require_seal_on(other, binding, seal)"),
+        ("publication", "require_seals_on(conn, binding, authority, seals)", "require_seals_on(other, binding, authority, seals)"),
+        ("attempts", "now = require_authority_on(conn, binding, authority)", "now = require_authority_on(other, binding, authority)"),
+        ("runtime", "    _publish_page_on(conn,", "    _publish_page_on(other,"),
+        ("landscape/execution/result_payloads", "publish_page_on(conn, evidence)", "publish_page_on(other, evidence)"),
         ("publication", "require_authority_on(conn, binding, authority)", "require_authority_on(other, binding, authority)"),
         (
             "publication",
