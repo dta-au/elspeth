@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 import structlog
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, select
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
@@ -22,7 +22,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_POINTS, fenced_leader_transaction
-from elspeth.core.landscape.schema import run_coordination_events_table, run_start_admissions_table
+from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_start_admissions_table
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
 from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED, run_sync_in_worker
@@ -191,12 +191,10 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
             admission_state = conn.execute(
                 select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
             ).scalar_one_or_none()
+            # The seat's own row: it keeps its epoch when the seat is vacated.
             leader_epoch = conn.execute(
-                select(func.max(run_coordination_events_table.c.leader_epoch)).where(
-                    run_coordination_events_table.c.run_id == run_id,
-                    run_coordination_events_table.c.event_type == "leader_acquire",
-                )
-            ).scalar_one()
+                select(run_coordination_table.c.leader_epoch).where(run_coordination_table.c.run_id == run_id)
+            ).scalar_one_or_none()
         admission_prepared = admission_state == "prepared"
         if run.status == RunStatus.RUNNING:
             return RecoveryObservation(
@@ -569,7 +567,7 @@ class RunRecoveryCoordinator:
         return frozenset(self._undecided)
 
     async def _forget_handovers_of_ended_runs(self, candidate_ids: set[str]) -> None:
-        """Drop the hand-over count of every run that has ended, so the counts do not outlive their runs.
+        """Drop the hand-over count of every run that no pass continues again, so the counts do not pile up.
 
         A run missing from the candidates has not always ended: while its
         worker holds the session lease it is not a candidate either, and its
@@ -579,7 +577,7 @@ class RunRecoveryCoordinator:
             if run_id in candidate_ids:
                 continue
             run = await self._sessions.find_run(UUID(run_id))
-            if run is None or run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+            if run is None or run.status in SESSION_TERMINAL_RUN_STATUS_VALUES or run.saga_state is RunSagaState.RECOVERY_REQUIRED:
                 del self._handed_over[run_id]
 
     def _handovers_at(self, run_id: str, leader_epoch: int | None) -> int:

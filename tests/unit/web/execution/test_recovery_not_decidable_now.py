@@ -33,6 +33,7 @@ from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, RunSagaState
 from elspeth.web.execution import recovery
 from elspeth.web.execution.recovery import RecoveryObservation, RunRecoveryCoordinator
+from elspeth.web.execution.recovery_requests import EarlyRecoveryPasses
 from elspeth.web.landscape_access import audit_store_did_not_answer
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table, sessions_table
@@ -187,6 +188,47 @@ async def test_unanswered_audit_store_leaves_that_run_for_the_next_pass_and_the_
         assert retaken.recovery_required_reason is RecoveryRequiredReason.MISSING_BASELINE
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_hand_over_count_of_a_run_that_needs_its_user_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    """Such a run keeps status ``running`` for good, and no pass continues it again."""
+    engine, sessions = _sessions(tmp_path)
+    run = await _running_run_without_baseline(engine, sessions)
+    _, landscape_url, _ = _sqlite_audit_store(tmp_path)
+    execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    coordinator = RunRecoveryCoordinator(
+        sessions, execution, BlobServiceImpl(engine, tmp_path), landscape_url=landscape_url, create_tables=False
+    )
+    try:
+        coordinator._handed_over[str(run.id)] = (1, 1)
+        await coordinator.recover()
+        after = await sessions.get_run(run.id)
+        assert (after.status, after.saga_state) == ("running", RunSagaState.RECOVERY_REQUIRED)
+        assert str(run.id) in coordinator._handed_over
+        await coordinator.recover()
+        assert coordinator._handed_over == {}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_second_early_look_at_an_undecided_run_outlives_the_periodic_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_module, "_EARLY_PASS_RETRY_SECONDS", 0.3)
+    loop = asyncio.get_running_loop()
+    early_passes = EarlyRecoveryPasses()
+    coordinator = Mock(spec=RunRecoveryCoordinator)
+    coordinator.recover = AsyncMock(spec=RunRecoveryCoordinator.recover, return_value=frozenset({"run"}))
+
+    early_passes.request("run")
+    await app_module._early_recovery_passes_until(loop.time() + 0.1, coordinator, early_passes)
+    assert coordinator.recover.await_count == 1
+
+    # The periodic pass is due here; the time between it and the next one goes on where the last one stopped.
+    await app_module._early_recovery_passes_until(loop.time() + 1.0, coordinator, early_passes)
+    assert coordinator.recover.await_count == 2, "one more look, and only one"
 
 
 async def _run_periodic_passes(

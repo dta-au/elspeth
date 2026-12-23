@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import Engine
 from sqlalchemy.exc import DBAPIError
 
 from elspeth.contracts.enums import RunStatus
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import LandscapeDB, sqlite_result_code
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.arbitration import transient_reason
@@ -55,13 +56,19 @@ def read_audit_run_status(settings: WebSettings, run_id: str) -> RunStatus | Non
     return None if run is None else run.status
 
 
+#: The file could not be read or opened at this moment, for example because the storage under it is away.
+_SQLITE_STORAGE_AWAY = frozenset({sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN})
+
+
 def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:
     """Whether ``failure`` is the audit store giving no answer, as opposed to an answer that refuses.
 
-    No answer is a held lock, a connection that was lost, or a connect that
-    ended before a server judged a credential: a later read may succeed. A
-    damaged store, a refused credential and a schema that does not fit are
-    answers, and stay the errors they are.
+    No answer is a held lock, a connection that was lost, a connect that
+    ended before a server judged a credential, or a SQLite file that could not
+    be opened or read: a later read may succeed. A damaged store, a refused
+    credential and a schema that does not fit are answers, and stay the errors
+    they are. The worker that leaves a run and the recovery pass that defers
+    it both ask here, so a run is never left that every pass then fails on.
 
     ``engine`` is an engine of the audit store: it names the driver whose
     errors are judged. The failure is judged as raised, or one hop down when a
@@ -73,5 +80,11 @@ def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:
     cause = failure.__cause__ if isinstance(failure, LandscapeRecordError) else failure
     if not isinstance(cause, DBAPIError):
         return False
+    if (
+        engine.dialect.name == "sqlite"
+        and isinstance(cause.orig, sqlite3.Error)
+        and sqlite_result_code(cause.orig) & 0xFF in _SQLITE_STORAGE_AWAY
+    ):
+        return True
     reason = transient_reason(cause, engine)
     return reason is not None and reason != "statement_timeout"

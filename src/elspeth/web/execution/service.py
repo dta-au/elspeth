@@ -85,7 +85,6 @@ from elspeth.core.blobs_inline import (
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager, check_source_lifecycle_resumable
 from elspeth.core.config import load_bounded_pipeline_yaml
 from elspeth.core.events import EventBus
-from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
@@ -4278,9 +4277,14 @@ class ExecutionServiceImpl:
         )
 
     async def cancel(self, run_id: UUID, *, user: UserIdentity) -> None:
-        """Persist authenticated intent so any replica can stop the owner."""
+        """Persist authenticated intent so any replica can stop the owner.
+
+        A run that no worker of this process holds has nobody here to carry
+        the cancel out: a recovery pass is asked to look at it now. That pass
+        leaves a run alone that another process still holds.
+        """
         run = await self._session_service.get_run(run_id)
-        await self._session_service.request_run_cancellation(
+        requested = await self._session_service.request_run_cancellation(
             run_id,
             session_id=run.session_id,
             user_id=user.user_id,
@@ -4290,6 +4294,8 @@ class ExecutionServiceImpl:
             event = self._shutdown_events.get(str(run_id))
         if event is not None:
             event.set()
+        elif self._early_recovery_passes is not None and requested.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
+            self._early_recovery_passes.request(str(run_id))
 
     # ── Background Thread ──────────────────────────────────────────────
 
@@ -5751,16 +5757,19 @@ class ExecutionServiceImpl:
             # A refusal that is recorded as recovery-required below is a
             # decision about the run, not a failure of it: it keeps its record.
             refused_for_recovery = durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError))
-            if (
-                (continues_a_recorded_run or landscape_db is not None)
-                and not refused_for_recovery
-                and not self._audit_record_allows_failed(run_id, landscape_db)
-            ):
+            may_have_an_audit_record = (continues_a_recorded_run or landscape_db is not None) and not refused_for_recovery
+            # A signal interrupted the run; it did not fail at a node.
+            failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
+            # Before the audit read and every guarded step below, so that none
+            # of them can cost the run its own error. A signal that finds no
+            # audit record to ask is the event loop shutting down.
+            if exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal):
+                _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
+            if may_have_an_audit_record and not self._audit_record_allows_failed(run_id, landscape_db):
                 # The audit record does not say this run failed, or could not
                 # be asked. Record nothing and finalize nothing: the recovery
                 # pass carries the audit record's own outcome across, or
                 # continues a run that has none yet.
-                _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=None)
                 slog.warning(
                     "run_worker_failure_left_to_recovery",
                     run_id=run_id,
@@ -5775,11 +5784,6 @@ class ExecutionServiceImpl:
                 if exc_is_signal or exc is diagnosed_failure:
                     raise
                 return None
-            failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
-            # Before any guarded step below. Signals skip it, as they skip the
-            # status write: the event loop is shutting down.
-            if not exc_is_signal and exc is not diagnosed_failure:
-                _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             if durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError)):
                 reason = (
                     RecoveryRequiredReason.UNSAFE_EFFECT
@@ -5830,12 +5834,10 @@ class ExecutionServiceImpl:
             # live-stream surface and stays sanitized; the audit row and the
             # operator log get the detail the engine already holds.
             #
-            # Signals (KeyboardInterrupt / SystemExit) are excluded from the
-            # whole block for the same reason the status update below skips
-            # them: the event loop is shutting down, so this is not the moment
-            # to open an audit read or do avoidable work.  A signal-killed run
-            # therefore reports ``node_id=None``, which is honest — the run
-            # was interrupted, not failed at a node.
+            # A signal (KeyboardInterrupt / SystemExit) reports
+            # ``node_id=None``, which is honest: the run was interrupted, it
+            # did not fail at a node. The status update below skips signals,
+            # because the event loop is shutting down.
             # elspeth-879f6de6bd: when an exception fires AFTER the success
             # path has already committed a terminal status (post-completion
             # broadcast crash, audit-write failure, telemetry exhaustion,
@@ -6113,13 +6115,14 @@ class ExecutionServiceImpl:
         on the pipeline's worker thread, on a connection of its own: the run's
         engine may be what failed.
 
-        A read that failed for another reason (a damaged store, a refused
-        credential) is not "no answer": the run is recorded as failed, with
-        its own diagnostic, as every other failure is.
+        A read that failed for any other reason (a damaged store or record, a
+        refused credential) is not "no answer": the run is recorded as failed,
+        with its own diagnostic, as every other failure is. Left instead, it
+        would fail every recovery pass in turn.
         """
         try:
             status = read_audit_run_status(self._settings, run_id)
-        except (DBAPIError, LandscapeRecordError) as unread:
+        except Exception as unread:
             engine = self._audit_engine
             if engine is None and landscape_db is not None:
                 engine = landscape_db.engine

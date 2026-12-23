@@ -485,7 +485,8 @@ async def _early_recovery_passes_until(due: float, coordinator: RunRecoveryCoord
     """Make the recovery passes that are asked for, until the loop's clock reaches ``due``.
 
     A run an early pass could not decide gets one more early pass, after
-    ``_EARLY_PASS_RETRY_SECONDS``; after that it waits for the periodic pass.
+    ``_EARLY_PASS_RETRY_SECONDS``, also when a periodic pass comes between;
+    after that it waits for the periodic pass.
     A failure the periodic task would retry is logged and left to that task,
     and does not count towards its limit; any other failure ends the task as
     it would in a periodic pass.
@@ -494,7 +495,7 @@ async def _early_recovery_passes_until(due: float, coordinator: RunRecoveryCoord
 
     slog = structlog.get_logger()
     loop = asyncio.get_running_loop()
-    retry_at: dict[str, float] = {}
+    retry_at = early_passes.retry_at
     while (now := loop.time()) < due:
         wake = min([due, *retry_at.values()])
         named = await early_passes.wait(max(0.0, wake - now))

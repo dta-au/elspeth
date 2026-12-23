@@ -11,6 +11,7 @@ held store after one busy limit.
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import sqlite3
 import threading
@@ -64,6 +65,22 @@ def _audit_store_held(run: _HeldRun) -> Iterator[None]:
         yield
     finally:
         holder.close()
+
+
+@contextmanager
+def _audit_store_not_openable(run: _HeldRun) -> Iterator[None]:
+    """The storage under the audit store is away: a connection made now cannot open it.
+
+    Its folder is closed, not the file: for a file this process has open, SQLite
+    hands a kept descriptor to a new connection, whatever the file's mode is now.
+    """
+    folder = _audit_path(run).parent
+    mode = folder.stat().st_mode
+    folder.chmod(0)
+    try:
+        yield
+    finally:
+        folder.chmod(mode)
 
 
 def _let_the_seat_lapse(run: _HeldRun) -> None:
@@ -144,7 +161,7 @@ async def test_a_run_the_audit_store_could_not_answer_for_is_continued_by_the_sa
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The page never says failed, and the application's own early pass finishes the run without a restart."""
-    monkeypatch.setattr(app_module, "_EARLY_PASS_RETRY_SECONDS", 3.0, raising=False)
+    monkeypatch.setattr(app_module, "_EARLY_PASS_RETRY_SECONDS", 3.0)
     with structlog.testing.capture_logs() as logs:
         async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
             await _leave_the_run_running(run)
@@ -164,6 +181,76 @@ async def test_a_run_the_audit_store_could_not_answer_for_is_continued_by_the_sa
             assert sorted(_output_ids(run)) == ["1", "2", "3"]
     left = [entry for entry in logs if entry["event"] == "run_worker_failure_left_to_recovery"]
     assert [(entry["run_id"], entry["handed_to_engine"]) for entry in left] == [(run.run_id, True)]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_worker_that_cannot_read_the_audit_record_records_nothing_and_logs_its_own_error_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not only the engine's writes: the read that decides what the worker may record gets no answer either."""
+    with structlog.testing.capture_logs() as logs:
+        async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+            read, reached, go_on = service_module.read_audit_run_status, threading.Event(), threading.Event()
+
+            def read_once_the_store_is_held(*args: Any) -> Any:
+                reached.set()
+                assert go_on.wait(60)
+                return read(*args)
+
+            monkeypatch.setattr(service_module, "read_audit_run_status", read_once_the_store_is_held)
+            with _audit_store_held(run):
+                run.release.set()
+                await run.until(reached.is_set)
+            with _audit_store_not_openable(run):
+                go_on.set()
+                await run.until(run.thread_has_left_the_run)
+            assert {
+                "page": run.stored_status(),
+                "audit record": run.audit_status(),
+                "terminal writes": run.terminal_writes(),
+                "terminal events": run.stored_terminal_events(),
+                "output finalisations": run.output_finalisations,
+            } == {"page": "running", "audit record": "running", "terminal writes": [], "terminal events": [], "output finalisations": []}
+    told = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
+    assert [
+        event for event in told if event in {"run_pipeline_failed", "run_audit_record_not_read", "run_worker_failure_left_to_recovery"}
+    ] == [
+        "run_pipeline_failed",
+        "run_audit_record_not_read",
+        "run_worker_failure_left_to_recovery",
+    ]
+    assert [entry["unanswered"] for entry in logs if entry["event"] == "run_audit_record_not_read"] == [True]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_worker_that_finds_the_audit_record_damaged_records_its_run_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Damage is an answer: a run left on it would fail every recovery pass in turn. Its own error is still told."""
+    with structlog.testing.capture_logs() as logs:
+        async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+            read = service_module.read_audit_run_status
+
+            def read_after_the_damage(*args: Any) -> Any:
+                with sqlite3.connect(_audit_path(run), timeout=30) as store:
+                    store.execute("PRAGMA ignore_check_constraints=ON")
+                    store.execute("UPDATE runs SET status = 'no such status' WHERE run_id = ?", (run.run_id,))
+                store.close()
+                return read(*args)
+
+            monkeypatch.setattr(service_module, "read_audit_run_status", read_after_the_damage)
+            with _audit_store_held(run):
+                held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
+                run.release.set()
+                await held_until
+            await run.until(lambda: run.stored_status() != "running")
+            assert (run.stored_status(), run.output_finalisations) == ("failed", [False])
+    told = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
+    assert told.count("run_pipeline_failed") == 1
+    assert told.index("run_pipeline_failed") < told.index("run_audit_record_not_read")
+    assert [entry["unanswered"] for entry in logs if entry["event"] == "run_audit_record_not_read"] == [False]
 
 
 @pytest.mark.integration
@@ -289,6 +376,65 @@ async def test_a_continuation_whose_setup_fails_once_goes_on_and_completes(tmp_p
         assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
         assert _page_record(run)["recovery_required_reason"] is None
         assert sorted(_output_ids(run)) == ["1", "2", "3"]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_continuation_that_fails_before_it_opens_the_audit_store_leaves_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run has an audit record whether or not this worker had come to open it."""
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        await _leave_the_run_running(run)
+        await run.until(lambda: not _lease_is_held(run))
+        _let_the_seat_lapse(run)
+        opened = service_module.open_landscape_db
+        refused: list[str] = []
+
+        def refuse_the_first_open(*args: Any, **kwargs: Any) -> Any:
+            if not refused:
+                refused.append("once")
+                raise OSError(28, "No space left on device")
+            return opened(*args, **kwargs)
+
+        monkeypatch.setattr(service_module, "open_landscape_db", refuse_the_first_open)
+        coordinator = _coordinator(run)
+        await coordinator.recover()
+        await run.until(run.thread_has_left_the_run)
+        await run.until(lambda: not _lease_is_held(run))
+        assert refused == ["once"]
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("running", "running", [])
+
+        await coordinator.recover()
+        await run.until(lambda: run.stored_terminal_events() != [])
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
+        assert sorted(_output_ids(run)) == ["1", "2", "3"]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_cancel_of_a_run_that_no_worker_holds_is_carried_out_without_waiting_for_the_periodic_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The application's own recovery task ends it; its interval is far longer than this test."""
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        # The worker's own request is swallowed, so that only the cancel's can cause a pass.
+        early = run.app.state.execution_service._early_recovery_passes
+        with monkeypatch.context() as unasked:
+            unasked.setattr(early, "request", lambda run_id: None)
+            await _leave_the_run_running(run)
+            await run.until(lambda: not _lease_is_held(run))
+        _let_the_seat_lapse(run)
+        requests = _early_requests(run, monkeypatch)
+        cancelled = await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+        assert cancelled.status_code == 200, cancelled.text
+        await run.until(lambda: run.stored_terminal_events() != [])
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("interrupted", "cancelled", ["cancelled"])
+        assert requests[0] == run.run_id
+
+        asked = len(requests)
+        await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+        assert len(requests) == asked, "a cancel of an ended run asks for no pass"
 
 
 @pytest.mark.integration
