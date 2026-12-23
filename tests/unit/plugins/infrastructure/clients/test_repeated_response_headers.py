@@ -311,11 +311,19 @@ def test_received_and_observed_headers_are_both_judged() -> None:
             assert (client._build_replay_transport(response) is not None) is kept
 
 
-def test_two_targets_are_no_error_if_none_is_followed() -> None:
-    with _client("twice", [(b"location", b"/a"), (b"location", b"/b")]) as (client, seen):
-        response = client.get("https://example.com/start", response_classifier=lambda _: None)
+@pytest.mark.parametrize("values", [("/a", "/b"), ("/a https://b.example/",)], ids=["two-fields", "one-field"])
+@pytest.mark.parametrize("pinned", [False, True], ids=["client", "pinned-address"])
+def test_two_targets_are_no_error_if_none_is_followed(pinned: bool, values: tuple[str, ...]) -> None:
+    url = "https://example.com/start"
+    with _client("twice", [(b"location", value.encode()) for value in values]) as (client, seen):
+        if pinned:
+            safe = _safe_request_for(url, resolved_ip="93.184.216.34")
+            response, _final_url, _recorded = client.get_ssrf_safe(safe, follow_redirects=False, response_classifier=lambda _: None)
+        else:
+            response = client.get(url, response_classifier=lambda _: None)
     assert (response.status_code, len(seen.requested)) == (302, 1)
-    assert seen.responses()[-1].headers["location"] == "/a, /b"
+    if len(values) == 2:
+        assert seen.responses()[-1].headers["location"] == "/a, /b"
 
 
 def test_evidence_of_a_hop_has_the_recorded_address() -> None:
