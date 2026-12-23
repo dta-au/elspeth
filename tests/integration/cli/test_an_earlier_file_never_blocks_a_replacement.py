@@ -356,7 +356,8 @@ def test_a_file_that_could_not_be_read_once_is_looked_at_again(tmp_path: Path) -
     refused = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
     assert refused.exit_code != 0
     assert target.read_text(encoding="utf-8") == _EARLIER["csv"]
-    assert _attempts(root)[-1] == ("reconcile", "returned")
+    # The look at the file ended without an answer. Nothing was found, so no contradiction is recorded.
+    assert _attempts(root)[-1] == ("reconcile", "response_lost")
     staged.chmod(0o600)
     _release_leases(root)
 
