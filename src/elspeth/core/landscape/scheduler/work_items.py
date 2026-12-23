@@ -13,7 +13,7 @@ import hashlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, exists, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, RowMapping
@@ -80,7 +80,27 @@ def work_item_identity(values: dict[str, object]) -> str:
     )
 
 
-def item_from_mapping(row: RowMapping) -> TokenWorkItem:
+EARLIER_CLAIM_LOST_COLUMN = "_earlier_claim_lost"
+
+
+def earlier_claim_lost_clause() -> ColumnElement[bool]:
+    """Another work item of the selected item's token was claimed more than once.
+
+    A returned item keeps the attempt it was returned with, and no work item
+    is ever deleted, so the answer cannot change once the selected item
+    exists: the token's earlier items are finished by then. The lookup is
+    bound by ``UNIQUE(run_id, token_id, node_id, attempt)``.
+    """
+    earlier = token_work_items_table.alias("earlier_work")
+    return exists().where(
+        earlier.c.run_id == token_work_items_table.c.run_id,
+        earlier.c.token_id == token_work_items_table.c.token_id,
+        earlier.c.work_item_id != token_work_items_table.c.work_item_id,
+        earlier.c.attempt > 1,
+    )
+
+
+def item_from_mapping(row: RowMapping, *, earlier_claim_lost: bool = False) -> TokenWorkItem:
     data = dict(row)
     for key in ("available_at", "created_at", "updated_at", "lease_expires_at", "barrier_blocked_at"):
         value = data[key]
@@ -125,6 +145,7 @@ def item_from_mapping(row: RowMapping) -> TokenWorkItem:
         updated_at=data["updated_at"],
         barrier_blocked_at=data["barrier_blocked_at"],
         barrier_adopted_epoch=data["barrier_adopted_epoch"],
+        earlier_claim_lost=earlier_claim_lost,
     )
 
 

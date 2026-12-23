@@ -1049,6 +1049,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
   run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
   `elapsed_time`, `body_size` or `output_size`.
+- A continued run finishes a row that takes another route than it took before the interruption and reaches, behind a
+  batch, a step it had already begun. Such a run ended with a database integrity error, and in the Web it stayed
+  failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts
+  above every attempt recorded for the row, so the highest attempt at such a step is the one that stands. A row that
+  was never interrupted keeps its numbers and costs no further read.
 
 ### Dependencies
 
