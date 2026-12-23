@@ -594,6 +594,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A run interrupted by the loss of its server continues when the next server
+  has the same installation on another host. The kernel release and the name of
+  the host no longer count as a change of the runtime. Another Python version,
+  machine type or C library still does.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.

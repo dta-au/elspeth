@@ -46,7 +46,7 @@ BUILD_CHANGED_GENERATION = RecoverySettlement(
     message=BUILD_CHANGED_IMPLEMENTATION.message,
     abandon_running=True,
 )
-# The interpreter or host platform changed (``current_runtime_fingerprint``),
+# The interpreter, machine type or C library changed (``current_runtime_fingerprint``),
 # which need not be an ELSPETH upgrade: cause-neutral text, and the stored
 # reason base already wrote for this refusal.
 RUNTIME_CHANGED = RecoverySettlement(

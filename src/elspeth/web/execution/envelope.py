@@ -545,8 +545,23 @@ def _digest_json(value: JsonValue) -> str:
 
 
 def current_runtime_fingerprint() -> str:
-    """The interpreter and platform identity required by admitted execution."""
-    return _digest_json({"python": sys.version, "implementation": sys.implementation.name, "platform": platform.platform()})
+    """The installed runtime that an admitted run must continue on.
+
+    It names what can change a result: the interpreter with its own build, the
+    machine type, and the C library with its version. The host's kernel, its
+    name and the distribution's name are left out. They belong to the host and
+    not to the installation: one image runs on hosts with different kernels,
+    and a server replaced on another host continues the same work.
+    """
+    libc_name, libc_version = platform.libc_ver()
+    return _digest_json(
+        {
+            "python": sys.version,
+            "implementation": sys.implementation.name,
+            "machine": platform.machine(),
+            "libc": [libc_name, libc_version],
+        }
+    )
 
 
 def discover_execution_blob_inputs(frozen: FrozenRunSettings) -> tuple[ExecutionBlobReference, ...]:

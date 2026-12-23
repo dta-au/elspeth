@@ -11,6 +11,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import platform
 import shutil
 import signal
 import sys
@@ -256,7 +257,18 @@ def _owner_process(session_url: str, landscape_url: str, data_dir: str, sealed: 
         pipe.close()
 
 
-def _successor_process(session_url: str, landscape_url: str, data_dir: str, pipe: Connection) -> None:
+def _report_another_host() -> None:
+    """This process reads the kernel and host name of another machine."""
+    there = platform.uname()._replace(release="6.1.0-another-host", version="#1 another kernel build", node="another-host")
+    platform.uname = lambda: there
+    platform._platform_cache.clear()
+    assert platform.release() == "6.1.0-another-host" and "6.1.0-another-host" in platform.platform()
+
+
+def _successor_process(session_url: str, landscape_url: str, data_dir: str, another_host: bool, pipe: Connection) -> None:
+    if another_host:
+        _report_another_host()
+
     async def run() -> None:
         stop = asyncio.Event()
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
@@ -312,12 +324,12 @@ class _Harness:
         self.sessions.dispose()
         self.landscape.dispose()
 
-    def spawn(self, target, *, sealed: bool = False, build: Path | None = None, hold_prepared: bool = False):
+    def spawn(self, target, *, sealed: bool = False, build: Path | None = None, hold_prepared: bool = False, another_host: bool = False):
         parent, child = multiprocessing.get_context("spawn").Pipe()
         args = (self.databases.session_runtime_url, self.databases.landscape_runtime_url, str(self.data_dir))
         process = multiprocessing.get_context("spawn").Process(
             target=target,
-            args=(*args, sealed, hold_prepared, child) if target is _owner_process else (*args, child),
+            args=(*args, sealed, hold_prepared, child) if target is _owner_process else (*args, another_host, child),
         )
         saved_path = list(sys.path)
         if build is not None:
@@ -497,9 +509,9 @@ def _start_in_flight(harness: _Harness, *, sealed: bool, hard: bool) -> tuple[st
     return session_id, run_id
 
 
-def _successor(harness: _Harness, *, changed: bool):
+def _successor(harness: _Harness, *, changed: bool, another_host: bool = False):
     build = harness.different_build() if changed else None
-    process, pipe = harness.spawn(_successor_process, build=build)
+    process, pipe = harness.spawn(_successor_process, build=build, another_host=another_host)
     loaded = harness.receive(pipe, "serving")
     if build is not None:
         assert loaded.startswith(str(build)), loaded
@@ -665,6 +677,9 @@ def test_item_lease_wait_separates_stranded_from_expired(items: list[tuple[str, 
 def test_hard_kill_same_build_sealed_run_resumes(harness: _Harness) -> None:
     """A same-build hard kill of a run whose sources are complete resumes; it is never settled.
 
+    The successor runs on a host with another kernel and another name, as a
+    replaced container does; the installation is the same.
+
     Resume does not yet reclaim an evicted worker's unexpired item lease
     (a resume inside that window fails the run), so this test waits the
     lease out before starting the successor; remove the wait when resume
@@ -672,7 +687,7 @@ def test_hard_kill_same_build_sealed_run_resumes(harness: _Harness) -> None:
     """
     session_id, run_id = _start_in_flight(harness, sealed=True, hard=True)
     harness.wait(lambda: harness.item_leases_expired(run_id), deadline=_ITEM_LEASE_DEADLINE)
-    _process, pipe = _successor(harness, changed=False)
+    _process, pipe = _successor(harness, changed=False, another_host=True)
     row = harness.wait_for_saga(run_id, "terminal")
     assert (row.status, row.rows_failed) == ("completed", 0)
     status, body = _request(harness, pipe, "get", run_id)

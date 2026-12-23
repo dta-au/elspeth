@@ -1,8 +1,11 @@
 """Durable run inputs retain authority and pin secret versions without values."""
 
 import json
+import platform
+import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -591,6 +594,59 @@ def test_persisted_runtime_and_schema_must_match_current_process(changed_field: 
             "canonical_input_digest": "invalid_execution_envelope",
         }[changed_field]
     )
+
+
+def _admitted_here() -> RunExecutionInput:
+    frozen = FrozenRunSettings(snapshot(), {}, {}, AdmittedSecretSites(()))
+    envelope = capture_execution_envelope(
+        frozen,
+        user_id="user",
+        auth_provider_type="oidc",
+        resolver=None,
+        implementation_fingerprint="d" * 64,
+        deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+    )
+    return build_run_execution_input(envelope, frozen, "d" * 64, "image-1", ())
+
+
+def _report_host(monkeypatch: pytest.MonkeyPatch, **changed: str) -> None:
+    """This process reads another ``uname``; the text ``platform`` may already have built from the first is dropped."""
+    there = platform.uname()._replace(**changed)
+    monkeypatch.setattr(platform, "uname", lambda: there)
+    monkeypatch.setattr(platform, "_platform_cache", {})
+
+
+def test_a_run_admitted_on_one_host_validates_on_a_host_with_another_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    admitted = _admitted_here()
+    _report_host(monkeypatch, release="6.1.0-another-host", version="#1 another kernel build", node="another-host")
+    assert platform.release() == "6.1.0-another-host" and "6.1.0-another-host" in platform.platform()
+
+    validate_run_execution_input(admitted)
+
+
+@pytest.mark.parametrize("changed", ["python", "implementation", "machine", "c-library", "c-library-version"])
+def test_a_runtime_that_can_change_a_result_is_still_refused(changed: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    admitted = _admitted_here()
+    library, version = platform.libc_ver()
+    _report_host(monkeypatch)
+    validate_run_execution_input(admitted)
+    if changed == "python":
+        monkeypatch.setattr(sys, "version", "3.99.0 (main, Jan  1 2026, 00:00:00) [GCC 15.2.0]")
+    elif changed == "implementation":
+        monkeypatch.setattr(sys, "implementation", SimpleNamespace(**{**vars(sys.implementation), "name": "another"}))
+    elif changed == "machine":
+        _report_host(monkeypatch, machine="another-machine")
+    elif changed == "c-library":
+        monkeypatch.setattr(platform, "libc_ver", lambda: ("another-libc", version))
+        _report_host(monkeypatch)
+    else:
+        monkeypatch.setattr(platform, "libc_ver", lambda: (library, "9.99"))
+        _report_host(monkeypatch)
+
+    with pytest.raises(ExecutionEnvelopeRefused) as refused:
+        validate_run_execution_input(admitted)
+    assert refused.value.reason is EnvelopeRecoveryReason.RUNTIME_CHANGED
 
 
 def _pre_upgrade_execution_input() -> tuple[RunExecutionInput, str]:
