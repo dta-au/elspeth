@@ -88,7 +88,13 @@ class TestConcurrencyConfigInTransformExecutor:
         span_factory = SpanFactory()
 
         executor = TransformExecutor(
-            factory.execution, span_factory, lambda node_id: 1, data_flow=factory.data_flow, max_workers=8, check_coordination_latch=None
+            factory.execution,
+            span_factory,
+            lambda node_id: 1,
+            data_flow=factory.data_flow,
+            max_workers=8,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         assert executor._max_workers == 8
 
@@ -98,7 +104,7 @@ class TestConcurrencyConfigInTransformExecutor:
         span_factory = SpanFactory()
 
         executor = TransformExecutor(
-            factory.execution, span_factory, lambda node_id: 1, data_flow=factory.data_flow, check_coordination_latch=None
+            factory.execution, span_factory, lambda node_id: 1, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
         )
         assert executor._max_workers is None
 
@@ -126,6 +132,7 @@ class TestConcurrencyConfigInRowProcessor:
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, run.run_id),
             check_coordination_latch=None,
+            stop_cause=None,
         )
         # Verify max_workers was passed to TransformExecutor
         assert processor._transform_executor._max_workers == 4
@@ -149,6 +156,7 @@ class TestConcurrencyConfigInRowProcessor:
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, run.run_id),
             check_coordination_latch=None,
+            stop_cause=None,
         )
         # No max_workers means no cap
         assert processor._transform_executor._max_workers is None

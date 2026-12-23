@@ -302,6 +302,7 @@ def test_processor_without_a_restore_read_model_fails_closed_instead_of_strandin
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         group_bindings=_registry(),
         check_coordination_latch=None,
+        stop_cause=None,
     )
     token = make_token_info(
         row_id="row-1", token_id="orphan", lineage_path=(LineageFrame(kind=FrameKind.EXPAND, group_id="g", member_key="m"),)

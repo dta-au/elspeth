@@ -130,6 +130,7 @@ class TestNegativeNominalDispatch:
             scheduler=setup.factory.scheduler,
             coordination_token=leader_coordination_token(factory, run_id),
             check_coordination_latch=None,
+            stop_cause=None,
         )
 
         ctx = make_context(

@@ -94,6 +94,7 @@ if TYPE_CHECKING:
         CommittedCoalesceResidual,
         RecordedAggregationFailure,
     )
+    from elspeth.contracts.coordination import StopCause
     from elspeth.contracts.engine import CommittedCollectorResidual
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.group_binding_view import GroupBindingView
@@ -475,6 +476,7 @@ class RowProcessor:
         mode: ProcessorMode = ProcessorMode.LEADER,
         max_expand_group_width: int | None = None,
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
     ) -> None:
         """Initialize processor.
 
@@ -608,6 +610,8 @@ class RowProcessor:
         # The caller's authority check. A stop that would decide a row is a
         # user's stop only once this has let it through (confirm_user_stop).
         self._check_coordination_latch = caller_latch(check_coordination_latch)
+        # Names the cause of a stop in hand; None for a run whose stops are all its user's.
+        self._stop_cause = stop_cause
         self._coalesce_executor = coalesce_executor
         self._coalesce_node_ids: dict[CoalesceName, NodeID] = dict(traversal.coalesce_node_map)
         # Explicit allowlist from the traversal context (elspeth-c522931bd1):
@@ -710,6 +714,7 @@ class RowProcessor:
             declared_input_proof=traversal.declared_input_proof,
             member_loss_specs=self.member_loss_specs,
             check_coordination_latch=self._check_coordination_latch,
+            stop_cause=stop_cause,
         )
         self._gate_executor = GateExecutor(
             execution,

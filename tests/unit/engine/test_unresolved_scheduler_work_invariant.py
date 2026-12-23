@@ -63,6 +63,7 @@ def _build_processor() -> tuple[RowProcessor, TokenSchedulerRepository, Recorder
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         scheduler_lease_owner=LEASE_OWNER,
         check_coordination_latch=None,
+        stop_cause=None,
     )
     return processor, scheduler, setup
 

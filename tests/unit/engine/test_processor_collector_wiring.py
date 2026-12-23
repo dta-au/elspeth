@@ -177,6 +177,7 @@ def _build(
         mode=mode,
         collector_executor=cast(Any, executor),
         check_coordination_latch=None,
+        stop_cause=None,
     )
     return processor, setup, clock
 

@@ -69,7 +69,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
     from elspeth.contracts.call_mode import CallModeSession
     from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeConcurrencyConfig
-    from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+    from elspeth.contracts.coordination import CoordinationToken, StopCause, WorkerMembershipToken
     from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
     from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding
     from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -273,6 +273,7 @@ class Orchestrator:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         check_coordination_latch: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
         payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
@@ -317,6 +318,10 @@ class Orchestrator:
                 Landscape authority and before plugin effects.
             check_coordination_latch: Revalidates caller ownership at execution
                 admission points throughout the run.
+            stop_cause: Names the cause of the stop in hand, for a caller that
+                sets ``shutdown_event`` for more than one reason (see
+                ``StopCause``). The engine asks it only after it has seen the
+                event set. Without it every stop is a user's stop.
             store_unanswered: What this leader does when the audit database
                 gives no answer. ``FAIL`` (the default) records the run as
                 failed, as any other error does. ``LEAVE`` records nothing and
@@ -365,6 +370,7 @@ class Orchestrator:
             web_plugin_policy_evidence=web_plugin_policy_evidence,
             run_prompt_inputs=run_prompt_inputs,
             check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
             pre_effect_guard=pre_effect_guard,
             run_start_permit=run_start_permit,
             payload_admission=payload_admission,
@@ -401,6 +407,7 @@ class Orchestrator:
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult:
         """Run-body delegator (test seam — see LeaderDrainCoordinator).
@@ -421,6 +428,7 @@ class Orchestrator:
                 shutdown_event=shutdown_event,
                 coordination_token=coordination_token,
                 check_coordination_latch=check_coordination_latch,
+                stop_cause=stop_cause,
                 before_plugin_effects=before_plugin_effects,
                 register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,
             )
@@ -439,6 +447,7 @@ class Orchestrator:
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
         resumed_by_admitting_service: bool = False,
         store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
@@ -458,6 +467,7 @@ class Orchestrator:
         such a run that is still RUNNING is refused: the service continues
         that run by itself, and ``elspeth abandon`` ends it first for anyone else.
 
+        ``stop_cause`` names the cause of the stop in hand, and
         ``store_unanswered`` says what this leader does when the audit
         database gives no answer: see ``run``.
         """
@@ -484,6 +494,7 @@ class Orchestrator:
             shutdown_event=shutdown_event,
             pre_effect_guard=pre_effect_guard,
             check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
             resumed_by_admitting_service=resumed_by_admitting_service,
             store_unanswered=store_unanswered,
         )

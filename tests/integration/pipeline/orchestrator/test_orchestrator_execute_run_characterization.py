@@ -507,6 +507,7 @@ class TestResumePathCharacterization:
                 shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
                 check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # _process_resumed_rows also returns RUNNING (same as _execute_run)

@@ -80,6 +80,7 @@ def _build_processor(*, scheduler_lease_owner: str | None) -> tuple[RowProcessor
         scheduler_lease_owner=scheduler_lease_owner,
         clock=clock,
         check_coordination_latch=None,
+        stop_cause=None,
     )
     return processor, setup.factory.scheduler, setup, clock
 

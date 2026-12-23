@@ -140,6 +140,7 @@ from elspeth.engine.retry import RetryManager
 
 if TYPE_CHECKING:
     from elspeth.contracts import SinkProtocol
+    from elspeth.contracts.coordination import StopCause
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, FollowerResultFact
     from elspeth.core.checkpoint import CheckpointManager
@@ -938,6 +939,7 @@ class ResumeCoordinator:
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         resumed_by_admitting_service: bool = False,
         store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
@@ -1305,6 +1307,7 @@ class ResumeCoordinator:
                     shutdown_event=active_event,
                     coordination_token=coordination_token,
                     check_coordination_latch=check_combined_coordination_latch,
+                    stop_cause=stop_cause,
                     source_snapshot_rows=snapshot_rows,
                     next_ingest_sequence=next_ingest_sequence,
                 )
@@ -1439,6 +1442,7 @@ class ResumeCoordinator:
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         source_snapshot_rows: tuple[tuple[str, NodeID, int, SourceRow], ...] = (),
         next_ingest_sequence: int = 0,
     ) -> RunResult:
@@ -1486,6 +1490,7 @@ class ResumeCoordinator:
                 shutdown_event=shutdown_event,
                 coordination_token=coordination_token,
                 check_coordination_latch=check_coordination_latch,
+                stop_cause=stop_cause,
             )
 
             loop_ctx = LoopContext(

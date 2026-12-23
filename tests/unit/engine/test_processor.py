@@ -655,6 +655,7 @@ def _make_processor(
         scheduler_lease_owner=scheduler_lease_owner,
         clock=clock,
         check_coordination_latch=None,
+        stop_cause=None,
     )
 
 

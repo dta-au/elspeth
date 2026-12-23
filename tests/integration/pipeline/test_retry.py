@@ -606,7 +606,7 @@ class TestRetryAuditTrail:
         # Create transform executor
         step_resolver = lambda node_id: 1  # noqa: E731
         transform_executor = TransformExecutor(
-            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None
+            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
         )
 
         # Create retry manager with 3 attempts (enough to succeed)
@@ -719,7 +719,7 @@ class TestRetryAuditTrail:
         # Create transform executor
         step_resolver = lambda node_id: 1  # noqa: E731
         transform_executor = TransformExecutor(
-            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None
+            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
         )
 
         # Create retry manager with only 2 attempts
@@ -835,7 +835,7 @@ class TestRetryAuditTrail:
         # Create transform executor
         step_resolver = lambda node_id: 1  # noqa: E731
         transform_executor = TransformExecutor(
-            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None
+            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
         )
 
         ctx = make_context(

@@ -30,7 +30,12 @@ def test_executor_persists_leader_and_follower_flight(inherited):
     transform = _make_transform()
     transform.process.side_effect = _RetryWithEvidence(flight_id="leader-attempt-0", inherited=inherited)
     executor = TransformExecutor(
-        factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow, check_coordination_latch=None
+        factory.execution,
+        _make_span_factory(),
+        make_test_step_resolver(),
+        data_flow=factory.data_flow,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     with pytest.raises(_RetryWithEvidence):
         executor.execute_transform(transform, _make_token(), make_context(), attempt=0)

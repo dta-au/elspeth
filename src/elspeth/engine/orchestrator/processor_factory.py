@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
     from elspeth.contracts import RouteDestination
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
-    from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+    from elspeth.contracts.coordination import CoordinationToken, StopCause, WorkerMembershipToken
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.types import (
         BranchName,
@@ -106,6 +106,7 @@ class ProcessorFactory:
         barrier_restore: BarrierJournalRestoreContext | None = None,
         coordination_token: CoordinationToken | None = None,
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
     ) -> tuple[RowProcessor, dict[CoalesceName, NodeID], CoalesceExecutor | None]:
         """Build a leader-mode RowProcessor with all supporting infrastructure.
 
@@ -138,6 +139,7 @@ class ProcessorFactory:
             barrier_restore=barrier_restore,
             coordination_token=coordination_token,
             check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
         )
 
 
@@ -170,6 +172,7 @@ def build_row_processor(
     member_token: WorkerMembershipToken | None = None,
     follower_retry_config: RuntimeRetryConfig | None = None,
     check_coordination_latch: Callable[[], None] | None,
+    stop_cause: Callable[[], StopCause] | None,
 ) -> tuple[RowProcessor, dict[CoalesceName, NodeID], CoalesceExecutor | None]:
     """Build a RowProcessor with all supporting infrastructure.
 
@@ -512,6 +515,7 @@ def build_row_processor(
         coordination_token=coordination_token,
         member_token=member_token,
         check_coordination_latch=check_coordination_latch,
+        stop_cause=stop_cause,
         # §C.2 path 1 (slice 4): leader housekeeping sweep — evict dead
         # non-leader members then reap their expired item leases. None for a
         # follower or tokenless direct construction; absence never selects

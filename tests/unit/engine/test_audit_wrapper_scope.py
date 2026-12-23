@@ -102,6 +102,7 @@ def test_transform_terminal_contract_failure_keeps_to_audit_dict_bug_visible(aud
         step_resolver=lambda _node_id: 1,
         data_flow=data_flow,
         check_coordination_latch=None,
+        stop_cause=None,
     )
     transform = _TransformStub()
     token = make_token_info(token_id="token-1", row_id="row-1")
@@ -127,6 +128,7 @@ def test_transform_terminal_contract_failure_wraps_typed_recorder_failures(audit
         step_resolver=lambda _node_id: 1,
         data_flow=data_flow,
         check_coordination_latch=None,
+        stop_cause=None,
     )
     transform = _TransformStub()
     token = make_token_info(token_id="token-1", row_id="row-1")

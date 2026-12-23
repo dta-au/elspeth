@@ -1133,6 +1133,7 @@ class TestResumeFinalizesAsFailed:
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-with-blocked-work", worker_id="worker:test", leader_epoch=1),
                 check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert isinstance(exc_info.value.__cause__, OrchestrationInvariantError)
@@ -1191,6 +1192,7 @@ class TestResumeFinalizesAsFailed:
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-resume-runtime-preflight-fails", worker_id="worker:test", leader_epoch=1),
                 check_coordination_latch=None,
+                stop_cause=None,
             )
 
         source.on_complete.assert_not_called()
@@ -1256,6 +1258,7 @@ class TestResumeFinalizesAsFailed:
                         shutdown_event=threading.Event(),
                         coordination_token=CoordinationToken(run_id="run-resume-clean-boundary", worker_id="worker:test", leader_epoch=1),
                         check_coordination_latch=None,
+                        stop_cause=None,
                     )
 
         source.on_complete.assert_not_called()
@@ -2377,6 +2380,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
                 check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # Verify _cleanup_plugins was called with include_source=True.
@@ -2437,6 +2441,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
                 check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2495,6 +2500,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
                 check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2553,6 +2559,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
                 check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2616,6 +2623,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 shutdown_event=shutdown,
                 include_source_on_start=True,
                 check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert run_ctx.ctx.shutdown_event is shutdown

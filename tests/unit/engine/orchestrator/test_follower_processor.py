@@ -2006,6 +2006,7 @@ class TestFollowerBarrierNodeIds:
             mode=ProcessorMode.FOLLOWER,
             scheduler_lease_owner=member.worker_id,
             check_coordination_latch=None,
+            stop_cause=None,
         )
 
         from elspeth.testing import make_token_info
@@ -2131,6 +2132,7 @@ class TestFollowerBarrierNodeIds:
             scheduler=stub_scheduler,
             coordination_token=leader_coordination_token(factory, run_id),
             check_coordination_latch=None,
+            stop_cause=None,
         )
 
         token = make_token_info(data={"v": 1}, token_id="tok-bk-1")

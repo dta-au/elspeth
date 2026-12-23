@@ -159,6 +159,7 @@ class TestAuditStepResolutionInvariants:
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "test-run"),
             check_coordination_latch=None,
+            stop_cause=None,
         )
 
         assert processor._resolve_audit_step_for_node(source_node) == 0

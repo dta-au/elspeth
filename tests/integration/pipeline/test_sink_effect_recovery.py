@@ -324,6 +324,7 @@ def test_ts14_resume_terminalizes_callback_loss_without_republishing_sink_effect
             scheduler_lease_owner=leader.worker_id,
             coordination_token=leader,
             check_coordination_latch=None,
+            stop_cause=None,
         )
 
         ctx.member_token = leader.membership

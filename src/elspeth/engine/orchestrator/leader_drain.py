@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Mapping
 
-    from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.coordination import CoordinationToken, StopCause
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.types import CoalesceName
@@ -155,6 +155,7 @@ class LeaderDrainCoordinator:
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
         register_graph_nodes_and_edges: RegisterGraphNodesAndEdges,
     ) -> RunResult:
@@ -213,6 +214,7 @@ class LeaderDrainCoordinator:
             shutdown_event=shutdown_event,
             coordination_token=coordination_token,
             check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
         )
         preflight_retry_manager = RetryManager(
             RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings())

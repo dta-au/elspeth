@@ -45,7 +45,7 @@ from elspeth.engine.orchestrator.source_replay import AuditedSource, prepare_ver
 
 if TYPE_CHECKING:
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
-    from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.coordination import CoordinationToken, StopCause
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol
     from elspeth.core.config import ElspethSettings
@@ -124,6 +124,7 @@ class RunContextFactory:
         barrier_restore: BarrierJournalRestoreContext | None = None,
         coordination_token: CoordinationToken | None = None,
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
     ) -> RunContext:
         """Initialize run context: assign node IDs, create PluginContext, call on_start, build processor.
 
@@ -278,6 +279,7 @@ class RunContextFactory:
                 barrier_restore=barrier_restore,
                 coordination_token=coordination_token,
                 check_coordination_latch=check_coordination_latch,
+                stop_cause=stop_cause,
             )
         except BaseException as pending_exc:
             cleanup_plugins(

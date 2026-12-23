@@ -16,6 +16,7 @@ from elspeth.contracts import (
     TransformResult,
 )
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.declaration_contracts import (
     AggregateDeclarationContractViolation,
     DeclarationContractViolation,
@@ -232,6 +233,7 @@ class TransformExecutor:
         member_loss_specs: Callable[[TokenInfo, str], tuple[GroupLossSpec, ...]] = _no_bound_member,
         *,
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
     ) -> None:
         """Initialize executor.
 
@@ -259,6 +261,9 @@ class TransformExecutor:
             check_coordination_latch: The caller's authority check, asked when
                 a stop is in hand and before it refuses a transform
                 (``engine.admission.confirm_user_stop``).
+            stop_cause: Names the cause of a stop in hand
+                (``contracts.coordination.StopCause``); None for a run
+                whose stops are all its user's.
         """
         self._execution = execution
         self._data_flow = data_flow
@@ -269,6 +274,7 @@ class TransformExecutor:
         self._before_terminal_audit = before_terminal_audit
         self._member_loss_specs = member_loss_specs
         self._check_coordination_latch = check_coordination_latch
+        self._stop_cause = stop_cause
         # Adapter storage keyed by node_id — one SharedBatchAdapter per
         # row-pipelined batch transform, owned by the executor (not monkey-patched
         # onto the transform instance).

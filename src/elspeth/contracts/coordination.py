@@ -96,6 +96,29 @@ class StoreUnansweredPolicy(Enum):
     LEAVE = "leave"
 
 
+class StopCause(Enum):
+    """Who asked a run to stop, for a caller that sets the run's stop signal for more than one reason.
+
+    ``USER``: somebody asked for this run to stop. A row in the middle of
+    its work is decided by that stop, as a stop always decided it.
+
+    ``HOST``: the process that runs the run is stopping, and the run is
+    meant to go on afterwards. The run ends in order and can be resumed;
+    a row in the middle of its work is not decided and goes back to be
+    taken up again.
+
+    A caller hands the engine a function that names the cause of the stop
+    in hand. The engine asks it only after it has seen the stop signal
+    set, so the caller settles the cause before it sets the signal. A
+    caller that hands over no function has only users' stops.
+
+    Never stored: it is an argument of one invocation.
+    """
+
+    USER = "user"
+    HOST = "host"
+
+
 def mint_worker_id(run_id: str) -> str:
     """Mint a fresh single-use worker identity (design §A.1).
 

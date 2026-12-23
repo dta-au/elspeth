@@ -190,6 +190,7 @@ def _make_processor() -> Any:
         scheduler=setup.factory.scheduler,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         check_coordination_latch=None,
+        stop_cause=None,
     )
 
 

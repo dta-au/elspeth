@@ -446,6 +446,7 @@ class TestBatchTransformMixinEviction:
             data_flow=factory.data_flow,
             before_terminal_audit=post_call_heartbeat,
             check_coordination_latch=None,
+            stop_cause=None,
         )
         executor._get_batch_adapter(transform)
         transform._batch_wait_timeout = 0
@@ -519,7 +520,12 @@ class TestBatchTransformMixinEviction:
 
         factory.execution.begin_node_state.side_effect = begin_distinct_state
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow, check_coordination_latch=None
+            factory.execution,
+            _make_span_factory(),
+            make_test_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = RetryBatchTransform()
         token = _make_token(contract=_make_contract())

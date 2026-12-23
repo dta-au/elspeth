@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
+    from elspeth.contracts.coordination import StopCause
     from elspeth.contracts.payload_identity import PayloadAssociation
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
@@ -190,6 +191,7 @@ class ExecuteRun(Protocol):
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult: ...
 
@@ -642,6 +644,7 @@ class RunLifecycleCoordinator:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         initialize_database_phase: InitializeDatabasePhase,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
@@ -862,6 +865,7 @@ class RunLifecycleCoordinator:
                     # epoch/membership fences — both independently refuse the same
                     # writes — but the latch surfaces the condition proactively.
                     check_coordination_latch=_check_combined_coordination_latch,
+                    stop_cause=stop_cause,
                     before_plugin_effects=begin_plugin_effects,
                 )
 

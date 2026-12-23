@@ -84,6 +84,7 @@ class TestRowProcessorPipelineRow:
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
             check_coordination_latch=None,
+            stop_cause=None,
         )
 
         assert processor._source_plugin is None
@@ -109,6 +110,7 @@ class TestRowProcessorPipelineRow:
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
             check_coordination_latch=None,
+            stop_cause=None,
         )
 
         source_row = make_source_row({"amount": 100}, contract=contract)
@@ -149,6 +151,7 @@ class TestRowProcessorPipelineRow:
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
             check_coordination_latch=None,
+            stop_cause=None,
         )
 
         source_row = make_source_row({"amount": 100}, contract=contract)

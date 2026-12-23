@@ -98,6 +98,7 @@ def _make_processor(
         scheduler=factory.scheduler,
         coordination_token=coordination_token,
         check_coordination_latch=None,
+        stop_cause=None,
     )
 
     return processor, coalesce_executor if coalesce_executor is not None else _CoalesceExecutorFake()

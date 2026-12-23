@@ -500,6 +500,7 @@ def test_group_bindings_registry_identity_survives_processor_factory_wiring() ->
         max_workers=None,
         telemetry=None,
         check_coordination_latch=None,
+        stop_cause=None,
     )
 
     registry = graph.get_group_bindings()
