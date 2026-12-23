@@ -103,15 +103,15 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (912, 124),
-                "commits": (96, 12),
+                "statements": (916, 124),
+                "commits": (97, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
-                "contracts.hashing.canonical_json": (133, 87),
+                "contracts.hashing.canonical_json": (135, 87),
                 "contracts.hashing.stable_hash": (48, 46),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 107 12
+BEGIN <expression> 108 12
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -150,7 +150,7 @@ INSERT token_work_items 0 1
 INSERT tokens 0 1
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 102 10
+PRAGMA query_only 104 10
 PRAGMA synchronous 15 4
 RELEASE <expression> 5 5
 SAVEPOINT <expression> 5 5
@@ -189,7 +189,7 @@ SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 57 0
 SELECT token_lineage_frames 2 0
-SELECT token_outcomes 5 0
+SELECT token_outcomes 6 0
 SELECT token_parents 1 0
 SELECT token_work_items 5 8
 SELECT tokens 5 1
@@ -211,15 +211,15 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (973, 524),
-                "commits": (105, 50),
+                "statements": (977, 524),
+                "commits": (106, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
-                "contracts.hashing.canonical_json": (141, 180),
+                "contracts.hashing.canonical_json": (143, 180),
                 "contracts.hashing.stable_hash": (52, 98),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 122 58
+BEGIN <expression> 123 58
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -263,7 +263,7 @@ INSERT token_work_items 0 3
 INSERT tokens 0 3
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 114 60
+PRAGMA query_only 116 60
 PRAGMA synchronous 15 13
 RELEASE <expression> 5 18
 SAVEPOINT <expression> 5 18
@@ -305,7 +305,7 @@ SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 57 0
 SELECT token_lineage_frames 7 14
-SELECT token_outcomes 5 2
+SELECT token_outcomes 6 2
 SELECT token_parents 4 0
 SELECT token_work_items 8 33
 SELECT tokens 7 11
@@ -330,11 +330,11 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (779, 95),
-                "commits": (96, 12),
+                "statements": (781, 95),
+                "commits": (97, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
-                "contracts.hashing.canonical_json": (133, 87),
+                "contracts.hashing.canonical_json": (135, 87),
                 "contracts.hashing.stable_hash": (48, 46),
             },
             "sql_buckets": {
@@ -412,11 +412,11 @@ UPDATE token_work_items 1 11
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (57, 0),
                 "SELECT token_lineage_frames": (2, 0),
-                "SELECT token_outcomes": (5, 0),
+                "SELECT token_outcomes": (6, 0),
                 "SELECT token_parents": (1, 0),
                 "SELECT token_work_items": (5, 8),
                 "SELECT tokens": (6, 1),
-                "SET <expression>": (68, 5),
+                "SET <expression>": (69, 5),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
@@ -435,11 +435,11 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (819, 391),
-                "commits": (105, 50),
+                "statements": (821, 391),
+                "commits": (106, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
-                "contracts.hashing.canonical_json": (141, 180),
+                "contracts.hashing.canonical_json": (143, 180),
                 "contracts.hashing.stable_hash": (52, 98),
             },
             "sql_buckets": {
@@ -525,11 +525,11 @@ UPDATE token_work_items 1 11
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (57, 0),
                 "SELECT token_lineage_frames": (7, 14),
-                "SELECT token_outcomes": (5, 2),
+                "SELECT token_outcomes": (6, 2),
                 "SELECT token_parents": (4, 0),
                 "SELECT token_work_items": (8, 33),
                 "SELECT tokens": (8, 14),
-                "SET <expression>": (74, 30),
+                "SET <expression>": (75, 30),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),
