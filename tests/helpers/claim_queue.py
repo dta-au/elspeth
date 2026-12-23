@@ -10,13 +10,15 @@ from typing import Any
 
 from sqlalchemy import event, insert
 
-from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.landscape.scheduler import GroupLossRepository
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.work_items import ready_work_item_values
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import rows_table, token_work_items_table, tokens_table
+from elspeth.core.landscape.schema import group_losses_table, rows_table, token_work_items_table, tokens_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import RecorderSetup, landscape_database_now, register_test_node
 
@@ -171,6 +173,55 @@ def candidate_plan(setup: RecorderSetup, status: TokenWorkStatus, explain: str, 
     """The plan of the statement with which a claim chooses its item."""
     order = "token_work_items.ingest_sequence, token_work_items.step_index"
     return _plan(setup, claimer(setup, status), order, explain, generic=generic)
+
+
+def seed_group_losses(setup: RecorderSetup, *, adopted: int, waiting: int) -> list[str]:
+    """Insert losses of one-member groups; return the ids of the waiting ones in the order of their replay.
+
+    The adopted ones come first and last in that order, the waiting ones in
+    between, inserted last one first and in pairs recorded at one moment.
+    """
+    leader, now = setup.coordination_token, landscape_database_now(setup.db.engine)
+    count = adopted + waiting
+    row, _ = setup.data_flow.create_row_with_token(
+        setup.source_node_id, 0, {"id": 0}, source_row_index=0, ingest_sequence=0, coordination_token=leader
+    )
+    losses = []
+    for number in range(count):
+        held = adopted // 2 <= number < adopted // 2 + waiting
+        token_id = "token-adopted" if not held else f"token-{number}"
+        if held or number == 0:
+            frame = LineageFrame(kind=FrameKind.FORK, group_id=f"group-{number}", member_key="left")
+            setup.data_flow.create_token(row_id=row.row_id, token_id=token_id, lineage_path=(frame,), coordination_token=leader)
+        losses.append(
+            {
+                "loss_id": f"loss-{number:06d}",
+                "run_id": setup.run_id,
+                "closer_name": "join",
+                "group_id": f"group-{number}",
+                "member_key": "left",
+                "token_id": token_id,
+                "reason": "quarantined",
+                "recorded_by": leader.worker_id,
+                "recorded_at": now + timedelta(seconds=number // 2),
+                "adopted_epoch": None if held else leader.leader_epoch,
+            }
+        )
+    with setup.db.engine.begin() as conn:
+        conn.execute(insert(group_losses_table), losses[::-1])
+    return [str(loss["loss_id"]) for loss in losses if loss["adopted_epoch"] is None]
+
+
+def replay_losses(setup: RecorderSetup) -> list[str]:
+    """Read the losses that the leader still has to replay, checked as the leader checks them."""
+    ledger = GroupLossRepository(setup.db.engine)
+    found = ledger.list_group_losses(run_id=setup.run_id, verify_lineage=True, frame_kind=FrameKind.FORK, unadopted_only=True)
+    return [loss.loss_id for loss in found]
+
+
+def replay_plan(setup: RecorderSetup, explain: str, *, generic: bool = False) -> str:
+    """The plan of the statement with which the leader finds the losses to replay."""
+    return _plan(setup, partial(replay_losses, setup), "group_losses.recorded_at", explain, generic=generic)
 
 
 def intake_plan(setup: RecorderSetup, explain: str, *, generic: bool = False) -> str:

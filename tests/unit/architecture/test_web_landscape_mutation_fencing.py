@@ -16150,7 +16150,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # its transaction begins. Locked EMPTY admission, occupancy and stamping are unchanged.
     # Engines report the state of a refused psycopg2 connect, and an SQLite error without a result
     # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "988b26e29ecb9b25a04330db27c8554a74ba41b06633430adbf12db208cd44d6",
+    # Required index names only. Locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "4c2507e3944139cb9cb2e668b33210bdc24a916196849383a1c7f6af3e9998f3",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18266,9 +18267,10 @@ _REVIEWED_REGISTRY_MODULES = {
     # Both writable constructors call report_refused_sessions right after the ownership guard: it
     # listens on a psycopg2 connect only. sqlite_result_code reads an error that carries no code.
     # Guard installation and order, write intent and clock issuance are unchanged.
-    # Three indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows and held rows.
+    # Four indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows, held rows and
+    # losses that no leader replayed.
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "b14d1419d5ae1756e112348cc6605357a99e3a8dfb258d21a93e50ccfdc68cc6",
+    "src/elspeth/core/landscape/database.py": "8d0cda895ee31113b1bc4168e5eb68f2def9e72cf67e5554ddffcfa275743bea",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

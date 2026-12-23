@@ -178,6 +178,9 @@ and losses; `collector_group_failures` records a failed collector verdict even
 when no member arrived. The [token lifecycle](token-lifecycle.md) explains how
 these records relate to terminal outcomes and recovery.
 
+`ix_group_losses_unadopted`, partial on `(run_id, recorded_at, loss_id)` where
+`adopted_epoch IS NULL`, holds the losses that a leader still has to replay.
+
 ### Multi-source ingestion (ADR-025)
 
 `run_sources` records per-source lifecycle state, per-source schema

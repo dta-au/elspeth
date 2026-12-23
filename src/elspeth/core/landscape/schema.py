@@ -514,8 +514,8 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #   54 → pending sink failures retain the producing decision through
 #        terminalization. Earlier stores cannot identify it unambiguously.
 #        Waiting work items are indexed in the order of the two claims and
-#        held rows in the order of their intake. Groups without members have
-#        an index.
+#        held rows in the order of their intake. Groups without members and
+#        losses that no leader replayed have an index.
 SQLITE_SCHEMA_EPOCH = 54
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -3422,6 +3422,16 @@ Index(
     group_losses_table.c.group_id,
     group_losses_table.c.member_key,
     unique=True,
+)
+# The leader reads the losses it has not replayed before each claim. The index
+# holds only those, in the order of the replay, so adopted ones cost nothing.
+Index(
+    "ix_group_losses_unadopted",
+    group_losses_table.c.run_id,
+    group_losses_table.c.recorded_at,
+    group_losses_table.c.loss_id,
+    sqlite_where=group_losses_table.c.adopted_epoch.is_(None),
+    postgresql_where=group_losses_table.c.adopted_epoch.is_(None),
 )
 
 

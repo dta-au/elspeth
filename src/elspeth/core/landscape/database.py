@@ -1349,6 +1349,7 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("run_coordination_events", "uq_run_coordination_events_event_id"),
     ("run_coordination_events", "ix_run_coordination_events_run"),
     ("group_losses", "uq_group_losses_natural"),
+    ("group_losses", "ix_group_losses_unadopted"),
     ("runs", "uq_runs_export_witness"),
     ("tokens", "uq_tokens_identity_row_run"),
     ("tokens", "uq_tokens_coalesce_result_identity"),

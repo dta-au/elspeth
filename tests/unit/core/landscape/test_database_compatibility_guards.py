@@ -677,6 +677,7 @@ class TestSchemaCompatibilityGuards:
             ("token_work_items", "ix_token_work_items_pending_sink"),
             ("token_work_items", "ix_token_work_items_intake"),
             ("group_records", "ix_group_records_empty"),
+            ("group_losses", "ix_group_losses_unadopted"),
         ],
     )
     def test_a_store_without_an_index_of_the_work_queue_is_refused_on_open(self, tmp_path: Path, table: str, index: str) -> None:
