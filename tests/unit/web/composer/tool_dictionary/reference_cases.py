@@ -42,6 +42,7 @@ from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     Missing,
@@ -215,6 +216,9 @@ def run_direct_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, *, 
         if name == "inspect_prompt_targets"
         else replace(_empty_state(), version=7, metadata=PipelineMetadata(name="Orders", description="Saved description"))
     )
+    if again and name == "set_metadata":
+        # A write leaves another draft behind, and the second call has to meet that one.
+        before = replace(before, version=before.version + 1, metadata=EDITS[case_id].applied(before.metadata))
     context = _context(current_state_id=_REVISION)
     runs = []
     for fact in surface_facts(snapshot, record):
@@ -268,11 +272,38 @@ def _assert_unread(run: DirectExecution) -> None:
                 else {"loc": [], "msg": "Value has invalid type", "type": "invalid_type"}
             ],
         }
-        if extra and name == "set_metadata":
-            expected["repair_instruction"] = "Remove unsupported root properties. Allowed properties: patch."
-        elif extra and name == "get_expression_grammar":
+        if extra and name == "get_expression_grammar":
             expected["repair_instruction"] = "This tool takes no arguments. Call it with {}."
         assert deep_thaw(result.data) == expected
+
+
+def _assert_metadata(run: DirectExecution) -> None:
+    """Hold an edit or a refusal to the table that says what each case has to do."""
+    result = run.actual
+    if run.ref.case_id in EDITS:
+        edit = EDITS[run.ref.case_id]
+        assert run.binding_reached and run.admitted is not None
+        assert json.loads(run.admitted) == json.loads(run.received)
+        assert type(result) is ToolResult and result.success is True and run.meaningful_fields == edit.supplied
+        assert result.updated_state == replace(run.before, version=run.before.version + 1, metadata=edit.applied(run.before.metadata))
+        assert deep_thaw(result.data) == edit.receipt(run.before.metadata)
+        return
+    refused = REFUSALS[run.ref.case_id]
+    # The schema decides before the tool's own model. Only a blank name gets as far as the model.
+    assert run.binding_reached is (refused.category is ToolArgumentErrorCategory.MODEL_VALIDATION)
+    assert run.admitted is None and not run.meaningful_fields
+    if type(result) is ToolArgumentError:
+        assert result.code == refused.code and result.category is refused.category
+        assert result.schema_violations == (refused.schema_violation,)
+        assert arg_error_payload(result, run.ref.tool.value) == refused.body()
+        return
+    assert run.surface.admission is AdmissionMode.SCHEMA_RETURNING and not run.binding_reached
+    assert type(result) is ToolResult and result.success is False
+    assert result.updated_state == run.before and result.affected_nodes == ()
+    assert result.argument_error_category is refused.category
+    (first,) = result.validation.errors
+    assert (first.error_code, first.message) == (refused.code, refused.error)
+    assert deep_thaw(result.data) == refused.body()
 
 
 def _assert_inspection(run: DirectExecution, result: ToolResult) -> None:
@@ -332,6 +363,9 @@ def assert_direct_meaning(run: DirectExecution) -> None:
     name, case = run.ref.tool.value, run.ref.case_id
     assert run.received == _INPUTS[name, case]
     _assert_audited(run)
+    if name == "set_metadata":
+        _assert_metadata(run)
+        return
     if case in ("extra", "array"):
         _assert_unread(run)
         return
@@ -339,13 +373,7 @@ def assert_direct_meaning(run: DirectExecution) -> None:
     assert json.loads(run.admitted) == json.loads(run.received)
     result = run.actual
     assert type(result) is ToolResult
-    if name == "set_metadata":
-        assert result.success is True and run.meaningful_fields == ("name",)
-        assert result.updated_state == replace(
-            run.before, version=run.before.version + 1, metadata=PipelineMetadata(name="Dispatch", description="Saved description")
-        )
-        assert deep_thaw(result.data) == {"changed_fields": ["name"]}
-    elif name == "inspect_prompt_targets":
+    if name == "inspect_prompt_targets":
         _assert_inspection(run, result)
     else:
         assert name == "get_expression_grammar" and not run.meaningful_fields

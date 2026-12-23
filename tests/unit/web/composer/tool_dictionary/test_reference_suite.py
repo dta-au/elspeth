@@ -30,7 +30,26 @@ def test_reference_cases_are_closed_and_unique() -> None:
             "omitted",
         ),
         "inspect_prompt_targets": ("multipart", "missing", "extra", "root-repair", "empty", "malformed"),
-        "set_metadata": ("rename", "extra", "root-repair", "approval-accept", "approval-reject", "approval-stale", "approval-equal"),
+        "set_metadata": (
+            "rename",
+            "extra",
+            "repeat",
+            "describe",
+            "clear",
+            "empty",
+            "array",
+            "no-patch",
+            "patch-text",
+            "patch-extra",
+            "number-name",
+            "number-description",
+            "blank-name",
+            "root-repair",
+            "approval-accept",
+            "approval-reject",
+            "approval-stale",
+            "approval-equal",
+        ),
     }
     assert tuple((ToolId(name), case) for name, ids in cases.items() for case in ids) == REFERENCE_CASES
     assert len(set(REFERENCE_CASES)) == len(REFERENCE_CASES)

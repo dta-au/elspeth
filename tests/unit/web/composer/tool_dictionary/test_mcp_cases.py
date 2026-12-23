@@ -19,6 +19,7 @@ from tests.unit.web.composer.tool_dictionary.mcp_cases import (
     run_mcp_case,
     run_mcp_frame,
 )
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
@@ -32,8 +33,9 @@ def live() -> RegistrarSnapshot:
 @pytest.mark.parametrize(
     ("name", "case", "status", "difference"),
     (
-        ("set_metadata", "rename", ComposerToolStatus.SUCCESS, None),
-        ("set_metadata", "extra", ComposerToolStatus.ARG_ERROR, None),
+        *(("set_metadata", case, ComposerToolStatus.SUCCESS, None) for case in EDITS),
+        # An array is refused by the protocol and has its own test.
+        *(("set_metadata", case, ComposerToolStatus.ARG_ERROR, None) for case in REFUSALS if case != "array"),
         ("inspect_prompt_targets", "multipart", ComposerToolStatus.SUCCESS, None),
         ("inspect_prompt_targets", "missing", ComposerToolStatus.FAILED, McpDifference.NESTED_REFUSAL),
         ("inspect_prompt_targets", "extra", ComposerToolStatus.ARG_ERROR, None),

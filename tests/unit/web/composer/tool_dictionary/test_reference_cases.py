@@ -11,6 +11,7 @@ from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools._common import ToolResult
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -24,8 +25,7 @@ def live() -> RegistrarSnapshot:
 @pytest.mark.parametrize(
     ("name", "case"),
     (
-        ("set_metadata", "rename"),
-        ("set_metadata", "extra"),
+        *(("set_metadata", case) for case in (*EDITS, *REFUSALS)),
         ("inspect_prompt_targets", "multipart"),
         ("inspect_prompt_targets", "missing"),
         ("inspect_prompt_targets", "extra"),

@@ -46,6 +46,7 @@ from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     FrameBoundary,
@@ -177,7 +178,12 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
 
     def observe_execution(*args: Any, **kwargs: Any) -> ToolResult:
         revisions.append(kwargs["current_state_id"])
-        result = execute(*args, **kwargs)
+        try:
+            result = execute(*args, **kwargs)
+        except ToolArgumentError as error:
+            # The tool's own model refused what the schema admits.
+            outcomes.append(ToolArgumentErrorObservation(error))
+            raise
         outcomes.append(ReturnedObservation(result))
         return result
 
@@ -221,6 +227,7 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
         assert not saved.isError
     after = SessionManager(root).checkout(session_id).state
     runs = []
+    reached = before
     for index, (actual, wire, invocation) in enumerate(zip(outcomes, wires, invocations, strict=True)):
         admission = revision = expected_data = None
         if type(actual) is ReturnedObservation:
@@ -229,8 +236,11 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
             assert type(direct.actual) is ToolResult
             expected_data = json.dumps(deep_thaw(direct.actual.data))
         else:
-            assert not admitted and not revisions
+            assert not admitted
         assert admission == direct.admitted
+        entered = reached
+        if type(actual) is ReturnedObservation:
+            reached = CompositionState.from_dict(json.loads(actual.members_json)["updated_state"])
         runs.append(
             McpExecution(
                 ObservationRef(tool, case, "mcp"),
@@ -238,8 +248,8 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
                 actual,
                 wire,
                 invocation,
-                before,
-                after,
+                entered,
+                reached,
                 direct.received,
                 admission,
                 direct.meaningful_fields,
@@ -247,6 +257,8 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
                 expected_data,
             )
         )
+    # The saved session holds the draft that the last answer described.
+    assert reached == after
     return tuple(runs)
 
 
@@ -311,18 +323,18 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
     assert row.result_canonical is not None
     assert row.result_hash == sha256(row.result_canonical.encode()).hexdigest()
     assert row.arguments_hash == sha256(row.arguments_canonical.encode()).hexdigest()
-    if case == "extra":
+    if case == "extra" or (name == "set_metadata" and case in REFUSALS):
         assert type(run.actual) is ToolArgumentErrorObservation
         assert run.admitted is None and run.after == run.before
         assert row.status is ComposerToolStatus.ARG_ERROR and row.version_after is None
-        assert row.error_category is run.actual.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+        assert row.error_category is run.actual.category
+        assert run.actual.category is (REFUSALS[case].category if name == "set_metadata" else ToolArgumentErrorCategory.SCHEMA_SHAPE)
         assert run.wire.sdk_is_error is True
         assert json.loads(row.arguments_canonical) == {
             "_redaction_status": "invalid_tool_arguments",
             "error_class": "ToolArgumentError",
             "field_count": len(json.loads(run.received)),
         }
-        assert run.actual.code == "schema_validation"
         expected_error: dict[str, object] = {
             "success": False,
             "error_code": "schema_validation",
@@ -330,9 +342,10 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
             "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}],
         }
         if name == "set_metadata":
-            expected_error["repair_instruction"] = "Remove unsupported root properties. Allowed properties: patch."
+            expected_error = REFUSALS[case].body()
         elif name == "get_expression_grammar":
             expected_error["repair_instruction"] = "This tool takes no arguments. Call it with {}."
+        assert run.actual.code == expected_error["error_code"]
         assert block.text == json.dumps(expected_error)
         assert row.result_canonical == canonical_json(expected_error)
         return None
@@ -346,8 +359,8 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
     members = json.loads(run.actual.members_json)
     assert body["state"] == run.after.to_dict() == members["updated_state"]
     assert body["version"] == run.after.version
-    if case == "rename":
-        assert run.after == replace(run.before, metadata=replace(run.before.metadata, name="Dispatch"), version=run.before.version + 1)
+    if name == "set_metadata":
+        assert run.after == replace(run.before, metadata=EDITS[case].applied(run.before.metadata), version=run.before.version + 1)
     else:
         assert run.after == run.before
     if case == "missing":
@@ -359,6 +372,8 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
     assert body["success"] is members["success"] is True
     assert run.expected_data is not None
     expected = json.loads(run.expected_data)
+    if name == "set_metadata":
+        expected = EDITS[case].receipt(run.before.metadata)
     if case == "multipart":
         assert type(run.revision) is str and run.revision
         expected["state_id"] = run.revision

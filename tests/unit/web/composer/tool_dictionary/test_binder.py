@@ -4,21 +4,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot, inventory_records
+from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, eligibility_for
 from elspeth.web.composer.tool_dictionary.floor import Presence, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     ClaimRef,
     FloorAssessment,
-    InventoryRecord,
     ProofCell,
     RequirementKind,
     Scenario,
@@ -30,24 +28,20 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     FindingBasis,
     ImplementationBasis,
     ObservationBinding,
-    ReviewedCase,
     ReviewedClaim,
-    parse_shared,
 )
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from tests.unit.web.composer.tool_dictionary import carried_envelope, facts
-from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool
-from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
+from tests.unit.web.composer.tool_dictionary.binder import RULES, check_claim_owner
 from tests.unit.web.composer.tool_dictionary.claim_rules import Ground
-from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, decode_runs
+from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_claim, sample_entry, sample_record
+from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.observations import case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.reference_cases import direct_observations, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
 _TOOL = ToolId("get_expression_grammar")
-_SHARED = parse_shared(Path(__file__).parents[5] / "config/cicd/composer-tool-contracts/shared.yaml")
-_OWNER = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.generation", "get_expression_grammar"))
 _CLAIMS = {
     "constraint": ("read", "extra", "array"),
     "admitted_unchanged": ("read",),
@@ -62,18 +56,8 @@ _CLAIMS = {
 }
 
 
-def _claim(assertion: str, cases: tuple[str, ...], runs: tuple[Run, ...]) -> ReviewedClaim:
-    rows = []
-    for case in cases:
-        text = INPUTS[_TOOL.value, case]
-        named = tuple(ObservationBinding(case, run.ref.variant_id) for run in runs if run.ref.case_id == case)
-        rows.append(ReviewedCase(case, "observe_case", assertion, CaseInputs(text, text, text), named))
-    kind = RULES[assertion].kind
-    return ReviewedClaim(f"{kind.value}.{assertion}", kind, "rule", ImplementationBasis(None), _OWNER, assertion, (), tuple(rows), ())
-
-
 def _entry(runs: tuple[Run, ...], claims: dict[str, tuple[str, ...]] | None = None) -> EntryDocument:
-    return EntryDocument(_TOOL, tuple(_claim(name, cases, runs) for name, cases in (_CLAIMS if claims is None else claims).items()))
+    return sample_entry(_TOOL, runs, _CLAIMS if claims is None else claims)
 
 
 @pytest.fixture(scope="module")
@@ -90,15 +74,8 @@ def runs(live: RegistrarSnapshot) -> tuple[Run, ...]:
     return tuple(found)
 
 
-def _record(live: RegistrarSnapshot, entry: EntryDocument) -> InventoryRecord:
-    others = tuple(EntryDocument(ToolId(name), entry.claims) for name in sorted(live.universe - {_TOOL.value}))
-    (record,) = (record for record in inventory_records(live, (entry, *others)) if record.tool == _TOOL)
-    return record
-
-
 def _assess(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDocument | None = None) -> FloorAssessment:
-    entry = _entry(runs) if entry is None else entry
-    return assess_tool(live, _record(live, entry), entry, _SHARED, runs)
+    return assess_sample(live, runs, _entry(runs) if entry is None else entry)
 
 
 def _owed(result: FloorAssessment) -> set[ProofCell]:
@@ -129,30 +106,6 @@ def test_a_constraint_needs_its_own_refused_call_and_an_admitted_one(
     assert {cell.scenario for cell in owed} == {Scenario.CONSTRAINT}
     expected = {"type"} if "read" in kept and "extra" in kept else {"type", "additionalProperties"}
     assert {cell.subject[-1] for cell in owed} == expected
-
-
-def _altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[dict[str, Any]], None]) -> tuple[Run, ...]:
-    """Change one approved run and leave everything else as it is."""
-    altered = []
-    for run in runs:
-        if (run.ref.case_id, run.ref.variant_id) == (case, variant):
-            first = deepcopy(run.steps[0])
-            step = {
-                "call_id": first.call_id,
-                "received": first.received,
-                "admitted": first.admitted,
-                "actual": first.actual,
-                "wire": first.wire,
-                "before": first.before,
-                "after": first.after,
-                "resources": first.resources,
-                "evidence": first.evidence,
-            }
-            change(step)
-            run = replace(run, steps=(Step(**step), *run.steps[1:]))
-        altered.append(run)
-    assert altered != list(runs)
-    return tuple(altered)
 
 
 def _reloaded(step: dict[str, Any], **changes: Any) -> None:
@@ -186,15 +139,15 @@ _ALTERATIONS: dict[str, tuple[str, str, Callable[[dict[str, Any]], None]]] = {
 def test_an_approved_run_that_contradicts_a_claim_is_an_error(live: RegistrarSnapshot, runs: tuple[Run, ...], name: str) -> None:
     case, variant, change = _ALTERATIONS[name]
     with pytest.raises(ValueError, match=rf"contradicts [a-z_.]+: get_expression_grammar/{case}/{variant}: "):
-        _assess(live, _altered(runs, case, variant, change))
+        _assess(live, altered(runs, case, variant, change))
 
 
 def test_leaving_a_contradicting_run_out_of_the_claim_does_not_hide_it(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
     case, variant, change = _ALTERATIONS["hint-sent"]
-    altered = _altered(runs, case, variant, change)
-    named = tuple(run for run in altered if run.ref.variant_id != variant)
+    changed = altered(runs, case, variant, change)
+    named = tuple(run for run in changed if run.ref.variant_id != variant)
     with pytest.raises(ValueError, match=r"get_expression_grammar/read/direct\.default: result/post_call_hints"):
-        _assess(live, altered, _entry(named))
+        _assess(live, changed, _entry(named))
 
 
 def test_a_new_response_position_is_owed_until_a_run_shows_it(
@@ -265,14 +218,14 @@ async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_
         step["wire"] = {"availability": "present", "blocks": [block], "sdk_is_error": None}
 
     with pytest.raises(ValueError, match="stale divergence witness"):
-        _assess(live, _altered(discarded, "array", "planner.none", answer), entry)
+        _assess(live, altered(discarded, "array", "planner.none", answer), entry)
     with pytest.raises(ValueError, match="unexplained change"):
-        _assess(live, _altered(discarded, "array", "planner.none", lambda step: step["actual"].update(code="other")), entry)
+        _assess(live, altered(discarded, "array", "planner.none", lambda step: step["actual"].update(code="other")), entry)
 
 
 def test_an_open_question_proves_nothing_and_stays_owed(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
     entry = _entry(runs)
-    settled = _claim("reads_only", ("read", "extra"), runs)
+    settled = sample_claim(_TOOL, "reads_only", ("read", "extra"), runs)
     question = replace(settled, id="effects.open", basis=FindingBasis("Which path is right?"))
     alone = replace(entry, claims=tuple(question if claim.id == settled.id else claim for claim in entry.claims))
     assert {cell.kind for cell in _owed(_assess(live, runs, alone))} == {RequirementKind.EFFECTS}
@@ -280,7 +233,7 @@ def test_an_open_question_proves_nothing_and_stays_owed(live: RegistrarSnapshot,
     beside = replace(entry, claims=(*entry.claims, question))
     result = _assess(live, runs, beside)
     assert not _owed(result)
-    assert ClaimRef(_TOOL, "effects.open") in evaluate_inventory(_record(live, beside), result).outstanding
+    assert ClaimRef(_TOOL, "effects.open") in evaluate_inventory(sample_record(live, beside), result).outstanding
 
 
 def test_a_quoted_text_has_to_be_offered_on_every_path(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
@@ -319,8 +272,8 @@ async def test_the_web_owes_an_unread_call_the_same_refusal_body(
         block = {"role": "tool", "call_id": step["call_id"], "text": json.dumps(answer)}
         step["wire"] = {"availability": "present", "blocks": [block], "sdk_is_error": None}
 
-    (planner,) = (run for run in _altered(discarded, "array", "planner.none", answered) if run.ref.variant_id == "planner.none")
-    record = _record(live, _entry(discarded, {}))
+    (planner,) = (run for run in altered(discarded, "array", "planner.none", answered) if run.ref.variant_id == "planner.none")
+    record = sample_record(live, _entry(discarded, {}))
     fact = next(
         fact
         for fact in facts.surface_facts(live, record)
@@ -335,3 +288,25 @@ async def test_the_web_owes_an_unread_call_the_same_refusal_body(
     else:
         with pytest.raises(AssertionError, match=fault):
             check(web, cell, ground)
+
+
+@pytest.mark.parametrize(
+    ("module", "qualname", "selector", "fault"),
+    [
+        ("elspeth.web.composer.tools.generation", "get_expression_grammar", (), None),
+        ("elspeth.web.composer.tools.transforms", "_SET_METADATA_DECLARATION", (), None),
+        ("elspeth.web.composer.tools._common", "ToolResult", ("to_dict",), None),
+        ("elspeth.web.composer.tools.absent", "get_expression_grammar", (), "a module that does not exist"),
+        ("elspeth.web.composer.tools.generation", "get_grammar", (), "a name that its module does not define"),
+        # The module only imports this class.
+        ("elspeth.web.composer.tools.generation", "EmptyToolArgumentsModel", (), "a name that its module does not define"),
+        ("elspeth.web.composer.tools._common", "ToolResult", ("to_text",), "a name that its module does not define"),
+    ],
+)
+def test_a_claim_cites_code_that_exists(module: str, qualname: str, selector: tuple[str, ...], fault: str | None) -> None:
+    repo, owner = Path(__file__).parents[5], PythonOwnerRef(SymbolRef(module, qualname), selector)
+    if fault is None:
+        check_claim_owner(repo, "sample/claim", owner)
+    else:
+        with pytest.raises(ValueError, match=fault):
+            check_claim_owner(repo, "sample/claim", owner)

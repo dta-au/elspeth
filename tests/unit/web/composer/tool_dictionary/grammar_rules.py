@@ -11,7 +11,7 @@ from typing import Any
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario
 from elspeth.web.composer.tools import get_expression_grammar
 from tests.unit.web.composer.tool_dictionary.claim_rules import ClaimRule, Facet, Ground, never_filled, result_rule
-from tests.unit.web.composer.tool_dictionary.evidence import Run
+from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
 from tests.unit.web.composer.tool_dictionary.test_grammar_meaning import (
     test_documented_builtin_signatures_and_types as check_functions,
 )
@@ -34,7 +34,7 @@ def _true_of_the_language(text: str) -> bool:
     return True
 
 
-def _own_value(path: tuple[str, ...], value: Any) -> None:
+def _own_value(step: Step, path: tuple[str, ...], value: Any) -> None:
     text = value["grammar"] if path == ("data",) else value
     if path == ("data",):
         assert set(value) == {"grammar"}

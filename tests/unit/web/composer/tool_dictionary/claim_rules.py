@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
@@ -34,7 +35,7 @@ class Facet(StrEnum):
     ADMITTED = "admitted"
 
 
-def facets_owed(cell: ProofCell) -> frozenset[Facet]:
+def facets_owed(cell: ProofCell) -> frozenset[str]:
     """A constraint needs a call that breaks it and is refused beside a call that keeps it and is admitted."""
     return frozenset({Facet.REFUSED, Facet.ADMITTED}) if cell.scenario is Scenario.CONSTRAINT else frozenset({Facet.SHOWN})
 
@@ -48,7 +49,9 @@ class Ground:
     facts: SurfaceFacts | None
 
 
-type Assertion = Callable[[Run, ProofCell, Ground], Facet | None]
+# What a run shows of a cell: a facet, or the parts of the cell that this one run can show.
+type Shown = Facet | frozenset[str] | None
+type Assertion = Callable[[Run, ProofCell, Ground], Shown]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +61,7 @@ class ClaimRule:
     kind: RequirementKind
     check: Assertion
     reviewed: Callable[[SurfaceKey], tuple[str, ...]] = field(default=lambda surface: ())
+    owed: Callable[[ProofCell], frozenset[str]] = field(default=facets_owed)
 
 
 # Arguments ------------------------------------------------------------------------------------------------------------
@@ -81,11 +85,26 @@ def _isolates(broken: frozenset[tuple[str, ...]], target: tuple[str, ...]) -> bo
     return target in broken and broken - {target} <= beside
 
 
-def _semantic(run: Run, value: Any) -> Any:
-    """The tool's own arguments. The strict wire adds a marker for a call without arguments."""
-    if run.strict and type(value) is dict:
-        return {key: item for key, item in value.items() if key != EmptyArgumentsMarker().key}
-    return value
+def semantic(run: Run, value: Any, facts: SurfaceFacts | None) -> Any:
+    """The tool's own arguments. The strict wire adds a marker for no arguments, and null for a field left alone."""
+    if not run.strict or type(value) is not dict:
+        return value
+    plain = {key: item for key, item in deepcopy(value).items() if key != EmptyArgumentsMarker().key}
+    for address in () if facts is None else facts.widenings:
+        layer, _, rest = address.partition(":")
+        pointer, _, operation = rest.rpartition(":")
+        if (layer, operation) == ("wire", "strip-null"):
+            *parents, name = pointer.removeprefix("/").split("/")
+            around: list[Any] = [plain]
+            for part in parents:
+                items = [value for value in around if type(value) is dict and part in value]
+                around = (
+                    [value[part] for value in items] if part != "*" else [item for value in around if type(value) is list for item in value]
+                )
+            for item in around:
+                if type(item) is dict and name in item and item[name] is None:
+                    del item[name]
+    return plain
 
 
 def constraint(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
@@ -97,7 +116,7 @@ def constraint(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     assert schema is not None
     shown = None
     for step in run.steps:
-        broken = _broken(schema, step.received if layer == "wire" else _semantic(run, step.received))
+        broken = _broken(schema, step.received if layer == "wire" else semantic(run, step.received, ground.facts))
         if step.executed:
             assert not broken, f"admitted a call that breaks {sorted(broken)}"
             shown = shown or Facet.ADMITTED
@@ -117,7 +136,7 @@ def admitted_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | Non
             # The turn's cache answered. The tool received nothing.
             assert _cache_hit(step)
         elif step.executed:
-            assert step.admitted == _semantic(run, step.received)
+            assert step.admitted == semantic(run, step.received, ground.facts)
             shown = Facet.SHOWN
     return shown
 
@@ -125,8 +144,23 @@ def admitted_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | Non
 # Refusals -------------------------------------------------------------------------------------------------------------
 
 
-def argument_refusal(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
-    """A refused call names its reason, repairs nothing silently and returns nothing of the tool."""
+def _wire_marker(ground: Ground) -> bool:
+    """A strict wire without arguments asks for a marker. It is checked before the tool's own schema."""
+    wire = None if ground.facts is None else ground.facts.wire_schema
+    return wire is not None and EmptyArgumentsMarker().key in json.loads(wire.json_text)["properties"]
+
+
+def _schema_refusal(step: Step) -> tuple[str, str]:
+    return "schema_validation", "schema_shape"
+
+
+def argument_refusal(
+    run: Run, cell: ProofCell, ground: Ground, expected: Callable[[Step], tuple[str, str]] = _schema_refusal
+) -> Facet | None:
+    """A refused call names its reason, repairs nothing silently and returns nothing of the tool.
+
+    ``expected`` gives the code and category that a tool with rules beyond its schema owes for a call.
+    """
     if cell.kind is not RequirementKind.REFUSAL:
         return None
     shown = None
@@ -142,11 +176,11 @@ def argument_refusal(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
             continue
         assert step.admitted is None
         actual = step.actual
-        # The strict wire is checked before the tool's own schema.
-        code, category = ("invalid_wire_envelope", "wire_envelope") if run.strict else ("schema_validation", "schema_shape")
+        marker = run.strict and _wire_marker(ground)
+        code, category = ("invalid_wire_envelope", "wire_envelope") if marker else expected(step)
         if actual["kind"] == "raised":
             assert (actual["code"], actual["category"]) == (code, category) and actual["safe_message"].strip()
-            assert bool(actual["schema_violations"]) is not run.strict
+            assert bool(actual["schema_violations"]) is not marker
         else:
             data = actual["members"]["data"]
             assert actual["members"]["success"] is False and actual["members"]["argument_error_category"] == category
@@ -211,6 +245,17 @@ def _envelope_value(step: Step, path: tuple[str, ...], value: Any) -> None:
         assert value["is_valid"] is own.is_valid
         for name, entries in (("errors", own.errors), ("warnings", own.warnings), ("suggestions", own.suggestions)):
             assert [(item["component"], item["message"]) for item in value[name]] == [(item.component, item.message) for item in entries]
+    elif path == ("validation_delta",):
+        before = CompositionState.from_dict(deep_thaw(step.before)).validate()
+        if "is_valid" in value:
+            # The Python result holds the earlier validation. The wire shows the difference.
+            earlier = {(item["component"], item["message"]) for item in value["errors"]}
+            assert earlier == {(item.component, item.message) for item in before.errors}
+        else:
+            own = _own_validation(step)
+            old, new = ({(item.component, item.message) for item in entries} for entries in (before.errors, own.errors))
+            assert {(item["component"], item["message"]) for item in value["new_errors"]} == new - old
+            assert {(item["component"], item["message"]) for item in value["resolved_errors"]} == old - new
     elif path == ("affected_nodes",):
         assert type(value) is list
     elif path == ("state",):
@@ -227,7 +272,7 @@ def _envelope_value(step: Step, path: tuple[str, ...], value: Any) -> None:
         raise AssertionError(f"no rule for {'/'.join(path)}")
 
 
-def result_rule(own_value: Callable[[tuple[str, ...], Any], None]) -> Assertion:
+def result_rule(own_value: Callable[[Step, tuple[str, ...], Any], None]) -> Assertion:
     """Check every position that a successful run fills. ``own_value`` holds the meaning of the tool's own data."""
 
     def check(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
@@ -250,7 +295,7 @@ def result_rule(own_value: Callable[[tuple[str, ...], Any], None]) -> Assertion:
                 elif cell.scenario is Scenario.ABSENT:
                     shown = Facet.SHOWN if value is _LOST or value is None else shown
                 elif value is not _LOST and value is not None and value not in ("", [], {}):
-                    own_value(path, value) if path[0] == "data" else _envelope_value(step, path, value)
+                    own_value(step, path, value) if path[0] == "data" else _envelope_value(step, path, value)
                     shown = Facet.SHOWN
         return shown
 
@@ -326,7 +371,7 @@ def recorded(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         assert received is not None and row["tool_name"] == run.ref.tool.value and row["tool_call_id"] == step.call_id
         assert row["version_before"] == step.before["version"]
         if step.executed:
-            assert json.loads(received["canonical"]) == _semantic(run, step.received)
+            assert json.loads(received["canonical"]) == semantic(run, step.received, ground.facts)
             assert row["status"] == ("success" if step.succeeded else "failed")
             assert json.loads(row["result_canonical"])["data"] == step.actual["members"]["data"]
         else:

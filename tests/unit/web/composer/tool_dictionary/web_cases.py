@@ -53,6 +53,7 @@ from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_
 from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     FrameBoundary,
@@ -86,6 +87,10 @@ _MARKERS: dict[str, dict[str, object]] = {
 }
 
 
+def _refused(name: str, case: str) -> bool:
+    return case in REFUSALS if name == "set_metadata" else case in _REFUSED
+
+
 def _sequence(name: str, case: str) -> tuple[str, ...]:
     """The calls that the scripted provider makes in turn."""
     if case == "root-repair":
@@ -94,17 +99,17 @@ def _sequence(name: str, case: str) -> tuple[str, ...]:
 
 
 def _instruction(name: str, strict: bool) -> str:
-    if name == "get_expression_grammar":
-        if strict:
-            return "Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
-        return "This tool takes no arguments. Call it with {}."
-    assert name == "set_metadata"
-    return "Remove unsupported root properties. Allowed properties: patch."
+    assert name == "get_expression_grammar"
+    if strict:
+        return "Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
+    return "This tool takes no arguments. Call it with {}."
 
 
 def _refusal(name: str, case: str, strict: bool) -> dict[str, object]:
     if case == "array":
         return {"error": f"Tool '{name}' arguments must be a JSON object, got list."}
+    if name == "set_metadata":
+        return REFUSALS[case].body()
     if strict and name == "get_expression_grammar":
         return {"success": False, "error_code": "invalid_wire_envelope", "error": _instruction(name, strict)}
     body: dict[str, object] = {
@@ -136,8 +141,9 @@ def _arguments(name: str, case: str, strict: bool) -> Any:
         assert strict and name == "get_expression_grammar"
         return _MARKERS[case]
     arguments = json.loads(_INPUTS[name, case])
-    if strict and name == "set_metadata":
-        arguments["patch"]["description"] = None
+    if strict and name == "set_metadata" and case != "array" and "patch" in arguments and type(arguments["patch"]) is dict:
+        # The strict wire names every field. Null stands for a field that the call leaves alone.
+        arguments["patch"] = {"name": None, "description": None, **arguments["patch"]}
     if strict and name == "get_expression_grammar" and case in _READS:
         return {"_elspeth_no_arguments": True}
     return arguments
@@ -267,7 +273,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         if index >= len(cases):
             assert index <= len(cases) + 2, kwargs["messages"][-1]
             return _make_llm_response(content="Done.")
-        if index and cases[index - 1] in _REFUSED:
+        if index and _refused(name, cases[index - 1]):
             feedback = json.loads(_feedback(kwargs["messages"], ids[index - 1])[0].text)
             assert feedback == _refusal(name, cases[index - 1], strict)
         reply = _tool_batch_response((ids[index], name, {}))
@@ -376,10 +382,11 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
                 ResourceObservation((pending[index], pending[index + 1]), None, None),
             )
         )
-    if name == "set_metadata" and cases[-1] == "rename":
+    if name == "set_metadata" and cases[-1] in EDITS:
         head = await sessions.get_current_state(session_id)
         assert head is not None and str(head.id) == responses[-1]["composition_state_id"]
-        assert head.metadata_ == {"name": "Dispatch", "description": "Saved description"}
+        saved = EDITS[cases[-1]].applied(before.metadata)
+        assert head.metadata_ == {"name": saved.name, "description": saved.description}
     return WebExecution(ref, surface, tuple(steps))
 
 
@@ -436,11 +443,12 @@ def assert_web_meaning(run: WebExecution) -> None:
         actual = step.actual
         assert inv.tool_call_id == f"call_{index}" and inv.tool_name == name
         assert inv.version_before == step.before.version
-        assert step.before == run.steps[0].before
+        assert step.before == (run.steps[index - 1].after if index else run.steps[0].before)
         assert step.resources.pending_proposals == (0, 0)
-        assert step.wire.wire_conformant is (expected not in _REFUSED)
-        # Only a repeated read may come from the cache of this turn.
-        assert inv.cache_hit is (expected == "repeat" and index == 1)
+        # The wire schema cannot say that a name is not blank. The tool's own model refuses such a name.
+        assert step.wire.wire_conformant is (not _refused(name, expected) or expected == "blank-name")
+        # Only a repeated read may come from the cache of this turn. A write is run each time.
+        assert inv.cache_hit is (name != "set_metadata" and expected == "repeat" and index == 1)
         assert step.wire.strict_stamp is (True if strict else None)
         assert inv.private_authoring is not None and inv.private_authoring.raw_arguments == json.dumps(_arguments(name, expected, strict))
         assert step.stored.arguments.content is not None
@@ -458,13 +466,17 @@ def assert_web_meaning(run: WebExecution) -> None:
             assert actual.code == inv.error_category == ToolArgumentErrorCategory.WIRE_NOT_OBJECT
             assert payload == _refusal(name, expected, strict) == json.loads(actual.answer)
             continue
-        if expected in _REFUSED:
+        if _refused(name, expected):
             assert type(actual) is ToolArgumentError and step.admitted is None
             assert step.after == step.before and inv.version_after is None
             assert inv.status is ComposerToolStatus.ARG_ERROR and inv.error_category is actual.category
             if strict and name == "get_expression_grammar":
                 assert actual.category is ToolArgumentErrorCategory.WIRE_ENVELOPE
                 assert actual.code == "invalid_wire_envelope"
+            elif name == "set_metadata":
+                refused = REFUSALS[expected]
+                assert (actual.code, actual.category) == (refused.code, refused.category)
+                assert actual.schema_violations == (refused.schema_violation,)
             else:
                 assert actual.category is ToolArgumentErrorCategory.SCHEMA_SHAPE and actual.code == "schema_validation"
                 assert actual.schema_violations == (
@@ -488,10 +500,9 @@ def assert_web_meaning(run: WebExecution) -> None:
         data = deep_thaw(actual.data)
         assert payload["data"] == data
         if name == "set_metadata":
-            assert step.after == replace(
-                step.before, version=step.before.version + 1, metadata=PipelineMetadata(name="Dispatch", description="Saved description")
-            )
-            assert data == {"changed_fields": ["name"]}
+            edit = EDITS[expected]
+            assert step.after == replace(step.before, version=step.before.version + 1, metadata=edit.applied(step.before.metadata))
+            assert data == edit.receipt(step.before.metadata)
         else:
             assert step.after == step.before and actual.affected_nodes == ()
             if name == "inspect_prompt_targets":

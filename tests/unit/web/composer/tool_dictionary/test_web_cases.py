@@ -10,6 +10,7 @@ import pytest
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.owners import ToolId
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 from tests.unit.web.composer.tool_dictionary.web_cases import assert_web_meaning, run_web_case
@@ -24,8 +25,7 @@ def live() -> RegistrarSnapshot:
 @pytest.mark.parametrize(
     ("name", "case"),
     (
-        ("set_metadata", "rename"),
-        ("set_metadata", "extra"),
+        *(("set_metadata", case) for case in (*EDITS, *REFUSALS)),
         ("set_metadata", "root-repair"),
         ("inspect_prompt_targets", "multipart"),
         ("inspect_prompt_targets", "missing"),

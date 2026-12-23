@@ -1,6 +1,6 @@
 """Edits of single parts of the draft."""
 
-from tests.unit.web.composer.tool_dictionary.case_groups.base import COMMON, WEB, CaseGroup
+from tests.unit.web.composer.tool_dictionary.case_groups.base import CALLS, COMMON, WEB, CaseGroup
 
 GROUP = CaseGroup(
     tools=(
@@ -22,10 +22,32 @@ GROUP = CaseGroup(
     inputs={
         ("set_metadata", "rename"): '{"patch":{"name":"Dispatch"}}',
         ("set_metadata", "extra"): '{"patch":{"name":"Dispatch"},"extra":true}',
+        ("set_metadata", "repeat"): '{"patch":{"name":"Dispatch"}}',
+        ("set_metadata", "describe"): '{"patch":{"description":"Late orders"}}',
+        ("set_metadata", "clear"): '{"patch":{"description":""}}',
+        ("set_metadata", "empty"): '{"patch":{}}',
+        ("set_metadata", "array"): "[]",
+        ("set_metadata", "no-patch"): "{}",
+        ("set_metadata", "patch-text"): '{"patch":"Dispatch"}',
+        ("set_metadata", "patch-extra"): '{"patch":{"name":"Dispatch","title":"Orders"}}',
+        ("set_metadata", "number-name"): '{"patch":{"name":7}}',
+        ("set_metadata", "number-description"): '{"patch":{"description":7}}',
+        ("set_metadata", "blank-name"): '{"patch":{"name":"  "}}',
     },
     variants={
         ("set_metadata", "rename"): COMMON,
         ("set_metadata", "extra"): COMMON,
+        ("set_metadata", "repeat"): CALLS,
+        ("set_metadata", "describe"): CALLS,
+        ("set_metadata", "clear"): CALLS,
+        ("set_metadata", "empty"): CALLS,
+        ("set_metadata", "array"): CALLS,
+        ("set_metadata", "no-patch"): CALLS,
+        ("set_metadata", "patch-text"): CALLS,
+        ("set_metadata", "patch-extra"): CALLS,
+        ("set_metadata", "number-name"): CALLS,
+        ("set_metadata", "number-description"): CALLS,
+        ("set_metadata", "blank-name"): CALLS,
         ("set_metadata", "root-repair"): WEB,
         ("set_metadata", "approval-accept"): WEB,
         ("set_metadata", "approval-reject"): WEB,
