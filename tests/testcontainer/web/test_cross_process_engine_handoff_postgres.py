@@ -206,7 +206,16 @@ def _recover(db: LandscapeDB, base_path: str, binding: RunStartPermitBinding, pa
         recovery = RecoveryManager(db, CheckpointManager(db))
         point = recovery.get_resume_point(binding.run_id, graph)
         assert point is not None, recovery.can_resume(binding.run_id, graph)
-        result = orchestrator.resume(point, config, graph, settings=settings, payload_store=store, shutdown_event=threading.Event())
+        result = orchestrator.resume(
+            point,
+            config,
+            graph,
+            settings=settings,
+            payload_store=store,
+            shutdown_event=threading.Event(),
+            # The process that recovers here stands for the service that admitted the run.
+            resumed_by_admitting_service=True,
+        )
     else:
         result = orchestrator.run(
             config,

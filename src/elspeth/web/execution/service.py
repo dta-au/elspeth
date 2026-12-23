@@ -5231,6 +5231,7 @@ class ExecutionServiceImpl:
                         shutdown_event=shutdown_event,
                         pre_effect_guard=session_operation_lease.guard_external_effect,
                         check_coordination_latch=session_operation_lease.guard_external_effect,
+                        resumed_by_admitting_service=True,
                     )
                 else:
                     handed_to_engine = True
