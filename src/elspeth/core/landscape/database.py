@@ -1333,6 +1333,7 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("preflight_results", "ix_preflight_results_run"),
     ("token_outcomes", "ix_token_outcomes_terminal_unique"),
     ("token_work_items", "ix_token_work_items_claim_order"),
+    ("token_work_items", "ix_token_work_items_intake"),
     ("token_work_items", "ix_token_work_items_lease"),
     ("token_work_items", "ix_token_work_items_recovery"),
     ("token_work_items", "ix_token_work_items_pending_sink_token"),

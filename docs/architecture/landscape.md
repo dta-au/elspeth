@@ -291,6 +291,10 @@ Indexes:
 - `ix_token_work_items_claim_order` on `(run_id, status, ingest_sequence,
   step_index, created_at, work_item_id)` — both claims (`claim_ready` and
   `claim_pending_sink`) read their first item from it without a sort.
+- `ix_token_work_items_intake` partial on `(run_id, barrier_key,
+  ingest_sequence, work_item_id)` where `status='blocked'`,
+  `barrier_key IS NOT NULL` and `barrier_adopted_epoch IS NULL` — the
+  barrier holds an intake pass still has to adopt.
 - `ix_token_work_items_lease` on `(run_id, status, lease_expires_at)` —
   legacy lease-recovery index.
 - `ix_token_work_items_recovery` on `(run_id, status, lease_owner,
