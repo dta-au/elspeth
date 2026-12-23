@@ -49,8 +49,8 @@ class ToolOffer:
         """
         names: list[str] = []
         for tool in tools or ():
-            function = tool.get("function") if type(tool) is dict else None
-            name = function.get("name") if type(function) is dict else None
+            function = tool["function"] if type(tool) is dict and "function" in tool else None
+            name = function["name"] if type(function) is dict and "name" in function else None
             if type(name) is not str:
                 raise AuditIntegrityError("A sent tool list entry does not name its function")
             names.append(name)
