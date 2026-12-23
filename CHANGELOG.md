@@ -788,6 +788,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   came and exits with code 3. A cancelled web run is recorded as cancelled by
   the next recovery pass. What a stopped start had reserved does not affect
   the next one; the first purge after 10 minutes removes it.
+- A stop that ends a lock wait inside a row gives the row back to the queue. A
+  resume begins it again at once and does not record the stop as a failure of
+  the row's step.
 - Both ends of a PostgreSQL connection to the Landscape database notice after
   about a minute that the machine at the other end is gone. Keepalive values in
   the database URL win.

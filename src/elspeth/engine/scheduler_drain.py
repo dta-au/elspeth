@@ -37,6 +37,8 @@ import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
+from sqlalchemy.exc import OperationalError
+
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
@@ -60,6 +62,8 @@ from elspeth.contracts.scheduler import (
     TokenWorkStatus,
 )
 from elspeth.core.landscape.data_flow.serialization import restore_recorded_reason
+from elspeth.core.landscape.database import SQLiteBeginBusy
+from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.engine._error_hash import compute_error_hash
@@ -811,6 +815,15 @@ class SchedulerDrainCoordinator:
                     except UnstartedWorkInterrupted:
                         self._preserve_unstarted_claim(claimed)
                         return results
+                    except LockWaitStopped as stopped_exc:
+                        # As after an error in a row, only what the claim
+                        # committed stands, and a resume takes the row up at once.
+                        self._discard_claim_state(claimed)
+                        try:
+                            self._preserve_unstarted_claim(claimed, one_try=True)
+                        except (OperationalError, SQLiteBeginBusy):
+                            stopped_exc.add_note("the lock is still held; the claim of this row ends with its lease")
+                        raise
                     except Exception as processing_exc:
                         # As after a process death, only what the claim committed
                         # stands. A member's own loss committed with its outcome.
@@ -1017,13 +1030,16 @@ class SchedulerDrainCoordinator:
         if pending_items or self._scheduler.count_unquiesced_work(run_id=self._run_id) > 0:
             self._work_prevented.record()
 
-    def _preserve_unstarted_claim(self, claimed: TokenWorkItem) -> None:
+    def _preserve_unstarted_claim(self, claimed: TokenWorkItem, *, one_try: bool = False) -> None:
         """Keep an unstarted claim undecided for ordinary immediate resume.
 
         FAILED without a token outcome retains the payload and is requeued by
         resume. No plugin ran, so this writes neither a node failure nor a
         terminal outcome or group loss. The normal owner/member fence remains
         authoritative if cancellation races with eviction or lease loss.
+
+        A claim whose lock wait a stop ended goes back in the same way. Steps
+        may have run in it; the next claim numbers its attempts above theirs.
         """
         if self._pending_group_losses:
             raise OrchestrationInvariantError("An unstarted scheduler claim cannot carry staged group losses")
@@ -1033,6 +1049,7 @@ class SchedulerDrainCoordinator:
                 expected_lease_owner=self._claimed_scheduler_lease_owner(claimed),
                 group_losses=(),
                 member_token=self._member_token,
+                one_try=one_try,
             )
         except SchedulerLeaseLostError as exc:
             # A verified rotation already left the replacement READY.

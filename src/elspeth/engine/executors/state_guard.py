@@ -38,6 +38,7 @@ from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.operations import _render_exception
 
@@ -129,7 +130,7 @@ class NodeStateGuard:
     completed it before an exception triggers ``__exit__``, auto-completes the
     state as FAILED with the exception details and the caller-supplied guarded
     scope. A refusal of run authority, item ownership or deadline completion
-    leaves the attempt OPEN.
+    leaves the attempt OPEN, and so does a stop that ended a lock wait.
 
     Usage::
 
@@ -225,10 +226,19 @@ class NodeStateGuard:
 
         if isinstance(
             exc_val,
-            (RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError, RunWorkerEvictedError, LeaseDeadlineExpiredError),
+            (
+                RunLeadershipLostError,
+                RunMembershipLostError,
+                SchedulerLeaseLostError,
+                RunWorkerEvictedError,
+                LeaseDeadlineExpiredError,
+                LockWaitStopped,
+            ),
         ):
             # The repository refused before mutation. Preserve that verdict;
             # a second write would use lost authority or mask the first refusal.
+            # A stopped lock wait says nothing about the row, and a second
+            # write would ask for the lock that was just not given.
             return
 
         if self._completed:

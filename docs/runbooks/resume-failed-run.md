@@ -386,6 +386,10 @@ The web service records a run that was cancelled during its start at its next
 recovery pass. A stopped start can leave a reservation of stored payloads. It
 does not affect the next start. The first purge after 10 minutes removes it.
 
+A row whose lock wait you stopped goes back to the queue, and a resume begins
+it again at once. If the lock is still held at that moment, or if the row's
+decision was being written, the resume can wait up to 5 minutes for that row.
+
 On PostgreSQL the lock of a holder whose machine has
 disappeared is released after about 60 seconds, because both ends probe a
 silent connection (30 seconds idle, then 3 probes 10 seconds apart; the

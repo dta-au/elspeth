@@ -849,6 +849,7 @@ def fenced_member_transaction(
     *,
     member_token: WorkerMembershipToken,
     verb: str,
+    one_try: bool = False,
 ) -> Iterator[Connection]:
     """One membership-fenced ``BEGIN IMMEDIATE`` transaction, refusal-evented.
 
@@ -865,11 +866,16 @@ def fenced_member_transaction(
     and, in wave 2, the claim/enqueue verbs; item-scoped writes additionally
     keep their item-lease CAS (``expected_lease_owner``) as the payload's own
     WHERE — D4's third fence.
+
+    ``one_try`` asks once for a held lock, for some seconds. It is for a write
+    at a stop, which the stop does not depend on.
     """
     if not isinstance(member_token, WorkerMembershipToken):
         raise TypeError("membership fencing requires a WorkerMembershipToken")
     try:
-        with begin_write(engine) as conn:
+        with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine) if one_try else None) as conn:
+            if one_try:
+                bound_server_waits(conn)
             verify_membership_fence(conn, member_token=member_token, verb=verb)
             yield conn
     except RunMembershipLostError:

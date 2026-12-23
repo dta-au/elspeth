@@ -235,6 +235,7 @@ class SchedulerDispositionRepository:
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
         follower_result: FollowerResultFact | None = None,
+        one_try: bool = False,
     ) -> TokenWorkItem:
         """Mark a leased work item failed after retries are exhausted.
 
@@ -253,6 +254,7 @@ class SchedulerDispositionRepository:
             member_token=member_token,
             group_losses=group_losses,
             image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
+            one_try=one_try,
         )
 
     def mark_failed_with_ready_children(
@@ -793,6 +795,7 @@ class SchedulerDispositionRepository:
         group_losses: tuple[GroupLossSpec, ...] = (),
         member_token: WorkerMembershipToken,
         require_complete_pending_sink_bundle: bool = False,
+        one_try: bool = False,
     ) -> TokenWorkItem:
         if expected_lease_owner != member_token.worker_id:
             raise ValueError("disposition lease owner must match membership token")
@@ -800,7 +803,7 @@ class SchedulerDispositionRepository:
             prepared = None
             if isinstance(image, BlockedImage | PendingSinkImage):
                 _, prepared = self._prepare_claim(member_token, work_item_id, image)
-            with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition") as conn:
+            with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition", one_try=one_try) as conn:
                 if prepared is not None:
                     # Publish while the item authority still owns the lease. A
                     # failed disposition CAS or readback rolls this back too.
