@@ -96,6 +96,9 @@ _SAGA_POLL_SECONDS = 1.0
 # The engine's default scheduler item lease (300 s) plus slack.
 _ITEM_LEASE_DEADLINE = 360.0
 _MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
+_ENDED_IN_AUDIT_MESSAGE = (
+    "This run was interrupted and then ended, and it cannot continue; run it again. What it has already written is kept."
+)
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
 _PLUGINS_CHANGED_MESSAGE = (
     "The plugins or rules of this server are not the ones that this run began with, and the run cannot continue; run it "
@@ -668,8 +671,8 @@ def test_prepared_admission_ends_after_a_change_and_frees_slot(
 
 
 @pytest.mark.parametrize("sealed", [True, False], ids=["sealed", "mid-read"])
-def test_abandoned_run_after_upgrade_keeps_base_outcome(harness: _Harness, sealed: bool) -> None:
-    """A run already abandoned in Landscape (the operator's ``elspeth abandon``) keeps base's plain cancel after an upgrade, whether or not its input was sealed."""
+def test_abandoned_run_after_upgrade_ends_with_the_neutral_message(harness: _Harness, sealed: bool) -> None:
+    """A run already abandoned in Landscape (the operator's ``elspeth abandon``) ends with the neutral message after an upgrade, whether or not its input was sealed."""
     session_id, run_id = _start_in_flight(harness, sealed=sealed, hard=True)
     with LandscapeDB.from_url(harness.databases.landscape_runtime_url, create_tables=False) as db:
         # The killed writer may have claimed a payload without sealing it.
@@ -679,10 +682,15 @@ def test_abandoned_run_after_upgrade_keeps_base_outcome(harness: _Harness, seale
     assert harness.run(run_id).status == "running"
     _process, pipe = _successor(harness, changed=True)
     row = harness.wait_for_saga(run_id, "terminal")
-    assert (row.status, row.cancellation_source, row.recovery_required_reason, row.error) == ("cancelled", None, None, None)
+    assert (row.status, row.cancellation_source, row.recovery_required_reason, row.error) == (
+        "cancelled",
+        "reconciler",
+        "unknown",
+        _ENDED_IN_AUDIT_MESSAGE,
+    )
     assert harness.abandon_count(run_id) == 1
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] is None
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _ENDED_IN_AUDIT_MESSAGE
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
 
