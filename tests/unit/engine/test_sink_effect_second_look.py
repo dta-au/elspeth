@@ -274,14 +274,14 @@ payload_store:
         run_id = _die(root, settings, SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
         assert rows() == written
         ledger.drop(target)
-        assert "refusing to commit" in resume()
+        assert "reconciliation is UNKNOWN" in resume()
         assert _attempts(root)[-1] == ("reconcile", "returned")
         ledger.create(target)
 
         again = resume()
 
         assert rows() == written
-        assert "refusing to commit" in again
+        assert "reconciliation is UNKNOWN" in again
         with target.connect() as conn:
             assert conn.execute(select(func.count()).select_from(ledger)).scalar_one() == 0
     finally:
