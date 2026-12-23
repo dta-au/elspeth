@@ -47,6 +47,15 @@ class PayloadAuthorityError(PayloadLedgerError):
     """The supplied identity cannot act for this holder generation."""
 
 
+class RunTakenOverError(PayloadAuthorityError):
+    """A member's run has a new leader. The message is the text the operator reads."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Another process has taken over this run. This worker stopped; its open rows are processed by the other one. Nothing is lost."
+        )
+
+
 def _validate_id(value: str, limit: int) -> None:
     if type(value) is not str or not 1 <= len(value) <= limit or "\x00" in value:
         raise PayloadAuthorityError("Invalid payload holder identifier")

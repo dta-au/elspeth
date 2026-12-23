@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from itertools import count
 from typing import Any, Final, cast
 
 from sqlalchemy import ColumnElement, Row, bindparam, func, select
@@ -135,6 +136,7 @@ def _plan_json(plan: SinkEffectPlan) -> str:
 
 
 def _attempt_id(request: SinkEffectAttemptRequest, *, ordinal: int) -> str:
+    """The id of attempt number ``ordinal`` of this request, counted from 0 for each request."""
     return stable_hash(
         {
             "action": request.action.value,
@@ -146,6 +148,28 @@ def _attempt_id(request: SinkEffectAttemptRequest, *, ordinal: int) -> str:
             "schema": "sink-effect-attempt-v1",
         }
     )
+
+
+def _open_or_next_attempt_on(conn: Connection, request: SinkEffectAttemptRequest) -> tuple[str, Row[Any] | None]:
+    """The attempt of ``request`` that is still open with its id, or the id of its next one.
+
+    The caller holds the effect's row lock. An attempt is added only when none
+    of its request is open, and none is deleted, so the numbers have no gap and
+    the open one is the last. Each number is one lookup by primary key. The
+    generation is part of the request, so the lookups do not grow with the
+    attempts of other members or earlier generations.
+    """
+    for ordinal in count():
+        attempt_id = _attempt_id(request, ordinal=ordinal)
+        row = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).fetchone()
+        if row is None:
+            return attempt_id, None
+        stored = (row.effect_id, row.member_ordinal, row.generation, row.action, row.request_hash)
+        if stored != (request.effect_id, request.member_ordinal, request.generation, request.action.value, request.request_hash):
+            raise LandscapeRecordError(f"sink effect attempt {attempt_id} is stored for another request than its id names")
+        if row.state == SinkEffectAttemptState.INTENT.value:
+            return attempt_id, row
+    raise AssertionError("unreachable: the numbers do not end")
 
 
 # The exact refusal type names a RESULT_REFUSED attempt may record: the two
@@ -768,34 +792,11 @@ class SinkEffectLifecycle:
                 if member is None:
                     raise LandscapeRecordError("sink effect attempt references a missing member")
             operation = self._lock_operation(conn, request.effect_id)
-            member_predicate = (
-                sink_effect_attempts_table.c.member_ordinal.is_(None)
-                if request.member_ordinal is None
-                else sink_effect_attempts_table.c.member_ordinal == request.member_ordinal
-            )
-            existing_intent = conn.execute(
-                select(sink_effect_attempts_table).where(
-                    sink_effect_attempts_table.c.effect_id == request.effect_id,
-                    member_predicate,
-                    sink_effect_attempts_table.c.generation == request.generation,
-                    sink_effect_attempts_table.c.action == request.action.value,
-                    sink_effect_attempts_table.c.request_hash == request.request_hash,
-                    sink_effect_attempts_table.c.state == SinkEffectAttemptState.INTENT.value,
-                )
-            ).fetchone()
+            attempt_id, existing_intent = _open_or_next_attempt_on(conn, request)
             if existing_intent is not None:
                 if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
                     require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
                 return self._attempt_loader.load(existing_intent)
-            ordinal = int(
-                conn.scalar(
-                    select(func.count())
-                    .select_from(sink_effect_attempts_table)
-                    .where(sink_effect_attempts_table.c.effect_id == request.effect_id)
-                )
-                or 0
-            )
-            attempt_id = _attempt_id(request, ordinal=ordinal)
             timestamp = now()
             conn.execute(
                 sink_effect_attempts_table.insert().values(

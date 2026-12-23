@@ -4187,6 +4187,20 @@ class RowProcessor:
             caller_owner=self._scheduler_lease_owner,
         )
 
+    def seconds_until_open_write_rows_are_free(self) -> float | None:
+        """Time left on another worker's last lease of a row of an unfinished output write, or None."""
+        return self._scheduler.reads.seconds_until_open_write_rows_are_free(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
+
+    def peers_that_left_failed_work(self) -> Mapping[str, bool]:
+        """Other workers behind a failed row that still owes work, each with whether it has left the run."""
+        return self._scheduler.reads.peers_that_left_failed_work(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
+
+    def requeue_rows_of_departed_workers(self) -> int:
+        """Return to READY the rows that other workers failed without an outcome before they left the run."""
+        return self._scheduler.leases.requeue_undecided_failed_work(
+            coordination_token=self._require_coordination_token(), of_departed_workers=True
+        )
+
     def reap_expired_peer_leases(self) -> int:
         """Drive lease maintenance once so dead peers are actively reaped.
 
@@ -5363,6 +5377,7 @@ class RowProcessor:
             unsettled_group_losses=unsettled_group_losses,
             pending_empty_groups=pending_empty_groups,
             parked_group_failures=self._barrier_intake.count_parked_group_failures(),
+            workers_that_left_failed_rows=len(self.peers_that_left_failed_work()),
         )
 
     def run_barrier_intake(self, ctx: PluginContext) -> list[RowResult]:

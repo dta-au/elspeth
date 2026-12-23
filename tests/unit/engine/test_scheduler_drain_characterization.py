@@ -42,6 +42,7 @@ leave delegates behind.
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -73,6 +74,7 @@ from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import CollectorName, NodeID, RowUnionName
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+from elspeth.core.landscape.scheduler.read_model import SchedulerReadModel
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     run_coordination_events_table,
@@ -224,6 +226,10 @@ class _RecordingScheduler:
 
     def count_blocked_barrier_items(self, *, run_id: str) -> int:
         return self._inner.count_blocked_barrier_items(run_id=run_id)
+
+    @property
+    def reads(self) -> SchedulerReadModel:
+        return self._inner.reads
 
     def list_unadopted_group_losses(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.list_unadopted_group_losses(*args, **kwargs)
@@ -608,6 +614,7 @@ def test_recovery_repairs_waiting_sink_rows_once_whatever_their_number(waiting: 
     results = processor.drain_scheduled_work(_ctx(setup))
 
     assert [result.token.token_id for result in results] == [token.token_id for token in parked]
+    # The last claim finds nothing, and the last sweep frees nothing, so no claim follows it.
     assert len(spy.calls_for("claim_pending_sink")) == waiting + 1
     assert len(spy.calls_for("terminalize_pending_sinks_with_terminal_outcomes")) == 1
 
@@ -763,6 +770,76 @@ def test_recovery_notices_a_lost_leadership_at_the_next_claim() -> None:
     assert len(results) == 1
     assert len(spy.calls_for("claim_pending_sink")) == 2
     assert len(spy.calls_for("recover_expired_leases")) == 1
+
+
+def _end_leases_after_claim(
+    setup: RecorderSetup, spy: _RecordingScheduler, number: int, *owners: str, then: Callable[[], None] = lambda: None
+) -> Any:
+    """A claim verb that ends every lease of ``owners`` once ``number`` rows are claimed, and their membership if not the leader's."""
+    claim, claimed_ids = spy.claim_pending_sink, []
+
+    def claim_then_end(**kwargs: Any) -> Any:
+        claimed = claim(**kwargs)
+        claimed_ids.append(claimed)
+        if len(claimed_ids) == number:
+            long_ago = datetime.now(UTC) - timedelta(days=1)
+            items, workers = token_work_items_table.c, run_workers_table.c
+            with setup.db.engine.begin() as conn:
+                ended = conn.execute(
+                    update(token_work_items_table)
+                    .where(items.status == TokenWorkStatus.LEASED.value, items.lease_owner.in_(owners))
+                    .values(lease_expires_at=long_ago)
+                )
+                assert ended.rowcount
+                conn.execute(
+                    update(run_workers_table)
+                    .where(workers.worker_id.in_(owners), workers.worker_id != LEADER_OWNER)
+                    .values(heartbeat_expires_at=long_ago)
+                )
+            then()
+        return claimed
+
+    return patch.object(spy, "claim_pending_sink", new=claim_then_end)
+
+
+@pytest.mark.parametrize("dead_worker", ["a-dead-worker", "z-dead-worker"], ids=["name-below-the-leader", "name-above-the-leader"])
+def test_recovery_finds_a_row_whose_worker_dies_between_two_sweeps(dead_worker: str) -> None:
+    assert sorted(["a-dead-worker", LEADER_OWNER, "z-dead-worker"]) == ["a-dead-worker", LEADER_OWNER, "z-dead-worker"]
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    _register_worker(setup, dead_worker)
+    parked = [_park_pending_sink(setup, spy, clock, sequence=i) for i in range(4)]
+    held_id, held = parked[1]
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.work_item_id == held_id)
+            .values(status=TokenWorkStatus.LEASED.value, lease_owner=dead_worker, lease_expires_at=datetime.now(UTC) + timedelta(hours=1))
+        )
+
+    results: list[RowResult] = []
+    with _end_leases_after_claim(setup, spy, 1, dead_worker):
+        processor._scheduler_drain._drain_preexisting_pending_sinks(results)
+
+    others = [token.token_id for work_item_id, token in parked if work_item_id != held_id]
+    assert [result.token.token_id for result in results] == [*others, held.token_id]
+
+
+def test_recovery_claims_a_row_once_when_its_own_lease_ends_during_the_drain() -> None:
+    """The rows stay with this worker until it writes them, however long the drain takes."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    parked = [_park_pending_sink(setup, spy, clock, sequence=i) for i in range(8)]
+    spy.calls.clear()
+
+    # The next sweep is due at once, so it meets the ended leases while rows still wait.
+    with _end_leases_after_claim(setup, spy, 5, LEADER_OWNER, then=lambda: clock.advance(PENDING_SINK_SWEEP_SECONDS)):
+        results = processor.drain_scheduled_work(_ctx(setup))
+
+    assert len(spy.calls_for("recover_expired_leases")) >= 3
+    assert [result.token.token_id for result in results] == [token.token_id for _work_item_id, token in parked]
+    held = (TokenWorkStatus.LEASED.value, LEADER_OWNER)
+    assert {tuple(_row_status(setup, work_item_id)) for work_item_id, _token in parked} == {held}
 
 
 def test_eof_claims_all_ready_continuations_without_recovering_pending_sinks() -> None:

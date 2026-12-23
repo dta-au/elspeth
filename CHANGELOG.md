@@ -749,6 +749,16 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
+- `elspeth resume` right after a run or a resume ended, by an error, a stop or a kill, takes back every row that the
+  ended process held. It could end with "Cannot complete run" while those rows were still reserved for up to five
+  minutes.
+- When a worker that joined with `elspeth join` stops on an error in a row, the run goes on. Once that worker has left,
+  the first worker processes the row again. The run ends with the error only if the row fails there too. Before, the
+  run failed and had to be resumed.
+- A follower whose run was taken over by `elspeth resume` says so in one sentence.
+- A run that waits for an output write which another worker began now says so once, with the longest time it can take.
+- Resuming a run with thousands of rows that wait for an output, and retrying a large output write, no longer takes
+  time that grows with the square of the rows.
 - An output that receives rows directly and as the `on_write_failure` output of
   another now holds all of them in one file, in every mode. A CSV output adds
   the columns of the diverted rows at the right.

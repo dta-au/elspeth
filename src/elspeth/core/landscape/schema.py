@@ -3002,7 +3002,7 @@ def pending_sink_bundle_clause() -> ColumnElement[bool]:
 
 
 def failed_work_finished_clause() -> ColumnElement[bool]:
-    """EXISTS: a FAILED work item's token carries an outcome that leaves its claim nothing to do.
+    """A FAILED work item's token carries an outcome that leaves its claim nothing to do.
 
     A completed outcome is that, except a fork or expansion parent's. The
     parent's outcome commits with its children, and the claim's close, which
@@ -3012,16 +3012,23 @@ def failed_work_finished_clause() -> ColumnElement[bool]:
     Correlated to ``token_work_items`` (a SELECT over it or an UPDATE of it).
     The one rule for the payload purge of ``mark_failed`` and, through
     ``undecided_failed_work_clause``, for resume's return to READY.
+
+    A lookup of one value (a token has at most one completed outcome), not
+    EXISTS. PostgreSQL turns NOT EXISTS into a join, and on tables without
+    statistics that join compares every item with the outcomes of the whole
+    run. The lookup names the token alone, and both tables' foreign keys tie a
+    token to its one run. Naming the run as well would let PostgreSQL read each
+    outcome through the index on ``run_id``, which again visits the whole run.
     """
     return (
         select(token_outcomes_table.c.outcome_id)
-        .where(token_outcomes_table.c.run_id == token_work_items_table.c.run_id)
         .where(token_outcomes_table.c.token_id == token_work_items_table.c.token_id)
         .where(token_outcomes_table.c.completed == 1)
         # One bound value per path, not an IN list: SQLAlchemy cannot expand a
         # list in the executemany that rotates several items at once.
         .where(and_(*(token_outcomes_table.c.path != path for path in sorted(path.value for _outcome, path in CHILDREN_OWED_PAIRS))))
-        .exists()
+        .scalar_subquery()
+        .is_not(None)
     )
 
 

@@ -879,7 +879,11 @@ _EXPECTED_DML_COUNT = 270
 # against the base tree: 257 -> 259, no departures, write set unchanged. With the six inserts
 # of the inline payload registration the merged tree has 265, and with the four writes of the
 # renewals and the staged header 269.
-_EXPECTED_DML_INVENTORY_SHA256 = "0f2ab727537028bd9b8c7b82fc6feabe02b69f46f0ea97945361f51591852044"
+# The two updates of _rotate_expired_leases also select the leases of workers that left the
+# run: e006f5b064d47181 -> 35a174e55735acd0 and 87268f6f28666f67 -> a7e41074dc7134cd. Same
+# leader fence. Measured by the gate's scanner against the base tree: two moved, 263 remain,
+# write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "6cc3c9deb1f4e7521a05ec365663d2242f49d2e5447d39402c2dd8e23ea9b256"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1334,7 +1338,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 274
 # require_leader_fence_on, which calls verify_and_extend_leader_fence unless fenced_leader_transaction
 # holds it: 81ddac04… -> 29cfb50f…, 258 -> 259. Measured by scripts/fencing_inventory.py against an
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "59ead600bead6cccc6f4e32a1851c564aaee478e713a4135990fadcdcacd038e"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "cd8c39d61c11acf5dc3e039e0d0bd40dc4d44e68e3fa20f2cd348f145974d20d"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -11099,9 +11103,9 @@ _reserve_SINK_OWNER_DIGESTS = {
     "SinkEffectReservation": "a76c00a26b80e5cf1ca3865fc994016b8b99c94ec65578e30017eaeae0877fcd",
     # Reviewed: a member write that was provably refused is looked up as if it had not been tried. The coordinator
     # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
-    # already recorded can also name the cause "not sent".
+    # already recorded can also name the cause "not sent". The wait for a held write logs one line when it starts.
     # It takes the descriptor of an earlier effect from published_before.
-    "SinkEffectCoordinator": "ab9369479a58cb175834f4bc41a14664818dcc5518b0f2da19f7a5c9deb7d2d5",
+    "SinkEffectCoordinator": "c7de79e04c5866ade0342b94f4afb00d4419b9bef77c19fe8f08cf320fe5a9b7",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -19717,7 +19721,8 @@ _PAYLOAD_CONTRACTS = {
     # 89b40a53… -> the value below: two string constants, PAYLOAD_REMOVAL_STOPPED and PAYLOAD_REMOVAL_UNRESOLVED,
     # the texts a run ends with when it waited for a removal that nobody works on, and PayloadUnderRemovalError,
     # a PayloadAttemptError that adds no field and no check. No other class, field or check changed.
-    "src/elspeth/contracts/payload_identity.py": "9eb7e757ad456d95fda3561faa13297f0def0039b40963516899b943e62bcc6e",
+    # Then RunTakenOverError, a PayloadAuthorityError with a fixed text. Nothing else changed.
+    "src/elspeth/contracts/payload_identity.py": "bdc3f912aa4dd42743e293217294ce5950282c8aa51dc578a813591f5f988a1e",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
     # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
     # shipped lock, statement, idle and operation limits are longer. No field that names
@@ -19736,7 +19741,9 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # Exact active-owner promotion (or fully retired, cancelled staging),
     # verified publication seals, and same-seat prior-epoch invalidation.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "fa716c3562b075ea3431b730eb5d245b4de72cf4aa3c2986cc53bd180afd8a19",
-    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "1917bad68dd8cbc5c4673f2f5cf159211f593b457a4f10f658d6b47d9f4e6066",
+    # A member that is refused reads whether its run has a later leader, and the refusal then says so. The refused
+    # cases are the same.
+    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "6a25576cbe0df4c8f19500eb6e0ecee71f66ee49837677e80f2b8f8250082bff",
     f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "aebe646e7597a5549cf7ffc800515dbba5965340ac1f100dfbb32ed6aee382d4",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }

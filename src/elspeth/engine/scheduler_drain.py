@@ -1050,6 +1050,9 @@ class SchedulerDrainCoordinator:
         and one was claimed since the last sweep. So a prior worker's sink-bound
         lease that expires up to the last claim is recovered as PENDING_SINK and
         picked up in the same drain pass, whatever ends the run afterwards.
+        A sweep visits every expired lease of this worker, and in a pass longer
+        than a lease those are most of the rows it has claimed, so a sweep per
+        claim would cost the square of their number.
         Every claim checks this worker's leadership itself.
         Any number of stranded pending sinks is recovered. The
         progress guard ends the loop only if the number left does not go down,

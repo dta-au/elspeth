@@ -41,6 +41,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     record_coordination_event,
     record_coordination_events,
 )
+from elspeth.core.landscape.scheduler.ended_leases import failed_by_departed_worker_clause, held_by_departed_clause, read_departed_holders
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.fencing import (
     fenced_write,
@@ -553,15 +554,23 @@ class SchedulerLeaseRepository:
         grace_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
         stall_budget_seconds: float = DEFAULT_ITEM_STALL_BUDGET_SECONDS,
     ) -> int:
-        """Return expired LEASED work to READY under current leader authority.
+        """Return LEASED work whose lease has ended to READY under current leader authority.
 
         ``coordination_token`` (ADR-030 §C.4 row 8): the repair sweep is a
         LEADER verb — the verify-and-extend epoch fence runs as the first
         statement of the transaction so a deposed leader cannot rotate
         attempts under the new one.
 
-        **Liveness-aware reap (slice 4, §A.5/§C.1):** An expired item lease is
-        reapable ONLY under one of two conditions:
+        **A holder that left the run:** a lease also ends when its holder's
+        ``run_workers`` row is ``departed`` or ``evicted``, whatever time is
+        left on it (``ended_leases.read_departed_holders``). A leader that ends
+        with an error departs with its seat, and a resume that takes the seat
+        of a dead leader evicts it, so the next leader's first sweep returns
+        every row that leader held, never a part of them.
+
+        **Liveness-aware reap (slice 4, §A.5/§C.1):** While its holder has not
+        left the run, an expired item lease is reapable ONLY under one of two
+        conditions:
 
         1. ``owner_registry_dead`` — the ``run_workers`` row for the lease
            owner is ABSENT, has status IN ('evicted','departed'), or has
@@ -643,7 +652,7 @@ class SchedulerLeaseRepository:
         #    the per-row UPDATE, a peer reaper may have already returned the
         #    row to PENDING_SINK and a peer claimant may have leased it
         #    again with a fresh ``lease_expires_at``. Without the
-        #    ``lease_expires_at < database_now`` predicate on the UPDATE, the caller
+        #    condition that the lease has ended on the UPDATE, the caller
         #    would clobber the peer's live lease. The READY-recovery branch
         #    is incidentally protected by ``work_item_id`` rotation at the
         #    next-attempt bump, but symmetry costs nothing and survives the
@@ -678,13 +687,15 @@ class SchedulerLeaseRepository:
         # Discovery only bounds this sweep's candidates. Rows that expire
         # after discovery are left to the next sweep. Owner liveness is not
         # filtered here: it may expire while this transaction waits for locks.
+        # A holder that left the run is known once and for good.
+        departed_holders = read_departed_holders(conn, run_id=run_id)
         discovery_now = read_landscape_decision_time(conn)
         candidates = (
             conn.execute(
                 select(token_work_items_table.c.work_item_id, token_work_items_table.c.lease_owner)
                 .where(token_work_items_table.c.run_id == run_id)
                 .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-                .where(token_work_items_table.c.lease_expires_at < discovery_now)
+                .where(or_(token_work_items_table.c.lease_expires_at < discovery_now, held_by_departed_clause(departed_holders)))
                 .where(lease_owner_not_caller)
             )
             .mappings()
@@ -750,7 +761,7 @@ class SchedulerLeaseRepository:
                     .where(token_work_items_table.c.work_item_id.in_(chunk))
                     .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                     .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-                    .where(token_work_items_table.c.lease_expires_at < database_now)
+                    .where(or_(token_work_items_table.c.lease_expires_at < database_now, held_by_departed_clause(departed_holders)))
                     .where(lease_owner_not_caller)
                     .where(reap_eligible)
                 )
@@ -784,8 +795,8 @@ class SchedulerLeaseRepository:
         # The two item kinds rotate in two statements, each binding a count
         # that does not grow with a sink write. A sink-redrive item keeps its
         # identity and attempt, so its UPDATE needs no per-item value: it
-        # re-selects by the discovery predicates (lease_expires_at <
-        # discovery_now bounds the sweep to the discovered candidates, and the
+        # re-selects by the discovery predicates (the leases that had ended at
+        # discovery_now bound the sweep to the discovered candidates, and the
         # owner set is worker-sized) and RETURNING names exactly the rows it
         # changed; a lost owner can hold a whole sink write's items, so no
         # per-item list is bound. A transform item takes a fresh identity per
@@ -796,7 +807,6 @@ class SchedulerLeaseRepository:
         rotation_filters = (
             token_work_items_table.c.run_id == coordination_token.run_id,
             token_work_items_table.c.status == TokenWorkStatus.LEASED.value,
-            token_work_items_table.c.lease_expires_at < database_now,
             lease_owner_not_caller,
             reap_eligible,
         )
@@ -806,7 +816,7 @@ class SchedulerLeaseRepository:
             conn.execute(
                 update(token_work_items_table)
                 .where(*rotation_filters)
-                .where(token_work_items_table.c.lease_expires_at < discovery_now)
+                .where(or_(token_work_items_table.c.lease_expires_at < discovery_now, held_by_departed_clause(departed_holders)))
                 .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                 .where(sink_redrive_shaped)
                 .where(complete_pending_sink_bundle)
@@ -832,6 +842,12 @@ class SchedulerLeaseRepository:
                 update(token_work_items_table)
                 .where(*rotation_filters)
                 .where(token_work_items_table.c.work_item_id == bindparam("b_prior_work_item_id"))
+                .where(
+                    or_(
+                        token_work_items_table.c.lease_expires_at < database_now,
+                        token_work_items_table.c.lease_owner == bindparam("b_departed_holder"),
+                    )
+                )
                 .where(~sink_redrive_shaped)
                 .values(
                     work_item_id=bindparam("b_next_work_item_id"),
@@ -842,8 +858,14 @@ class SchedulerLeaseRepository:
                     updated_at=database_now,
                 ),
                 [
-                    {"b_prior_work_item_id": prior_id, "b_next_work_item_id": next_ids[prior_id], "b_next_attempt": next_attempts[prior_id]}
-                    for prior_id in transform_ids
+                    {
+                        "b_prior_work_item_id": row["work_item_id"],
+                        "b_departed_holder": row["lease_owner"] if row["lease_owner"] in departed_holders else None,
+                        "b_next_work_item_id": next_ids[row["work_item_id"]],
+                        "b_next_attempt": next_attempts[row["work_item_id"]],
+                    }
+                    for row in expired
+                    if not row["_sink_redrive_shaped"]
                 ],
             ).rowcount
             transform_changed = frozenset(
@@ -943,16 +965,22 @@ class SchedulerLeaseRepository:
         )
         return len(changed_ids)
 
-    def requeue_undecided_failed_work(self, *, coordination_token: CoordinationToken) -> int:
-        """Return every FAILED item that still owes work to READY (resume only).
+    def requeue_undecided_failed_work(self, *, coordination_token: CoordinationToken, of_departed_workers: bool = False) -> int:
+        """Return the FAILED items that still owe work to READY.
 
         A claim that raises out of its traversal is marked FAILED by the
         drain's exception arm and the worker exits; nothing decides the row,
         or its fork or expansion committed and the children have no work items.
-        The live drain keeps that disposition. Resume is the operator's "cause
-        fixed, continue" step, so it re-drives these rows exactly as it
-        re-drives a hard-killed worker's expired lease: crash timing must not
-        change a row's outcome. The re-drive is at-least-once, the takeover
+        The drain that failed the item keeps that disposition. Two callers undo
+        it. Resume is the operator's "cause fixed, continue" step and returns
+        every such item when it starts. At the end of its input, the leader of
+        a run or a resume returns those that a worker left behind when it left
+        the run (``of_departed_workers``): that worker may have ended for a
+        reason of its own, such as a new leader, and a healthy run must not end
+        in an error for it. A row that fails again fails in the leader, which
+        then ends with the row's own error. Both re-drive these rows exactly as
+        a hard-killed worker's expired lease: crash timing must not change a
+        row's outcome. The re-drive is at-least-once, the takeover
         contract ADR-030 already states: an external effect the crashed
         attempt made may be replayed. A FAILED item whose token's outcome
         finished it (``failed_work_finished_clause``) is never touched.
@@ -970,6 +998,9 @@ class SchedulerLeaseRepository:
         """
         require_coordination_token(coordination_token, verb="requeue_undecided_failed_work")
         run_id = coordination_token.run_id
+        owed = undecided_failed_work_clause()
+        if of_departed_workers:
+            owed = and_(owed, failed_by_departed_worker_clause())
         with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work"):
             prepared = self._payloads.prepare_rotations(run_id=run_id)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work") as conn:
@@ -977,7 +1008,7 @@ class SchedulerLeaseRepository:
                 conn.execute(
                     select(token_work_items_table)
                     .where(token_work_items_table.c.run_id == run_id)
-                    .where(undecided_failed_work_clause())
+                    .where(owed)
                     .order_by(
                         token_work_items_table.c.ingest_sequence,
                         token_work_items_table.c.step_index,
@@ -995,7 +1026,7 @@ class SchedulerLeaseRepository:
             )
             if purged:
                 raise AuditIntegrityError(
-                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {purged!r} still "
+                    f"FAILED scheduler work of run {run_id!r} cannot be processed again: token(s) {purged!r} still "
                     "owe work but their row payload was purged. A FAILED item keeps its payload until its "
                     "token's outcome finishes it."
                 )
@@ -1018,7 +1049,7 @@ class SchedulerLeaseRepository:
             )
             if lost:
                 raise AuditIntegrityError(
-                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {lost!r} still "
+                    f"FAILED scheduler work of run {run_id!r} cannot be processed again: token(s) {lost!r} still "
                     "owe work but a group-loss record already names them."
                 )
             database_now = read_landscape_decision_time(conn)
@@ -1088,11 +1119,12 @@ class SchedulerLeaseRepository:
         products with no item of their own while their producer is still open
         work, and re-driving it reconciles the committed products
         (``_reconcile_*_replay``) and emits their items. A parent whose item
-        is PENDING_SINK, TERMINAL or FAILED has finished processing, so it
-        covers nothing. One level suffices: no product is processed before it
+        is PENDING_SINK, TERMINAL or decided FAILED has finished processing,
+        so it covers nothing. One level suffices: no product is processed before it
         holds an item of its own. Run
         under the resuming leader's seat after ``requeue_undecided_failed_work``
-        (a FAILED item left after it belongs to a decided token) and after the
+        (an undecided FAILED item left after it was failed by a joined worker
+        since then, and the end of the input returns it) and after the
         barrier-journal restore (which mints the work of committed barrier
         residuals), before anything is re-driven or written to a sink.
 
@@ -1123,13 +1155,16 @@ class SchedulerLeaseRepository:
             .where(token_work_items_table.c.run_id == tokens.c.run_id)
             .where(token_work_items_table.c.token_id == tokens.c.token_id)
             .where(
-                token_work_items_table.c.status.in_(
-                    (
-                        TokenWorkStatus.READY.value,
-                        TokenWorkStatus.LEASED.value,
-                        TokenWorkStatus.BLOCKED.value,
-                        TokenWorkStatus.PENDING_SINK.value,
-                    )
+                or_(
+                    token_work_items_table.c.status.in_(
+                        (
+                            TokenWorkStatus.READY.value,
+                            TokenWorkStatus.LEASED.value,
+                            TokenWorkStatus.BLOCKED.value,
+                            TokenWorkStatus.PENDING_SINK.value,
+                        )
+                    ),
+                    undecided_failed_work_clause(),
                 )
             )
             .exists()
@@ -1143,12 +1178,15 @@ class SchedulerLeaseRepository:
                 .where(token_work_items_table.c.run_id == token_parents_table.c.run_id)
                 .where(token_work_items_table.c.token_id == token_parents_table.c.parent_token_id)
                 .where(
-                    token_work_items_table.c.status.in_(
-                        (
-                            TokenWorkStatus.READY.value,
-                            TokenWorkStatus.LEASED.value,
-                            TokenWorkStatus.BLOCKED.value,
-                        )
+                    or_(
+                        token_work_items_table.c.status.in_(
+                            (
+                                TokenWorkStatus.READY.value,
+                                TokenWorkStatus.LEASED.value,
+                                TokenWorkStatus.BLOCKED.value,
+                            )
+                        ),
+                        undecided_failed_work_clause(),
                     )
                 )
                 .exists()

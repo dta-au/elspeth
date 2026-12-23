@@ -103,7 +103,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (916, 124),
+                "statements": (915, 124),
                 "commits": (97, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -111,7 +111,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
                 "contracts.hashing.stable_hash": (48, 46),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 108 12
+BEGIN <expression> 109 12
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -181,10 +181,10 @@ SELECT run_prompt_inputs 1 0
 SELECT run_sources 3 0
 SELECT run_start_admissions 9 2
 SELECT run_web_plugin_policy 1 0
-SELECT run_workers 4 0
+SELECT run_workers 5 0
 SELECT runs 22 0
 SELECT scheduler_events 1 0
-SELECT sink_effect_attempts 25 0
+SELECT sink_effect_attempts 22 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 57 0
@@ -211,7 +211,7 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (977, 524),
+                "statements": (976, 524),
                 "commits": (106, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -219,7 +219,7 @@ UPDATE token_work_items 1 2
                 "contracts.hashing.stable_hash": (52, 98),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 123 58
+BEGIN <expression> 124 58
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -297,10 +297,10 @@ SELECT run_prompt_inputs 1 0
 SELECT run_sources 3 0
 SELECT run_start_admissions 9 6
 SELECT run_web_plugin_policy 1 0
-SELECT run_workers 4 2
+SELECT run_workers 5 2
 SELECT runs 22 0
 SELECT scheduler_events 1 0
-SELECT sink_effect_attempts 25 0
+SELECT sink_effect_attempts 22 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 57 0
@@ -330,7 +330,7 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (781, 95),
+                "statements": (779, 95),
                 "commits": (97, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -404,10 +404,10 @@ UPDATE token_work_items 1 11
                 "SELECT run_sources": (3, 0),
                 "SELECT run_start_admissions": (9, 2),
                 "SELECT run_web_plugin_policy": (1, 0),
-                "SELECT run_workers": (4, 0),
+                "SELECT run_workers": (5, 0),
                 "SELECT runs": (22, 0),
                 "SELECT scheduler_events": (1, 0),
-                "SELECT sink_effect_attempts": (25, 0),
+                "SELECT sink_effect_attempts": (22, 0),
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (57, 0),
@@ -435,7 +435,7 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (821, 391),
+                "statements": (819, 391),
                 "commits": (106, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -517,10 +517,10 @@ UPDATE token_work_items 1 11
                 "SELECT run_sources": (3, 0),
                 "SELECT run_start_admissions": (9, 6),
                 "SELECT run_web_plugin_policy": (1, 0),
-                "SELECT run_workers": (4, 2),
+                "SELECT run_workers": (5, 2),
                 "SELECT runs": (22, 0),
                 "SELECT scheduler_events": (1, 0),
-                "SELECT sink_effect_attempts": (25, 0),
+                "SELECT sink_effect_attempts": (22, 0),
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (57, 0),
