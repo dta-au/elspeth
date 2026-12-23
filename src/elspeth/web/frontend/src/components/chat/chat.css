@@ -2099,6 +2099,15 @@
   min-width: 0;
 }
 
+/* A suggestion whose request is too long to send says so on its own line. */
+.decision-panel-item:has(> .chat-message-length) {
+  flex-wrap: wrap;
+}
+
+.decision-panel-item > .chat-message-length {
+  flex: 1 1 100%;
+}
+
 .decision-panel-reviewer-note-label {
   display: block;
   color: var(--color-text-muted);

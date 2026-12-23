@@ -20,6 +20,10 @@ const MESSAGE_COUNT_SHOWN_FROM = 9_000;
 export const MESSAGE_TOO_LONG =
   "This message is too long to send. Shorten it, or use Upload file to attach the long text as a file.";
 
+/** The same for a suggestion that a button sends: the user has no text to shorten there. */
+export const SUGGESTION_TOO_LONG =
+  "This suggestion is too long to send. Ask Composer for the change in your own words.";
+
 export function messageCharacters(text: string): number {
   let count = 0;
   for (const _character of text) count += 1;

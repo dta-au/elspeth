@@ -2,8 +2,10 @@ import { type JSX, useMemo, useState } from "react";
 import { ValidationResultBanner } from "@/components/execution/ValidationResult";
 import { Button, Icon } from "@/components/ui";
 import { stepLabelForNodeId } from "@/components/chat/interpretationStepLabel";
+import { MessageLengthNotice } from "@/components/chat/MessageLengthNotice";
 import { useComposer } from "@/hooks/useComposer";
 import { OPEN_GRAPH_MODAL_EVENT } from "@/lib/composer-events";
+import { isMessageTooLong, SUGGESTION_TOO_LONG } from "@/lib/messageLength";
 import { applySuggestionPrompt } from "@/lib/suggestionPrompts";
 import { humaniseValidationSuggestion, makePhraseFor } from "@/lib/validationHumaniser";
 import { useExecutionStore } from "@/stores/executionStore";
@@ -38,7 +40,9 @@ function SuggestionList({
     if (applyDisabled) return;
     // Shared with the chat's DecisionPanel (elspeth-cb0d4b8dba) so both
     // surfaces send the byte-identical prompt.
-    void sendMessage(applySuggestionPrompt(suggestion));
+    const prompt = applySuggestionPrompt(suggestion);
+    if (isMessageTooLong(prompt)) return;
+    void sendMessage(prompt);
   }
 
   function handleKeyDown(event: React.KeyboardEvent): void {
@@ -64,9 +68,11 @@ function SuggestionList({
   // link AND a visually distinguishing label to tell whose dump is whose.
   const humanisedSuggestions = suggestions.map((s, i) => {
     const finding = humaniseValidationSuggestion(s, phraseFor, stepLabelFor);
+    const prompt = applySuggestionPrompt(s);
     return {
       suggestion: s,
       finding,
+      tooLongPrompt: isMessageTooLong(prompt) ? prompt : null,
       technicalId: finding.raw !== null ? `side-rail-suggestion-technical-${i}` : undefined,
     };
   });
@@ -97,7 +103,7 @@ function SuggestionList({
       )}
       {expanded && (
         <ul className="side-rail-suggestion-list" aria-label="Suggestions">
-          {humanisedSuggestions.map(({ suggestion: s, finding, technicalId }, i) => (
+          {humanisedSuggestions.map(({ suggestion: s, finding, technicalId, tooLongPrompt }, i) => (
             <li key={i} className="side-rail-suggestion-item">
               <span className="side-rail-suggestion-item-text">
                 <strong>{phraseFor(s.component)}:</strong> {finding.headline}
@@ -105,7 +111,7 @@ function SuggestionList({
               <Button
                 variant="bare"
                 className="side-rail-suggestion-apply-btn"
-                disabled={applyDisabled}
+                disabled={applyDisabled || tooLongPrompt !== null}
                 title={
                   !isComposing && !composeTimeoutReady
                     ? composeGateReason
@@ -116,6 +122,7 @@ function SuggestionList({
               >
                 {isComposing ? "Applying..." : "Apply"}
               </Button>
+              {tooLongPrompt !== null && <MessageLengthNotice text={tooLongPrompt} advice={SUGGESTION_TOO_LONG} />}
             </li>
           ))}
         </ul>

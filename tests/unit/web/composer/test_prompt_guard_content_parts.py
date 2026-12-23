@@ -204,6 +204,16 @@ def test_plain_history_text_is_one_unit(role):
     assert json.dumps({"role": role}, separators=(",", ":")) in request.documents[0]
 
 
+def test_the_latest_user_message_is_the_prompt_and_only_its_earlier_copy_is_a_document():
+    text = "Build a graph"
+    alone, supported = _prepare([{"role": "assistant", "content": "Earlier reply"}, {"role": "user", "content": text}])
+    assert supported and alone.user_prompt == text
+    assert not any(text in document for document in alone.documents)
+    repeated, supported = _prepare([{"role": "user", "content": text}, {"role": "user", "content": text}])
+    assert supported and repeated.user_prompt == text
+    assert "\n".join(repeated.documents).count(text) == 1
+
+
 @pytest.mark.parametrize("invalid", [None, 0, 1, "false"])
 def test_size_policy_refuses_non_boolean_enforcement(invalid):
     with pytest.raises(AuditIntegrityError, match="exact enforcement decision"):
