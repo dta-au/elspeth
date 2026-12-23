@@ -708,6 +708,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A gate after a coalesce can send merged rows on to a step. Such a pipeline
   passed validation, but its run failed at the first merged row; only routes to
   an output worked.
+- When the Composer corrected a refused aggregation trigger, it could drop the early flush that you had asked for. The
+  correction text now says to keep what you asked for and names the two values that a trigger condition can use.
+- The Composer can open and repair an imported pipeline whose aggregation trigger does not fit or whose gate has an empty
+  `on_error`. Before, its reply was lost as soon as it read the pipeline.
+- The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
+  before, the pipeline was saved but could not be opened. Put a long ID in quotes.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can

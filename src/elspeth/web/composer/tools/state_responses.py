@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal, NotRequired, TypedDict
 
@@ -250,6 +250,15 @@ def _source(value: object) -> SourceSpec:
     )
 
 
+def _require_tool_trigger(trigger: dict[str, JsonValue]) -> None:
+    """Require the keys and types that the tools check before they store a trigger."""
+    _require(set(trigger) <= {"count", "timeout_seconds", "condition"})
+    read = {"count": _integer, "timeout_seconds": _number, "condition": _text}
+    for key, item in trigger.items():
+        if item is not None:
+            read[key](item)
+
+
 def _node(value: object) -> NodeSpec:
     if type(value) is NodeSpec:
         _require(type(value.options) is MappingProxyType)
@@ -258,6 +267,7 @@ def _node(value: object) -> NodeSpec:
         _require(value.fork_to is None or type(value.fork_to) is tuple)
         _require(value.branches is None or type(value.branches) in (MappingProxyType, tuple))
         _require(value.trigger is None or type(value.trigger) is MappingProxyType)
+        _frozen_config(value.trigger)
         # Read every owned field before the legacy serializer can collapse a
         # falsey malformed optional. Cache re-admission never trusts identity.
         value = {
@@ -316,18 +326,16 @@ def _node(value: object) -> NodeSpec:
         if branches is None
         else (_strings(branches) if isinstance(branches, dict | MappingProxyType) else tuple(_text(item) for item in _array(branches)))
     )
-    trigger = None
-    if wire["trigger"] is not None:
-        raw_trigger = _mapping(wire["trigger"])
-        _require(set(raw_trigger) <= {"count", "timeout_seconds", "condition"})
-        trigger = {}
-        for key, item in raw_trigger.items():
-            trigger[key] = (
-                None if item is None else _integer(item) if key == "count" else _number(item) if key == "timeout_seconds" else _text(item)
-            )
+    node_type = _NODE_TYPE.validate_python(wire["node_type"], strict=True)
+    # A YAML import keeps an aggregation's trigger as the user wrote it. Validation says
+    # what is wrong with it; this response shows it unchanged, like the options. On any
+    # other node only the tools store a trigger, and they check its keys and types.
+    trigger = None if wire["trigger"] is None else _options(wire["trigger"])
+    if trigger is not None and node_type != "aggregation":
+        _require_tool_trigger(trigger)
     result = NodeSpec(
         id=_text(wire["id"]),
-        node_type=_NODE_TYPE.validate_python(wire["node_type"], strict=True),
+        node_type=node_type,
         plugin=_optional_text(wire["plugin"]),
         input=_text(wire["input"]),
         on_success=_optional_text(wire["on_success"]),
@@ -524,6 +532,23 @@ def pipeline_state_changes(baseline: CompositionState, current: CompositionState
     return state_changes_payload(StateChangesResponse(baseline.version, tuple(changes)))
 
 
+def _require_set_pipeline_arguments(value: AuthoringStateResponse) -> None:
+    """Require the arguments of set_pipeline, apart from what a YAML import keeps unfit.
+
+    The import stores an aggregation's trigger as the user wrote it and lets a gate
+    have an empty ``on_error``. Validation reports both. They stay in the response as
+    they are stored, and set_pipeline judges them when they are sent back.
+    """
+    nodes = []
+    for node in value.nodes:
+        if node.node_type == "aggregation":
+            node = replace(node, trigger=None)
+        elif node.node_type == "gate":
+            node = replace(node, on_error=node.on_error or None)
+        nodes.append(node)
+    SetPipelineArgumentsModel.model_validate(_encode(replace(value, nodes=tuple(nodes))), strict=True)
+
+
 def _parse(value: object) -> PipelineStateResponse:
     if type(value) is StateInspectionPage:
         value = _encode(value)
@@ -571,7 +596,7 @@ def _parse(value: object) -> PipelineStateResponse:
             None if value.source is None else _authoring_source(value.source, named=False),
             None if value.sources is None else _authoring_sources(value.sources),
         )
-        SetPipelineArgumentsModel.model_validate(_encode(result), strict=True)
+        _require_set_pipeline_arguments(result)
         return result
     wire = _mapping(value)
     keys = set(wire)
@@ -624,7 +649,7 @@ def _parse(value: object) -> PipelineStateResponse:
         _authoring_source(wire["source"], named=False) if "source" in wire else None,
         _authoring_sources(wire["sources"]) if "sources" in wire else None,
     )
-    SetPipelineArgumentsModel.model_validate(_encode(result), strict=True)
+    _require_set_pipeline_arguments(result)
     return result
 
 

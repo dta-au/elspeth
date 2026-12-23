@@ -385,8 +385,9 @@ def test_full_and_authoring_projections_use_the_writer_metadata_contract() -> No
         ("node", ("node", "routes"), {"true": 2}),
         ("node", ("node", "fork_to"), [False]),
         ("node", ("node", "branches"), {"a": 3}),
-        ("aggregation", ("node", "trigger", "count"), True),
-        ("aggregation", ("node", "trigger", "extra"), "bad"),
+        # A trigger is shown as it is stored, also one that the settings check refuses. It must still be JSON.
+        ("aggregation", ("node", "trigger", "count"), object()),
+        ("aggregation", ("node", "trigger", "extra"), float("inf")),
         ("node", ("node", "expected_output_count"), True),
         ("node", ("node", "timeout_seconds"), "1"),
         ("output", ("output", "on_write_failure"), 1),
