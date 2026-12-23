@@ -512,6 +512,7 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        Landscape and matching payload store.
 #   54 → pending sink failures retain the producing decision through
 #        terminalization. Earlier stores cannot identify it unambiguously.
+#        Work items are indexed in claim order.
 SQLITE_SCHEMA_EPOCH = 54
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -2787,7 +2788,18 @@ token_work_items_table = Table(
     ForeignKeyConstraint(["coalesce_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
     CheckConstraint(_OptionalLowerHex16Check("pending_error_hash"), name="ck_token_work_items_pending_error_hash_hex"),
 )
-Index("ix_token_work_items_ready", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.available_at)
+# Both claims take the first waiting item in this order. After run and status
+# the index has every ORDER BY column of ``SchedulerLeaseRepository._candidate_on``,
+# so a claim reads its first entry and does not sort every waiting item.
+Index(
+    "ix_token_work_items_claim_order",
+    token_work_items_table.c.run_id,
+    token_work_items_table.c.status,
+    token_work_items_table.c.ingest_sequence,
+    token_work_items_table.c.step_index,
+    token_work_items_table.c.created_at,
+    token_work_items_table.c.work_item_id,
+)
 Index(
     "ix_token_work_items_lease", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.lease_expires_at
 )

@@ -288,8 +288,9 @@ Constraints:
 
 Indexes:
 
-- `ix_token_work_items_ready` on `(run_id, status, available_at)` —
-  drives `claim_ready`.
+- `ix_token_work_items_claim_order` on `(run_id, status, ingest_sequence,
+  step_index, created_at, work_item_id)` — both claims (`claim_ready` and
+  `claim_pending_sink`) read their first item from it without a sort.
 - `ix_token_work_items_lease` on `(run_id, status, lease_expires_at)` —
   legacy lease-recovery index.
 - `ix_token_work_items_recovery` on `(run_id, status, lease_owner,
