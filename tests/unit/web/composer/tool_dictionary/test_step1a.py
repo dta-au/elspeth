@@ -456,3 +456,37 @@ def test_a_tool_claim_names_exactly_one_source(source: str, basis: Basis | None)
         return
     (claim,) = parse_entry_text(text, "sample").claims
     assert isinstance(claim, ReviewedClaim) and claim.basis == basis
+
+
+_ONE = "{module: elspeth.web.composer.audit, qualname: finish_success}"
+_FIRST = "{module: elspeth.web.composer.audit, qualname: finish_success, part: The record of a call that ran.}"
+_SECOND = "{module: elspeth.web.composer.audit, qualname: finish_arg_error, part: The record of a refused call.}"
+
+
+@pytest.mark.parametrize(
+    ("named", "expected"),
+    [
+        (f"implementation_owner: {_ONE}", (None,)),
+        (f"implementation_owners: [{_FIRST}, {_SECOND}]", ("The record of a call that ran.", "The record of a refused call.")),
+        # A part that nobody is named for, one owner in a list, the same owner twice, both forms at once, and none.
+        (f"implementation_owners: [{_FIRST}, {_ONE}]", "unexpected or missing YAML fields"),
+        (f"implementation_owners: [{_FIRST}, {_SECOND.replace('The record of a refused call.', '')}]", "expected nonempty YAML string"),
+        (f"implementation_owners: [{_FIRST}]", "two or more different ones"),
+        (f"implementation_owners: [{_FIRST}, {_FIRST}]", "two or more different ones"),
+        ("implementation_owners: []", "two or more different ones"),
+        (f"implementation_owner: {_FIRST}", "unexpected or missing YAML fields"),
+        (f"implementation_owner: {_ONE}\n    implementation_owners: [{_FIRST}, {_SECOND}]", "either one owner or a list of them"),
+        ("exceptions: []", "either one owner or a list of them"),
+    ],
+)
+def test_a_claim_names_one_owner_or_the_part_of_each(named: str, expected: tuple[str | None, ...] | str) -> None:
+    text = (
+        "schema_version: 1\nnamespace: sample\nclaims:\n  - id: evidence.call\n    kind: evidence\n    basis: {kind: implementation}\n"
+        f"    rule: Every audited call leaves one record.\n    assertion: recorded\n    {named}\n"
+    )
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            parse_entry_text(text, "sample")
+        return
+    (claim,) = parse_entry_text(text, "sample").claims
+    assert isinstance(claim, ReviewedClaim) and tuple(owner.part for owner in claim.owners) == expected

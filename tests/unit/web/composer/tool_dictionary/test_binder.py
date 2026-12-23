@@ -25,6 +25,7 @@ from elspeth.web.composer.tool_dictionary.records import (
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     CaseInputs,
+    ClaimOwner,
     EntryDocument,
     FindingBasis,
     ImplementationBasis,
@@ -33,7 +34,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
 )
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from tests.unit.web.composer.tool_dictionary import binder, carried_envelope, facts
-from tests.unit.web.composer.tool_dictionary.binder import RULES, check_claim_owner
+from tests.unit.web.composer.tool_dictionary.binder import RULES, check_claim_owner, check_claim_owners
 from tests.unit.web.composer.tool_dictionary.claim_rules import Facet, Ground
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_claim, sample_entry, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
@@ -383,3 +384,13 @@ def test_a_claim_cites_code_that_exists(module: str, qualname: str, selector: tu
     else:
         with pytest.raises(ValueError, match=fault):
             check_claim_owner(repo, "sample/claim", owner)
+
+
+def test_each_of_several_owners_has_to_exist() -> None:
+    repo, audit = Path(__file__).parents[5], "elspeth.web.composer.audit"
+    ran = ClaimOwner(PythonOwnerRef(SymbolRef(audit, "finish_success")), "The record of a call that ran.")
+    refused = ClaimOwner(PythonOwnerRef(SymbolRef(audit, "finish_arg_error")), "The record of a refused call.")
+    check_claim_owners(repo, "sample/claim", (ran, refused))
+    gone = replace(refused, ref=PythonOwnerRef(SymbolRef(audit, "finish_refusal")))
+    with pytest.raises(ValueError, match=r"sample/claim: elspeth\.web\.composer\.audit\.finish_refusal"):
+        check_claim_owners(repo, "sample/claim", (ran, gone))

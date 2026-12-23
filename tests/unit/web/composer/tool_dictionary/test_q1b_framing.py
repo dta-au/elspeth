@@ -248,7 +248,8 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
     assert claim.id == "framing.q1b_i" and claim.applies is ClaimSelector.WEB_PLANNER_FRAMING
     assert claim.kind is RequirementKind.EVIDENCE and claim.basis == SharedBasis("reviewed")
     assert claim.assertion_id == test_identifiable_framing.__name__
-    assert resolve_owner(claim.implementation_owner, ROOT / "src") is pipeline_planner._plan_pipeline_inner
+    (owner,) = claim.owners
+    assert resolve_owner(owner.ref, ROOT / "src") is pipeline_planner._plan_pipeline_inner
     snapshot = snapshot_live_registrars()
     record = _record(snapshot, _GRAMMAR)
     eligibility = eligibility_for(snapshot, _GRAMMAR)
@@ -257,9 +258,7 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
     reference = ClaimRef(document.namespace, claim.id)
     case = CaseRef(reference, case_id)
     refs = tuple(ObservationRef(record.tool, case_id, f"{path.value}.{dialect.value}") for path in (EntryPath.WEB, EntryPath.PLANNER))
-    witness = DivergenceWitness(
-        reference, case, refs, "web_feedback_planner_retry", "both_send_correlated_feedback", claim.implementation_owner
-    )
+    witness = DivergenceWitness(reference, case, refs, "web_feedback_planner_retry", "both_send_correlated_feedback", owner.ref)
     reproduced = web["tool_call_id"] == "bad" and planner == {"role": "user", "content": _MALFORMED_NOTICE}
     converged = planner["role"] == web["role"] == "tool" and planner["tool_call_id"] == web["tool_call_id"]
     observed = WitnessAssessment(witness, reproduced, converged)

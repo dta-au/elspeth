@@ -22,6 +22,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     evaluate_inventory,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    ClaimOwner,
     EntryDocument,
     ImplementationBasis,
     InventoryClaim,
@@ -264,7 +265,7 @@ def test_g4_reviewed_replacement_retains_old_base_identity(tmp_path: Path) -> No
         RequirementKind.EFFECTS,
         "Preserve equal content.",
         ImplementationBasis(None),
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
+        (ClaimOwner(PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")), None),),
         "metadata_empty_patch",
         (Replacement(ClaimRef(ToolId("set_metadata"), "qualification.complete")),),
         (),
@@ -922,7 +923,7 @@ def test_g4_replacement_requires_old_base_identity(tmp_path: Path) -> None:
         RequirementKind.EFFECTS,
         "Preserve equal content.",
         ImplementationBasis(None),
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
+        (ClaimOwner(PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")), None),),
         "metadata_empty_patch",
         (Replacement(ClaimRef(ToolId("set_metadata"), "qualification.missing")),),
         (),

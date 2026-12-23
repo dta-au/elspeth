@@ -42,6 +42,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     shared_claims_of,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    ClaimOwner,
     ClaimSelector,
     EntryDocument,
     FindingBasis,
@@ -135,6 +136,11 @@ def check_claim_owner(repo: Path, place: str, owner: PythonOwnerRef) -> None:
         body = found.body if isinstance(found, ast.ClassDef) else []
 
 
+def check_claim_owners(repo: Path, place: str, owners: tuple[ClaimOwner, ...]) -> None:
+    for owner in owners:
+        check_claim_owner(repo, place, owner.ref)
+
+
 def _check_teaching(tool: str, claim: ReviewedClaim, facts: tuple[SurfaceFacts, ...]) -> None:
     """A claim may quote the text that a model gets. Then every surface has to offer exactly those words."""
     if not isinstance(claim.basis, ImplementationBasis) or claim.basis.teaching is None:
@@ -149,6 +155,7 @@ def _framing(claim: ReviewedClaim, cell: ProofCell, run: Run) -> tuple[Binding, 
     """A call whose arguments are not an object: does the caller get an answer to this call?"""
     case = CaseRef(SHARED_EXCEPTION, run.ref.case_id)
     (step,) = run.steps
+    (owner,) = claim.owners
     if not step.unread or step.admitted is not None or step.before != step.after:
         raise ValueError(f"{run.ref.variant_id}: the call was read")
     answered = step.wire["availability"] == "present" and bool(step.answer()["error"].strip())
@@ -158,9 +165,7 @@ def _framing(claim: ReviewedClaim, cell: ProofCell, run: Run) -> tuple[Binding, 
         if not answered:
             raise ValueError(f"{run.ref.variant_id}: the call got no answer")
         return Binding(cell, requirement), proof, None
-    witness = DivergenceWitness(
-        SHARED_EXCEPTION, case, (run.ref,), "planner_discards_the_reply", "planner_answers_the_call", claim.implementation_owner
-    )
+    witness = DivergenceWitness(SHARED_EXCEPTION, case, (run.ref,), "planner_discards_the_reply", "planner_answers_the_call", owner.ref)
     reproduced = step.actual["boundary"] == "planner-reply" and step.actual["code"] == "malformed_response"
     return Binding(cell, requirement), proof, WitnessAssessment(witness, reproduced, answered)
 
@@ -269,7 +274,7 @@ def assess_entries(
     for document in documents:
         for claim in document.claims:
             if isinstance(claim, ReviewedClaim):
-                check_claim_owner(repo, f"{document.namespace.value}/{claim.id}", claim.implementation_owner)
+                check_claim_owners(repo, f"{document.namespace.value}/{claim.id}", claim.owners)
     records = {record.tool: record for record in inventory_records(snapshot, entries)}
     return tuple(
         assess_tool(snapshot, records[entry.namespace], entry, shared, approved_runs(repo, entry.namespace))

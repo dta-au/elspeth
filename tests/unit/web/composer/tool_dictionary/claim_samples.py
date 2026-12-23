@@ -14,6 +14,7 @@ from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRe
 from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryRecord
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     CaseInputs,
+    ClaimOwner,
     EntryDocument,
     ImplementationBasis,
     ObservationBinding,
@@ -39,7 +40,9 @@ def sample_claim(tool: ToolId, assertion: str, cases: tuple[str, ...], runs: tup
         named = tuple(ObservationBinding(case, run.ref.variant_id) for run in runs if run.ref.case_id == case)
         rows.append(ReviewedCase(case, "observe_case", assertion, CaseInputs(text, text, strict), named))
     kind = RULES[assertion].kind
-    return ReviewedClaim(f"{kind.value}.{assertion}", kind, "rule", ImplementationBasis(None), _OWNER, assertion, (), tuple(rows), ())
+    return ReviewedClaim(
+        f"{kind.value}.{assertion}", kind, "rule", ImplementationBasis(None), (ClaimOwner(_OWNER, None),), assertion, (), tuple(rows), ()
+    )
 
 
 def sample_entry(tool: ToolId, runs: tuple[Run, ...], claims: Mapping[str, tuple[str, ...]]) -> EntryDocument:

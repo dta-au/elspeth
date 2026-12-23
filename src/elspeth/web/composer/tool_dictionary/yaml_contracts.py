@@ -101,12 +101,20 @@ type Basis = RulingBasis | ImplementationBasis | FindingBasis | SharedBasis
 
 
 @dataclass(frozen=True, slots=True)
+class ClaimOwner:
+    """Code that decides a claim's rule. ``part`` says which part of it, or is ``None`` for the one owner of a whole rule."""
+
+    ref: PythonOwnerRef
+    part: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class ReviewedClaim:
     id: str
     kind: RequirementKind
     rule: str
     basis: Basis
-    implementation_owner: PythonOwnerRef
+    owners: tuple[ClaimOwner, ...]
     assertion_id: str
     replaces: tuple[Replacement, ...]
     cases: tuple[ReviewedCase, ...]
@@ -185,6 +193,19 @@ def _owner(value: JsonValue) -> PythonOwnerRef:
     row = _object(value, frozenset({"module", "qualname", "selector"}), frozenset({"module", "qualname"}))
     selector = tuple(_string(item) for item in _sequence(row["selector"])) if "selector" in row else ()
     return PythonOwnerRef(SymbolRef(_string(row["module"]), _string(row["qualname"])), selector)
+
+
+def _owners(row: dict[str, JsonValue]) -> tuple[ClaimOwner, ...]:
+    """One owner decides the whole rule. Where several decide it, each is named with its part."""
+    if "implementation_owner" in row:
+        return (ClaimOwner(_owner(row["implementation_owner"]), None),)
+    owners: list[ClaimOwner] = []
+    for value in _sequence(row["implementation_owners"]):
+        item = _object(value, frozenset({"module", "qualname", "selector", "part"}), frozenset({"module", "qualname", "part"}))
+        owners.append(ClaimOwner(_owner({key: entry for key, entry in item.items() if key != "part"}), _string(item["part"])))
+    if len(owners) < 2 or len({owner.ref for owner in owners}) != len(owners):
+        raise ValueError("a list of owners names two or more different ones")
+    return tuple(owners)
 
 
 def _case(value: JsonValue) -> ReviewedCase:
@@ -331,7 +352,20 @@ def parse_entry_text(
         row = _object(
             value,
             frozenset(
-                {"id", "kind", "ruling", "basis", "rule", "implementation_owner", "assertion", "replaces", "cases", "exceptions", "applies"}
+                {
+                    "id",
+                    "kind",
+                    "ruling",
+                    "basis",
+                    "rule",
+                    "implementation_owner",
+                    "implementation_owners",
+                    "assertion",
+                    "replaces",
+                    "cases",
+                    "exceptions",
+                    "applies",
+                }
             ),
             frozenset({"id", "kind"}),
         )
@@ -344,8 +378,8 @@ def parse_entry_text(
             continue
         if kind not in RequirementKind:
             raise ValueError(f"unknown claim kind: {kind}")
-        if not {"rule", "implementation_owner", "assertion"} <= row.keys():
-            raise ValueError("reviewed claim requires rule, owner and assertion")
+        if not {"rule", "assertion"} <= row.keys() or len(row.keys() & {"implementation_owner", "implementation_owners"}) != 1:
+            raise ValueError("reviewed claim requires rule, assertion and either one owner or a list of them")
         source = "ruling" if namespace.value == "shared" else "basis"
         if row.keys() & {"ruling", "basis"} != {source}:
             raise ValueError(f"reviewed claim must name its {source} and nothing else as its source: {namespace.value}/{claim_id}")
@@ -391,7 +425,7 @@ def parse_entry_text(
                 RequirementKind(kind),
                 _string(row["rule"]),
                 SharedBasis(_string(row["ruling"])) if source == "ruling" else _basis(row["basis"]),
-                _owner(row["implementation_owner"]),
+                _owners(row),
                 _string(row["assertion"]),
                 replacements,
                 cases,
