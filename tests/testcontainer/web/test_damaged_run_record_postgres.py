@@ -27,7 +27,7 @@ def settings(recovery_databases, tmp_path, monkeypatch) -> WebSettings:
 
 
 @pytest.mark.parametrize("found", ["at start-up", "while serving"])
-@pytest.mark.parametrize("kind", ["run_row", "run_status", "leadership_event"])
+@pytest.mark.parametrize("kind", ["run_row", "run_status", "leadership_event", "session_row"])
 def test_a_damaged_run_blocks_only_its_own_session(
     settings: WebSettings, kind: DamageKind, found: Literal["at start-up", "while serving"]
 ) -> None:

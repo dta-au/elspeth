@@ -184,3 +184,22 @@ async def test_a_damaged_run_is_counted_and_logged_once_and_the_pass_goes_on(mon
     sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, return_value=None)
     await coordinator.recover()
     execution.set_damaged_runs.assert_called_with({})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [_database_failure(), ValueError("bug in the read")])
+async def test_a_failed_second_look_keeps_the_run_listed_and_is_a_failure_of_the_pass(failure: Exception) -> None:
+    run_id = str(uuid4())
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.list_recoverable_run_records = AsyncMock(
+        spec=SessionServiceImpl.list_recoverable_run_records,
+        side_effect=[(DamagedRunRecordError(run_id, error_type="ValueError"),), ()],
+    )
+    sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, side_effect=failure)
+    execution = Mock(spec=ExecutionServiceImpl)
+    coordinator = RunRecoveryCoordinator(sessions, execution, Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False)
+    await coordinator.recover()
+    with pytest.raises(type(failure)) as caught:
+        await coordinator.recover()
+    assert caught.value is failure
+    execution.set_damaged_runs.assert_called_once_with({run_id: "ValueError"})

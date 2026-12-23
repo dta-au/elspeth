@@ -1826,6 +1826,17 @@ DAMAGED_RUN_DETAIL = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class DamagedRunRow:
+    """A run whose session-store row fails its own checks: only what a list needs to name it."""
+
+    id: UUID
+    state_id: UUID
+    status: SessionRunStatus
+    started_at: datetime
+    landscape_run_id: str | None
+
+
 class DamagedRunRecordError(AuditIntegrityError):
     """One run's own stored record cannot be read as its writers store it.
 
@@ -3674,7 +3685,9 @@ class SessionServiceProtocol(Protocol):
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None: ...
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]: ...
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
+        """Return the runs recovery has to visit; a run whose own row cannot be read is the error that names it."""
+        ...
 
     async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
         """Read one run as recovery's discovery would, whoever holds its session; ``None`` once it is no candidate."""
@@ -3684,7 +3697,7 @@ class SessionServiceProtocol(Protocol):
 
     async def find_run(self, run_id: UUID) -> RunRecord | None: ...
 
-    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]: ...
+    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord | DamagedRunRow]: ...
 
     async def update_run_status(
         self,

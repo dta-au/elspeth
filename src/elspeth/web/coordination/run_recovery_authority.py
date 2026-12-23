@@ -25,6 +25,7 @@ from elspeth.web.sessions.protocol import (
     LANDSCAPE_RECONCILIATION_COMPLETE_SUFFIX,
     LANDSCAPE_RECONCILIATION_PENDING_SUFFIX,
     SESSION_TERMINAL_RUN_STATUS_VALUES,
+    DamagedRunRecordError,
     RunRecord,
     SessionRunStatus,
 )
@@ -144,36 +145,50 @@ class RepositoryGlobalRunRecoveryAuthority:
             raise AuditIntegrityError("Web-instance membership has an invalid lease expiry")
         return _ensure_utc(owner.lease_expires_at) <= database_now
 
-    def list_recoverable_run_records(self) -> tuple[RunRecord, ...]:
+    def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
         """Discover candidates without cancelling or claiming them.
 
         A caller must acquire fresh EXECUTE authority before projecting anything.
-        Every candidate is rechecked under the ordinary session lock.
+        Every candidate is rechecked under the ordinary session lock. A run whose
+        own row cannot be read takes its place in the result as the error that
+        names it, so that one damaged row does not hide every other candidate.
+        A row whose run or session id is itself malformed belongs to no run, and
+        its ``ValueError`` ends the discovery.
         """
         with self._engine.connect() as conn:
             candidates = conn.execute(select(runs_table.c.id, runs_table.c.session_id).where(_recoverable_run_predicate())).all()
-        result: list[RunRecord] = []
+        result: list[RunRecord | DamagedRunRecordError] = []
         for candidate in candidates:
             with locked_session_transaction(self._engine, candidate.session_id) as conn:
                 if not self._session_allows_recovery(conn, session_id=candidate.session_id, database_now=sessions_database_now(conn)):
                     continue
-                row = conn.execute(select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())).one_or_none()
-                if row is not None:
-                    result.append(_run_record_from_row(row))
+                run_id, _session_id = str(UUID(candidate.id)), UUID(candidate.session_id)
+                try:
+                    row = conn.execute(
+                        select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())
+                    ).one_or_none()
+                    if row is not None:
+                        result.append(_run_record_from_row(row))
+                except (AuditIntegrityError, ValueError) as failure:
+                    result.append(DamagedRunRecordError(run_id, error_type=type(failure).__name__))
         return tuple(result)
 
     def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
         """Read one run as discovery would, whoever holds its session now; ``None`` once it is no candidate.
 
-        Takes no lock and no lease and writes nothing.
+        Takes no lock and no lease and writes nothing. A row that cannot be read
+        raises the error that names the run.
         """
         with self._engine.connect() as conn:
-            row = conn.execute(
-                select(runs_table)
-                .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)
-                .where(runs_table.c.id == str(run_id), sessions_table.c.archived_at.is_(None), _recoverable_run_predicate())
-            ).one_or_none()
-            return None if row is None else _run_record_from_row(row)
+            try:
+                row = conn.execute(
+                    select(runs_table)
+                    .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)
+                    .where(runs_table.c.id == str(run_id), sessions_table.c.archived_at.is_(None), _recoverable_run_predicate())
+                ).one_or_none()
+                return None if row is None else _run_record_from_row(row)
+            except (AuditIntegrityError, ValueError) as failure:
+                raise DamagedRunRecordError(str(run_id), error_type=type(failure).__name__) from failure
 
     def _cancel_candidate(
         self,

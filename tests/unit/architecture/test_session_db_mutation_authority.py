@@ -5590,7 +5590,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1df9e28a3d44d4d9",
+        fingerprint="8fce44f0615f40ff",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5600,7 +5600,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="2b715323f83ab812",
+        fingerprint="1755d9120a356216",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -14435,7 +14435,7 @@ def test_global_run_recovery_writer_is_exact_contained_and_replaces_direct_servi
         ),
         (
             "RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
-            "select(runs_table)\n                .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
+            "select(runs_table)\n                    .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
         ),
     ],
 )

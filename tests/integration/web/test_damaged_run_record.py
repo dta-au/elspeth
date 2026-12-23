@@ -71,7 +71,7 @@ def settings(tmp_path: Path) -> WebSettings:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("found", ["at start-up", "while serving"])
-@pytest.mark.parametrize("kind", ["run_row", "run_status", "leadership_event"])
+@pytest.mark.parametrize("kind", ["run_row", "run_status", "leadership_event", "session_row"])
 async def test_a_damaged_run_blocks_only_its_own_session(
     settings: WebSettings, kind: DamageKind, found: Literal["at start-up", "while serving"]
 ) -> None:
@@ -96,6 +96,8 @@ async def _assert_shown_as_damaged(client: AsyncClient, run: SeededRun) -> None:
         ("run_row", "an operation in the session"),
         ("run_row", "another server's lease"),
         ("run_row", "a store that does not answer"),
+        # Discovery passes over a busy session before it reads the run's own row.
+        ("session_row", "an operation in the session"),
     ],
 )
 async def test_a_pass_that_cannot_look_keeps_the_run_damaged(

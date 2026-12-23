@@ -47,21 +47,29 @@ DAMAGED_RUN_DETAIL = (
 _BOUND_SECONDS = 60.0
 
 type EndedAs = Literal["completed", "interrupted_mid_read"]
-type DamageKind = Literal["run_row", "run_status", "leadership_event"]
+type DamageKind = Literal["run_row", "run_status", "leadership_event", "session_row"]
 
 # How Landscape ended the run each kind damages, the status its session shows
 # once the record is repaired, and the error its reader raises. A leadership
 # event is read only for a run that was interrupted while it read its source.
+# ``session_row`` is the run's row in the session store, the others are Landscape's.
 ENDED_AS: Mapping[DamageKind, EndedAs] = {
     "run_row": "completed",
     "run_status": "completed",
     "leadership_event": "interrupted_mid_read",
+    "session_row": "completed",
 }
-STATUS_AFTER_REPAIR: Mapping[DamageKind, str] = {"run_row": "completed", "run_status": "completed", "leadership_event": "cancelled"}
+STATUS_AFTER_REPAIR: Mapping[DamageKind, str] = {
+    "run_row": "completed",
+    "run_status": "completed",
+    "leadership_event": "cancelled",
+    "session_row": "completed",
+}
 DAMAGE_ERROR_TYPE: Mapping[DamageKind, str] = {
     "run_row": "AuditIntegrityError",
     "run_status": "ValueError",
     "leadership_event": "AuditIntegrityError",
+    "session_row": "AuditIntegrityError",
 }
 
 
@@ -206,7 +214,7 @@ async def seed_ended_run(app: Any, owner_id: str, ended_as: EndedAs, *, session_
 def damage_record(settings: WebSettings, run_id: str, kind: DamageKind) -> Callable[[], None]:
     """Edit one stored value of the run; the returned call puts the stored value back."""
     runs, events = landscape_runs_table, run_coordination_events_table
-    url = settings.get_landscape_url()
+    url = settings.get_session_db_url() if kind == "session_row" else settings.get_landscape_url()
     engine = create_engine(url)
     try:
         with engine.begin() as connection:
@@ -220,6 +228,13 @@ def damage_record(settings: WebSettings, run_id: str, kind: DamageKind) -> Calla
                 table, row, column, broken = events, events.c.seq == seq, events.c.context_json, '{"entry_point": 5}'
             elif kind == "run_status":
                 table, row, column, broken = runs, runs.c.run_id == run_id, runs.c.status, "finished-ish"
+            elif kind == "session_row":
+                table, row, column, broken = (
+                    session_runs_table,
+                    session_runs_table.c.id == run_id,
+                    session_runs_table.c.rows_failed,
+                    -1,
+                )
             else:
                 table, row, column, broken = runs, runs.c.run_id == run_id, runs.c.completed_at, None
             stored = connection.execute(select(column).where(row)).scalar_one()
@@ -370,12 +385,11 @@ async def damaged_run_beside_a_healthy_one(
             # The damaged run's own session says so; the owner's other sessions work as before.
             client = await signed_in_client(app, stack)
             refused = await client.get(f"/api/runs/{damaged.run_id}")
-            assert (refused.status_code, refused.json()["error_type"], refused.json()["detail"]) == (
-                500,
-                "audit_integrity_error",
-                DAMAGED_RUN_DETAIL,
-            )
+            assert (refused.status_code, refused.json()["error_type"]) == (500, "audit_integrity_error")
+            # A damaged session-store row is read before its owner is known, so that answer stays general.
+            assert (refused.json()["detail"] == DAMAGED_RUN_DETAIL) is (kind != "session_row")
             (listed,) = (await client.get(f"/api/sessions/{damaged.session_id}/runs")).json()
+            assert listed["id"] == damaged.run_id
             assert listed["accounting_corruption"] == {"landscape_run_id": damaged.run_id, "violations": [DAMAGED_RUN_DETAIL]}
             fine = await client.get(f"/api/runs/{healthy.run_id}")
             assert (fine.status_code, fine.json()["status"]) == (200, "completed")

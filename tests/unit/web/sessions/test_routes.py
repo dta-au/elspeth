@@ -4532,6 +4532,37 @@ class TestSessionCRUDRoutes:
         assert del_resp.status_code == 204
 
     @pytest.mark.asyncio
+    async def test_list_session_runs_marks_a_damaged_row_and_keeps_the_others(self, tmp_path) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session_id = uuid.UUID(client.post("/api/sessions", json={"title": "Damaged Row"}).json()["id"])
+        state = await _save_test_composition_state(service, session_id, CompositionStateData(is_valid=True), provenance="session_seed")
+        runs = []
+        async with _execute_session_operation_context(service, session_id) as context:
+            for _ in range(2):
+                run = await service.create_run(session_id, state.id, session_operation_context=context)
+                await service.update_run_status(run.id, "running", session_operation_context=context)
+                await service.update_run_status(run.id, "failed", error="The run failed.", session_operation_context=context)
+                runs.append(str(run.id))
+        damaged, healthy = runs
+        with service._engine.begin() as connection:
+            connection.exec_driver_sql("UPDATE runs SET rows_failed = -1 WHERE id = ?", (damaged,))
+
+        response = client.get(f"/api/sessions/{session_id}/runs")
+
+        assert response.status_code == 200, response.text
+        listed = {row["id"]: row for row in response.json()}
+        assert set(listed) == {damaged, healthy}
+        assert listed[healthy]["accounting_corruption"] is None
+        assert listed[healthy]["error"] == "The run failed."
+        assert listed[damaged]["accounting_corruption"] == {
+            "landscape_run_id": damaged,
+            "violations": [
+                "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
+            ],
+        }
+
+    @pytest.mark.asyncio
     async def test_list_session_runs_includes_failed_run_error(self, tmp_path) -> None:
         """Failed run cards need the stored terminal error, not just status."""
         app, service = _make_app(tmp_path)

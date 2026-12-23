@@ -28,7 +28,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     sessions_table,
 )
-from elspeth.web.sessions.protocol import RunAlreadyActiveError
+from elspeth.web.sessions.protocol import DamagedRunRecordError, RunAlreadyActiveError
 
 NO_QUOTA_POLICY = ChargeableAdmissionPolicy(secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash)
 
@@ -235,6 +235,41 @@ def test_expired_owner_cannot_issue_but_peer_can_cancel(engine):
         run.id, session_id=UUID(context.fence.session_id), user_id="alice", auth_provider_type="local"
     )
     assert cancelled.status == "cancelled"
+
+
+def test_a_run_row_that_cannot_be_read_does_not_hide_the_other_candidates(engine):
+    """Discovery names the damaged run in its place in the result; the other run stays an ordinary candidate."""
+    runs = []
+    for _ in range(2):
+        authority, context, run, _ = _admission(engine)
+        authority.release(context)
+        runs.append(run)
+    damaged, healthy = runs
+    with engine.begin() as conn:
+        conn.execute(update(runs_table).where(runs_table.c.id == str(damaged.id)).values(rows_failed=-1))
+
+    found = RepositoryGlobalRunRecoveryAuthority(engine).list_recoverable_run_records()
+
+    (error,) = [entry for entry in found if isinstance(entry, DamagedRunRecordError)]
+    assert (error.run_id, error.error_type) == (str(damaged.id), "AuditIntegrityError")
+    assert [entry.id for entry in found if entry is not error] == [healthy.id]
+
+
+def test_a_run_whose_own_id_is_malformed_still_ends_the_discovery(engine):
+    """Such a row names no run that could be set aside."""
+    authority, context, run, _ = _admission(engine)
+    authority.release(context)
+    raw = engine.raw_connection()
+    try:
+        raw.driver_connection.execute("PRAGMA foreign_keys = OFF")
+        assert raw.driver_connection.execute("UPDATE runs SET id = 'not-a-run-id' WHERE id = ?", (str(run.id),)).rowcount == 1
+        raw.driver_connection.commit()
+        raw.driver_connection.execute("PRAGMA foreign_keys = ON")
+    finally:
+        raw.close()
+
+    with pytest.raises(ValueError):
+        RepositoryGlobalRunRecoveryAuthority(engine).list_recoverable_run_records()
 
 
 def test_fresh_owner_adopts_only_linked_pending_output_custody(engine):

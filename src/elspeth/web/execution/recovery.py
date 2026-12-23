@@ -545,6 +545,9 @@ class RunRecoveryCoordinator:
             )
 
         for candidate in candidates:
+            if isinstance(candidate, DamagedRunRecordError):
+                self._set_aside(candidate)
+                continue
             if str(candidate.id) in self._execution.get_live_run_ids():
                 continue
             try:

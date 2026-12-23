@@ -623,6 +623,7 @@ async def _verify_run_ownership(run_id: UUID, user: UserIdentity, request: Reque
     session_service: SessionServiceProtocol = request.app.state.session_service
     settings: WebSettings = request.app.state.settings
     try:
+        # A row that cannot be read keeps the general integrity answer here: its owner is not known yet.
         run = await session_service.get_run(run_id)
     except RunNotFoundError:
         raise HTTPException(status_code=404, detail="Run not found") from None
