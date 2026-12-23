@@ -39,7 +39,7 @@ from tenacity import (
 from elspeth.contracts.config import RuntimeRetryProtocol
 from elspeth.contracts.errors import MaxRetriesExceeded, RuntimePreflightFailedError
 from elspeth.contracts.generation import MalformedGenerationError
-from elspeth.engine.admission import WorkAdmissionRefused, admit_work, confirm_user_stop
+from elspeth.engine.admission import CallerLatch, WorkAdmissionRefused, admit_work, confirm_user_stop
 
 T = TypeVar("T")
 
@@ -75,7 +75,7 @@ class RetryManager:
         is_retryable: Callable[[BaseException], bool],
         on_retry: Callable[[int, BaseException], None] | None = None,
         shutdown_event: Event | None = None,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: CallerLatch | None,
     ) -> T:
         """Execute operation with retry logic.
 
@@ -92,8 +92,10 @@ class RetryManager:
                       InterruptedError instead of sleeping out the delay.
             check_coordination_latch: The caller's authority check. With a
                       stop in hand it is asked before the stop ends the
-                      retrying; if the caller's authority is gone its error
-                      propagates, and it is never an attempt's outcome.
+                      retrying. Its refusal propagates as itself, also when
+                      the operation asked and raised it: it is never an
+                      attempt's outcome, whatever its class. None for a run
+                      that no caller holds.
 
         Returns:
             Result of operation
@@ -131,6 +133,13 @@ class RetryManager:
                     # Convert tenacity's 1-based attempt_number to 0-based for audit convention
                     on_retry(retry_state.attempt_number - 1, exc)
 
+        def attempt_may_be_repeated(error: BaseException) -> bool:
+            # Before the class is looked at: the caller's refusal can be a
+            # timeout or a connection error of the caller's own.
+            if check_coordination_latch is not None and check_coordination_latch.raised(error):
+                return False
+            return is_retryable(error)
+
         capacity_wait = wait_exponential_jitter(
             initial=self._config.base_delay,
             max=self._config.max_delay,
@@ -159,7 +168,7 @@ class RetryManager:
                 sleep=interruptible_sleep,
                 stop=stop_after_attempt(self._config.max_attempts),
                 wait=retry_wait,
-                retry=retry_if_not_exception_type(InterruptedError) & retry_if_exception(is_retryable),
+                retry=retry_if_not_exception_type(InterruptedError) & retry_if_exception(attempt_may_be_repeated),
                 reraise=False,  # We catch RetryError and convert to MaxRetriesExceeded
                 before_sleep=before_sleep_handler if on_retry else None,
             ):

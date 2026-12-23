@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from elspeth.contracts.errors import OrchestrationInvariantError
-from elspeth.engine.admission import admit_work, advance_source, shutdown_requested, user_stop_requested
+from elspeth.engine.admission import CallerLatch, admit_work, advance_source, caller_latch, shutdown_requested, user_stop_requested
 
 
 def test_permit_admits_only_one_source_advance() -> None:
@@ -53,6 +53,30 @@ def test_a_stop_is_the_users_only_after_the_callers_authority_was_asked() -> Non
     assert user_stop_requested(event, check_coordination_latch=None) is True
     with pytest.raises(OrchestrationInvariantError, match="authority refused"):
         user_stop_requested(event, check_coordination_latch=refuse)
+
+
+def test_a_caller_latch_knows_its_own_refusal_and_keeps_it() -> None:
+    answers: list[Exception | None] = [None, TimeoutError("lease"), None]
+
+    def check() -> None:
+        answer = answers.pop(0)
+        if answer is not None:
+            raise answer
+
+    latch = CallerLatch(check)
+    latch()
+    with pytest.raises(TimeoutError) as first:
+        latch()
+    with pytest.raises(TimeoutError) as again:
+        latch()
+
+    assert again.value is first.value
+    assert answers == [None], "a caller that refused is not asked again"
+    assert latch.raised(first.value)
+    # Another error of the same class and text is not the caller's.
+    assert not latch.raised(TimeoutError("lease"))
+    assert not CallerLatch(check).raised(first.value)
+    assert caller_latch(None) is None
 
 
 def test_shutdown_signal_reads_absent_clear_and_set() -> None:

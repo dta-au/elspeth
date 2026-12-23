@@ -109,7 +109,8 @@ def check_aggregation_timeouts(
     ctx: PluginContext,
     pending_tokens: PendingTokenMap,
     agg_transform_lookup: Mapping[str, AggNodeEntry] | None = None,
-    check_coordination_latch: Callable[[], None] | None = None,
+    *,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> AggregationFlushResult:
     """Check and flush any aggregations whose timeout has expired.
 
@@ -202,7 +203,8 @@ def flush_remaining_aggregation_buffers(
     processor: EndOfInputBarrierProcessorPort,
     ctx: PluginContext,
     pending_tokens: PendingTokenMap,
-    check_coordination_latch: Callable[[], None] | None = None,
+    *,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> AggregationFlushResult:
     """Flush remaining aggregation buffers at end-of-source.
 

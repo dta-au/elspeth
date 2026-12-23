@@ -205,6 +205,9 @@ class SourceIterationDriver:
             ctx=ctx,
             pending_tokens=loop_ctx.pending_tokens,
             agg_transform_lookup=agg_transform_lookup,
+            # A stop only ends this pass early and decides nothing. The loop
+            # asks the caller before it acts on the stop.
+            check_coordination_latch=None,
         )
         loop_ctx.counters.accumulate_flush_result(timeout_result)
 
@@ -371,7 +374,7 @@ class SourceIterationDriver:
         active_source: SourceProtocol,
         audited_source: AuditedSource | None = None,
         coordination_token: CoordinationToken,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
     ) -> None:
         """Post-loop work after source iteration completes or is interrupted.
 
@@ -551,7 +554,7 @@ class SourceIterationDriver:
         active_source: SourceProtocol,
         shutdown_event: threading.Event | None = None,
         flush_end_of_input: bool = True,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
         coordination_token: CoordinationToken,
     ) -> LoopResult:
         """Run the main processing loop: source iteration, quarantine, transform, flush.
@@ -925,6 +928,7 @@ class SourceIterationDriver:
                                 ctx=ctx,
                                 pending_tokens=pending_tokens,
                                 agg_transform_lookup=agg_transform_lookup,
+                                check_coordination_latch=check_coordination_latch,
                             )
                             counters.accumulate_flush_result(timeout_result)
                             if coalesce_executor is not None:
@@ -984,6 +988,7 @@ class SourceIterationDriver:
                             ctx=ctx,
                             pending_tokens=pending_tokens,
                             agg_transform_lookup=agg_transform_lookup,
+                            check_coordination_latch=check_coordination_latch,
                         )
                         counters.accumulate_flush_result(timeout_result)
 

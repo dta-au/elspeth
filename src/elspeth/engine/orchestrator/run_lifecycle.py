@@ -188,7 +188,7 @@ class ExecuteRun(Protocol):
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult: ...
 
@@ -640,7 +640,7 @@ class RunLifecycleCoordinator:
         openrouter_catalog_source: str | None = None,
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
         initialize_database_phase: InitializeDatabasePhase,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,

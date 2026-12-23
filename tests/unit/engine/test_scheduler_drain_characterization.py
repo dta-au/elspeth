@@ -310,6 +310,7 @@ def _build(
         run_coordination=(setup.factory.run_coordination if bind_run_coordination else None),
         clock=clock,
         mode=mode,
+        check_coordination_latch=None,
     )
     return processor, spy, setup, clock
 
@@ -506,6 +507,7 @@ def _error_sink_bound_result(setup: RecorderSetup, token: TokenInfo, ctx: Plugin
         span_factory=SpanFactory(),
         step_resolver=lambda _: ctx.require_work_item().step_index,
         error_edge_ids={NodeID(NODE_ID): edge_id},
+        check_coordination_latch=None,
     )
     result, token, sink = executor.execute_transform(transform, token, ctx, attempt=0)
     assert sink == "errors"

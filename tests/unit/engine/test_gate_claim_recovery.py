@@ -69,6 +69,7 @@ def test_reclaimed_gate_claim_persists_second_attempt() -> None:
         scheduler=scheduler,
         scheduler_lease_owner=leader.membership.worker_id,
         coordination_token=leader,
+        check_coordination_latch=None,
     )
     # The first owner finished the gate write, then left before disposing its
     # scheduler claim. Only that gate node_state survives from the attempt.

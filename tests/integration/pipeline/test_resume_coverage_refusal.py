@@ -275,8 +275,8 @@ def scenario_coverage_is_evaluated_under_the_won_seat(tmp_path: Path, monkeypatc
         victim = _first_pending_token(db, run_id)
         real_acquire = ResumeCoordinator._acquire_resume_leadership
 
-        def acquire_then_lose_the_item(self: ResumeCoordinator, snapshot: Any) -> Any:
-            token = real_acquire(self, snapshot)
+        def acquire_then_lose_the_item(self: ResumeCoordinator, snapshot: Any, *, resumed_by_admitting_service: bool) -> Any:
+            token = real_acquire(self, snapshot, resumed_by_admitting_service=resumed_by_admitting_service)
             with db.engine.begin() as conn:
                 conn.execute(delete(token_work_items_table).where(token_work_items_table.c.token_id == victim))
             return token

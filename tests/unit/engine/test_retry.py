@@ -7,6 +7,7 @@ import pytest
 
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.errors import MaxRetriesExceeded
+from elspeth.engine.admission import CallerLatch
 from elspeth.engine.retry import RetryManager
 
 
@@ -36,7 +37,9 @@ def test_rejected_generations_do_not_advance_capacity_wait(monkeypatch: pytest.M
                 raise RuntimePreflightFailedError(plugin_name="llm", provider="test", cause=error)
             raise error
 
-    manager.execute_with_retry(dispatch, is_retryable=lambda _: True, on_retry=lambda index, _: retries.append(index))
+    manager.execute_with_retry(
+        dispatch, is_retryable=lambda _: True, on_retry=lambda index, _: retries.append(index), check_coordination_latch=None
+    )
     assert retries == [0, 1, 2, 3]
     assert waits == [1.0, 2.0]
 
@@ -59,6 +62,7 @@ class TestRetryManager:
         result = manager.execute_with_retry(
             flaky_operation,
             is_retryable=lambda e: isinstance(e, ValueError),
+            check_coordination_latch=None,
         )
 
         assert result == "success"
@@ -78,6 +82,7 @@ class TestRetryManager:
             manager.execute_with_retry(
                 failing_operation,
                 is_retryable=lambda e: isinstance(e, ValueError),
+                check_coordination_latch=None,
             )
 
         # Verify non-retryable error does NOT trigger retries - exactly 1 call
@@ -93,6 +98,7 @@ class TestRetryManager:
             manager.execute_with_retry(
                 always_fails,
                 is_retryable=lambda e: isinstance(e, ValueError),
+                check_coordination_latch=None,
             )
 
         assert exc_info.value.attempts == 2
@@ -119,6 +125,7 @@ class TestRetryManager:
             flaky_with_tracking,
             is_retryable=lambda e: isinstance(e, ValueError),
             on_retry=lambda attempt, error: attempts.append((attempt, str(error))),
+            check_coordination_latch=None,
         )
 
         assert result == "ok"
@@ -140,6 +147,7 @@ class TestRetryManager:
                 lambda: (_ for _ in ()).throw(ValueError("Fail")),
                 is_retryable=lambda e: isinstance(e, ValueError),
                 on_retry=lambda attempt, error: attempts.append((attempt, error)),
+                check_coordination_latch=None,
             )
 
         assert len(attempts) == 0, "on_retry should not fire with max_attempts=1"
@@ -159,6 +167,7 @@ class TestRetryManager:
                 lambda: (_ for _ in ()).throw(ValueError("Always fails")),
                 is_retryable=lambda e: isinstance(e, ValueError),
                 on_retry=lambda attempt, error: attempts.append(attempt),
+                check_coordination_latch=None,
             )
 
         # With 3 max attempts, on_retry fires after attempts 0 and 1 (before retries 2 and 3)
@@ -183,6 +192,7 @@ class TestRetryManager:
                 cancelled_after_first_failure,
                 is_retryable=lambda e: isinstance(e, ValueError),
                 shutdown_event=shutdown_event,
+                check_coordination_latch=None,
             )
 
         assert call_count == 1
@@ -217,10 +227,34 @@ class TestRetryManager:
                 # A refusal is never an outcome of the operation, so the retry rule must not see it.
                 is_retryable=lambda _error: True,
                 shutdown_event=shutdown_event,
-                check_coordination_latch=refuse,
+                check_coordination_latch=CallerLatch(refuse),
             )
 
         assert len(calls) == (0 if lost == "before_the_first_attempt" else 1)
+
+    @pytest.mark.parametrize("max_attempts", [1, 3])
+    @pytest.mark.parametrize("refusal", [TimeoutError("lease"), ConnectionError("lease"), ValueError("lease")])
+    def test_a_refusal_that_the_operation_met_is_no_attempts_outcome(self, refusal: Exception, max_attempts: int) -> None:
+        """The operation asks the caller too. No stop signal is set here, so only the retry rule can tell."""
+        manager = RetryManager(
+            RuntimeRetryConfig(max_attempts=max_attempts, base_delay=0.01, max_delay=0.1, jitter=0.0, exponential_base=2.0)
+        )
+        calls: list[int] = []
+
+        def refuse() -> None:
+            raise refusal
+
+        latch = CallerLatch(refuse)
+
+        def operation() -> None:
+            calls.append(1)
+            latch()
+
+        with pytest.raises(type(refusal)) as raised:
+            manager.execute_with_retry(operation, is_retryable=lambda _error: True, check_coordination_latch=latch)
+
+        assert raised.value is refusal
+        assert calls == [1]
 
     def test_shutdown_before_backoff_does_not_emit_retry_callback(self) -> None:
         """Cancellation at the backoff boundary must not audit a retry that cannot start."""
@@ -239,6 +273,7 @@ class TestRetryManager:
                 is_retryable=lambda e: isinstance(e, ValueError),
                 on_retry=lambda attempt, _error: retries.append(attempt),
                 shutdown_event=shutdown_event,
+                check_coordination_latch=None,
             )
 
         assert retries == []

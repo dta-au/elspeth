@@ -123,7 +123,7 @@ class RunContextFactory:
         admitted_run: AdmittedRun | None = None,
         barrier_restore: BarrierJournalRestoreContext | None = None,
         coordination_token: CoordinationToken | None = None,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
     ) -> RunContext:
         """Initialize run context: assign node IDs, create PluginContext, call on_start, build processor.
 

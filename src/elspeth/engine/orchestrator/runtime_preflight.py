@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, cast
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError, PluginRetryableError
 from elspeth.core.operations import track_operation
-from elspeth.engine.admission import AdmissionPermit, admit_work
+from elspeth.engine.admission import AdmissionPermit, admit_work, caller_latch, confirm_user_stop
 from elspeth.engine.orchestrator.cleanup import plugin_node_scope
 from elspeth.engine.retry import RetryShutdownRequestedError
 
@@ -79,12 +79,14 @@ def run_transform_runtime_preflights(
     *,
     retry_manager: RetryManager | None = None,
     shutdown_event: threading.Event | None = None,
-    check_coordination_latch: Callable[[], None] | None = None,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> None:
     """Run transform-declared external readiness checks before source load."""
 
+    latch = caller_latch(check_coordination_latch)
+
     def check_admission() -> AdmissionPermit:
-        permit = admit_work(shutdown_event, check_coordination_latch=check_coordination_latch)
+        permit = admit_work(shutdown_event, check_coordination_latch=latch)
         if permit is None:
             raise GracefulShutdownError(rows_processed=0, run_id=run_id)
         return permit
@@ -127,6 +129,7 @@ def run_transform_runtime_preflights(
                                 is_retryable=_runtime_preflight_is_retryable,
                                 on_retry=retry_metadata.record_retry,
                                 shutdown_event=shutdown_event,
+                                check_coordination_latch=latch,
                             )
                     finally:
                         handle.output_data = retry_metadata.output_data()
@@ -134,8 +137,7 @@ def run_transform_runtime_preflights(
             # Close the audited operation and restore attribution before
             # translating the manager's own stop. Authority refusal takes
             # precedence, just as it does at ordinary admission boundaries.
-            if check_coordination_latch is not None:
-                check_coordination_latch()
+            confirm_user_stop(latch)
             raise GracefulShutdownError(rows_processed=0, run_id=run_id) from exc
         check_admission()
     check_admission()

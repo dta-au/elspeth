@@ -168,6 +168,7 @@ class TestBatchTokenIdentity:
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake — the
             # fenced adoption verbs require the run's leader token.
             coordination_token=leader_coordination_token(setup.factory, run_id),
+            check_coordination_latch=None,
         )
         ctx = make_context(
             coordination_token=leader_coordination_token(factory, run_id), run_id=run_id, landscape=factory.plugin_audit_writer()
@@ -260,6 +261,7 @@ class TestBatchTokenIdentity:
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake — the
             # fenced adoption verbs require the run's leader token.
             coordination_token=leader_coordination_token(setup.factory, run_id),
+            check_coordination_latch=None,
         )
         ctx = make_context(
             coordination_token=leader_coordination_token(factory, run_id), run_id=run_id, landscape=factory.plugin_audit_writer()
@@ -355,6 +357,7 @@ class TestBatchTokenIdentity:
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake — the
             # fenced adoption verbs require the run's leader token.
             coordination_token=leader_coordination_token(setup.factory, run_id),
+            check_coordination_latch=None,
         )
         ctx = make_context(
             coordination_token=leader_coordination_token(factory, run_id), run_id=run_id, landscape=factory.plugin_audit_writer()

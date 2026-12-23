@@ -97,6 +97,7 @@ def test_recorder_failure_mid_loop_raises_audit_integrity_error() -> None:
         traversal=traversal,
         scheduler=setup.factory.scheduler,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+        check_coordination_latch=None,
     )
     # Swap the recorder for one that fails.
     original_record = processor._data_flow.record_token_outcome_leader
@@ -168,6 +169,7 @@ def test_non_landscape_recorder_bug_mid_loop_propagates_plainly() -> None:
         traversal=traversal,
         scheduler=setup.factory.scheduler,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+        check_coordination_latch=None,
     )
     original_record = processor._data_flow.record_token_outcome_leader
 

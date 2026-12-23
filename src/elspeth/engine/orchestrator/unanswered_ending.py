@@ -38,7 +38,7 @@ def leaves_run_for_successor[SourceKey](
     lifecycle_by_source: Mapping[SourceKey, str],
     *,
     run_id: str,
-    heartbeat_failure: BaseException | None = None,
+    heartbeat_failure: BaseException | None,
 ) -> bool:
     """Decide the ending for ``error``, and say so once when the run is left.
 

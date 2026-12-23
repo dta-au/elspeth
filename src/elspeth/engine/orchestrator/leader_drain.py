@@ -154,7 +154,7 @@ class LeaderDrainCoordinator:
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
         register_graph_nodes_and_edges: RegisterGraphNodesAndEdges,
     ) -> RunResult:
@@ -494,7 +494,7 @@ def run_end_of_input_barrier_flush(
     pending_tokens: PendingTokenMap,
     coalesce_executor: CoalesceExecutor | None,
     coalesce_node_map: Mapping[CoalesceName, NodeID],
-    check_coordination_latch: Callable[[], None] | None = None,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> None:
     """End-of-input barrier resolution per ADR-030 §D steps 2-3 (slice 3).
 

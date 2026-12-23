@@ -244,6 +244,7 @@ def _build_processor(graph: ExecutionGraph, config: PipelineConfig, settings: El
             if mode is ProcessorMode.FOLLOWER
             else None
         ),
+        check_coordination_latch=None,
     )
     return processor
 

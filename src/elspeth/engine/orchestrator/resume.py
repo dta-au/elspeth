@@ -253,7 +253,7 @@ def run_resume_processing_loop(
     *,
     shutdown_event: threading.Event | None = None,
     flush_end_of_input: bool = True,
-    check_coordination_latch: Callable[[], None] | None = None,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> bool:
     """Re-drive a resumed run's durable scheduler work, then flush barriers at end of input.
 
@@ -536,7 +536,7 @@ class ResumeCoordinator:
         pre_effect_guard: Callable[[], None] | None = None,
         on_resume_point_refreshed: Callable[[ResumePoint], None] | None = None,
         resumed_by_admitting_service: bool = False,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
         store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> ResumeState:
         """Reconstruct state needed to process resumed rows.
@@ -674,7 +674,11 @@ class ResumeCoordinator:
                     # the run, and did the audit database give no answer.
                     caller_authority.ask_before_stamp(exc)
                     left_for_successor = leaves_run_for_successor(
-                        store_unanswered, exc, snapshot.source_lifecycle_by_source, run_id=snapshot.run_id
+                        store_unanswered,
+                        exc,
+                        snapshot.source_lifecycle_by_source,
+                        run_id=snapshot.run_id,
+                        heartbeat_failure=None,
                     )
                     if not left_for_successor:
                         with best_effort("Failure ceremony during resume reconstruction", run_id=snapshot.run_id):
@@ -912,7 +916,7 @@ class ResumeCoordinator:
         settings: ElspethSettings | None = None,
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
         resumed_by_admitting_service: bool = False,
         store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
@@ -1408,7 +1412,7 @@ class ResumeCoordinator:
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
         source_snapshot_rows: tuple[tuple[str, NodeID, int, SourceRow], ...] = (),
         next_ingest_sequence: int = 0,
     ) -> RunResult:

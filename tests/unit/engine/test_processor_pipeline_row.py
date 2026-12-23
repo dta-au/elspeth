@@ -83,6 +83,7 @@ class TestRowProcessorPipelineRow:
             traversal=_empty_traversal(),
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
+            check_coordination_latch=None,
         )
 
         assert processor._source_plugin is None
@@ -107,6 +108,7 @@ class TestRowProcessorPipelineRow:
             traversal=_empty_traversal(),
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
+            check_coordination_latch=None,
         )
 
         source_row = make_source_row({"amount": 100}, contract=contract)
@@ -146,6 +148,7 @@ class TestRowProcessorPipelineRow:
             traversal=_empty_traversal(),
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
+            check_coordination_latch=None,
         )
 
         source_row = make_source_row({"amount": 100}, contract=contract)

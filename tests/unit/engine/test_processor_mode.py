@@ -146,6 +146,7 @@ def test_follower_mode_with_run_coordination_refuses_construction() -> None:
             run_coordination=setup.factory.run_coordination,
             clock=clock,
             mode=ProcessorMode.FOLLOWER,
+            check_coordination_latch=None,
         )
 
 
@@ -190,6 +191,7 @@ def _construct(setup: Any, clock: Any, **overrides: Any) -> None:
         "run_coordination": None,
         "clock": clock,
         "mode": ProcessorMode.FOLLOWER,
+        "check_coordination_latch": None,
     }
     kwargs.update(overrides)
     RowProcessor(**kwargs)

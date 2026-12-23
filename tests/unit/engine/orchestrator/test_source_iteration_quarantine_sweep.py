@@ -132,6 +132,7 @@ def _drive_quarantined_stream(
             active_source=source,
             flush_end_of_input=False,
             coordination_token=authority,
+            check_coordination_latch=None,
         )
 
     return driver
@@ -241,6 +242,7 @@ def test_shutdown_set_during_empty_first_fetch_records_interrupted_without_eof_f
             shutdown_event=shutdown_event,
             flush_end_of_input=True,
             coordination_token=authority,
+            check_coordination_latch=None,
         )
 
     assert result.interrupted is True

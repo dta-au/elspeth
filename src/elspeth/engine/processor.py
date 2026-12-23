@@ -181,7 +181,15 @@ from elspeth.core.landscape.scheduler_repository import (
 )
 from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from elspeth.engine.admission import OwedWork, WorkAdmissionRefused, WorkPrevented, confirm_user_stop, shutdown_requested
+from elspeth.engine.admission import (
+    OwedWork,
+    WorkAdmissionRefused,
+    WorkPrevented,
+    caller_latch,
+    confirm_user_stop,
+    shutdown_requested,
+    user_stop_requested,
+)
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
     AggregationExecutor,
@@ -466,7 +474,7 @@ class RowProcessor:
         follower_barrier_node_ids: frozenset[NodeID] | None = None,
         mode: ProcessorMode = ProcessorMode.LEADER,
         max_expand_group_width: int | None = None,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
     ) -> None:
         """Initialize processor.
 
@@ -599,7 +607,7 @@ class RowProcessor:
         self._retry_manager = retry_manager
         # The caller's authority check. A stop that would decide a row is a
         # user's stop only once this has let it through (confirm_user_stop).
-        self._check_coordination_latch = check_coordination_latch
+        self._check_coordination_latch = caller_latch(check_coordination_latch)
         self._coalesce_executor = coalesce_executor
         self._coalesce_node_ids: dict[CoalesceName, NodeID] = dict(traversal.coalesce_node_map)
         # Explicit allowlist from the traversal context (elspeth-c522931bd1):
@@ -701,7 +709,7 @@ class RowProcessor:
             before_terminal_audit=self._heartbeat_active_claim,
             declared_input_proof=traversal.declared_input_proof,
             member_loss_specs=self.member_loss_specs,
-            check_coordination_latch=check_coordination_latch,
+            check_coordination_latch=self._check_coordination_latch,
         )
         self._gate_executor = GateExecutor(
             execution,
@@ -2284,6 +2292,10 @@ class RowProcessor:
         before the first retry attempt); record_transform_error_with_routing
         rejects None for named sinks.
         """
+        # With a stop in hand the caller may have lost its authority, and then
+        # no error of this row is its to record: neither the plugin's nor the
+        # caller's own refusal.
+        user_stop_requested(ctx.shutdown_event, check_coordination_latch=self._check_coordination_latch)
         on_error = transform.on_error
         # on_error is always set (required by TransformSettings) — Tier 1 invariant
         if on_error is None:
@@ -2359,6 +2371,8 @@ class RowProcessor:
         branch passes the tracked last-failed attempt instead, matching the
         shutdown and retry-exhaustion conversions beside it.
         """
+        # As for a retryable error: not this row's to record without authority.
+        user_stop_requested(ctx.shutdown_event, check_coordination_latch=self._check_coordination_latch)
         on_error = transform.on_error
         # on_error is always set (required by TransformSettings) — Tier 1 invariant
         if on_error is None:
@@ -2463,7 +2477,9 @@ class RowProcessor:
             raise UnstartedWorkInterrupted
         ctx.rejected_attempts = ()
         if self._retry_manager is None:
-            # No retry configured - single attempt
+            # No retry configured - single attempt. build_row_processor always
+            # gives a retry manager, so no run takes this path; a processor
+            # that is built directly can.
             # Must still catch retryable exceptions and convert to error results
             # to keep failures row-scoped (don't abort entire run)
             try:

@@ -25,7 +25,9 @@ from tests.unit.plugins.llm.test_transform import _make_config, _make_row, _make
 @pytest.mark.parametrize("stage", ["admission", "provider", "shutdown"])
 def test_waiter_rechecks_an_in_progress_worker_acquire(pool_size: int, stage: str) -> None:
     factory = _make_factory()
-    executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow)
+    executor = TransformExecutor(
+        factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow, check_coordination_latch=None
+    )
     config = _make_config(queries={"target": {"input_fields": {"text": "text"}}}, pool_size=pool_size)
     transform, provider = _make_transform_with_mock_provider(config)
     transform.node_id = "llm"

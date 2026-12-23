@@ -105,7 +105,7 @@ class ProcessorFactory:
         payload_store: PayloadStore,
         barrier_restore: BarrierJournalRestoreContext | None = None,
         coordination_token: CoordinationToken | None = None,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
     ) -> tuple[RowProcessor, dict[CoalesceName, NodeID], CoalesceExecutor | None]:
         """Build a leader-mode RowProcessor with all supporting infrastructure.
 
@@ -169,7 +169,7 @@ def build_row_processor(
     coordination_token: CoordinationToken | None = None,
     member_token: WorkerMembershipToken | None = None,
     follower_retry_config: RuntimeRetryConfig | None = None,
-    check_coordination_latch: Callable[[], None] | None = None,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> tuple[RowProcessor, dict[CoalesceName, NodeID], CoalesceExecutor | None]:
     """Build a RowProcessor with all supporting infrastructure.
 

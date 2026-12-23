@@ -30,7 +30,9 @@ def test_the_resume_gate_the_abandonment_sweep_and_this_ending_agree_on_complete
         gate = check_source_lifecycle_resumable(crashed.db, crashed.run_id)
         with crashed.db.engine.connect() as conn:
             sweep_arms, sweep_incomplete = RunLifecycleRepository._non_resumability_in(conn, run_id=crashed.run_id)
-        left = leaves_run_for_successor(StoreUnansweredPolicy.LEAVE, blip, gate.lifecycle_by_source, run_id=crashed.run_id)
+        left = leaves_run_for_successor(
+            StoreUnansweredPolicy.LEAVE, blip, gate.lifecycle_by_source, run_id=crashed.run_id, heartbeat_failure=None
+        )
 
         assert len(gate.lifecycle_by_source) == 1
         assert dict(gate.incomplete_sources) == sweep_incomplete == incomplete_sources(gate.lifecycle_by_source)

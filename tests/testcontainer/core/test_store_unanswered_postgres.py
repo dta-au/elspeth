@@ -157,7 +157,7 @@ def test_a_session_that_stays_cut_leaves_the_run_for_a_successor(
             _during_first_transform_call(monkeypatch, lambda: cuts.arm(statements))
 
             with pytest.raises((SQLAlchemyError, AuditIntegrityError, PayloadLedgerError)) as ended:
-                first.resume(store_unanswered=StoreUnansweredPolicy.LEAVE, payload_policy=RunPayloadPolicy(operation_seconds=1))
+                first.resume(store_unanswered=StoreUnansweredPolicy.LEAVE, payload_policy=RunPayloadPolicy(operation_seconds=10))
 
             assert cuts.cut >= 2, ended.value
             assert first.sink.results == []

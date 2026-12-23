@@ -21,7 +21,9 @@ def refusal(request: pytest.FixtureRequest) -> RunLeadershipLostError | RunMembe
 
 def test_transform_invocation_refusal_does_not_record_failed(refusal: Exception) -> None:
     factory = _make_factory()
-    executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow)
+    executor = TransformExecutor(
+        factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow, check_coordination_latch=None
+    )
     transform = _make_transform()
     transform.process.side_effect = refusal
 

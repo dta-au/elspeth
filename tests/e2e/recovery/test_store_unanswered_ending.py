@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import pytest
@@ -30,7 +31,6 @@ from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, LeaderInfo, StoreUnansweredPolicy
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.payload_identity import PayloadLedgerError
-from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.checkpoint.recovery import NonResumableRunError
@@ -75,8 +75,6 @@ _DATABASE_FAILURE = (SQLAlchemyError, LandscapeRecordError)
 
 
 _LEAVE = StoreUnansweredPolicy.LEAVE
-# One ledger step gives up after this, so that a test need not wait for the real 30 seconds.
-_SHORT_LEDGER_BUDGET = RunPayloadPolicy(operation_seconds=1)
 
 
 @dataclass
@@ -385,7 +383,8 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
             return acquire_many(self, **arguments)
         lock.take()
         try:
-            return acquire_many(self, **arguments)
+            # Only this step gets a short time, so that the test need not wait for the real 30 seconds.
+            return acquire_many(self, **{**arguments, "deadline": monotonic() + 1})
         except Exception as exc:
             given_up.append(exc)
             raise
@@ -397,7 +396,7 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
 
     with _successor(crashed) as first:
         with pytest.raises(raised) as ended:
-            first.resume(store_unanswered=_LEAVE, payload_policy=_SHORT_LEDGER_BUDGET)
+            first.resume(store_unanswered=_LEAVE)
         assert first.sink.results == []
     assert [type(error) for error in given_up] in ([PayloadContentionError], [PayloadDeadlineError])
     assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)

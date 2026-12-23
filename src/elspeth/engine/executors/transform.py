@@ -230,7 +230,8 @@ class TransformExecutor:
         before_terminal_audit: Callable[[], None] | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
         member_loss_specs: Callable[[TokenInfo, str], tuple[GroupLossSpec, ...]] = _no_bound_member,
-        check_coordination_latch: Callable[[], None] | None = None,
+        *,
+        check_coordination_latch: Callable[[], None] | None,
     ) -> None:
         """Initialize executor.
 

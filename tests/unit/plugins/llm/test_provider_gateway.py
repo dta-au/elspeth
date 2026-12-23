@@ -1318,6 +1318,7 @@ def test_readiness_document_shape_recovers_through_runtime_retry(
         lambda: provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard"),
         is_retryable=_runtime_preflight_is_retryable,
         on_retry=lambda index, exc: retried.append(exc),
+        check_coordination_latch=None,
     )
     [error] = retried
     assert isinstance(error, MalformedGenerationError) and error.reason == "malformed_response"

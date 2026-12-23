@@ -112,6 +112,42 @@ def shutdown_requested(shutdown_event: Event | None) -> bool:
     )
 
 
+class CallerLatch:
+    """The caller's authority check, which knows its own refusal again.
+
+    The engine also asks the caller inside an attempt of an operation, where
+    a refusal looks like an outcome of the operation. What the caller raises
+    can be of any class, a timeout included, so the class cannot tell the two
+    apart. Only identity can.
+
+    A refusal is final: it is raised again and the caller is not asked again.
+    """
+
+    __slots__ = ("_check", "_refusal")
+
+    def __init__(self, check: Callable[[], None]) -> None:
+        self._check = check
+        self._refusal: BaseException | None = None
+
+    def __call__(self) -> None:
+        if self._refusal is not None:
+            raise self._refusal
+        try:
+            self._check()
+        except BaseException as exc:
+            self._refusal = exc
+            raise
+
+    def raised(self, error: BaseException) -> bool:
+        """Whether ``error`` is the caller's refusal itself."""
+        return self._refusal is not None and error is self._refusal
+
+
+def caller_latch(check: Callable[[], None] | None) -> CallerLatch | None:
+    """The caller's check as a ``CallerLatch``; ``None`` for a run that no caller holds."""
+    return None if check is None else CallerLatch(check)
+
+
 def confirm_user_stop(check_coordination_latch: Callable[[], None] | None) -> None:
     """With a stop in hand, ask the caller's latch before the stop is acted on.
 

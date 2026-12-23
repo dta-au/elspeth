@@ -23,7 +23,7 @@ from sqlalchemy import select
 
 from elspeth.contracts import Determinism, PipelineRow, RunStatus
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
-from elspeth.core.config import QueueSettings, SourceSettings, TransformSettings
+from elspeth.core.config import QueueSettings, RetrySettings, SourceSettings, TransformSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.wiring import WiredTransform
 from elspeth.core.landscape import LandscapeDB
@@ -31,7 +31,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import node_states_table, token_outcomes_table, transform_errors_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
-from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, processor_factory
 from elspeth.plugins.infrastructure.results import TransformResult
 from tests.e2e.recovery import harness
 from tests.e2e.recovery.harness import (
@@ -145,9 +145,10 @@ class _LeaseLost(Exception):
 class _Caller:
     """The service that started the run: its stop signal and its authority check."""
 
-    def __init__(self) -> None:
+    def __init__(self, refusal: Exception | None = None) -> None:
         self.stop = threading.Event()
         self.lease_lost = False
+        self.refusal = _LeaseLost() if refusal is None else refusal
 
     def lose_the_lease(self) -> None:
         """The service notices that its lease is gone, and tells its engine to stop."""
@@ -156,7 +157,7 @@ class _Caller:
 
     def check_authority(self) -> None:
         if self.lease_lost:
-            raise _LeaseLost
+            raise self.refusal
 
 
 def _in_the_first_transforms_call(
@@ -263,10 +264,105 @@ def test_a_lease_lost_during_a_call_decides_neither_the_row_nor_the_run(
     assert _row_error_reasons(crashed, token_id) == []
     assert _status(crashed) is RunStatus.RUNNING
     assert RecorderFactory(crashed.db).run_coordination.seat_holder(run_id=crashed.run_id) is None
-    if stop_seen == "before_the_next_transform":
-        assert _failed_node_states(crashed, token_id) == []
+    # The attempt in progress did end, and is recorded with what ended it.
+    # That decides nothing for the row: the successor makes a new attempt.
+    assert [json.loads(state["error_json"]) for state in _failed_node_states(crashed, token_id)] == {
+        "before_the_next_transform": [],
+        "inside_the_call": [{"exception": "stop seen while the call was waiting", "type": "InterruptedError"}],
+        "returned_as_an_error_result": [{"exception": "_LeaseLost", "phase": "transform_execution", "type": "_LeaseLost"}],
+    }[stop_seen]
 
     _a_successor_finishes_the_row(crashed, token_id)
+
+
+class _LeaseTimedOut(TimeoutError):
+    """A caller's refusal of a class that the retry rule counts for a plugin's error."""
+
+
+class _LeaseStoreGone(ConnectionError):
+    """The same, for the other counted class."""
+
+
+@pytest.mark.parametrize("last_call", ["returns_the_stop", "fails_by_itself"])
+@pytest.mark.parametrize("max_attempts", [1, 3])
+@pytest.mark.parametrize("refusal", [_LeaseTimedOut, _LeaseStoreGone])
+def test_a_lease_lost_in_the_last_attempt_is_no_exhausted_retry(
+    crashed: _CrashedRun, monkeypatch: pytest.MonkeyPatch, refusal: type[Exception], max_attempts: int, last_call: str
+) -> None:
+    """No attempt follows that would ask the caller again, so the row error itself has to wait for the answer."""
+    caller = _Caller(refusal("the lease could not be renewed"))
+    token_id = _pending_token(crashed)
+    monkeypatch.setattr(
+        processor_factory,
+        "RetrySettings",
+        lambda: RetrySettings(max_attempts=max_attempts, initial_delay_seconds=0.01, max_delay_seconds=0.1),
+    )
+    calls: list[int] = []
+
+    def process(self: _FirstTransform, row: PipelineRow, ctx: Any) -> TransformResult:
+        calls.append(len(calls) + 1)
+        if calls[-1] < max_attempts:
+            raise ConnectionError("the provider hung up")
+        caller.lose_the_lease()
+        if last_call == "fails_by_itself":
+            raise ConnectionError("the provider hung up")
+        return _stopped_result()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(_FirstTransform, "process", process)
+        with _resuming(crashed) as (resume, sink), pytest.raises(refusal) as raised:
+            resume(shutdown_event=caller.stop, check_coordination_latch=caller.check_authority)
+
+    assert raised.value is caller.refusal
+    assert len(calls) == max_attempts
+    assert sink.results == []
+    assert _outcomes(crashed, token_id) == []
+    assert _row_error_reasons(crashed, token_id) == []
+    assert _status(crashed) is RunStatus.RUNNING
+
+    _a_successor_finishes_the_row(crashed, token_id)
+
+
+def test_no_number_of_lost_leases_uses_up_a_rows_attempts(crashed: _CrashedRun, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every restart of the service costs the row one attempt. None of them counts towards the retry limit of three."""
+    token_id = _pending_token(crashed)
+    interruptions = 4
+    for _ in range(interruptions):
+        caller = _Caller(_LeaseTimedOut("the service is stopping"))
+        with monkeypatch.context() as patched:
+            _in_the_first_transforms_call(patched, caller.lose_the_lease, then_return=_stopped_result())
+            with _resuming(crashed) as (resume, sink), pytest.raises(_LeaseTimedOut):
+                resume(shutdown_event=caller.stop, check_coordination_latch=caller.check_authority)
+        assert sink.results == []
+        assert _status(crashed) is RunStatus.RUNNING
+
+    assert len(_failed_node_states(crashed, token_id)) == interruptions
+    assert _row_error_reasons(crashed, token_id) == []
+    _a_successor_finishes_the_row(crashed, token_id)
+
+
+def test_a_lease_lost_during_a_fresh_run_decides_nothing_either(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run that starts here reaches the transform on another way than a resumed one."""
+    caller = _Caller()
+    _in_the_first_transforms_call(monkeypatch, caller.lose_the_lease, then_return=_stopped_result())
+    config, graph, sink, _source = _two_transform_pipeline(_SOURCE_ROWS[:1])
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        orchestrator = Orchestrator(db, clock=MockClock(start=_T0))
+        with pytest.raises(_LeaseLost):
+            orchestrator.run(
+                config,
+                graph=graph,
+                payload_store=FilesystemPayloadStore(tmp_path / "payloads"),
+                shutdown_event=caller.stop,
+                check_coordination_latch=caller.check_authority,
+            )
+        (run,) = RecorderFactory(db).run_lifecycle.list_runs()
+        with db.engine.connect() as conn:
+            decided = [conn.execute(select(table)).all() for table in (token_outcomes_table, transform_errors_table)]
+
+    assert run.status is RunStatus.RUNNING
+    assert decided == [[], []]
+    assert sink.results == []
 
 
 def test_a_users_stop_during_a_call_still_cancels_the_row(crashed: _CrashedRun, monkeypatch: pytest.MonkeyPatch) -> None:

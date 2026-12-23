@@ -158,6 +158,7 @@ class TestAuditStepResolutionInvariants:
             traversal=traversal,
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "test-run"),
+            check_coordination_latch=None,
         )
 
         assert processor._resolve_audit_step_for_node(source_node) == 0

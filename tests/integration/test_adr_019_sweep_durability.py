@@ -672,6 +672,7 @@ def test_realtime_invariant_crash_finalizes_failed_and_preserves_witnesses(
             active_source=active_source,
             shutdown_event=shutdown_event,
             flush_end_of_input=flush_end_of_input,
+            check_coordination_latch=check_coordination_latch,
         )
 
     monkeypatch.setattr(SourceIterationDriver, "run_main_processing_loop", _corrupting_loop)

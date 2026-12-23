@@ -655,6 +655,7 @@ def _make_processor(
         scheduler=factory.scheduler if scheduler is _DEFAULT_SCHEDULER else scheduler,
         scheduler_lease_owner=scheduler_lease_owner,
         clock=clock,
+        check_coordination_latch=None,
     )
 
 
