@@ -470,7 +470,7 @@ class PagingCases:
             assert matches_pin_on(conn, pin)
             assert set(conn.scalars(select(pin_members.c.released_at))) == {None}
             release(conn, scenario.binding, pin)
-            assert trace.writes["pin_members"] == [100, 100, 3]
+            assert trace.writes["pin_members"] == [len(KEYS)]
         with scenario.db.write_connection() as conn, _observe(conn) as retry:
             release(conn, scenario.binding, pin)
             assert "pin_members" not in retry.writes
@@ -481,7 +481,7 @@ class PagingCases:
             assert set(conn.execute(select(pin_members.c.sha256, pin_members.c.released_at))) == {(k, released) for k in KEYS}
 
     @pytest.mark.parametrize("target", ["release_pin"])
-    def test_skipped_pin_member_rolls_back_all_release_pages(self, scenario: _Scenario, target: str, omit_tail: None) -> None:
+    def test_skipped_pin_member_rolls_back_the_whole_release(self, scenario: _Scenario, target: str, omit_tail: None) -> None:
         sealed = scenario.seal(KEYS)
         with scenario.db.write_connection() as conn:
             _, pin = scenario.issue(conn, sealed)
@@ -489,7 +489,7 @@ class PagingCases:
             with _observe(conn) as trace, pytest.raises(PayloadPinError):
                 release_pin_on(conn, scenario.binding, pin)
             assert caller.is_active
-            assert trace.writes["pin_members"] == [100, 100, 2]
+            assert trace.writes["pin_members"] == [len(KEYS) - 1]
         with scenario.db.connection() as conn:
             assert matches_pin_on(conn, pin)
             assert not matches_release_on(conn, pin)

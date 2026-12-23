@@ -598,6 +598,10 @@ class SinkEffectCoordinator:
                 # One bounded poll interval permits the final authority check to
                 # cross an exact equality without introducing an open-ended wait.
                 deadline = monotonic_now + initial_budget + self._poll_interval
+                logger.warning(
+                    "The run waits for at most %d s for an output write that a worker which may have ended still holds.",
+                    math.ceil(deadline - monotonic_now),
+                )
             if monotonic_now >= deadline:
                 logger.warning(
                     "Bounded sink-effect lease wait exhausted for effect %s in state %s "

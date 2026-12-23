@@ -36,7 +36,7 @@ from elspeth.contracts import (
     TerminalOutcome,
     TerminalPath,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, TokenRef
 from elspeth.contracts.call_data import LLMCallError, RawCallPayload
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, LimiterWaitExceeded, TransformErrorReason
@@ -844,7 +844,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             member_token=leader_coordination_token(factory, "retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -861,7 +861,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -878,7 +878,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=2,
+            attempt=NodeAttempt(number=2, claim_first=0),
             member_token=leader_coordination_token(factory, "retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -927,7 +927,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             member_token=leader_coordination_token(factory, "first-retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -944,7 +944,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "first-retry-run").membership,
         )
         factory.execution.complete_node_state(

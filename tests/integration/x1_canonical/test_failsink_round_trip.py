@@ -50,6 +50,7 @@ def test_noncanonical_diversion_refused_before_failsink_state(tmp_path: Path, no
             node_id=source_id,
             step_index=0,
             attempt=0,
+            claim_first_attempt=0,
             status=NodeStateStatus.OPEN,
             input_hash="0" * 64,
             started_at=datetime.now(UTC),

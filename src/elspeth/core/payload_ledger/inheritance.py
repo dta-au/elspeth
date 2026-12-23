@@ -7,6 +7,7 @@ specific roles, and copying and admission each recheck the live pin.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 
 from sqlalchemy import Connection, func, or_, select
@@ -25,6 +26,7 @@ from elspeth.contracts.payload_identity import (
     _validate_id,
 )
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, PayloadHolderState, PayloadProvisioningState
 from elspeth.core.landscape.schema import payload_associations_table as fields
 from elspeth.core.landscape.schema import payload_holders_table as holders
@@ -34,20 +36,25 @@ from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.admission import run_header_publication_keys
-from elspeth.core.payload_ledger.authority import require_authority_on
+from elspeth.core.payload_ledger.authority import _utc, renew_staging_on
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.pins import (
     _lock_key,
-    issue_source_pin_on,
+    draft_source_pin,
+    issue_drafted_pin_on,
     lock_source_and_target_on,
     matches_pin_on,
     matches_release_on,
     release_pin_on,
+    require_source_pin_page_on,
+    store_drafted_pin_on,
 )
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.publication import PublicationReceipt, _matching_claim, matches_publication_on
 
 _PAGE = 100
+# How long the source stays held without progress of the run that copies from it.
+_SOURCE_PIN_PERIOD = timedelta(minutes=5)
 _MODES = (RunMode.REPLAY, RunMode.VERIFY)
 _SOURCE_STATUSES = (RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.EMPTY)
 
@@ -185,14 +192,14 @@ def _empty_on(conn: Connection, binding: PayloadBinding, source: HolderKey, head
     return conn.scalar(nonempty.limit(1)) is None and matches_publication_on(conn, empty)
 
 
-def _members_on(conn: Connection, admission: RunPayloadAdmission, source: HolderKey) -> tuple[PinMember, ...]:
+def _members_on(conn: Connection, binding: PayloadBinding, source: HolderKey) -> tuple[PinMember, ...]:
     """Select one exact claim witness per digest. Validate every contributing role."""
     o, f = obligations.c, fields.c
     live = (
         o.kind == source.kind,
         o.holder_id == source.holder_id,
         o.generation == source.generation,
-        o.namespace == admission.binding.namespace,
+        o.namespace == binding.namespace,
         o.retirement_id.is_(None),
     )
     roles = select(f.publication_id).where(
@@ -217,7 +224,6 @@ def _members_on(conn: Connection, admission: RunPayloadAdmission, source: Holder
     )
     members: list[PinMember] = []
     while True:
-        require_authority_on(conn, admission.binding, admission.staging)
         page = statement if not members else statement.where(o.sha256 > members[-1].sha256)
         rows = conn.execute(page).all()
         for digest, first, last, attempt in rows:
@@ -278,7 +284,26 @@ def prepare_source_pin(db: LandscapeDB, *, admission: RunPayloadAdmission, sourc
         raise PayloadPinError("Expected distinct source and target RUNs")
 
     pin_id = _pin_id(admission, mode)
-    pin: UsePin | None = None
+    # A completed RUN publishes nothing more. So its payloads are read and the
+    # rows of the pin are built while nobody waits, and the writer only
+    # requires that no purge or discrepancy has touched them since.
+    with db.read_only_connection() as conn:
+        source = _source_on(conn, source_run_id, lock=False)
+        header = _header_on(conn, binding, source)
+        members = _members_on(conn, binding, source)
+        drafted_at = read_landscape_decision_time(conn)
+    draft = None
+    if members:
+        draft = draft_source_pin(
+            binding,
+            source=source,
+            members=members,
+            pin_id=pin_id,
+            owner_id=stage.reservation_id,
+            drafted_at=drafted_at,
+            duration=_SOURCE_PIN_PERIOD,
+        )
+    pin = None if draft is None else draft.pin
 
     def confirmed(conn: Connection) -> bool:
         if not _matches_target_on(conn, admission, staging=True):
@@ -292,30 +317,36 @@ def prepare_source_pin(db: LandscapeDB, *, admission: RunPayloadAdmission, sourc
         )
 
     with durable_transaction(db, confirm=confirmed) as conn:
-        source = _source_on(conn, source_run_id, lock=True)
+        if _source_on(conn, source_run_id, lock=True) != source:
+            raise PayloadPinError("The source RUN changed while its pin was drafted")
         # Same order as lock_source_and_target_on, before a pin exists.
         for holder in sorted((source, stage.holder), key=lambda key: key.holder_id):
             _lock_key(conn, binding, holder)
-        require_authority_on(conn, binding, stage)
+        requests = [_pin_id(admission, m) for m in _MODES]
+        previous = {
+            row.pin_id: _utc(row.issued_at)
+            for row in conn.execute(select(pins.c.pin_id, pins.c.issued_at).where(pins.c.pin_id.in_(requests)))
+        }
+        if pin is not None and pin_id in previous:
+            # This request was committed before, perhaps while this writer waited for the source.
+            pin = replace(pin, issued_at=previous[pin_id], expires_at=previous[pin_id] + _SOURCE_PIN_PERIOD)
+        elif draft is not None and not previous:
+            # Before the namespace is locked, which every payload writer needs.
+            store_drafted_pin_on(conn, binding, draft)
+        renew_staging_on(conn, binding, stage)
         if not _matches_target_on(conn, admission, staging=True):
             raise PayloadPinError("Expected the current uncommitted staging request")
-        previous = set(conn.scalars(select(pins.c.pin_id).where(pins.c.pin_id.in_([_pin_id(admission, m) for m in _MODES]))))
         attached = admission.source_pin
-        if previous.difference({pin_id}) or (
-            attached is not None and (attached.pin_id != pin_id or attached.holder != source or not matches_pin_on(conn, attached))
-        ):
+        if previous.keys() - {pin_id} or (attached is not None and (attached != pin or not previous)):
             raise PayloadPinError("Conflicting source pin request")
-        header = _header_on(conn, binding, source)
-        members = _members_on(conn, admission, source)
-        if members:
-            pin = issue_source_pin_on(
-                conn, binding, source=source, members=members, pin_id=pin_id, owner_id=stage.reservation_id, duration=timedelta(minutes=5)
-            )
-            if attached is not None and attached != pin:
-                raise PayloadPinError("Source pin changed during staging")
-        elif previous or not _empty_on(conn, binding, source, header):
-            raise PayloadPinError("Missing affirmative empty source publication")
-        require_authority_on(conn, binding, stage)
+        if draft is None or pin is None:
+            if previous or not _empty_on(conn, binding, source, header):
+                raise PayloadPinError("Missing affirmative empty source publication")
+        elif previous:
+            # The readback compares every member of the earlier pin with this draft.
+            require_source_pin_page_on(conn, binding, pin, owner_id=stage.reservation_id, page=members[:1])
+        else:
+            issue_drafted_pin_on(conn, binding, draft)
     return pin
 
 

@@ -42,6 +42,7 @@ def _archive(*, status: CallStatus = CallStatus.SUCCESS, error_json: str | None 
 
 def _calls(factory: Mock, call: Call) -> None:
     factory.query.get_all_calls_for_run.return_value = [call] if call.state_id is not None else []
+    factory.execution.superseded_call_ids.return_value = frozenset()
     factory.execution.get_all_operation_calls_for_run.return_value = [call] if call.operation_id is not None else []
     factory.execution.find_call_for_current_parent.return_value = call
     factory.execution.list_source_calls_for_current_parent.return_value = [call]
@@ -268,6 +269,7 @@ def test_source_parent_identity_preserves_nominal_audit_ownership(parent: str) -
         node_id="source-node",
         step_index=0,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.OPEN,
         input_hash=stable_hash({}),
         started_at=_NOW,

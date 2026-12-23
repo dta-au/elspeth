@@ -171,9 +171,10 @@ def test_a_resumed_run_counts_its_discarded_rows_like_the_uncut_one(tmp_path: Pa
     _assert_readers(root, failed=3, quarantined=3, discarded=2)
 
 
-def test_a_run_of_discarded_rejected_rows_only_ends_like_one_of_quarantined_rows(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fallback", [None, _OBSERVED], ids=["discarded", "taken_by_the_fallback"])
+def test_a_run_of_refused_rejected_rows_only_ends_like_one_of_quarantined_rows(tmp_path: Path, fallback: dict[str, object] | None) -> None:
     root = tmp_path / "run"
-    settings = _settings(root, "csv", fallback=None)
+    settings = _settings(root, "csv", fallback=fallback)
     lines = (root / "in.jsonl").read_text(encoding="utf-8").splitlines()
     # Without the two rows that the source takes and the one that ``bad`` takes.
     (root / "in.jsonl").write_text(f"{lines[1]}\n{lines[3]}\n", encoding="utf-8")

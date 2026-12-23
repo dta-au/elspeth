@@ -101,6 +101,10 @@ _LIMITS = ArbitrationLimits(
 _REOPEN = ReopenPolicy(shared=False, max_reopens=8, retry_seconds=0, budget_seconds=1)
 
 
+# Members that a check of a whole manifest reads at a time.
+_MANIFEST_PAGE = 100
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RunPayloadPolicy:
     """Bound each operation independently within a DB-timed staging lease."""
@@ -108,6 +112,16 @@ class RunPayloadPolicy:
     limits: ArbitrationLimits = _LIMITS
     reopen_policy: ReopenPolicy = _REOPEN
     max_members: int = 4
+    # Payloads that are stored already are taken over in larger pages. A page
+    # costs about the same statements and commits whatever its size. No bytes
+    # are kept, and no database lock is held while the files are read. The
+    # first page has ``max_members``. Each next one has twice as many up to this
+    # number, or half as many after a page that took long. Measured with
+    # payloads of 2 kB: a page of 100 saves a further 0.5 ms a payload, and
+    # another writer waits longer for it. A page of a source pin names at most 100.
+    adopt_members: int = 50
+    # Content that one such page reads. A larger payload is a page of its own.
+    adopt_bytes: int = 64 * 1024 * 1024
     staging_duration: timedelta = timedelta(minutes=10)
     # Provisional until measured. All attempts of one ledger operation share
     # this budget. With the completion of a late claim and the last
@@ -126,14 +140,23 @@ class RunPayloadPolicy:
             or not isinstance(self.reopen_policy, ReopenPolicy)
             or type(self.max_members) is not int
             or self.max_members < 1
+            or type(self.adopt_members) is not int
+            or self.adopt_members < 1
+            or type(self.adopt_bytes) is not int
+            or self.adopt_bytes < 1
             or not isinstance(self.staging_duration, timedelta)
             or self.staging_duration <= timedelta(0)
             or any(type(s) not in (int, float) or not 0 < s < float("inf") for s in (self.operation_seconds, self.window_seconds))
         ):
             raise PayloadLedgerError("Expected explicit positive payload runtime limits")
 
-    def deadline(self) -> float:
-        return monotonic() + self.operation_seconds
+    def deadline(self, *, members: int = 0) -> float:
+        """The end of one operation. One that reads a whole manifest has the time of an operation for each page of it."""
+        return monotonic() + self.operation_seconds * max(1, -(-members // _MANIFEST_PAGE))
+
+    def adoption_deadline(self, members: int) -> float:
+        """The end of one page of a take-over, which reads every file: a larger page has the time of the smaller ones it replaces."""
+        return monotonic() + self.operation_seconds * max(1, -(-members // self.max_members))
 
     @classmethod
     def for_storage(cls, *, shared: bool) -> RunPayloadPolicy:

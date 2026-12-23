@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, create_autospec
@@ -22,6 +23,7 @@ from unittest.mock import MagicMock, create_autospec
 import pytest
 
 from elspeth.contracts import TokenInfo
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome
 from elspeth.contracts.errors import OrchestrationInvariantError
@@ -239,6 +241,22 @@ class TestLateArrival:
         assert late.failure_reason == "late_arrival_after_release"
         assert data_flow.record_token_outcome_leader.call_args.kwargs["outcome"] is TerminalOutcome.FAILURE
         assert data_flow.record_token_outcome_leader.call_args.kwargs["coordination_token"] is coordination_token
+
+    def test_a_row_that_was_taken_up_again_begins_its_claim_above_the_recorded_attempts(
+        self, coordination_token: CoordinationToken
+    ) -> None:
+        executor, execution, _data_flow, _clock = _make_executor()
+        _register(executor)
+        for branch_name, recorded in (("branch_a", 2), ("branch_b", 0), ("branch_a", 3)):
+            token = replace(
+                _make_token(token_id=f"tok_{recorded}", branch_name=branch_name),
+                resume_attempt_offset=recorded,
+                resume_checkpoint_id="cp-0",
+            )
+            executor.accept(token, "variant_union", coordination_token=coordination_token)
+        # The last one came after the release, so its state is that of a late arrival.
+        attempts = [call.kwargs["attempt"] for call in execution.begin_node_state.call_args_list]
+        assert attempts == [NodeAttempt(number=number, claim_first=number) for number in (2, 0, 3)]
 
     def test_straggler_after_timeout_closure_carries_timeout_reason(self, coordination_token: CoordinationToken) -> None:
         clock = MockClock(start=100.0)

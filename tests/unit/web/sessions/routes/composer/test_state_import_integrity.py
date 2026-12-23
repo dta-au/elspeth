@@ -1,6 +1,6 @@
 """Import-integrity guards on ``POST /state/yaml``.
 
-Two untrusted-input refusals on the paste-facing YAML import route:
+Three untrusted-input refusals on the paste-facing YAML import route:
 
 * A pasted document may stage PENDING interpretation reviews only. A
   hand-written ``status: resolved`` row would otherwise be persisted as
@@ -10,6 +10,8 @@ Two untrusted-input refusals on the paste-facing YAML import route:
 * A ``source_blob_ids`` re-bind must name a READY blob. The export side of
   the same round trip already refuses a non-ready blob, and the blob
   download/preview routes answer 409 for one.
+* A value that canonical JSON cannot write is refused before anything is
+  saved, so the pipeline that was there stays the current one.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy import select
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_routes import _make_app
 
@@ -31,6 +34,7 @@ from elspeth.web.interpretation_state import (
     materialize_state_for_execution,
     model_choice_artifact_hash,
 )
+from elspeth.web.sessions.models import composition_states_table
 from elspeth.web.sessions.routes._helpers import _state_from_record
 
 _PROMPT = "Score this: {{ row.value }}"
@@ -108,6 +112,59 @@ async def test_import_without_requirement_rows_stages_pending_reviews(tmp_path: 
     record = await service.get_current_state(session.id)
     assert record is not None
     assert isinstance(materialize_state_for_execution(_state_from_record(record)), InterpretationReviewPending)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("note", "refusal"),
+    [
+        pytest.param("100000000000000000000", "is a whole number beyond \u00b19007199254740991", id="long-number"),
+        pytest.param('"\\ud800"', "is not valid Unicode text", id="half-a-surrogate-pair"),
+    ],
+)
+async def test_import_refuses_a_value_without_a_canonical_form_and_keeps_the_saved_pipeline(
+    tmp_path: Path, note: str, refusal: str
+) -> None:
+    app, service = _make_app(tmp_path)
+    client = TestClient(app)
+    session = await service.create_session("alice", "Long number", "local")
+    url = f"/api/sessions/{session.id}/state/yaml"
+    path = "      path: outputs/out.csv\n"
+    saved = _llm_yaml("")
+    assert saved.count(path) == 1
+
+    with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
+        control = client.post(url, json={"yaml": saved.replace(path, f"{path}      note: '100000000000000000000'\n")})
+        assert control.status_code == 200, control.text
+        with service._engine.connect() as conn:
+            before = conn.execute(select(composition_states_table)).all()
+        response = client.post(url, json={"yaml": saved.replace(path, f"{path}      note: {note}\n")})
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith(f"sinks.main.options.note {refusal}")
+    with service._engine.connect() as conn:
+        assert conn.execute(select(composition_states_table)).all() == before
+    assert len(before) == 1
+
+
+@pytest.mark.asyncio
+async def test_import_keeps_a_character_that_is_written_as_two_escapes(tmp_path: Path) -> None:
+    """JSON writes an emoji as two escapes, and YAML reads them as two halves. The saved pipeline holds the character."""
+    app, service = _make_app(tmp_path)
+    client = TestClient(app)
+    session = await service.create_session("alice", "Emoji", "local")
+    path = "      path: outputs/out.csv\n"
+
+    with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
+        response = client.post(
+            f"/api/sessions/{session.id}/state/yaml",
+            json={"yaml": _llm_yaml("").replace(path, f'{path}      note: "\\ud83d\\ude00"\n')},
+        )
+
+    assert response.status_code == 200, response.text
+    record = await service.get_current_state(session.id)
+    assert record is not None
+    assert _state_from_record(record).outputs[0].options["note"] == "\U0001f600"
 
 
 @pytest.mark.asyncio

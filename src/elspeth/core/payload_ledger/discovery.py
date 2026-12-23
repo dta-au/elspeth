@@ -70,6 +70,7 @@ class PurgeProjection(PurgePage):
     retirements: tuple[RetirementCandidate, ...]
     expired_staging: bool
     invalidated_attempts: bool
+    expired_source_pins: int
 
 
 def _page[T, C](
@@ -142,6 +143,7 @@ def dry_run_on(conn: Connection, binding: PayloadBinding, *, cutoff: datetime, c
         retirements,
         cleanup.staging_due_on(conn, binding),
         cleanup.invalidations_due_on(conn, binding),
+        cleanup.source_pins_due_on(conn, binding),
     )
 
 

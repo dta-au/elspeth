@@ -161,6 +161,7 @@ def _sources(writer: _Writer, *, hashed: bool) -> None:
                 node_id="source",
                 step_index=0,
                 attempt=0,
+                claim_first_attempt=0,
                 status=NodeStateStatus.COMPLETED,
                 input_hash=Y,
                 output_hash=X,

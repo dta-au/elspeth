@@ -22,7 +22,7 @@ from elspeth.contracts import (
     SinkProtocol,
     TokenInfo,
 )
-from elspeth.contracts.audit import NodeState, NodeStateFailed, TokenRef
+from elspeth.contracts.audit import NodeAttempt, NodeState, NodeStateFailed, TokenRef
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.declaration_contracts import (
     AggregateDeclarationContractViolation,
@@ -816,7 +816,7 @@ class SinkExecutor:
                         member_token=self._require_coordination_token().membership,
                         step_index=step_in_pipeline,
                         input_data=input_dict,
-                        attempt=token.resume_attempt_offset,
+                        attempt=NodeAttempt.begins_claim(token.resume_attempt_offset),
                         resume_checkpoint_id=token.resume_checkpoint_id,
                     )
                     all_states.append((token, state))

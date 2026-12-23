@@ -85,8 +85,9 @@ inflight accounting, and shared auth/write/Composer budgets. An interrupted
 provider request is not automatically resumed. P4a covers shared database state
 and files. Automatic run handoff is implemented for durable admission,
 permit-bound PREPARED initialization and eligible checkpoint resume, with
-fresh web and Landscape authority. Unsafe effects, incomplete sources and
-identity/compatibility failures remain `recovery_required`. Integrated
+fresh web and Landscape authority. A run that the next server
+cannot continue ends with a message for its user; unsafe effects, unavailable
+inputs and identity failures remain `recovery_required`. Integrated
 verification is recorded in the
 [ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification);
 neither P2/P3 nor desktop acceptance measures those

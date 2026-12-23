@@ -194,6 +194,16 @@ _SHAPES: dict[str, str] = {
         + _mark("last", "merge_last", "out", "z")
         + _coalesce("outer_a: a_out, outer_b: outer_b", on_success=None)
     ),
+    # A gate behind the closer sends one document on to a step and the other to the sink.
+    "coalesce-then-a-gate": (
+        _FORK
+        + _gate("choose", "merge_last", "chosen").replace('"True"', "\"row['outer_a']['id'] == 1\"").replace("discard", "out")
+        + "\ntransforms:"
+        + _BRANCH_A
+        + _BRANCH_B
+        + _mark("last", "chosen", "out", "z")
+        + _coalesce(_PLAIN, on_success=None)
+    ),
     "collector-then-a-step": (
         _scope(gated=True, on_success="stitched").replace("\ncollectors:", _mark("last", "stitched", "out", "z") + "\ncollectors:")
         + _INNER_SCOPE_DECLARED

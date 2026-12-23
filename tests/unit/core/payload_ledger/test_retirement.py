@@ -469,7 +469,7 @@ class RetirementCases:
     ) -> None:
         from elspeth.contracts.payload_identity import PinMember
         from elspeth.core.payload_ledger import pins
-        from elspeth.core.payload_ledger.pins import issue_source_pin_on
+        from tests.helpers import payload_pins
 
         seal = writer.seal(X, Y)
         with writer.transaction() as conn:
@@ -478,8 +478,9 @@ class RetirementCases:
         with writer.db.write_connection() as conn:
             x, y = retirement_page_on(conn, writer.binding, cutoff=cutoff)
         with writer.db.write_connection() as conn, monkeypatch.context() as clock:
-            clock.setattr(pins, "read_landscape_decision_time", lambda c: cutoff)
-            pin = issue_source_pin_on(
+            for module in (pins, payload_pins):
+                clock.setattr(module, "read_landscape_decision_time", lambda c: cutoff)
+            pin = payload_pins.issue_source_pin_on(
                 conn,
                 writer.binding,
                 source=y.holder,
