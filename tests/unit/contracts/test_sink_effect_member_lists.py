@@ -10,6 +10,7 @@ finalize request. Everything else in the evidence keeps the bound.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from hashlib import sha256
 from typing import Any
 
@@ -163,38 +164,67 @@ _REFUSED: dict[str, dict[str, object]] = {
     "a negative ordinal": {"accepted_ordinals": [-1, 0, 1]},
     "a bool ordinal": {"accepted_ordinals": [0, True]},
     "a text ordinal": {"accepted_ordinals": [0, "1"]},
+    "a number that is no int": {"accepted_ordinals": [0, 1.0]},
     "no attribution for a refused row": {"diversion_attribution": []},
     "attribution of another row": {"diversion_attribution": _attribution([1])},
     "attribution named twice": {"diversion_attribution": _attribution([2, 2])},
     "an unknown attribution field": {"diversion_attribution": [{**_attribution([2])[0], "note": "text"}]},
     "a missing attribution field": {"diversion_attribution": [{"ordinal": 2, "reason_hash": "0" * 64}]},
+    "a bool as the attributed ordinal": {"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": _attribution([False])},
+    "a reason hash that is no text": {"diversion_attribution": [{**_attribution([2])[0], "reason_hash": 7}]},
+    "an error hash that is no text": {"diversion_attribution": [{**_attribution([2])[0], "error_hash": 7}]},
+    "a reason hash in upper case": {"diversion_attribution": [{**_attribution([2])[0], "reason_hash": "D" * 64}]},
     "a reason hash that is not hex": {"diversion_attribution": [{**_attribution([2])[0], "reason_hash": "sk-" + "a" * 61}]},
     "an error hash that is not hex": {"diversion_attribution": [{**_attribution([2])[0], "error_hash": "G" * 16}]},
     "an error hash that is too long": {"diversion_attribution": [{**_attribution([2])[0], "error_hash": "0" * 17}]},
 }
 
 
-@pytest.mark.parametrize("carrier", ["plan", "attempt"])
+# Every carrier with its own partition stated correctly, so only the shape of the evidence can refuse it.
+_STATING: dict[str, Callable[[Mapping[str, Any]], object]] = {
+    "plan": _plan,
+    "attempt": _attempt,
+    "commit": lambda evidence: SinkEffectCommitResult(
+        descriptor=_DESCRIPTOR, evidence=evidence, accepted_ordinals=(0, 1), diverted_ordinals=(2,)
+    ),
+    "reconcile": lambda evidence: SinkEffectReconcileResult.applied(
+        _DESCRIPTOR, evidence=evidence, accepted_ordinals=(0, 1), diverted_ordinals=(2,)
+    ),
+    "finalize": lambda evidence: replace(_finalize(_evidence(2, 1)), evidence=evidence),
+}
+
+
+@pytest.mark.parametrize("carrier", _STATING)
 @pytest.mark.parametrize("change", _REFUSED.values(), ids=_REFUSED)
 def test_lists_in_any_other_shape_are_refused(carrier: str, change: dict[str, object]) -> None:
     evidence = _evidence(2, 1)
-    _CARRIERS[carrier](evidence)
+    _STATING[carrier](evidence)
 
     with pytest.raises(ValueError, match=r"_ordinals|diversion_attribution"):
-        _CARRIERS[carrier]({**evidence, **change})
+        _STATING[carrier]({**evidence, **change})
 
 
-@pytest.mark.parametrize("carrier", ["plan", "attempt"])
+@pytest.mark.parametrize("carrier", _STATING)
 @pytest.mark.parametrize("dropped", ["accepted_ordinals", "diverted_ordinals"])
 def test_one_ordinal_list_without_the_other_is_refused(carrier: str, dropped: str) -> None:
     evidence = {key: value for key, value in _evidence(2, 1).items() if key != dropped}
     with pytest.raises(ValueError, match="must name accepted_ordinals and diverted_ordinals together"):
-        _CARRIERS[carrier](evidence)
+        _STATING[carrier](evidence)
 
 
-def test_a_text_value_is_not_a_list_of_ordinals() -> None:
+@pytest.mark.parametrize("carrier", _STATING)
+@pytest.mark.parametrize("key", ["accepted_ordinals", "diverted_ordinals"])
+@pytest.mark.parametrize("value", ["01", {}, None, 0], ids=["text", "mapping", "none", "number"])
+def test_a_value_that_is_no_list_is_not_a_list_of_ordinals(carrier: str, key: str, value: object) -> None:
     with pytest.raises(TypeError, match="must be a list of ordinals"):
-        _plan({**_evidence(2, 1), "accepted_ordinals": "01"})
+        _STATING[carrier]({**_evidence(2, 1), key: value})
+
+
+@pytest.mark.parametrize("carrier", _STATING)
+@pytest.mark.parametrize("value", ["2", {}, None, ["bad"]], ids=["text", "mapping", "none", "text entry"])
+def test_a_value_that_is_no_list_of_entries_is_not_an_attribution(carrier: str, value: object) -> None:
+    with pytest.raises(ValueError, match="diversion_attribution"):
+        _STATING[carrier]({**_evidence(2, 1), "diversion_attribution": value})
 
 
 @pytest.mark.parametrize("build", [SinkEffectCommitResult, SinkEffectReconcileResult.applied], ids=["commit", "reconcile"])

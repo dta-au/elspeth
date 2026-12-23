@@ -577,11 +577,24 @@ def test_freeze_bounded_evidence_scans_complete_large_ordinal_lists() -> None:
     assert deep_thaw(frozen) == {"accepted_ordinals": accepted_ordinals}
 
 
-def test_effect_level_attempt_still_bounds_provider_evidence() -> None:
-    with pytest.raises(ValueError, match="effect-level evidence excluding top-level ordinals canonical JSON exceeds the 64 KiB limit"):
+@pytest.mark.parametrize(
+    ("envelope", "refused_as"),
+    [
+        # The returned evidence is over the bound by itself.
+        ({"evidence": {"blob": "x" * 65_536}}, "effect-level returned evidence"),
+        # It fits by itself, and the whole record does not.
+        ({"evidence": {"blob": "x" * 65_500}, "schema": "x" * 100}, "effect-level evidence excluding top-level ordinals"),
+        # The large value is not in the returned evidence.
+        ({"evidence": {}, "descriptor": {"blob": "x" * 65_536}}, "effect-level evidence excluding top-level ordinals"),
+        ({"blob": "x" * 65_536}, "effect-level evidence excluding top-level ordinals"),
+    ],
+    ids=["evidence", "sum", "descriptor", "no-returned-evidence"],
+)
+def test_effect_level_attempt_still_bounds_provider_evidence(envelope: dict[str, object], refused_as: str) -> None:
+    with pytest.raises(ValueError, match=f"^{refused_as} canonical JSON exceeds the 64 KiB limit"):
         SinkEffectAttemptResult(
             attempt_id="a" * 64,
-            evidence={"accepted_ordinals": list(range(13_000)), "diverted_ordinals": [], "evidence": {"blob": "x" * 65_536}},
+            evidence={"accepted_ordinals": list(range(13_000)), "diverted_ordinals": [], **envelope},
             latency_ms=1.0,
             member_scoped=False,
             effect_member_ordinals=frozenset(range(13_000)),

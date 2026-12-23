@@ -1817,6 +1817,7 @@ class SinkEffectCommitResult:
             (SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2, SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR),
         ):
             _require_returned_result_record_within_bound(self, schema=schema, kind=kind, field_name="commit result record")
+        freeze_fields(self, "evidence", "accepted_ordinals", "diverted_ordinals")
 
     def member_limiter_refusal(self, ordinal: int) -> LimiterWaitExceeded | None:
         """A valid diversion may close a member even when dispatch was refused."""
@@ -1863,6 +1864,7 @@ class SinkEffectReconcileResult:
         object.__setattr__(self, "evidence", evidence.frozen)
         schema = SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1 if self.accepted_ordinals is None else SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2
         _require_returned_result_record_within_bound(self, schema=schema, kind=self.kind, field_name="reconcile result record")
+        freeze_fields(self, "evidence", "accepted_ordinals", "diverted_ordinals")
 
     @property
     def may_commit(self) -> bool:
