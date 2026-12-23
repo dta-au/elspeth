@@ -22,7 +22,9 @@ class RecoverySettlementKind(StrEnum):
     BINDING_CHANGED = "binding_changed"
     SECRET_CHANGED = "secret_changed"
     RATE_LIMITS_CHANGED = "rate_limits_changed"
+    SETTINGS_CHANGED = "settings_changed"
     PROGRESS_UNUSABLE = "progress_unusable"
+    ENDED_IN_AUDIT = "ended_in_audit"
 
 
 @dataclass(frozen=True)
@@ -77,7 +79,7 @@ ENGINE_CANNOT_CONTINUE = RecoverySettlement(
     abandon_running=True,
 )
 
-# The next five compare what the run was admitted with against what the server
+# The next six compare what the run was admitted with against what the server
 # offers now, or find that the saved progress cannot be used. Nobody asks again
 # with the old values, so each has an ending. The reasons are the ones the
 # recovery-required mark stores for the same refusals. The first two compare all
@@ -119,6 +121,15 @@ RATE_LIMITS_CHANGED = RecoverySettlement(
     ),
     abandon_running=True,
 )
+SETTINGS_CHANGED = RecoverySettlement(
+    kind=RecoverySettlementKind.SETTINGS_CHANGED,
+    reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
+    message=(
+        "The settings of this server that are recorded with a run are not the ones that this run began with, and the run "
+        "cannot continue; run it again. What it has already written is kept."
+    ),
+    abandon_running=True,
+)
 PROGRESS_UNUSABLE = RecoverySettlement(
     kind=RecoverySettlementKind.PROGRESS_UNUSABLE,
     reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
@@ -127,6 +138,14 @@ PROGRESS_UNUSABLE = RecoverySettlement(
         "already written is kept."
     ),
     abandon_running=True,
+)
+# The audit record says that a recovery pass or the command line took the run
+# over and ended it, and the session was not told. The cause is not recorded there.
+ENDED_IN_AUDIT = RecoverySettlement(
+    kind=RecoverySettlementKind.ENDED_IN_AUDIT,
+    reason=RecoveryRequiredReason.UNKNOWN,
+    message="This run was interrupted and then ended, and it cannot continue; run it again. What it has already written is kept.",
+    abandon_running=False,
 )
 
 
@@ -183,6 +202,7 @@ _RECOVERY_DECISIONS: Mapping[DriftCause, RecoverySettlement | RecoveryWait] = Ma
         ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE: ENGINE_CANNOT_CONTINUE,
         ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED: ENGINE_CANNOT_CONTINUE,
         ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED: RATE_LIMITS_CHANGED,
+        ResumeRefusalCause.RUN_SETTINGS_CHANGED: SETTINGS_CHANGED,
         ResumeRefusalCause.CHECKPOINT_MISSING: PROGRESS_UNUSABLE,
         ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING: PROGRESS_UNUSABLE,
         ResumeRefusalCause.GROUP_UNSATISFIABLE: PROGRESS_UNUSABLE,

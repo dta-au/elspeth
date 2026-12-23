@@ -2,7 +2,8 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1696,6 +1697,57 @@ async def test_a_refused_envelope_ends_a_running_run_or_leaves_it_to_wait(
     world.execution.recover_run.assert_awaited_once()
     assert world.execution.recover_run.await_args.kwargs["resume_existing"] is True
     assert [call.args[3] for call in settle.await_args_list] == ([] if settlement is None else [settlement])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "logged"),
+    [
+        ("session-in-use", []),
+        ("pass-failed", []),
+        ("no-candidate-and-open", []),
+        ("no-candidate-and-ended", ["run_recovery_no_longer_deferred"]),
+        ("no-candidate-and-gone", ["run_recovery_no_longer_deferred"]),
+        ("looked-at", ["run_recovery_no_longer_deferred"]),
+    ],
+)
+async def test_only_a_pass_that_decides_a_waiting_run_ends_its_logged_wait(
+    world_factory, monkeypatch: pytest.MonkeyPatch, case: str, logged: list[str]
+) -> None:
+    """The wait of a run for its credential is logged once, whatever keeps a pass from looking at it."""
+    from structlog.testing import capture_logs
+
+    from elspeth.web.coordination.repository import SessionOperationConflictError
+    from elspeth.web.sessions.protocol import RunNotFoundError
+
+    world = await world_factory(status="running", finalize_fails=False)
+    run = await world.sessions.get_run(world.run_id)
+    world.coordinator._logged_secret_away = {str(world.run_id)}
+    world.execution.get_live_run_ids.return_value = frozenset()
+    monkeypatch.setattr(
+        world.sessions,
+        "list_recoverable_run_records",
+        AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=() if case.startswith("no-candidate") else (run,)),
+    )
+    if case == "no-candidate-and-gone":
+        monkeypatch.setattr(
+            world.sessions, "get_run", AsyncMock(spec=SessionServiceImpl.get_run, side_effect=RunNotFoundError(str(world.run_id)))
+        )
+    if case == "no-candidate-and-ended":
+        ended = AsyncMock(spec=SessionServiceImpl.get_run, return_value=replace(run, status="cancelled", finished_at=run.started_at))
+        monkeypatch.setattr(world.sessions, "get_run", ended)
+    if case == "looked-at":
+        monkeypatch.setattr(world.coordinator, "_recover_candidate", AsyncMock(spec=world.coordinator._recover_candidate))
+    else:
+        failure = OSError("no answer") if case == "pass-failed" else SessionOperationConflictError()
+        world.execution.execution_lease_release_registry = Mock(spec=ExecutionLeaseReleaseRegistry)
+        monkeypatch.setattr(SessionOperationLease, "acquire", AsyncMock(spec=SessionOperationLease.acquire, side_effect=failure))
+
+    with capture_logs() as logs, pytest.raises(OSError) if case == "pass-failed" else nullcontext():
+        await world.coordinator.recover()
+
+    assert [entry["event"] for entry in logs if "deferred" in entry["event"]] == logged
+    assert world.coordinator._logged_secret_away == (set() if logged else {str(world.run_id)})
 
 
 # Each cross-thread wait in the worker tests ends here, above the execution

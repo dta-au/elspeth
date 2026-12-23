@@ -10,7 +10,8 @@ import pytest
 from structlog.testing import capture_logs
 
 from elspeth.web import app as app_module
-from elspeth.web.coordination.contracts import RunSagaState
+from elspeth.web.coordination.contracts import RunSagaState, SessionOperationKind
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from tests.helpers.recovered_run_app import admit_runs, ended, kill_before_the_first_effect, lose_workers, recovery_app, request
 
 _PROFILE = {"provider": "openrouter", "model": "test/model", "credential_scope": "server", "credential_ref": "OPENROUTER_API_KEY"}
@@ -165,3 +166,41 @@ async def test_a_replaced_credential_or_a_removed_profile_ends_the_run(
     async with second.router.lifespan_context(second):
         shown = await ended(second, run)
     assert (shown.status, shown.error) == ("cancelled", _CHANGED)
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_cannot_look_at_the_waiting_run_logs_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its user works in the session during every second pass, and the wait is still logged once."""
+    workers_are_back = lose_workers(monkeypatch)
+    first = recovery_app(tmp_path, **_PLUGIN)
+    async with first.router.lifespan_context(first):
+        (run,) = await admit_runs(first, tmp_path, 1)
+    workers_are_back()
+
+    coordinators: list[Any] = []
+    one_pass = app_module.RunRecoveryCoordinator.recover
+
+    async def kept(coordinator: Any) -> None:
+        coordinators.append(coordinator)
+        await one_pass(coordinator)
+
+    monkeypatch.setattr(app_module.RunRecoveryCoordinator, "recover", kept)
+    monkeypatch.delenv("AZURE_CONTENT_SAFETY_KEY")
+    second = recovery_app(tmp_path, **_PLUGIN)
+    with capture_logs() as logs:
+        async with second.router.lifespan_context(second):
+            sessions = second.state.session_service
+            for _ in range(2):
+                compose = await SessionOperationLease.acquire(
+                    sessions.session_operation_authority,
+                    session_id=run.session_id,
+                    operation_kind=SessionOperationKind.COMPOSE,
+                    owner_instance_id=sessions.session_operation_owner_instance_id,
+                    lease_seconds=sessions.session_operation_lease_seconds,
+                )
+                try:
+                    await one_pass(coordinators[0])
+                finally:
+                    await compose.close()
+                await one_pass(coordinators[0])
+    assert [entry["event"] for entry in logs if "deferred" in entry["event"]] == ["run_recovery_deferred"]

@@ -8,6 +8,7 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, cast
+from uuid import UUID
 
 import structlog
 from sqlalchemy import select
@@ -40,10 +41,11 @@ from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
 from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
-from elspeth.web.execution.settlement import RecoverySettlement, select_recovery_settlement, waits_for_a_secret
+from elspeth.web.execution.settlement import ENDED_IN_AUDIT, RecoverySettlement, select_recovery_settlement, waits_for_a_secret
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     RecoverySettlementSupersededError,
+    RunNotFoundError,
     RunRecord,
     SessionOperationMutationTransaction,
     SessionRunStatus,
@@ -454,7 +456,9 @@ class RunRecoveryCoordinator:
         self._create_tables = create_tables
         self._landscape_passphrase = landscape_passphrase
         # Runs whose credential is missing: found by this pass, and logged so far.
+        # A run that this pass could not decide keeps its logged state.
         self._secret_away: set[str] = set()
+        self._undecided: set[str] = set()
         self._logged_secret_away: set[str] = set()
 
     async def recover(self) -> None:
@@ -472,6 +476,7 @@ class RunRecoveryCoordinator:
         """
         candidates = await self._sessions.list_recoverable_run_records()
         self._secret_away.clear()
+        self._undecided = await self._waiting_unseen({str(candidate.id) for candidate in candidates})
         failures: list[tuple[str, Exception]] = []
         for candidate in candidates:
             if str(candidate.id) in self._execution.get_live_run_ids():
@@ -479,6 +484,7 @@ class RunRecoveryCoordinator:
             try:
                 await self._recover_candidate(candidate)
             except Exception as failure:
+                self._undecided.add(str(candidate.id))
                 failures.append((str(candidate.id), failure))
                 slog.error(
                     "run_recovery_candidate_failed",
@@ -499,18 +505,31 @@ class RunRecoveryCoordinator:
             )
             raise reraised
 
+    async def _waiting_unseen(self, candidates: set[str]) -> set[str]:
+        """Runs logged as waiting that are open and yet no candidate: another operation holds their session."""
+        unseen = set()
+        for run_id in self._logged_secret_away - candidates:
+            try:
+                run = await self._sessions.get_run(UUID(run_id))
+            except RunNotFoundError:
+                continue
+            if run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
+                unseen.add(run_id)
+        return unseen
+
     def _log_changed_waits(self) -> None:
         """Log each run whose wait for a credential began or ended with this pass."""
-        for run_id in self._secret_away - self._logged_secret_away:
+        waiting = self._secret_away | (self._logged_secret_away & self._undecided)
+        for run_id in waiting - self._logged_secret_away:
             slog.warning(
                 "run_recovery_deferred",
                 run_id=run_id,
                 cause="secret_unavailable",
-                operator_action="restore the missing credential; each recovery pass looks at this run again",
+                operator_action="restore the credential, or the local package that its profile needs; each recovery pass looks at this run again",
             )
-        for run_id in self._logged_secret_away - self._secret_away:
+        for run_id in self._logged_secret_away - waiting:
             slog.info("run_recovery_no_longer_deferred", run_id=run_id, cause="secret_unavailable")
-        self._logged_secret_away = set(self._secret_away)
+        self._logged_secret_away = waiting
 
     async def _rebind(self, run: RunRecord, lease: SessionOperationLease) -> bool:
         try:
@@ -747,6 +766,9 @@ class RunRecoveryCoordinator:
         """
         if observation.status is not None and observation.status != RunStatus.RUNNING:
             if observation.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+                taken_over = (
+                    observation.status == RunStatus.INTERRUPTED and await run_sync_in_worker(self._interrupter_of, run) == "abandon"
+                )
                 # Separate from the bounded shared worker pool: the lock
                 # owner waits for async Sessions/blob work on that pool.
                 task = lease.create_task(
@@ -756,10 +778,13 @@ class RunRecoveryCoordinator:
                         observation.status,
                         lease,
                         asyncio.get_running_loop(),
+                        ENDED_IN_AUDIT if taken_over else None,
+                        taken_over,
                     ),
                     name="run-terminal-reconciliation",
                 )
-                await asyncio.shield(task)
+                if await asyncio.shield(task):
+                    _log_settlement_superseded(run, ENDED_IN_AUDIT)
             else:
                 await self._reconcile_terminal(run, observation, lease)
             return False
@@ -974,6 +999,7 @@ class RunRecoveryCoordinator:
                 execution_obligation=obligation,
             )
         except SessionOperationConflictError:
+            self._undecided.add(str(candidate.id))
             return
         except SessionOperationFenceLost as exc:
             # Candidate discovery is advisory: archive can win before acquire.

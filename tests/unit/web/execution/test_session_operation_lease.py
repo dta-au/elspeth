@@ -2384,6 +2384,7 @@ def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) 
         "implementation_fingerprint",
         "deployment_generation",
         "secret_wiring_hash",
+        "configured_profiles",
         "blob_verifier",
     }
     return (
@@ -6247,7 +6248,7 @@ _ENVELOPE_BLOB_VERIFIER_EDGE = """
 
         return {worker}({consumer}, state{extra_argument}, current_snapshot=state, user_id=None,
             auth_provider_type=None, resolver=None, implementation_fingerprint="implementation",
-            deployment_generation="generation", secret_wiring_hash="wiring", {keyword}=verify_blob{extra_keyword})
+            deployment_generation="generation", secret_wiring_hash="wiring", configured_profiles=(), {keyword}=verify_blob{extra_keyword})
 """
 
 

@@ -46,6 +46,7 @@ from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.execution.test_recovery_close_projected_run import CLOSE_CASES, run_close_case
 
 import elspeth
+from elspeth.core.config import RateLimitSettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
 from elspeth.core.landscape.schema import (
@@ -641,6 +642,14 @@ def test_prepared_admission_restarts_after_owner_kill(harness: _Harness) -> None
             False, {"plugin_allowlist": ("transform:passthrough",)}, "compatibility_mismatch", _PLUGINS_CHANGED_MESSAGE, id="plugins"
         ),
         pytest.param(True, None, "implementation_drift", _BUILD_CHANGED_MESSAGE, id="upgrade"),
+        pytest.param(
+            False,
+            {"execution_rate_limit": RateLimitSettings(default_requests_per_minute=7)},
+            "compatibility_mismatch",
+            "The rate limits for this run's external calls changed while it was in progress, and the run cannot continue under "
+            "other limits; run it again. What it has already written is kept.",
+            id="rate-limits",
+        ),
     ],
 )
 def test_prepared_admission_ends_after_a_change_and_frees_slot(

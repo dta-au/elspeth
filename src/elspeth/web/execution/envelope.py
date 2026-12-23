@@ -436,9 +436,10 @@ def _credential_is_away(
 ) -> bool:
     """Whether the snapshots differ because a credential is missing now, and can be equal again once it is back.
 
-    A plugin says so itself. A profile that cannot be used now is only missing
-    its credential while the operator still configures its name; a name that is
-    gone from the settings is a change that does not come back by itself.
+    A plugin says so itself. The snapshot does not say why a profile cannot be
+    used: while the operator still configures its name, its credential or a
+    local package that it needs is missing, and either can come back. A name
+    that is gone from the settings is a change that does not come back by itself.
     """
     usable = dict(current.usable_profile_aliases)
     lost = {

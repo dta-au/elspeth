@@ -11,6 +11,7 @@ from elspeth.web.execution.settlement import (
     _RECOVERY_DECISIONS,
     BINDING_CHANGED,
     BUILD_CHANGED_IMPLEMENTATION,
+    ENDED_IN_AUDIT,
     ENGINE_CANNOT_CONTINUE,
     MID_READ,
     POLICY_CHANGED,
@@ -18,6 +19,7 @@ from elspeth.web.execution.settlement import (
     RATE_LIMITS_CHANGED,
     RUNTIME_CHANGED,
     SECRET_CHANGED,
+    SETTINGS_CHANGED,
     RecoverySettlementKind,
     RecoveryWait,
     select_recovery_settlement,
@@ -153,6 +155,10 @@ def test_the_endings_of_changed_settings_and_unusable_progress_say_what_happened
         "continue; run it again. What it has already written is kept.",
         BINDING_CHANGED: "The connections or credentials that are available to this run are not the same as when it began, "
         "and the run cannot continue; run it again. What it has already written is kept.",
+        ENDED_IN_AUDIT: "This run was interrupted and then ended, and it cannot continue; run it again. What it has already "
+        "written is kept.",
+        SETTINGS_CHANGED: "The settings of this server that are recorded with a run are not the ones that this run began "
+        "with, and the run cannot continue; run it again. What it has already written is kept.",
         SECRET_CHANGED: "A secret that this run uses was changed while the run was in progress, and a run keeps to the "
         "version it started with; run it again. What it has already written is kept.",
         RATE_LIMITS_CHANGED: "The rate limits for this run's external calls changed while it was in progress, and the run "

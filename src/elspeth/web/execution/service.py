@@ -54,11 +54,13 @@ from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
+    AbandonRefusedError,
     AuditIntegrityError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
     RunMembershipLostError,
     RunWorkerEvictedError,
+    WriteLockHeldError,
 )
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
@@ -3434,7 +3436,8 @@ class ExecutionServiceImpl:
             # keeps the caller's recovery-required handling.
             return WorkerRecoveryRefusalResult.DECLINED
         settlement = select_recovery_settlement(
-            sources_complete=observation.sources_complete,
+            # A prepared run has not begun to read, so its read was not interrupted.
+            sources_complete=None if observation.admission_prepared else observation.sources_complete,
             cause=cause,
             user_intent=False,
         )
@@ -3651,6 +3654,40 @@ class ExecutionServiceImpl:
         if not run_requires_payload_binding(db, run_id):
             return None
         return require_ready_payload_root(db, self._settings.get_payload_store_path())
+
+    def _end_audit_record_left_running(self, db: LandscapeDB, run_id: str, *, may_start_again: bool) -> bool:
+        """End the audit record of a failed run that nobody leads, before the session records the failure.
+
+        The engine ends the record of a run that it leads. A restart that fails
+        before it takes the seat leaves the record running. Returns False when
+        that record could not be ended and the run has not begun any effect, so
+        it can start again; the caller then records no ending either.
+        ``may_start_again`` stands while the audit store does not answer.
+        """
+        from elspeth.contracts.enums import RunStatus
+        from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
+        from elspeth.web.execution.recovery import observe_run
+
+        try:
+            run = RecorderFactory(db).run_lifecycle.get_run(run_id)
+            if run is None or run.status is not RunStatus.RUNNING:
+                return True
+            may_start_again = observe_run(
+                self._settings.get_landscape_url(), run_id, create_tables=False, passphrase=self._settings.landscape_passphrase
+            ).admission_prepared
+            abandon_leaderless_run(db, run_id, payload_binding=self.recovery_payload_binding(db, run_id), ending=RunStatus.FAILED)
+        except (AbandonRefusedError, NonResumableRunError, WriteLockHeldError, SQLAlchemyError, OSError) as refused:
+            slog.warning(
+                "run_failure_audit_record_not_ended",
+                run_id=run_id,
+                exc_class=type(refused).__name__,
+                run_deferred=may_start_again,
+                operator_action="none; the next recovery pass looks at this run again"
+                if may_start_again
+                else "check the audit record of this run; its session records the failure",
+            )
+            return not may_start_again
+        return True
 
     async def _settle_admission_refusal(self, run_id: UUID, lease: SessionOperationLease) -> None:
         """Reconcile refused work before removing its durable recovery candidacy."""
@@ -5549,7 +5586,9 @@ class ExecutionServiceImpl:
                     operator_action="none; the reviving process or the next recovery pass settles this run",
                 )
                 return None
-            if resume_existing:
+            # A prepared run starts again rather than resumes; its refusal is decided alike.
+            recovers = resume_existing or prepared_start
+            if recovers:
                 # An engine refusal and a precheck refusal take the same
                 # decision. It runs inside this handler, so the sibling
                 # handlers above do not see what it raises. An envelope
@@ -5575,7 +5614,7 @@ class ExecutionServiceImpl:
                 repositories = RecorderFactory(landscape_db)
                 if repositories.run_coordination.live_leader(run_id=run_id) is not None:
                     return None
-            if resume_existing:
+            if recovers:
                 # A user cancel committed after the decision is never
                 # overwritten: the write yields and the decision is taken once more.
                 with _preserve_original_on_drain(exc, run_id=run_id, step="recovery_resume_record"):
@@ -5733,6 +5772,14 @@ class ExecutionServiceImpl:
             # B7 fix: Catch BaseException (not Exception) to handle
             # KeyboardInterrupt, SystemExit, and OOM-triggered exceptions.
             # Without this, the Run record stays in 'running' forever.
+
+            if durable_admission and landscape_db is not None and not exc_is_signal:
+                with _preserve_original_on_drain(exc, run_id=run_id, step="failure_audit_record"):
+                    session_operation_lease.guard_external_effect()
+                    ended = self._end_audit_record_left_running(landscape_db, run_id, may_start_again=prepared_start)
+                if not ended:
+                    # Nothing is written for the run: the next pass looks at it again.
+                    return None
 
             # Finalize blobs first — before any terminal event surfaces.
             with _preserve_original_on_drain(exc, run_id=run_id, step="failure_finalize"):
