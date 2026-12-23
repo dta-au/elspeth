@@ -664,6 +664,44 @@ def test_recovery_repairs_a_written_row_whose_dead_worker_loses_its_lease_during
     assert _row_status(setup, written_id)[0] == TokenWorkStatus.TERMINAL.value
 
 
+def test_recovery_takes_the_row_of_a_dead_worker_whose_lease_expires_during_the_last_repair() -> None:
+    """A pass that only repairs written rows claims nothing, and still sweeps once more before it ends."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    written_id, written = _park_pending_sink(setup, spy, clock, sequence=0)
+    held_id, held = _park_pending_sink(setup, spy, clock, sequence=1)
+    _lease_a_parked_row(setup, held_id, held)
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            insert(token_outcomes_table).values(
+                outcome_id="outcome-written",
+                run_id=setup.run_id,
+                token_id=written.token_id,
+                outcome=TerminalOutcome.SUCCESS.value,
+                path=TerminalPath.DEFAULT_FLOW.value,
+                completed=1,
+                recorded_at=datetime.now(UTC),
+                sink_name="default",
+            )
+        )
+    repair = spy.terminalize_pending_sinks_with_terminal_outcomes
+    repairs: list[Any] = []
+
+    def repair_then_lose_the_worker(**kwargs: Any) -> Any:
+        repairs.append(repair(**kwargs))
+        if len(repairs) == 1:
+            assert repairs[0]
+            expire_lease(setup.db.engine, held_id, seconds_ago=86_400)
+            expire_worker(setup.db.engine, CRASHED_OWNER, seconds_ago=86_400)
+        return repairs[-1]
+
+    with patch.object(spy, "terminalize_pending_sinks_with_terminal_outcomes", new=repair_then_lose_the_worker):
+        results = processor.drain_scheduled_work(_ctx(setup))
+
+    assert [result.token.token_id for result in results] == [held.token_id]
+    assert _row_status(setup, written_id)[0] == TokenWorkStatus.TERMINAL.value
+
+
 @pytest.mark.parametrize("stopped", [False, True], ids=["running", "stopped-meanwhile"])
 @pytest.mark.parametrize("waiting", [1, 3])
 def test_recovery_takes_the_row_of_a_dead_worker_whose_lease_expires_during_the_last_claim(waiting: int, stopped: bool) -> None:

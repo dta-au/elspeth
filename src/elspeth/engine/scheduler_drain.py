@@ -1047,8 +1047,8 @@ class SchedulerDrainCoordinator:
 
         ``recover_expired_leases`` runs before the first claim, then at most
         every ``PENDING_SINK_SWEEP_SECONDS``, and once more when no row is left
-        and one was claimed since the last sweep. So a prior worker's sink-bound
-        lease that expires up to the last claim is recovered as PENDING_SINK and
+        and one was claimed or repaired since the last sweep. So a prior worker's
+        sink-bound lease that expires up to the last of them is recovered as PENDING_SINK and
         picked up in the same drain pass, whatever ends the run afterwards.
         A sweep visits every expired lease of this worker, and in a pass longer
         than a lease those are most of the rows it has claimed, so a sweep per
@@ -1080,7 +1080,7 @@ class SchedulerDrainCoordinator:
         )
         repair_due = True
         next_sweep = self._clock.monotonic()
-        claimed_since_sweep = no_row_left = False
+        found_since_sweep = no_row_left = False
         while True:
             guard.next_iteration()
 
@@ -1093,7 +1093,7 @@ class SchedulerDrainCoordinator:
                 elif no_row_left:
                     return
                 next_sweep = self._clock.monotonic() + PENDING_SINK_SWEEP_SECONDS
-                claimed_since_sweep = no_row_left = False
+                found_since_sweep = no_row_left = False
             if repair_due:
                 repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
                     caller_owner=self._scheduler_lease_owner,
@@ -1102,6 +1102,7 @@ class SchedulerDrainCoordinator:
                     edge_ids=self._edge_ids,
                 )
                 if repaired:
+                    found_since_sweep = True
                     continue
                 repair_due = False
             pending_sink = self._scheduler.claim_pending_sink(
@@ -1112,11 +1113,11 @@ class SchedulerDrainCoordinator:
                 edge_ids=self._edge_ids,
             )
             if pending_sink is None:
-                if not claimed_since_sweep:
+                if not found_since_sweep:
                     return
                 no_row_left = True
                 continue
-            claimed_since_sweep = True
+            found_since_sweep = True
             results.append(self.row_result_from_pending_sink(pending_sink))
 
     def claim_attempt_offset(self, claimed: TokenWorkItem, token: TokenInfo) -> int:
