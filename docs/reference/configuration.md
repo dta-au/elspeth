@@ -1062,10 +1062,11 @@ does not coerce other values. Embedded CR or LF characters are rejected so each
 row remains exactly one record, and every written record ends with canonical LF.
 Supported encodings are `utf-8`, `ascii`, `latin-1`, and `cp1252`.
 
-Use `mode: append` with `collision_policy: append_or_create` for append or
-resume. Before appending, ELSPETH verifies that existing bytes decode in the
-configured encoding, contain no CR separators, and end on an LF record
-boundary. The text sink is not eligible as a generic failure sink because it
+Use `mode: append` with `collision_policy: append_or_create` to add to an
+existing file. Before appending, ELSPETH verifies that existing bytes decode in
+the configured encoding, contain no CR separators, and end on an LF record
+boundary. `elspeth resume` does not need `mode: append`: a resumed run keeps the
+configured mode. The text sink is not eligible as a generic failure sink because it
 writes only one selected field and therefore cannot preserve an arbitrary
 rejected row losslessly.
 

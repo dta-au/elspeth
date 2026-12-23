@@ -57,6 +57,7 @@ from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
+from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.types import NodeID, SinkName
 from elspeth.core.canonical import canonical_json
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
@@ -137,6 +138,7 @@ from elspeth.engine.orchestrator.validation import (
 from elspeth.engine.retry import RetryManager
 
 if TYPE_CHECKING:
+    from elspeth.contracts import SinkProtocol
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, FollowerResultFact
     from elspeth.core.checkpoint import CheckpointManager
@@ -154,6 +156,25 @@ if TYPE_CHECKING:
     from elspeth.engine.spans import SpanFactory
 
 logger = logging.getLogger(__name__)
+
+
+def check_original_header_output_for_resume(
+    factory: RecorderFactory, run_id: str, node_id: str, sink: SinkProtocol, *, effect_mode: str, graph: ExecutionGraph
+) -> OutputValidationResult:
+    """Restore a ``headers: original`` sink's recorded names; check its target only if it appends.
+
+    A sink in any other mode never reads a file that was there before the run,
+    so that file's columns are no reason to refuse: a run that was not
+    interrupted does not look at them either. The recorded names are bound in
+    every mode, because the sink writes the rows this run already delivered
+    again.
+    """
+    if effect_mode == "append":
+        return validate_original_header_target(factory, run_id, node_id, sink, graph=graph)
+    _, contract = factory.data_flow.get_node_contracts(run_id, node_id)
+    if contract is not None:
+        sink.bind_original_header_contract(contract)
+    return OutputValidationResult.success()
 
 
 def setup_resume_context(
@@ -1026,8 +1047,13 @@ class ResumeCoordinator:
 
         for sink_name, sink in config.sinks.items():
             if sink.needs_resume_field_resolution:
-                target = validate_original_header_target(
-                    resume_factory, guarded_run_id, graph.get_sink_id_map()[SinkName(sink_name)], sink, graph=graph
+                target = check_original_header_output_for_resume(
+                    resume_factory,
+                    guarded_run_id,
+                    graph.get_sink_id_map()[SinkName(sink_name)],
+                    sink,
+                    effect_mode=config.sink_effect_modes[sink_name],
+                    graph=graph,
                 )
                 if not target.valid:
                     raise ValueError(f"Cannot resume with sink {sink_name!r}: {target.error_message}")
