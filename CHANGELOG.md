@@ -539,6 +539,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A file store that does not answer no longer stops recovery or the server
+  while it runs. A run whose kept input or output cannot be read at the moment
+  waits and continues when the store answers. Other runs go on, and the log
+  shows once when a wait begins and once when it ends. With its whole data
+  folder away, a server still does not start.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

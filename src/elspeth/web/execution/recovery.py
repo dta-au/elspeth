@@ -30,6 +30,8 @@ from elspeth.core.landscape.schema import (
     scheduler_events_table,
     token_outcomes_table,
 )
+from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.core.payload_ledger.provisioning import PayloadRootUnreadableError
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
 from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED, run_sync_in_worker
@@ -523,20 +525,38 @@ def project_settlement(
     )
 
 
+def file_store_did_not_answer(failure: BaseException) -> bool:
+    """Whether ``failure`` is a file store giving no answer, as opposed to an answer that refuses.
+
+    No answer is an operating system error from reading or closing a run's
+    files: a stale handle, an I/O error, a time limit, a refused permission, a
+    folder that is away. A later read may succeed, and it says nothing about
+    the run. "No such file" in a store that is there and wrong bytes are
+    answers, and stay the errors they are. The payload root's ledger wraps the
+    system error one hop down; its identity record tells that the root is
+    there, so a record that cannot be found or read is no answer, and one that
+    differs is. A refused shared-pool admission is an ``OSError`` too, but no
+    file was read. A group is no answer when every member is.
+    """
+    if isinstance(failure, BaseExceptionGroup):
+        return all(file_store_did_not_answer(member) for member in failure.exceptions)
+    if isinstance(failure, (PayloadBindingError, PayloadRootUnreadableError)):
+        return isinstance(failure.__cause__, OSError)
+    return isinstance(failure, OSError) and not isinstance(failure, (FileNotFoundError, WORKER_ADMISSION_REFUSED))
+
+
 def is_retryable_recovery_failure(failure: BaseException) -> bool:
     """The one retry classification for recovery passes.
 
     The periodic sweeper retries exactly these failures, and a recovery pass
     re-raises a failure outside them in preference: an OperationalError, a
-    refused shared-pool admission, or an ExceptionGroup made only of refused
-    admissions. Anything else cannot be fixed by retrying the next interval.
+    refused shared-pool admission, a file store that gives no answer, or an
+    ExceptionGroup in which every member is one of these. Anything else cannot
+    be fixed by retrying the next interval.
     """
-    if isinstance(failure, (OperationalError, WORKER_ADMISSION_REFUSED)):
-        return True
     if isinstance(failure, ExceptionGroup):
-        _refusals, other = failure.split(WORKER_ADMISSION_REFUSED)
-        return other is None
-    return False
+        return all(is_retryable_recovery_failure(member) for member in failure.exceptions)
+    return isinstance(failure, (OperationalError, WORKER_ADMISSION_REFUSED)) or file_store_did_not_answer(failure)
 
 
 def _failure_to_reraise(failures: list[Exception]) -> Exception | None:
@@ -574,6 +594,13 @@ class RunRecoveryCoordinator:
         self._audit_engine = audit_engine
         # Runs the pass in progress could not decide: a live engine seat, or deferred.
         self._undecided: set[str] = set()
+        # The runs the latest pass put off, with the cause. A store can be away
+        # for days, so a run is logged when it is put off and when that ends,
+        # not at each pass.
+        self._put_off: dict[str, RecoveryDeferralCause] = {}
+        # Runs of the pass in progress whose lease-owned task met a file store
+        # that gave no answer (see ``_reconcile_resumable_terminal``).
+        self._file_store_away: set[str] = set()
         # For each run this process handed over for continuation: the leader
         # epoch observed at the last hand-over and how many hand-overs in a
         # row were made at that epoch. A hand-over that reaches the engine
@@ -607,7 +634,8 @@ class RunRecoveryCoordinator:
 
         A run that cannot be decided now (``RunRecoveryDeferred``) is not a
         failure of the pass: nothing lasting was recorded for it, the pass
-        goes on, and the next pass looks at the run again.
+        goes on, and the next pass looks at the run again. So is a run whose
+        files are in a store that gives no answer.
 
         Returns the runs this pass could not decide now: deferred, or with an
         engine seat that is still live.
@@ -616,6 +644,8 @@ class RunRecoveryCoordinator:
             self._handed_over_since_periodic.clear()
         candidates = await self._sessions.list_recoverable_run_records()
         self._undecided = set()
+        self._file_store_away.clear()
+        put_off: dict[str, RecoveryDeferralCause] = {}
         await self._forget_handovers_of_ended_runs({str(candidate.id) for candidate in candidates})
         failures: list[tuple[str, Exception]] = []
         for candidate in candidates:
@@ -624,14 +654,11 @@ class RunRecoveryCoordinator:
             try:
                 await self._recover_candidate(candidate, early=early)
             except RunRecoveryDeferred as deferred:
-                self._undecided.add(str(candidate.id))
-                slog.warning(
-                    "run_recovery_deferred",
-                    run_id=str(candidate.id),
-                    cause=deferred.cause.value,
-                    operator_action="none; the next recovery pass looks at this run again",
-                )
+                put_off[str(candidate.id)] = deferred.cause
             except Exception as failure:
+                if file_store_did_not_answer(failure):
+                    put_off[str(candidate.id)] = RecoveryDeferralCause.FILE_STORE_UNANSWERED
+                    continue
                 failures.append((str(candidate.id), failure))
                 slog.error(
                     "run_recovery_candidate_failed",
@@ -639,6 +666,9 @@ class RunRecoveryCoordinator:
                     error_type=type(failure).__name__,
                     retryable=is_retryable_recovery_failure(failure),
                 )
+        put_off |= dict.fromkeys(self._file_store_away, RecoveryDeferralCause.FILE_STORE_UNANSWERED)
+        self._undecided |= put_off.keys()
+        self._log_changed_deferrals(put_off)
         reraised = _failure_to_reraise([recorded for _, recorded in failures])
         if reraised is not None:
             reraised_run_id = next(run_id for run_id, recorded in failures if recorded is reraised)
@@ -651,6 +681,20 @@ class RunRecoveryCoordinator:
             )
             raise reraised
         return frozenset(self._undecided)
+
+    def _log_changed_deferrals(self, put_off: dict[str, RecoveryDeferralCause]) -> None:
+        """Log each run whose deferral began, changed its cause or ended with this pass, and keep the new state."""
+        for run_id, cause in put_off.items():
+            if run_id not in self._put_off or self._put_off[run_id] is not cause:
+                slog.warning(
+                    "run_recovery_deferred",
+                    run_id=run_id,
+                    cause=cause.value,
+                    operator_action="restore the store if it stays away; each recovery pass looks at this run again",
+                )
+        for run_id in self._put_off.keys() - put_off.keys():
+            slog.info("run_recovery_no_longer_deferred", run_id=run_id, cause=self._put_off[run_id].value)
+        self._put_off = put_off
 
     async def _forget_handovers_of_ended_runs(self, candidate_ids: set[str]) -> None:
         """Drop the hand-over count of every run that no pass continues again, so the counts do not pile up.
@@ -772,7 +816,7 @@ class RunRecoveryCoordinator:
                 session_operation_context=lease.context,
             )
         except _CLOSE_ENVIRONMENT_ERRORS as exc:
-            if settlement is None:
+            if settlement is None or file_store_did_not_answer(exc):
                 raise
             await self._close_failed_attempt(
                 await self._sessions.get_run(run.id), lease, cause="output_finalization_failed", blob_errors=[type(exc).__name__]
@@ -809,7 +853,8 @@ class RunRecoveryCoordinator:
         longer than ``_CLOSE_RETRY_WINDOW`` (from ``runs.finished_at``), a
         failed attempt closes the saga with the failure recorded and an
         operator error logged, so the run fails closed and visibly. A refused
-        rebind is not an attempt: a live owner may still be closing.
+        rebind is not an attempt: a live owner may still be closing. Nor is a
+        file store that gives no answer: that run waits for the store.
         """
         if not await self._rebind(run, lease):
             return
@@ -840,6 +885,8 @@ class RunRecoveryCoordinator:
                 session_operation_context=lease.context,
             )
         except _CLOSE_ENVIRONMENT_ERRORS as exc:
+            if file_store_did_not_answer(exc):
+                raise
             await self._close_failed_attempt(
                 run,
                 lease,
@@ -1110,6 +1157,11 @@ class RunRecoveryCoordinator:
         briefly on the event loop's workers. No Sessions transaction spans a
         Landscape call. The seat row lock prevents CLI takeover even if this
         process pauses beyond its lease window.
+
+        A file store that gives no answer is left for the pass to report
+        (``_file_store_away``), never raised: this runs as a lease-owned task,
+        and the lease records a raised exception as a failure of its own. What
+        was written stands, and the next pass goes on from there.
         """
         with LandscapeDB.from_url(
             self._landscape_url,
@@ -1126,6 +1178,11 @@ class RunRecoveryCoordinator:
                     payload_binding=self._execution.recovery_payload_binding(db, str(run.id)),
                 )
             except NonResumableRunError:
+                return False
+            except Exception as failure:
+                if not file_store_did_not_answer(failure):
+                    raise
+                self._file_store_away.add(str(run.id))
                 return False
             try:
                 with fenced_leader_transaction(
@@ -1155,6 +1212,10 @@ class RunRecoveryCoordinator:
                 # when the awaiter handles it. A returned exception instance
                 # is not a supported result.
                 return True
+            except Exception as failure:
+                if not file_store_did_not_answer(failure):
+                    raise
+                self._file_store_away.add(str(run.id))
             finally:
                 repositories.run_coordination.release_seat(token=token)
         return False

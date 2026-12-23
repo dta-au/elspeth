@@ -1,9 +1,12 @@
 """Physical local sink bytes reserve shared capacity before reaching disk."""
 
+import errno
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Never
 from uuid import UUID
 
 import pytest
@@ -26,7 +29,7 @@ from elspeth.plugins.sinks.document_sink import DocumentSink
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sinks.text_sink import TextSink
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
-from elspeth.web.blobs.service import BlobServiceImpl, content_hash
+from elspeth.web.blobs.service import BlobServiceImpl, OutputStoreAway, _require_output_store_answers, content_hash
 from elspeth.web.coordination.quota_authority import storage_bytes_used_on_connection
 from elspeth.web.sessions.models import output_storage_reservations_table, quota_policies_table, runs_table
 from tests.helpers.session_fences import seed_live_compose_context, seed_live_operation_context
@@ -408,3 +411,24 @@ async def test_shrinking_generated_output_reclaims_capacity_after_backup_cleanup
     assert _reserved(db_engine, target) == 3
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 3
+
+
+def test_the_output_store_answers_for_a_missing_session_folder_but_not_for_a_folder_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Measuring alone cannot tell these apart: it finds no bytes in each case."""
+    store = tmp_path / "outputs"
+    target = store / "session" / "output.csv"
+    with pytest.raises(OutputStoreAway):
+        _require_output_store_answers(target, store=store)
+    store.mkdir()
+    _require_output_store_answers(target, store=store)
+    target.parent.mkdir()
+
+    def stale(path: object) -> Never:
+        raise OSError(errno.ESTALE, "stale file handle", str(path))
+
+    monkeypatch.setattr(os, "scandir", stale)
+    assert local_file_storage_bytes(target) == 0
+    with pytest.raises(OSError, match="stale file handle"):
+        _require_output_store_answers(target, store=store)

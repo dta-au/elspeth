@@ -1,5 +1,6 @@
 """Terminal handoff preserves engine truth and atomically commits its event."""
 
+import errno
 from uuid import UUID
 
 import pytest
@@ -10,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.web.execution.recovery import RecoveryObservation, project_terminal
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table
@@ -539,7 +541,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     async def restore(*args, **kwargs):
         order.append("restore")
         if route == "restore-error":
-            raise OSError("package file unreadable")
+            raise RuntimeError("package metadata damaged")
         if route in {"admitted-no-settlement", "admitted-ended-meanwhile"}:
             # Selects no settlement, so the callback returns False.
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
@@ -586,7 +588,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     monkeypatch.setattr(coordinator, "_settle_recovery", settle)
     try:
         if route == "restore-error":
-            with pytest.raises(OSError, match="package file unreadable"):
+            with pytest.raises(RuntimeError, match="package metadata damaged"):
                 await coordinator.recover()
         else:
             await coordinator.recover()
@@ -675,7 +677,7 @@ def _loop_coordinator(monkeypatch, runs, failures, *, live_ids=()):
     coordinator = RunRecoveryCoordinator(_Candidates(candidates), _LiveRuns(live_ids), None, landscape_url="sqlite://", create_tables=False)
     visited = []
 
-    async def recover_candidate(candidate):
+    async def recover_candidate(candidate, *, early):
         visited.append(candidate.id)
         if candidate.id in failures:
             raise failures[candidate.id]
@@ -696,6 +698,38 @@ def _refused_admission():
     return WORKER_ADMISSION_REFUSED("shared pool admission refused")
 
 
+def _stale_file():
+    return OSError(errno.ESTALE, "stale file handle")
+
+
+def _payload_binding(cause):
+    error = PayloadBindingError("the payload root's binding")
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("make_failure", "no_answer"),
+    [
+        pytest.param(_stale_file, True, id="stale"),
+        pytest.param(lambda: TimeoutError(errno.ETIMEDOUT, "timed out"), True, id="timed-out"),
+        pytest.param(lambda: PermissionError(errno.EACCES, "refused"), True, id="permission"),
+        pytest.param(lambda: _payload_binding(_stale_file()), True, id="payload-root-record-unread"),
+        pytest.param(lambda: _payload_binding(FileNotFoundError(2, "no record")), True, id="payload-root-record-absent"),
+        pytest.param(lambda: _payload_binding(None), False, id="payload-root-differs"),
+        pytest.param(lambda: ExceptionGroup("files", [_stale_file(), _stale_file()]), True, id="group"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_stale_file(), _operational_error()]), False, id="group-with-the-database"),
+        pytest.param(lambda: FileNotFoundError(2, "no such file"), False, id="no-such-file"),
+        pytest.param(_refused_admission, False, id="refused-admission"),
+        pytest.param(_operational_error, False, id="database"),
+    ],
+)
+def test_only_an_error_of_the_file_store_itself_is_no_answer_of_it(make_failure, no_answer):
+    from elspeth.web.execution.recovery import file_store_did_not_answer
+
+    assert file_store_did_not_answer(make_failure()) is no_answer
+
+
 @pytest.mark.parametrize(
     ("make_failure", "retryable"),
     [
@@ -703,7 +737,15 @@ def _refused_admission():
         pytest.param(_refused_admission, True, id="refused-admission"),
         pytest.param(lambda: ExceptionGroup("refusals", [_refused_admission(), _refused_admission()]), True, id="group-of-refusals"),
         pytest.param(lambda: ExceptionGroup("mixed", [_refused_admission(), RuntimeError("x")]), False, id="group-with-other"),
-        pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), False, id="group-of-operational"),
+        pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), True, id="group-of-operational"),
+        pytest.param(_stale_file, True, id="file-store"),
+        pytest.param(
+            lambda: ExceptionGroup("all pass", [_refused_admission(), _operational_error(), ExceptionGroup("inner", [_stale_file()])]),
+            True,
+            id="nested-group-of-every-kind",
+        ),
+        pytest.param(lambda: ExceptionGroup("mixed", [_operational_error(), RuntimeError("x")]), False, id="operational-with-other"),
+        pytest.param(lambda: FileNotFoundError(2, "no such file"), False, id="no-such-file"),
         pytest.param(
             lambda: ExceptionGroup("outer", [ExceptionGroup("inner", [_refused_admission()]), _refused_admission()]),
             True,

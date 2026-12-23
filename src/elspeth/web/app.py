@@ -539,6 +539,7 @@ async def _periodic_orphan_cleanup(
     slog = structlog.get_logger()
     consecutive_failures = 0
     archive_cleanup_failures = 0
+    archive_store_away = False
     while True:
         if recovery_coordinator is None or early_passes is None:
             await asyncio.sleep(interval_seconds)
@@ -550,8 +551,8 @@ async def _periodic_orphan_cleanup(
         try:
             try:
                 await session_service.reconcile_consumed_archives()
-            # A refused admission is an OSError, so this handler, not the outer one, takes it here.
-            except OSError as cleanup_exc:
+            # A refused admission is an OSError, but no file was read: it is counted.
+            except WORKER_ADMISSION_REFUSED as cleanup_exc:
                 archive_cleanup_failures += 1
                 if archive_cleanup_failures >= _ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES:
                     archive_cap_original = cleanup_exc
@@ -562,8 +563,22 @@ async def _periodic_orphan_cleanup(
                     errno=cleanup_exc.errno,
                     consecutive_failures=archive_cleanup_failures,
                 )
+            # The file store failed. The cleanup waits for it, however long that
+            # is; the runs do not wait, and the whole wait is logged once.
+            except OSError as cleanup_exc:
+                if not archive_store_away:
+                    archive_store_away = True
+                    slog.warning(
+                        "periodic_archive_cleanup_waiting",
+                        exc_class=type(cleanup_exc).__name__,
+                        errno=cleanup_exc.errno,
+                        operator_action="restore the file store if it stays away; each pass tries the cleanup again",
+                    )
             else:
                 archive_cleanup_failures = 0
+                if archive_store_away:
+                    archive_store_away = False
+                    slog.info("periodic_archive_cleanup_resumed")
             live_run_ids = execution_service.get_live_run_ids()
             if recovery_coordinator is not None:
                 await recovery_coordinator.recover()

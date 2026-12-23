@@ -295,8 +295,8 @@ async def test_periodic_task_keeps_its_failure_budget_while_the_audit_store_give
         assert (ended, type(ended_with).__name__) == (False, "NoneType")
         assert returned == passes
         deferred = [entry for entry in logs if entry["event"] == "run_recovery_deferred"]
-        assert len(deferred) >= passes
-        assert {(entry["run_id"], entry["cause"]) for entry in deferred} == {(str(run.id), "audit_store_unanswered")}
+        # The run is logged when its wait begins, not at each pass.
+        assert [(entry["run_id"], entry["cause"]) for entry in deferred] == [(str(run.id), "audit_store_unanswered")]
         assert not [entry for entry in logs if entry["event"] in {"periodic_orphan_cleanup_failed", "periodic_orphan_cleanup_escalating"}]
         left = await sessions.get_run(run.id)
         assert (left.status, left.saga_state, left.recovery_required_reason) == ("running", run.saga_state, None)

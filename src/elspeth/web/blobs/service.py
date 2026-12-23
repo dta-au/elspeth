@@ -690,6 +690,24 @@ def _fsync_parent_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
+class OutputStoreAway(OSError):
+    """The folder of all sessions' outputs is not there, so the store gave no answer about a file in it."""
+
+
+def _require_output_store_answers(target: Path, *, store: Path) -> None:
+    """Raise when the file store gives no answer about ``target``.
+
+    Measuring the target cannot tell: it reads an absent file as no bytes, and
+    its search of the folder hides an error. ``store`` is the folder of all
+    sessions' outputs. When it is there, a missing session folder is an answer.
+    """
+    try:
+        os.scandir(target.parent).close()
+    except FileNotFoundError as absent:
+        if not store.is_dir():
+            raise OutputStoreAway("The folder of the run outputs is not there") from absent
+
+
 def _blob_temp_artifacts(storage: Path) -> tuple[Path, ...]:
     deterministic = storage.with_name(f".{storage.name}.custody.tmp")
     legacy = tuple(storage.parent.glob(f".{storage.name}.*.tmp")) if storage.parent.exists() else ()
@@ -3714,6 +3732,7 @@ class BlobServiceImpl:
             target = Path(path)
             if target.resolve(strict=False) != target or not any(target.is_relative_to(root) for root in roots):
                 raise AuditIntegrityError("output storage reconciliation escaped session custody")
+            _require_output_store_answers(target, store=next(root for root in roots if target.is_relative_to(root)).parent)
             size_bytes = local_file_storage_bytes(target)
 
             self._session_operation_authority.mutate(context, partial(_record, target=target, size_bytes=size_bytes))

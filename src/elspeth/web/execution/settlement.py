@@ -15,6 +15,7 @@ class RecoveryDeferralCause(StrEnum):
     """Why a recovery pass could not decide a run. Logged only; never stored."""
 
     AUDIT_STORE_UNANSWERED = "audit_store_unanswered"
+    FILE_STORE_UNANSWERED = "file_store_unanswered"
 
 
 class RunRecoveryDeferred(Exception):
