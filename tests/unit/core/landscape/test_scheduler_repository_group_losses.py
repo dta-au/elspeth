@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from itertools import pairwise, product
+from itertools import count, pairwise, product
 from pathlib import Path
 
 import pytest
@@ -39,6 +39,7 @@ from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.core.landscape import data_flow_repository, execution_repository
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
@@ -487,6 +488,16 @@ def _capture_sqlite_reads(db: LandscapeDB) -> Iterator[list[_SqliteRead]]:
         event.remove(db.engine, "before_cursor_execute", capture)
 
 
+# The two reads of ``database_clock``. Their answer changes between two runs of
+# the same statement; every other read must repeat its rows exactly.
+_SQLITE_CLOCK_READS: frozenset[_SqliteRead] = frozenset(
+    {
+        ("SELECT strftime(?, ?) AS strftime_1", ("%Y-%m-%d %H:%M:%f", "now")),
+        ("SELECT CURRENT_TIMESTAMP AS current_timestamp_1", ()),
+    }
+)
+
+
 def _replay_sqlite_read(conn: sqlite3.Connection, read: _SqliteRead) -> tuple[list[tuple[object, ...]], int]:
     statement, parameters = read
     steps = 0
@@ -502,8 +513,28 @@ def _replay_sqlite_read(conn: sqlite3.Connection, read: _SqliteRead) -> tuple[li
         rows = conn.execute(statement, parameters).fetchall()
     finally:
         conn.set_progress_handler(None, 1)
-    assert rows == expected
+    assert rows == expected or read in _SQLITE_CLOCK_READS
     return rows, steps
+
+
+def test_replay_excuses_only_the_database_clock_from_repeating_its_rows(tmp_path: Path) -> None:
+    path = tmp_path / "clock.db"
+    with LandscapeDB.from_url(f"sqlite:///{path}") as db, _capture_sqlite_reads(db) as captured, db.engine.connect() as conn:
+        read_landscape_decision_time(conn)
+        read_landscape_transaction_time(conn)
+    assert set(captured) == _SQLITE_CLOCK_READS
+
+    ticks = count()
+    with closing(sqlite3.connect(path)) as conn:
+        # A clock that moves on at every read, so the replay cannot fall into one instant by luck.
+        conn.create_function("strftime", 2, lambda _format, _moment: next(ticks))
+        conn.create_function("current_timestamp", 0, lambda: next(ticks))
+        for read in captured:
+            rows, steps = _replay_sqlite_read(conn, read)
+            assert steps > 0
+            assert conn.execute(*read).fetchall() != rows
+        with pytest.raises(AssertionError):
+            _replay_sqlite_read(conn, ("SELECT strftime(?, ?) AS strftime_1", ("%Y", "now")))
 
 
 def _measure_sqlite_read(
