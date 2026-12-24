@@ -454,7 +454,7 @@ def test_reopen_budget_exhaustion_cannot_confirm_absence(root: _Root, monkeypatc
     assert waits == [0.25, 0.125]
 
 
-def test_no_retry_after_consuming_partial_bounded_read(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_bounded_read_that_went_stale_before_its_bound_starts_again(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
     root.plant()
     target = root.path.stat()
     read = os.read
@@ -465,33 +465,75 @@ def test_no_retry_after_consuming_partial_bounded_read(root: _Root, monkeypatch:
             calls.append(count)
             if len(calls) == 1:
                 return read(fd, 2)
-            raise OSError(errno.ESTALE, "stale during read")
+            if len(calls) == 2:
+                raise OSError(errno.ESTALE, "stale during read")
         return read(fd, count)
 
     monkeypatch.setattr(os, "read", partial)
+    # The two bytes of the first try are dropped: the second one reads the whole file under the whole bound.
+    assert files.read_held(root.binding, _held(), max_bytes=len(DATA), policy=SHARED) == DATA
+    assert calls[:3] == [len(DATA) + 1, len(DATA) - 1, len(DATA) + 1]
+
+
+def test_a_read_that_stopped_at_its_bound_is_not_repeated_for_a_stale_handle(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    root.plant()
+    target = root.path.stat()
+    read, stat = os.read, os.stat
+    calls: list[int] = []
+
+    def count_reads(fd: int, count: int) -> bytes:
+        if os.path.samestat(target, os.fstat(fd)):
+            calls.append(count)
+        return read(fd, count)
+
+    def stale(path: Any, **options: Any) -> os.stat_result:
+        if path == KEY:
+            raise OSError(errno.ESTALE, "stale after the bound")
+        return stat(path, **options)
+
+    monkeypatch.setattr(os, "read", count_reads)
+    monkeypatch.setattr(os, "stat", stale)
     with pytest.raises(files.PayloadUnavailableError) as refused:
         files.read_held(root.binding, _held(), max_bytes=4, policy=SHARED)
     assert refused.value.observation is None
-    assert calls == [5, 3]
+    assert calls == [5]
 
 
-@pytest.mark.parametrize("policy", [LOCAL, SHARED])
-def test_repair_requires_new_committed_discrepancy_and_fresh_attempt(root: _Root, policy: ReopenPolicy) -> None:
+@pytest.mark.parametrize("step", ["file", "shard", "root"])
+def test_an_installation_that_goes_stale_during_its_sync_is_verified_and_synced_again(
+    root: _Root, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    sync = os.fsync
+    synced: list[str] = []
+
+    def stale(fd: int) -> None:
+        info = os.fstat(fd)
+        places = {"file": root.path, "shard": root.path.parent, "root": root.binding.root}
+        for name, path in places.items():
+            if path.exists() and os.path.samestat(info, path.stat()) and root.path.exists():
+                synced.append(name)
+                if name == step and synced.count(name) == 1:
+                    raise OSError(errno.ESTALE, "stale during sync")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", stale)
+    proof = files.verify_member(root.binding, (pending := root.pending()), pending.members[0], policy=SHARED, content=DATA)
+    assert files.read_held(root.binding, proof, policy=LOCAL) == DATA
+    order = ["file", "shard", "root"]
+    assert synced == [*order[: order.index(step) + 1], *order]
+
+
+def test_repair_requires_new_committed_discrepancy_and_fresh_attempt(root: _Root) -> None:
     first = root.claim()
     proof = _verify(root, first)
     with root.db.write_connection() as conn:
         seal_on(conn, root.binding, first, verified=(proof,))
     reader = root.claim()
     root.path.rename(root.path.with_name("unavailable"))
-    with pytest.raises((files.MissingPayloadError, files.PayloadUnavailableError)) as refused:
-        files.verify_member(root.binding, reader, reader.members[0], content=DATA, policy=policy)
-    if policy.shared:
-        assert isinstance(refused.value, files.PayloadUnavailableError)
-    else:
-        assert isinstance(refused.value, files.MissingPayloadError)
+    with pytest.raises(files.MissingPayloadError) as refused:
+        files.verify_member(root.binding, reader, reader.members[0], content=DATA, policy=LOCAL)
     observed = refused.value.observation
-    assert observed is not None
-    assert observed.kind is (files.MissKind.VISIBILITY if policy.shared else files.MissKind.MISSING)
+    assert observed.kind is files.MissKind.MISSING
     assert observed.attempt_id == reader.attempt_id
     assert observed.temp_id == reader.members[0].temp_id
     assert observed.byte_receipt == proof.byte_receipt
@@ -534,7 +576,7 @@ def test_repair_requires_new_committed_discrepancy_and_fresh_attempt(root: _Root
         fresh,
         fresh.members[0],
         content=DATA,
-        policy=policy,
+        policy=LOCAL,
         observation=observed,
         event_id=observed.event_id,
     )
@@ -604,6 +646,68 @@ def test_repair_refuses_stale_or_unbound_evidence_before_io(root: _Root, fault: 
             files.repair_member(binding, fresh, acquired, content=content, policy=LOCAL, observation=observed, event_id=event_id)
         opened.assert_not_called()
     assert not root.path.parent.exists()
+
+
+def _not_shown(root: _Root, pending: PendingAttempt) -> files.PayloadObservation:
+    with pytest.raises(files.PayloadUnavailableError) as refused:
+        files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=SHARED)
+    observed = refused.value.observation
+    assert observed is not None and observed.kind is files.MissKind.VISIBILITY
+    return observed
+
+
+def test_bytes_at_hand_are_installed_again_for_a_file_that_is_not_shown(root: _Root) -> None:
+    observed = _not_shown(root, root.pending(receipt="current"))
+    # Another holder may have opened a quarantine since. It neither blocks nor is cleared by these bytes.
+    fresh = root.pending(receipt="current", links=("other-holder",))
+    verified = files.install_again(root.binding, fresh, fresh.members[0], content=DATA, observation=observed, policy=SHARED)
+    assert root.path.read_bytes() == DATA
+    assert (verified.attempt_id, verified.byte_receipt, verified.incarnation) == (fresh.attempt_id, "current", 2)
+    assert verified.quarantine_ids == ("other-holder",)
+
+
+@pytest.mark.parametrize("fault", ["attempt", "temp", "receipt", "incarnation", "binding", "digest", "adoption", "missing"])
+def test_installing_again_refuses_stale_or_unbound_evidence_before_io(root: _Root, fault: str) -> None:
+    reader = root.pending(receipt="current")
+    observed = _not_shown(root, reader)
+    binding, content = root.binding, DATA
+    fresh = root.pending(receipt="current")
+    (acquired,) = fresh.members
+    if fault == "attempt":
+        fresh = replace(fresh, attempt_id=reader.attempt_id)
+    elif fault == "temp":
+        acquired = replace(acquired, temp_id=observed.temp_id)
+    elif fault == "receipt":
+        acquired = replace(acquired, byte_receipt="other")
+    elif fault == "incarnation":
+        acquired = replace(acquired, incarnation=3)
+    elif fault == "binding":
+        binding = replace(binding, namespace="other")
+    elif fault == "digest":
+        content = b"other"
+        acquired = replace(acquired, sha256=hashlib.sha256(content).hexdigest())
+    elif fault == "adoption":
+        acquired = replace(acquired, temp_id=None)
+    elif fault == "missing":
+        # A confirmed absence takes the repair route, which records the repair.
+        observed = replace(observed, kind=files.MissKind.MISSING)
+    fresh = replace(fresh, members=(acquired,))
+    with patch.object(os, "open") as opened:
+        with pytest.raises(PayloadAttemptError):
+            files.install_again(binding, fresh, acquired, content=content, observation=observed, policy=SHARED)
+        opened.assert_not_called()
+    assert not root.path.parent.exists()
+
+
+def test_repair_refuses_a_file_that_is_only_not_shown(root: _Root) -> None:
+    observed = _not_shown(root, root.pending(receipt="current"))
+    fresh = root.pending(receipt="current", links=(observed.event_id,))
+    with patch.object(os, "open") as opened:
+        with pytest.raises(PayloadAttemptError):
+            files.repair_member(
+                root.binding, fresh, fresh.members[0], content=DATA, observation=observed, event_id=observed.event_id, policy=SHARED
+            )
+        opened.assert_not_called()
 
 
 @pytest.mark.parametrize("boundary", ["temp-read", "installed-sync", "shard-sync", "root-sync"])

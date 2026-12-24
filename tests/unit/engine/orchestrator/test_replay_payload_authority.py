@@ -32,7 +32,7 @@ from elspeth.core.landscape.schema import calls_table, operations_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.pins import published_members
-from elspeth.core.payload_ledger.rejections import record_refused_references
+from elspeth.core.payload_ledger.rejections import _refused_reference, record_refused_references
 from elspeth.core.payload_ledger.retirement import retirement_page_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.core.replay_payload_store import (
@@ -114,19 +114,73 @@ def test_replayed_row_takes_the_decision_of_the_source_row_at_its_position(tmp_p
         record_refused_references(
             origin._ledger,
             row_id="origin-0",
-            unregistered={digest: (rejection,)},
+            unreadable={digest: (rejection,)},
             owner_table="tokens",
             owner_key="origin-token-0",
             envelope_sha256=stable_hash("envelope"),
         )
         refusals = SourceRefusals(target, "origin")
-        assert refusals.refused(("target-0",), digest)
-        assert refusals.refused(("target-1", "target-0"), digest)
-        assert not refusals.refused(("target-1",), digest)
-        assert not refusals.refused((), digest)
+        assert refusals.refused(("target-0",), digest, node_id="consumer")
+        assert refusals.refused(("target-1", "target-0"), digest, node_id="consumer")
+        assert not refusals.refused(("target-1",), digest, node_id="consumer")
+        assert not refusals.refused((), digest, node_id="consumer")
         for rows in (("target-2",), ("target-0", "target-2")):
             with pytest.raises(AuditIntegrityError, match="no matching row in the source run"):
-                refusals.refused(rows, digest)
+                refusals.refused(rows, digest, node_id="consumer")
+
+
+def test_a_late_file_is_refused_only_to_the_steps_that_the_source_run_named(tmp_path: Path) -> None:
+    digest, unknown = stable_hash("shown late"), stable_hash("never registered")
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
+        origin = _run_with_rows(db, tmp_path, "origin", 1)
+        refusals = SourceRefusals(_run_with_rows(db, tmp_path, "target", 1), "origin")
+
+        def refuse(
+            step: str, *, further: bool = False, ref: str = digest, failure: DependencyFailure = DependencyFailure.NOT_YET_VISIBLE
+        ) -> None:
+            refused = {ref: (DependencyRejection(step, f"{step}_ref", DependencyKind.SCALAR, failure),)}
+            record_refused_references(
+                origin._ledger,
+                row_id="origin-0",
+                unreadable={} if further else refused,
+                further_steps=refused if further else None,
+                owner_table="tokens",
+                owner_key="origin-token-0",
+                envelope_sha256=stable_hash("envelope"),
+            )
+
+        refuse("later")
+        # The plan declares the reads of this step, and no refusal names it.
+        assert refusals.refused(("target-0",), digest, node_id="consumer") is None
+        # No envelope declares what this step reads, so the row's decision stands.
+        undeclared = refusals.refused(("target-0",), digest, node_id="expand")
+        assert undeclared is not None and undeclared.steps == ("later",)
+        for _ in range(2):
+            refuse("consumer", further=True)
+            named = refusals.refused(("target-0",), digest, node_id="consumer")
+            assert named is not None and (named.steps, named.fields) == (("consumer",), ("consumer_ref",))
+        # A reference that nobody registered is refused to the whole row.
+        refuse("later", ref=unknown, failure=DependencyFailure.UNREGISTERED_PAYLOAD)
+        assert refusals.refused(("target-0",), unknown, node_id="consumer") is not None
+
+
+def test_only_the_two_reasons_of_a_refused_reference_are_written_and_read(tmp_path: Path) -> None:
+    digest = stable_hash("shown late")
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
+        store = _run_with_rows(db, tmp_path, "origin", 1)
+        rejection = DependencyRejection("consumer", "blob_ref", DependencyKind.SCALAR, DependencyFailure.MISSING_FIELD)
+        with pytest.raises(AuditIntegrityError, match="no step can read"):
+            record_refused_references(
+                store._ledger,
+                row_id="origin-0",
+                unreadable={digest: (rejection,)},
+                owner_table="tokens",
+                owner_key="origin-token-0",
+                envelope_sha256=stable_hash("envelope"),
+            )
+    stored = {"action": "payload_reference_refused", "failure": "missing_field", "references": [{"node_id": "consumer", "field": "f"}]}
+    with pytest.raises(AuditIntegrityError, match="carries another decision"):
+        _refused_reference(digest, canonical_json(stored))
 
 
 def test_source_row_may_only_lack_a_reference_that_a_step_reads(tmp_path: Path) -> None:

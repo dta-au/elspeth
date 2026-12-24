@@ -158,6 +158,29 @@ def _matches_on(conn: Connection, binding: PayloadBinding, original_event_id: st
     return identity is not None and (event_id is None or identity == event_id)
 
 
+def _recorded_on(conn: Connection, binding: PayloadBinding, event_id: str, event: _Event) -> bool:
+    """Match an immutable event that opened no quarantine."""
+    e, n = events.c, namespaces.c
+    identity = conn.scalar(
+        select(e.event_id)
+        .join_from(events, namespaces, n.namespace == e.namespace)
+        .where(
+            n.namespace == binding.namespace,
+            n.root_id == binding.root_id,
+            n.store_id == binding.store_id,
+            n.state == PayloadProvisioningState.READY,
+            n.schema_epoch == SQLITE_SCHEMA_EPOCH,
+            e.event_id == event_id,
+            e.sha256 == event.sha256,
+            e.event_kind == event.kind,
+            e.operation_id == event.operation_id,
+            e.actor_id == event.actor_id,
+            e.evidence_json == event.evidence_json,
+        )
+    )
+    return identity is not None
+
+
 class _MismatchEvidence(TypedDict):
     kind: MismatchKind
     source: ProtectionSource
@@ -375,7 +398,12 @@ def recorded_missing_on(conn: Connection, binding: PayloadBinding, sealed: Seale
 
 
 def observe_on(conn: Connection, binding: PayloadBinding, attempt: PendingAttempt | SealedAttempt, observation: PayloadObservation) -> str:
-    """Record the lookup failure against the exact still-held acquisition and receipt."""
+    """Record the lookup failure against the exact still-held acquisition and receipt.
+
+    A confirmed absence opens a quarantine. A file that storage has not shown
+    yet is not a contradiction: its event is kept as evidence, and the payload
+    stays usable and removable for every holder.
+    """
     if (
         not isinstance(attempt, PendingAttempt | SealedAttempt)
         or not isinstance(observation, PayloadObservation)
@@ -397,7 +425,11 @@ def observe_on(conn: Connection, binding: PayloadBinding, attempt: PendingAttemp
     # Reporting a miss grants no new protection. Another reader may have
     # recorded a discrepancy after admission of this same held read.
     _member_evidence_on(conn, binding, attempt, lock=True, check_publication=False)
-    return _original_on(conn, binding, observation.event_id, event)
+    if observation.kind is MissKind.MISSING:
+        return _original_on(conn, binding, observation.event_id, event)
+    with conn.begin_nested():
+        _insert_event_on(conn, binding, observation.event_id, event)
+    return observation.event_id
 
 
 def matches_observation_on(conn: Connection, binding: PayloadBinding, observation: PayloadObservation) -> bool:
@@ -407,7 +439,12 @@ def matches_observation_on(conn: Connection, binding: PayloadBinding, observatio
     worker = conn.scalar(
         select(attempts.c.worker_id).where(attempts.c.namespace == binding.namespace, attempts.c.attempt_id == observation.attempt_id)
     )
-    return worker is not None and _matches_on(conn, binding, observation.event_id, _observation_event(observation, worker))
+    if worker is None:
+        return False
+    event = _observation_event(observation, worker)
+    if observation.kind is MissKind.MISSING:
+        return _matches_on(conn, binding, observation.event_id, event)
+    return _recorded_on(conn, binding, observation.event_id, event)
 
 
 def _repair_event(observation: PayloadObservation, sealed: SealedAttempt, proof: VerifiedRepair) -> _Event:

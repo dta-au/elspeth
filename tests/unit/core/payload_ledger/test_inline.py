@@ -809,6 +809,29 @@ class InlineCases:
         _publish(store, token, ref)
         assert store.retrieve(ref) == _DATA
 
+    def test_a_file_that_appears_after_the_look_at_the_names_is_registered_at_once(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        path = _path(store, _KEY)
+        before = _attempts(ledger_db)
+        verified = inline._verified
+        seen: list[bool] = []
+
+        def appears_first(root_fd: int, key: str, **options: Any) -> Any:
+            # The names were looked at and this one was absent. Another writer's install lands before the bytes are checked.
+            seen.append(path.exists())
+            path.parent.mkdir(mode=0o700)
+            path.write_bytes(_DATA)
+            return verified(root_fd, key, **options)
+
+        with patch.object(inline, "_verified", appears_first):
+            assert store.store(_DATA) == _KEY
+        assert seen == [False]
+        # The cleanup may have seen the file before this RUN did, so the claim does not wait for the publication.
+        (entry,) = store._ledger.staging.naming([_KEY])
+        assert entry.registered and _attempts(ledger_db) - before == {entry.sealed.attempt_id}
+        _publish(store, token, _KEY)
+        assert store.retrieve(_KEY) == _DATA
+
     def test_two_writers_of_one_process_that_install_the_same_new_file_both_publish(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         leader, writer, member = _writers(ledger_db, tmp_path)
         token = leader.authority.token

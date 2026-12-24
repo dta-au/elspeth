@@ -308,6 +308,53 @@ the dry run reports `Resumable: yes`, use `elspeth resume` instead.
 
 ---
 
+### "The storage has not shown this file yet"
+
+On shared network storage (`payload_store.shared: true`), a file that one
+server wrote can become visible to another server late. ELSPETH looks again
+for up to a second. If the file still does not show, the step that reads it
+fails for that row only. The row follows the step's `on_error`, and the error
+names the file and the row field. The run continues with the other rows.
+
+Wait a few minutes, then run the affected rows again. A resume or a replay of
+the same run gives the step the same error, also if the file shows by then.
+
+There is one exception. If an earlier step split one row into several, and the
+file was late for only some of them, a replay refuses the file to all of them.
+The run itself is right, but its replay ends with exit code 4 and reports a
+difference from the source run. If you need a run that can be replayed, start
+the pipeline again as a new run once the file shows. Do not edit the audit
+record.
+
+- A `blob_rows` source checks its files before its first row. If one is not
+  visible, the run stops before any row. Start it again.
+- If a row names a late file that no step reads, the output contains the row
+  with its reference unchanged. This run then does not protect that file from
+  retention.
+- A late file that holds the run's own records, or that is late when another
+  worker or a resume takes over a recorded row, still stops the run. Resume the
+  run after a few minutes.
+- If the same file is late in every run, it is probably gone. Look for it on
+  the storage server itself. If it is not there, store the same file again, for
+  example with a new upload, and run the rows again. If it is there, check the
+  mount.
+- A file that is missing from local storage, or that holds other bytes, still
+  stops the run.
+
+---
+
+### "Payload reference is absent from source-run audit evidence" in a replay
+
+A run cannot be replayed or verified if a step such as `value_transform`,
+`type_coerce` or `reference_join` sets the field that holds a file reference,
+and a later step reads that file. The same holds for other steps that declare
+the field as new output. The run itself and its output are right, but the
+replay or verification ends with exit code 4. To copy a reference into another
+field, use `field_mapper`. Then start the pipeline again as a new run. That run
+can be replayed and verified.
+
+---
+
 ### The database was slow or stuck
 
 A payload ledger step that meets a lock wait, a time limit or a lost

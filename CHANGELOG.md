@@ -697,6 +697,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
+- On shared network storage, a file named in row data that shows late fails only
+  the row that reads it. Once the file shows, it can be read and stored normally.
+  If one row was split into several that read the same file, and only some of
+  them found it late, the run is right, but its replay ends with exit code 4
+  and reports the difference.
 - A run interrupted by the loss of its server continues when the next server
   has the same installation on another host. The kernel release and the name of
   the host no longer count as a change of the runtime. Another Python version,

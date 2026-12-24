@@ -7,7 +7,9 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
+from unittest.mock import patch
+from uuid import UUID
 
 import pytest
 from sqlalchemy import select
@@ -66,6 +68,12 @@ def _miss(root: _Root, policy: ReopenPolicy = LOCAL) -> tuple[SealedAttempt, Pen
     observed = error.value.observation
     assert observed is not None
     return first, pending, observed
+
+
+def _altered(observed: files.PayloadObservation, **changes: Any) -> files.PayloadObservation:
+    """Other facts under the same event ID, which ``replace`` alone would draw anew."""
+    with patch.object(files, "uuid4", return_value=UUID(observed.event_id)):
+        return replace(observed, **changes)
 
 
 def _observe(root: _Root, pending: PendingAttempt, observed: files.PayloadObservation) -> None:
@@ -224,17 +232,44 @@ class DiscrepancyCases:
             }
             assert set(conn.scalars(select(quarantine.c.original_event_id))) == {first, last}
 
-    @pytest.mark.parametrize("policy", [LOCAL, SHARED], ids=["confirmed", "visibility"])
-    def test_repair_records_the_reinstall_and_leaves_quarantine_open(self, root: _Root, policy: ReopenPolicy) -> None:
+    def test_a_file_that_is_not_shown_keeps_its_evidence_and_opens_no_quarantine(self, root: _Root) -> None:
+        from elspeth.core.payload_ledger.discrepancy import matches_observation_on
+
+        first, pending, observed = _miss(root, SHARED)
+        _observe(root, pending, observed)
+        with root.db.write_connection() as conn:
+            event = conn.execute(select(events).where(events.c.event_id == observed.event_id)).one()
+            assert (event.operation_id, event.actor_id, event.event_kind) == (pending.attempt_id, "worker", "DISCREPANCY")
+            assert json.loads(event.evidence_json) == {
+                "kind": "visibility",
+                "incarnation": 1,
+                "byte_receipt": first.members[0].byte_receipt,
+                "temp_id": pending.members[0].temp_id,
+                "quarantine_ids": [],
+            }
+            assert conn.execute(select(quarantine)).all() == []
+            assert inspect_protection_on(conn, root.binding, sha256=KEY, incarnation=1) is ProtectionState.PROTECTED
+            assert matches_observation_on(conn, root.binding, _altered(observed))
+            for other in (
+                _altered(observed, sha256="a" * 64),
+                _altered(observed, byte_receipt="different"),
+                _altered(observed, kind=files.MissKind.MISSING),
+                _altered(observed, binding=replace(root.binding, root_id="f" * 32)),
+                _altered(observed, binding=replace(root.binding, store_id="f" * 32)),
+            ):
+                assert not matches_observation_on(conn, other.binding, other)
+        assert root.claim(supplied=False).members[0].quarantine_ids == ()
+
+    def test_repair_records_the_reinstall_and_leaves_quarantine_open(self, root: _Root) -> None:
         from elspeth.core.payload_ledger.discrepancy import matches_observation_on, matches_repair_on
 
-        first, pending, observed = _miss(root, policy)
+        first, pending, observed = _miss(root)
         _observe(root, pending, observed)
         with root.db.connection() as conn:
             original = conn.execute(select(events).where(events.c.event_id == observed.event_id)).one()
             assert (original.operation_id, original.actor_id, original.event_kind) == (pending.attempt_id, "worker", "DISCREPANCY")
             assert json.loads(original.evidence_json) == {
-                "kind": "visibility" if policy.shared else "missing",
+                "kind": "missing",
                 "incarnation": 1,
                 "byte_receipt": first.members[0].byte_receipt,
                 "temp_id": pending.members[0].temp_id,

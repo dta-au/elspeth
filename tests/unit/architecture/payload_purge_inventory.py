@@ -126,6 +126,7 @@ _ROUTES = frozenset(
         "claim_on",
         "seal_on",
         "verify_member",
+        "install_again",
         "repair_member",
         "_install",
         "publish_on",

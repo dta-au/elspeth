@@ -17,10 +17,14 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.errors import ROW_SCOPED_PLUGIN_ERRORS
 from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyKind, DependencyRejection
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
+from elspeth.core.payload_ledger import files, inline
 from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.rejections import record_refused_references
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig, resolve_image_parts
@@ -125,17 +129,31 @@ def test_reader_returns_a_row_error_for_an_unusable_reference(name: str, tmp_pat
         record_refused_references(
             run.store._ledger,
             row_id="refused-row",
-            unregistered={
-                digest: (DependencyRejection("read", "blob_ref", DependencyKind.SCALAR, DependencyFailure.UNREGISTERED_PAYLOAD),)
-            },
+            unreadable={digest: (DependencyRejection("read", "blob_ref", DependencyKind.SCALAR, DependencyFailure.UNREGISTERED_PAYLOAD),)},
             owner_table="rows",
             owner_key="refused-row",
             envelope_sha256=digest,
         )
         assert run.store.store(_CONTENT) == digest
-        with port.reading_rows(("other-row", "refused-row")):
+        with port.reading_rows(("other-row", "refused-row"), node_id="transform"):
             refused = _READERS[name](port, digest)
         assert refused.status == "error" and refused.reason is not None
         assert refused.reason["reason"] == "blob_not_found"
-        with port.reading_rows(("other-row",)):
+        with port.reading_rows(("other-row",), node_id="transform"):
             assert port.retrieve(digest) == _CONTENT
+
+
+@pytest.mark.parametrize("name", sorted(_READERS))
+def test_reader_stops_only_the_row_when_the_file_is_not_shown_yet(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(files, "sleep", lambda _: None)
+    with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
+        digest = run.store.store(_CONTENT)
+        policy = RunPayloadPolicy.for_storage(shared=True)
+        port = PluginPayloadStore(RunPayloadStore.resume(run.db, binding=run.store.binding, token=run.token, policy=policy))
+        # Another server's file is late only after its claim is committed.
+        inline.settle_naming(run.store._ledger, [digest], deadline=files.monotonic() + 10)
+        path = tmp_path / "payloads" / digest[:2] / digest
+        path.rename(path.with_name("not-shown-yet"))
+        # The engine records this class as the failure of the row and follows on_error.
+        with pytest.raises(ROW_SCOPED_PLUGIN_ERRORS, match="has not shown this file yet"):
+            _READERS[name](port, digest)

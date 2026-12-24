@@ -96,7 +96,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "discrepancy._link_on": ("discrepancy._insert_event_on",),
     "discrepancy._original_on": ("discrepancy._insert_event_on",),
     "discrepancy.clear_quarantine_on": ("discrepancy._link_on",),
-    "discrepancy.observe_on": ("discrepancy._original_on",),
+    "discrepancy.observe_on": ("discrepancy._original_on", "discrepancy._insert_event_on"),
     "discrepancy.record_discrepancy_on": ("discrepancy._original_on",),
     "discrepancy.record_repair_on": ("discrepancy._link_on",),
     "inline._record_on": ("inline._register_on", "publication.write_publications_on"),
@@ -203,7 +203,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
-    "rejections.record_refused_references": ("8c415467ec958ea019de8277", ("discrepancy._insert_event_on",)),
+    "rejections.record_refused_references": ("47774d33e2bcde9464c1ade8", ("discrepancy._insert_event_on",)),
     "runtime.RunPayloadContext.retire_staging": ("f0a2cb9cea251ea7d5bfe321", ("authority.retire_staging_on",)),
     "runtime.RunPayloadContext.stage": ("919038bfcf5e8aaaa0d8e68a", ("authority.reserve_holder_on",)),
     # The three phases of an acquisition are bounded repeats. Each hands a local

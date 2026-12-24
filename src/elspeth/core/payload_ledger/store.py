@@ -291,6 +291,11 @@ class LedgerStore:
                             if data is None:
                                 raise PayloadAttemptError("Cannot repair a borrowed payload")
                             observation = observations[key]
+                            if observation.kind is files.MissKind.VISIBILITY:
+                                verified.append(
+                                    files.install_again(self.binding, pending, member, content=data, observation=observation, policy=policy)
+                                )
+                                continue
                             repair = files.repair_member(
                                 self.binding,
                                 pending,

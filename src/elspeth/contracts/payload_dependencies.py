@@ -7,6 +7,7 @@ The publisher still acquires each digest and binds each location to that seal.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -45,6 +46,7 @@ class DependencyFailure(StrEnum):
     BODY_TOO_LARGE = "body_too_large"
     SOURCE_MISMATCH = "source_mismatch"
     UNREGISTERED_PAYLOAD = "unregistered_payload"
+    NOT_YET_VISIBLE = "not_yet_visible"
 
 
 def _validate_location(node_id: str, field: str, kind: DependencyKind, index: int | None) -> None:
@@ -139,15 +141,12 @@ class DependencyManifest:
             raise PayloadDependencyError(self)
         return self
 
-    def refuse_unregistered(self, digests: frozenset[str]) -> DependencyManifest:
+    def refuse(self, failures: Mapping[str, DependencyFailure]) -> DependencyManifest:
         """Turn the row's references to these digests into typed refusals."""
-        refused = tuple(entry for entry in self.entries if entry.sha256 in digests)
+        refused = tuple(entry for entry in self.entries if entry.sha256 in failures)
         return DependencyManifest(
-            tuple(entry for entry in self.entries if entry.sha256 not in digests),
-            tuple(
-                DependencyRejection(entry.node_id, entry.field, entry.kind, DependencyFailure.UNREGISTERED_PAYLOAD, entry.index)
-                for entry in refused
-            ),
+            tuple(entry for entry in self.entries if entry.sha256 not in failures),
+            tuple(DependencyRejection(entry.node_id, entry.field, entry.kind, failures[entry.sha256], entry.index) for entry in refused),
         )
 
     def require_match(self, recorded: DependencyManifest) -> None:
