@@ -52,7 +52,8 @@ def _run_into_a_held_write_lock(db: LandscapeDB, pause: object, run_id: str, out
     def hold_the_lock(self: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
         if not held and seam is _POINTS[point]:
             # Another connection takes the write lock and keeps it, as a commit that never completes does.
-            holder = sqlite3.connect(str(db.engine.url.database), timeout=0, isolation_level=None, check_same_thread=False)
+            # A heartbeat of the run can be writing at this moment, so it waits its turn.
+            holder = sqlite3.connect(str(db.engine.url.database), timeout=30, isolation_level=None, check_same_thread=False)
             holder.execute("BEGIN IMMEDIATE")
             held.append(holder)
         fault(self, seam)
