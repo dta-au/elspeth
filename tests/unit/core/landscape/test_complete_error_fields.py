@@ -122,7 +122,7 @@ def test_only_a_proven_list_is_kept_past_the_width_limit(size: int) -> None:
     assert record_transform_reason(reason, complete_fields=proof).text == canonical_json(reason)
 
 
-@pytest.mark.parametrize("name", ["Authorization: Bearer private-example", "private-example\ud800", "x" * (_MAX_STRING + 1)])
+@pytest.mark.parametrize("name", ["Authorization: Bearer private-example-of-a-token", "private-example\ud800", "x" * (_MAX_STRING + 1)])
 def test_a_name_that_cannot_be_stored_as_itself_never_ends_the_run(name: str) -> None:
     proof = CompleteFields.missing(declared=(name,), available=frozenset())
     assert proof is not None

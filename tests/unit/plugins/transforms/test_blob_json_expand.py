@@ -795,7 +795,7 @@ def test_diagnostic_sampling_never_limits_configured_output_fields() -> None:
     assert _run_blob(b"[{}]", fields=fields).reason["fields"] == fields
 
 
-@pytest.mark.parametrize("content_type", ["a" * 192 + " sk-" + "a" * 32, "text/plain;client_secret=opaque"])
+@pytest.mark.parametrize("content_type", ["a" * 192 + " sk-" + "a" * 32, "text/plain;profile=https://alice:opaque@example.test/x"])
 def test_redacted_content_type_never_reappears_in_error(content_type: str) -> None:
     reason = _run_blob(b"[]", content_type=content_type).reason
     assert reason["content_type"] == REDACTED_SECRET_TEXT

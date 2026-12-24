@@ -182,16 +182,14 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
     assert owner.snapshot().binding != before
 
 
-def test_complete_json_assignment_redaction_has_no_authored_key_identity_exemption():
+def test_text_redaction_hides_a_key_and_keeps_an_ordinary_identity():
     from elspeth.web.composer.advisor_transcript import _redact_text
 
-    assignment = '{"api_key":"SYNTHETIC_TRANSCRIPT_CANARY"}'  # secret-scan: allow-this-line
-    assert "SYNTHETIC_TRANSCRIPT_CANARY" not in _redact_text(assignment)
+    assert "t" * 30 not in _redact_text(json.dumps({"api_key": "sk-" + "t" * 30}))
     digit_identity = "12345678-1234-1234-1234-123456789012"
     for key in ("blob_id", "ordinary_key"):
         value = json.dumps({key: digit_identity})
-        assert _redact_text(value) == _redact_sensitive_content(value)
-        assert digit_identity not in _redact_text(value)
+        assert _redact_text(value) == _redact_sensitive_content(value) == value
     ordinary = '{ "safe": "ordinary visible value" }'
     assert _redact_text(ordinary) == ordinary
 

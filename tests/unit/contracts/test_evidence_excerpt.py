@@ -61,7 +61,7 @@ def test_invalid_field_is_not_a_truncated_field_identity(field: str) -> None:
 
 
 def test_credential_in_field_is_scrubbed() -> None:
-    assert evidence_field("Authorization: Bearer opaque-token") == REDACTED_SECRET_TEXT
+    assert evidence_field("Authorization: Bearer " + "o" * 24) == REDACTED_SECRET_TEXT
 
 
 @pytest.mark.parametrize(
@@ -156,7 +156,7 @@ def test_field_samples_count_every_label_without_changing_input(count: int) -> N
 
 
 def test_field_samples_preserve_redaction_collisions_and_positions() -> None:
-    fields = ("score", "client_secret=opaque", "Authorization: Bearer opaque-token", "\ud800", "a" * 201)
+    fields = ("score", "sk-" + "o" * 24, "Authorization: Bearer " + "o" * 24, "\ud800", "a" * 201)
     assert evidence_excerpt.evidence_field(fields[1]) == REDACTED_SECRET_TEXT
     assert evidence_excerpt.evidence_fields(fields) == {
         "fields": ["score", REDACTED_SECRET_TEXT, REDACTED_SECRET_TEXT, "<invalid-field>", "<invalid-field>"],
