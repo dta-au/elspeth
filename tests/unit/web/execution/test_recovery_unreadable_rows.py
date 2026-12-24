@@ -112,13 +112,15 @@ async def test_a_row_the_store_cannot_hand_out_sets_only_its_own_run_aside(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("column", ["id", "session_id"])
+@pytest.mark.parametrize("value", ["'private text'", NOT_UTF_8, "x'fd'"], ids=["no id", "not UTF-8", "no text"])
 async def test_run_rows_without_a_valid_id_are_counted_once_and_hold_up_no_other_run(
-    stored: _Stored, monkeypatch: pytest.MonkeyPatch
+    stored: _Stored, monkeypatch: pytest.MonkeyPatch, column: str, value: str
 ) -> None:
     raw = stored.engine.raw_connection()
     try:
         raw.driver_connection.execute("PRAGMA foreign_keys = OFF")
-        changed = raw.driver_connection.execute("UPDATE runs SET id = 'private text' WHERE id = ?", (str(stored.broken.id),))
+        changed = raw.driver_connection.execute(f"UPDATE runs SET {column} = {value} WHERE id = ?", (str(stored.broken.id),))
         assert changed.rowcount == 1
         raw.driver_connection.commit()
         raw.driver_connection.execute("PRAGMA foreign_keys = ON")

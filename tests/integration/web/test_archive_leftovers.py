@@ -107,17 +107,25 @@ async def test_a_leftover_of_a_session_whose_lease_record_is_damaged_is_left_alo
 
 @pytest.mark.asyncio
 async def test_an_entry_that_names_no_session_is_left_alone_and_holds_up_nothing(data_dir: Path) -> None:
+    """A person's file, a file system's own file, and the records of a release that this one does not know."""
     good = _leave_behind(data_dir, _GOOD)
     strays = [good.version_dir / "0-notes of a person.txt", good.version_dir.parent / ".nfs0001"]
     for stray in strays:
         stray.write_bytes(b"not ours")
+    (good.version_dir.parent / "v2").mkdir()
+    strays.append(good.version_dir.parent / "v2" / "record")
+    strays[-1].write_bytes(b"not ours")
     app = recovery_app(data_dir)
     with capture_logs() as logs:
         async with app.router.lifespan_context(app):
             assert not good.session_dir.exists()
-    assert [stray.read_bytes() for stray in strays] == [b"not ours"] * 2
+            async with await client_of_a_new_user(app) as client:
+                session_id = (await client.post("/api/sessions", json={"title": "deleted"})).json()["id"]
+                deleted = await client.delete(f"/api/sessions/{session_id}")
+                assert deleted.status_code == 204, deleted.text
+    assert [stray.read_bytes() for stray in strays] == [b"not ours"] * 3
     unknown = [entry for entry in logs if entry["event"] == "session_archive_folder_unknown_entries"]
-    assert [entry["entries"] for entry in unknown] == [2]
+    assert [entry["entries"] for entry in unknown] == [3]
     assert "notes of a person" not in str(logs)
 
 

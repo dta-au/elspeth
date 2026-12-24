@@ -754,6 +754,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   leftover is damaged or cannot be removed, the server starts and runs, cleans up
   after the other sessions and logs that one (`session_archive_leftover_kept`).
   Before, it stopped, and did not start again. Other sessions can be deleted too.
+  An entry of that folder that this release does not know is left alone.
 - Files of an interrupted upload that do not fit their stored record are left as
   they are, and logged with their session (`session_upload_leftover_kept`). The
   server starts and serves every other session. Before, it did not start.

@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast, final
+from typing import Any, NamedTuple, cast, final
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Connection, Engine, Row, select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import ColumnElement, Connection, Engine, LargeBinary, Row, select, update
+from sqlalchemy import cast as sa_cast
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from elspeth.contracts.advisory_locks import ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.errors import AuditIntegrityError
@@ -35,6 +36,24 @@ from elspeth.web.sessions.protocol import (
     SessionRunStatus,
     UnnamedRunRowError,
 )
+
+
+class _Candidate(NamedTuple):
+    """The stored ids of one run row that recovery must look at."""
+
+    id: str
+    session_id: str
+
+
+def _candidate(run_id: object, session_id: object) -> _Candidate | None:
+    """The row's ids, or ``None`` when one of them is no id, so that the row names no run."""
+    if type(run_id) is not str or type(session_id) is not str:
+        return None
+    try:
+        UUID(run_id), UUID(session_id)
+    except ValueError:
+        return None
+    return _Candidate(run_id, session_id)
 
 
 def _ensure_utc(value: datetime) -> datetime:
@@ -175,14 +194,21 @@ class RepositoryGlobalRunRecoveryAuthority:
                 raise
             raise DamagedRunRecordError(run_id, error_type=type(failure).__name__) from failure
 
-    @staticmethod
-    def _named(candidate: Row[Any], damage: DamagedRunRecordError) -> DamagedRunRecordError | UnnamedRunRowError:
-        """The damage under the run's id in its one form, unless the run or session id is itself malformed and names no run."""
-        try:
-            run_id, _session_id = str(UUID(candidate.id)), UUID(candidate.session_id)
-        except ValueError:
-            return UnnamedRunRowError()
-        return DamagedRunRecordError(run_id, error_type=damage.error_type)
+    def _candidates(self) -> list[_Candidate | None]:
+        """The ids of every row that recovery must look at; ``None`` for a row with a malformed id.
+
+        SQLite can hold an id that is no UTF-8, and its driver then refuses the
+        whole list. Only then are the ids read as bytes, each row by itself.
+        """
+        ids = (runs_table.c.id, runs_table.c.session_id)
+        with self._engine.connect() as conn:
+            try:
+                return [_candidate(*row) for row in conn.execute(select(*ids).where(_recoverable_run_predicate()))]
+            except OperationalError:
+                if self._engine.dialect.name != "sqlite":
+                    raise
+            as_bytes = select(*(sa_cast(column, LargeBinary) for column in ids)).where(_recoverable_run_predicate())
+            return [_candidate(*(stored.decode(errors="replace") for stored in row)) for row in conn.execute(as_bytes)]
 
     def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]:
         """Discover candidates without cancelling or claiming them.
@@ -196,10 +222,11 @@ class RepositoryGlobalRunRecoveryAuthority:
         A row whose run or session id is itself malformed belongs to no run. It
         takes its place as the error that says so, for the caller to count.
         """
-        with self._engine.connect() as conn:
-            candidates = conn.execute(select(runs_table.c.id, runs_table.c.session_id).where(_recoverable_run_predicate())).all()
         result: list[RunRecord | DamagedRunRecordError | UnnamedRunRowError] = []
-        for candidate in candidates:
+        for candidate in self._candidates():
+            if candidate is None:
+                result.append(UnnamedRunRowError())
+                continue
             with locked_session_transaction(self._engine, candidate.session_id) as conn:
                 database_now = sessions_database_now(conn)
                 try:
@@ -212,7 +239,8 @@ class RepositoryGlobalRunRecoveryAuthority:
                         if row is not None:
                             result.append(_run_record_from_row(row))
                 except DamagedRunRecordError as damage:
-                    result.append(self._named(candidate, damage))
+                    # Under the run's id in its one form.
+                    result.append(DamagedRunRecordError(str(UUID(candidate.id)), error_type=damage.error_type))
         return tuple(result)
 
     def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:

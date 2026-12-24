@@ -270,7 +270,6 @@ def list_archive_quarantine_manifests(
     if root_stat is None:
         return ()
     _require_existing_directory(root, role="quarantine root")
-    _unknown_root_entries(root)
     version_dir = root / f"v{_MANIFEST_VERSION}"
     if _path_lstat(version_dir) is None:
         return ()
@@ -1155,28 +1154,21 @@ def _rename_noreplace_at(
     raise ArchiveQuarantineIntegrityError("atomic no-replace directory rename failed") from OSError(error_number, os.strerror(error_number))
 
 
-def _unknown_root_entries(root: Path) -> int:
-    """Count the entries of the root that are no version of ours; a version this release does not know is refused."""
-    names = {entry.name for entry in root.iterdir()} - {f"v{_MANIFEST_VERSION}"}
-    if any(name[:1] == "v" and name[1:].isdecimal() for name in names):
-        raise ArchiveQuarantineIntegrityError("archive quarantine contains an unsupported version")
-    return len(names)
-
-
 def archive_quarantine_entries(data_dir: Path) -> ArchiveQuarantineEntries:
     """Discover session identities by name alone, without inspecting any session's files.
 
     What an entry holds is for the listing of its own session to judge, so that
     an unreadable entry says nothing about the others. An entry whose name is
-    no session id belongs to no session: it is counted and left where it is.
+    no session id belongs to no session of this release, and neither does a
+    version folder it does not know: each is counted and left where it is.
     """
     _require_existing_directory(data_dir, role="data directory")
     root = data_dir / ".archive_quarantine"
     if _path_lstat(root) is None:
         return ArchiveQuarantineEntries((), 0)
     _require_existing_directory(root, role="quarantine root")
-    unknown = _unknown_root_entries(root)
     version = root / f"v{_MANIFEST_VERSION}"
+    unknown = sum(entry.name != version.name for entry in root.iterdir())
     if _path_lstat(version) is None:
         return ArchiveQuarantineEntries((), unknown)
     _require_existing_directory(version, role="quarantine version directory")
