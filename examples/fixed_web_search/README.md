@@ -74,7 +74,7 @@ a detail status nor a one-candidate result is an identity-validation decision.
 
 Run `./examples/fixed_web_search/run_detail_fixture.sh` for a fully local
 acceptance check. It uses its own server on port 8215 and refuses to overwrite
-existing `runs_detail/` or `output_detail/`. The runner checks three search
+existing files in `runs_detail/` or `output_detail/`. The runner checks three search
 requests, three detail requests, the three output classes, and the token-parent
 chain from each output back to one of the three source rows. It then replays
 all six calls without a server and verifies all six against the restarted

@@ -101,9 +101,10 @@ _INTENTIONALLY_DROPPED_SECTIONS: dict[str, str] = {
 # run starts), so a file's folder must never reach the server. A payload folder
 # belongs to one audit database, so each of the 105 shipped example configs names
 # its own; refusing the section would make all of them unimportable, including
-# the 66 that import without it. Any other key, such as ``retention_days`` or
-# ``shared``, states a wish that the drop would lose, so the import is refused
-# and names it.
+# the 66 that import without it. The deployment's store is a filesystem one, so a
+# ``backend`` of another value states a wish that the drop would lose, as does any
+# other key, such as ``retention_days`` or ``shared``: the import is refused and
+# names it.
 _DEPLOYMENT_PAYLOAD_STORE_KEYS = frozenset({"backend", "base_path"})
 
 # Top-level sections the composer cannot import, including runtime-modelled
@@ -205,9 +206,18 @@ def _reject_unimportable_sections(doc: Mapping[Any, object]) -> None:
         if not isinstance(payload_store, Mapping):
             parts.append("payload_store is not a mapping")
         else:
-            lost = ", ".join(sorted(repr(key) for key in payload_store if key not in _DEPLOYMENT_PAYLOAD_STORE_KEYS))
+            lost = ", ".join(
+                sorted(
+                    repr(key)
+                    for key, value in payload_store.items()
+                    if key not in _DEPLOYMENT_PAYLOAD_STORE_KEYS or (key == "backend" and value != "filesystem")
+                )
+            )
             if lost:
-                parts.append(f"payload_store keys [{lost}] (only backend and base_path, which the deployment supplies, can be left out)")
+                parts.append(
+                    f"payload_store keys [{lost}] (only base_path and the filesystem backend, "
+                    "which the deployment supplies, can be left out)"
+                )
     parts.extend(conflicts)
     if not parts:
         return

@@ -1578,6 +1578,8 @@ def test_the_payload_folder_of_a_file_is_left_out_of_the_import(section: str) ->
         ("payload_store:\n  shared: true\n  retention_days: 30\n", "payload_store keys ['retention_days', 'shared']"),
         ("payload_store:\n  base_paht: payloads\n", "payload_store keys ['base_paht']"),
         ("payload_store:\n  7: payloads\n", "payload_store keys [7]"),
+        ("payload_store:\n  backend: s3\n  base_path: payloads\n", "payload_store keys ['backend']"),
+        ("payload_store:\n  backend:\n", "payload_store keys ['backend']"),
         ("payload_store:\n", "payload_store is not a mapping"),
         ("payload_store: payloads\n", "payload_store is not a mapping"),
         ("payload_store: [base_path]\n", "payload_store is not a mapping"),

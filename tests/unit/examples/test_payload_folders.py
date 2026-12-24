@@ -3,7 +3,7 @@
 A Landscape database and its payload folder form a pair, and ELSPETH refuses a
 folder that belongs to another database. Examples share one checkout, so each
 config names its own folder, and whatever deletes a database deletes the folder
-of that database with it.
+of that database with it. Git ignores what a run writes and keeps the folders.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import subprocess
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
 from sqlalchemy.engine import make_url
@@ -52,6 +53,7 @@ class _Config:
     database: Path
     payloads: Path
     names_its_folder: bool
+    outputs: tuple[Path, ...]
 
 
 def _in_tree(root: Path, example: str, path: Path) -> Path:
@@ -60,6 +62,18 @@ def _in_tree(root: Path, example: str, path: Path) -> Path:
         return directory / path.relative_to(_CONTAINER_MOUNTS[example])
     base = directory if example in _RUN_FROM_THEIR_OWN_DIRECTORY else root
     return Path(os.path.normpath(base / path))
+
+
+def _output_files(sinks: dict[str, Any]) -> list[Path]:
+    """The local files that the sinks of one config write."""
+    files = []
+    for sink in sinks.values():
+        options = sink["options"]
+        if "path" in options:
+            files.append(Path(options["path"]))
+        elif "url" in options and (database := make_url(options["url"]).database) is not None:
+            files.append(Path(database))
+    return files
 
 
 def _shipped_configs(root: Path) -> list[_Config]:
@@ -82,6 +96,7 @@ def _shipped_configs(root: Path) -> list[_Config]:
                 if "base_path" in store
                 else root / PayloadStoreSettings().base_path,
                 names_its_folder="base_path" in store,
+                outputs=tuple(_in_tree(root, example, path) for path in _output_files(settings["sinks"])),
             )
         )
     return configs
@@ -122,6 +137,40 @@ def test_configs_share_a_payload_folder_exactly_when_they_share_a_database() -> 
     assert nested == [], "one payload folder inside another"
 
 
+def _git(*arguments: str, paths: list[str] | None = None) -> set[str]:
+    # No personal ignore file may stand in for the repository's own.
+    command = ["git", "-c", "core.excludesFile=/dev/null", *arguments]
+    result = subprocess.run(
+        command, cwd=_REPO_ROOT, input=None if paths is None else "\n".join(paths), capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0 or (paths is not None and result.returncode == 1), result.stderr
+    return set(result.stdout.splitlines())
+
+
+def test_git_ignores_what_a_run_writes_and_keeps_its_folders() -> None:
+    configs = _shipped_configs(_REPO_ROOT)
+    written = sorted(
+        {
+            str(path.relative_to(_REPO_ROOT))
+            for config in configs
+            for path in (
+                *(Path(f"{config.database}{suffix}") for suffix in ("", "-wal", "-shm")),
+                config.payloads / ".elspeth-payload-identity",
+                config.payloads / "ab" / "content",
+                *config.outputs,
+            )
+        }
+    )
+    tracked = _git("ls-files", "examples")
+    payloads = {config.payloads.relative_to(_REPO_ROOT) for config in configs}
+    folders = {path.parent.relative_to(_REPO_ROOT) for config in configs for path in (config.database, *config.outputs)}
+
+    assert set(written) - _git("check-ignore", "--no-index", "--stdin", paths=written) == set(), "not ignored by git"
+    assert [path for path in tracked if path.endswith((".db", ".db-wal", ".db-shm"))] == []
+    assert [path for path in tracked if payloads & set(Path(path).parents)] == [], "tracked files in a payload folder"
+    assert sorted(str(folder) for folder in folders if f"{folder}/.gitkeep" not in tracked) == [], "folders without a tracked .gitkeep"
+
+
 def _plant_runs(configs: list[_Config]) -> list[Path]:
     """Create each config's database and payload folder, and files that no reset owns."""
     bystanders = []
@@ -131,7 +180,8 @@ def _plant_runs(configs: list[_Config]) -> list[Path]:
         config.database.parent.mkdir(parents=True, exist_ok=True)
         for suffix in ("", "-wal", "-shm"):
             Path(f"{config.database}{suffix}").write_text("database", encoding="utf-8")
-        for bystander in (config.database.parent / "payloads-of-mine" / "kept", config.database.parent.parent / "kept"):
+        runs = config.database.parent
+        for bystander in (runs / ".gitkeep", runs / "payloads-of-mine" / "kept", runs.parent / "kept"):
             bystander.parent.mkdir(exist_ok=True)
             bystander.write_text("kept", encoding="utf-8")
             bystanders.append(bystander)

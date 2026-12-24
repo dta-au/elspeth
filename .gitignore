@@ -302,7 +302,6 @@ data/*
 !data/skills/.gitignore
 !data/skills/*.example
 real/
-examples/retention_purge/payloads/*
 examples/**/output/*
 examples/**/runs/*
 !examples/*/output/

@@ -302,3 +302,7 @@ in an example with several databases. Settings files share a folder only when
 they share a database. When you delete a database, delete its payload folder
 with it; `./examples/reset.sh` and the launchers do both. A new example follows
 the same rule (`tests/unit/examples/test_payload_folders.py` checks it).
+
+Git ignores everything in the run and output folders except a tracked
+`.gitkeep`, which keeps the folder. Never put a `.gitkeep` into a payload
+folder: ELSPETH provisions a payload folder only while it is empty.
