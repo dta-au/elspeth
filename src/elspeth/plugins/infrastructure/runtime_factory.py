@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts import SinkProtocol, SourceProtocol, TransformProtocol
@@ -94,6 +95,27 @@ class PluginBundle:
         )
 
 
+def _refuse_export_onto_an_output(export_name: str, export_path: Path, sinks: Mapping[str, SinkProtocol]) -> None:
+    """Refuse an audit export whose file is also the file of a pipeline output.
+
+    The export is written alone and after the run: it would replace the rows of
+    that output or fail because of them, whatever the output's own policy is.
+    The graph build compares the pipeline outputs; the export is no part of it.
+    """
+    from elspeth.plugins.infrastructure.output_paths import local_write_target
+
+    location = local_write_target(export_path, mode="write", collision_policy=None, file_format="audit export").location
+    for name, sink in sinks.items():
+        target = sink.write_target()
+        if target is not None and target.location == location:
+            raise PluginPlacementError(
+                f"The audit export '{export_name}' and output '{name}' write to the same target: {export_path}. The export would "
+                f"replace the rows of the output or fail because of them. Give the export its own path.",
+                component_id=export_name,
+                component_type="sink",
+            )
+
+
 def instantiate_plugins_from_config(
     config: ElspethSettings,
     *,
@@ -112,6 +134,7 @@ def instantiate_plugins_from_config(
     """
     from elspeth.core.dag.wiring import WiredTransform
     from elspeth.plugins.infrastructure.base import aggregation_trigger_count_cap_error
+    from elspeth.plugins.infrastructure.config_base import PathConfig
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
     from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode
 
@@ -281,6 +304,7 @@ def instantiate_plugins_from_config(
         sink: SinkProtocol
         sink_effect_bindings = {}
         delayed_export_sink = config.landscape.export.sink if config.landscape.export.enabled else None
+        export_path: Path | None = None
         for sink_name, sink_config in config.sinks.items():
             sink_cls = manager.get_sink_by_name(sink_config.plugin)
             if sink_name == delayed_export_sink:
@@ -288,7 +312,9 @@ def instantiate_plugins_from_config(
                     options = dict(sink_config.options)
                     config_model = sink_cls.get_config_model(options)
                     if config_model is not None:
-                        config_model.from_dict(options, plugin_name=sink_config.plugin)
+                        export_config = config_model.from_dict(options, plugin_name=sink_config.plugin)
+                        if isinstance(export_config, PathConfig):
+                            export_path = export_config.resolved_path()
                 continue
             http_post_factory = None
             if sink_config.plugin == "power_automate":
@@ -322,6 +348,8 @@ def instantiate_plugins_from_config(
                 effect_mode=resolved_mode,
                 http_post_factory=http_post_factory,
             )
+        if delayed_export_sink is not None and export_path is not None:
+            _refuse_export_onto_an_output(delayed_export_sink, export_path, sinks)
 
         bundle = PluginBundle(
             sources=sources,

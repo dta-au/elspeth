@@ -1124,7 +1124,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # JSON source hint names snapshot_for_resume: its source digest moves in the one
 # node record of json-explode-parent-child. Putting the old digest back
 # reproduces the previous pin (00a50bb6...).
-EXPECTED_CASE_REGISTRY_SHA256 = "010f7661bb6f31980c1995c4bd1d55748a1a294f715888a5fed1204d78988457"
+# Sinks declare their write target: the JSON sink source digest moves in the
+# same node records and in the reopen-resume full-history projection
+# (c40ca56f... -> 65776884..., measured by the production harness). Putting
+# both back reproduces the previous pin (010f7661...).
+EXPECTED_CASE_REGISTRY_SHA256 = "8bf279f3a5d5d91901309e88aaf3a272f2268112761817b4677ffe879e964d90"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

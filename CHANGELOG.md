@@ -32,6 +32,11 @@ or an image.
   change ends, also when it does not use the changed plugin or credential. Run
   it again. A credential that is only missing ends no run: the run waits and
   continues once the credential is back, or until its user cancels it.
+- **Give each output its own path.** Settings in which two outputs write to one
+  file or object are refused before the run starts. Local outputs may share a
+  path if each uses `append_or_create` or `auto_increment`; appending needs one
+  format. The audit export always needs its own path. The message names the
+  outputs, the path and the choices.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except
@@ -761,6 +766,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   that the finished image does not keep.
 - The JSON source's Composer hint names `snapshot_for_resume` as what lets a
   failed run resume unread rows, for JSON and JSONL alike.
+- Two outputs of one run with the same path no longer replace each other's rows. Such settings are refused before the
+  run starts, in the CLI and in the Web Composer.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.

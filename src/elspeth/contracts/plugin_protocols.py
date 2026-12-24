@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.contracts.results import SourceRow, TransformResult
     from elspeth.contracts.schema_contract import OutputFieldDeclaration, PipelineRow, SchemaContract
-    from elspeth.contracts.sink import OutputValidationResult
+    from elspeth.contracts.sink import OutputValidationResult, SinkWriteTarget
     from elspeth.contracts.sink_effects import (
         ResolvedSinkEffectMode,
         RestrictedSinkEffectContext,
@@ -955,6 +955,10 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
 
     def declared_display_headers(self) -> dict[str, str]:
         """Column names rendered even if the current rows omit them."""
+        ...
+
+    def write_target(self) -> "SinkWriteTarget | None":
+        """The file or object this sink writes, compared by the graph build between all sinks of a run."""
         ...
 
     # Required-field enforcement (centralized in SinkExecutor).

@@ -7,7 +7,7 @@ and public sink capability policy shared by runtime and composer layers.
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 from elspeth.contracts.freeze import freeze_fields
 
@@ -23,6 +23,23 @@ class SinkCapabilities:
     requires_path_option: bool = False
     eligible_as_failsink: bool = False
     local_recovery_file: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SinkWriteTarget:
+    """The one file or object a sink writes, as far as the settings decide it.
+
+    ``location`` is equal for two sinks exactly when they write the same
+    target; ``display`` is the spelling the settings use. ``on_existing`` says
+    what the sink does with content that stands there: ``exclusive`` replaces or
+    refuses it, ``append`` adds to it, ``separate`` writes a numbered file beside
+    it. ``file_format`` is None for an object, which cannot be shared.
+    """
+
+    location: str
+    display: str
+    on_existing: Literal["exclusive", "append", "separate"]
+    file_format: str | None = None
 
 
 SINK_CAPABILITIES_BY_PLUGIN: Final[Mapping[str, SinkCapabilities]] = MappingProxyType(
