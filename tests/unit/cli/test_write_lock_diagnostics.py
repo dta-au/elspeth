@@ -278,7 +278,8 @@ def test_the_shipped_limit_is_the_run_liveness_window(tmp_path: Path, monkeypatc
 
     def refused(exc: Exception) -> bool:
         nonlocal now
-        now = 80.0 if refusals else 79.0
+        # Past 80 s the clock goes on, so a raised limit fails here instead of asking for ever.
+        now = 79.0 + len(refusals)
         refusals.append(now)
         return busy(exc)
 

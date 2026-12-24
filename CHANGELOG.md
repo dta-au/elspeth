@@ -748,6 +748,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An interrupted run that could not be resumed because its payload folder was
   away is resumed also when the folder is back before the failure is recorded.
   Before, such a run could end as failed.
+- `elspeth run --format json` without `--execute`, or with `--dry-run`, says on stderr that nothing was run and why.
+- The `llm` source retries a passing provider error (429, 5xx or a lost
+  connection) under the run's `retry` settings, and the audit trail records
+  every attempt.
+- The LLM gateway guide's derived image installs an adapter with a pinned `uv`
+  that the finished image does not keep.
+- The JSON source's Composer hint names `snapshot_for_resume` as what lets a
+  failed run resume unread rows, for JSON and JSONL alike.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.

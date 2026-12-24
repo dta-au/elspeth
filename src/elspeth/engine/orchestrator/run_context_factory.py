@@ -26,10 +26,12 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession
+from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import NodeID
+from elspeth.core.config import RetrySettings
 from elspeth.core.payload_ledger.plugin_access import plugin_payload_port
 from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs, source_refusals
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
@@ -217,6 +219,7 @@ class RunContextFactory:
             payload_store=plugin_payload_store,
             rate_limit_registry=self._rate_limit_registry.for_run(shutdown_event) if self._rate_limit_registry is not None else None,
             concurrency_config=self._concurrency_config,
+            retry_config=RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings()),
             telemetry_emit=self._ceremony.emit_telemetry,
             shutdown_event=shutdown_event,
             coordination_token=coordination_token,

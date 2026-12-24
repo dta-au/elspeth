@@ -15,6 +15,7 @@ from structlog.testing import capture_logs
 from elspeth.contracts import CallType, Determinism, RunMode, SourceRow
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded, TelemetryExporterError
 from elspeth.contracts.events import ResourceCleanupFailed
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, PluginCapability, WebConfigAuthority
@@ -22,8 +23,9 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.plugin_semantics import ContentKind, TextFraming
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.engine.admission import WorkAdmissionRefused
 from elspeth.plugins.infrastructure.clients.base import CallTiming
-from elspeth.plugins.infrastructure.clients.llm import LLMClientError
+from elspeth.plugins.infrastructure.clients.llm import LLMClientError, RateLimitError
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sources.llm import LLMSource
 from elspeth.plugins.transforms.llm import populate_llm_operational_fields
@@ -605,6 +607,30 @@ def test_pre_set_shutdown_before_first_next_has_no_request_row_or_trace(
     assert source._provider is None
     assert tracer.successes == []
     assert tracer.errors == []
+
+
+def test_a_stop_ends_the_wait_before_a_retry(source: LLMSource, source_context: PluginContext) -> None:
+    """The wait would last an hour; the stop cuts it and no second request is sent."""
+    shutdown_event = threading.Event()
+
+    class StoppedProvider(FakeProvider):
+        def execute_query(self, *args: Any, **kwargs: Any) -> LLMQueryResult:
+            threading.Timer(0.05, shutdown_event.set).start()
+            return super().execute_query(*args, **kwargs)
+
+    provider = StoppedProvider(RateLimitError("busy"))
+    tracer = RecordingTracer()
+    _install_provider(source, provider)
+    source._tracer = tracer
+    source_context.shutdown_event = shutdown_event
+    source_context.retry_config = RuntimeRetryConfig(max_attempts=3, base_delay=3600.0, max_delay=3600.0, jitter=0.0, exponential_base=2.0)
+
+    with pytest.raises(WorkAdmissionRefused, match="shutdown requested during retry wait"):
+        list(source.load(source_context))
+
+    assert provider.calls == 1
+    assert provider.close_calls == 1
+    assert [error["error_message"] for error in tracer.errors] == ["busy"]
 
 
 @pytest.mark.parametrize(

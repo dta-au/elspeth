@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_RETRY_CONFIG = RuntimeRetryConfig.default()
+
 
 @observation_boundary(
     tier=3,
@@ -133,6 +135,9 @@ class PluginContext:
     payload_store: PayloadStore | None = None
     rate_limit_registry: RateLimitRegistryProtocol | None = None
     concurrency_config: RuntimeConcurrencyConfig | None = None
+    # The run's settings.retry, for a source that retries its own external call.
+    # The engine retries transforms itself.
+    retry_config: RuntimeRetryConfig = _DEFAULT_RETRY_CONFIG
     shutdown_event: threading.Event | None = None
     llm_call_governance: LLMCallGovernance | None = None
 
@@ -198,6 +203,7 @@ class PluginContext:
         payload_store: PayloadStore | None = None,
         rate_limit_registry: RateLimitRegistryProtocol | None = None,
         concurrency_config: RuntimeConcurrencyConfig | None = None,
+        retry_config: RuntimeRetryConfig = _DEFAULT_RETRY_CONFIG,
         shutdown_event: threading.Event | None = None,
         llm_call_governance: LLMCallGovernance | None = None,
         node_id: str | None = None,
@@ -263,6 +269,7 @@ class PluginContext:
         self.payload_store = payload_store
         self.rate_limit_registry = rate_limit_registry
         self.concurrency_config = concurrency_config
+        self.retry_config = retry_config
         self.shutdown_event = shutdown_event
         self.llm_call_governance = llm_call_governance
         self.node_id = node_id
@@ -293,6 +300,7 @@ class PluginContext:
             payload_store=self.payload_store,
             rate_limit_registry=self.rate_limit_registry,
             concurrency_config=self.concurrency_config,
+            retry_config=self.retry_config,
             shutdown_event=self.shutdown_event,
             llm_call_governance=self.llm_call_governance,
             node_id=self.node_id,

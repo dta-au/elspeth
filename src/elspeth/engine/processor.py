@@ -194,7 +194,7 @@ from elspeth.engine.executors.declaration_dispatch import run_batch_flush_checks
 from elspeth.engine.executors.non_canonical_output import non_canonical_source_row_violation
 from elspeth.engine.executors.state_guard import NodeStateGuard, stamped_node_state_id
 from elspeth.engine.executors.transform import record_transform_error_with_routing
-from elspeth.engine.retry import RetryManager
+from elspeth.engine.retry import RetryManager, is_transient_error
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.tokens import TokenManager, ingest_source_quarantine
 
@@ -2554,23 +2554,10 @@ class RowProcessor:
                     last_failed_state_id = stamped
                 raise
 
-        def is_retryable(e: BaseException) -> bool:
-            if isinstance(e, InterruptedError):
-                return False
-            if isinstance(e, PluginRetryableError):
-                return e.retryable
-            # Engine-classified transport signals (see PluginRetryableError's
-            # contract): ConnectionError/TimeoutError are the Python runtime's
-            # canonical transient network failures beneath provider SDKs, and
-            # CapacityError is retryable by nominal classification. Bare OSError is
-            # deliberately NOT here: it spans plugin bug-classes
-            # (FileNotFoundError, PermissionError) that must crash, not retry.
-            return isinstance(e, ConnectionError | TimeoutError | CapacityError)
-
         try:
             return self._retry_manager.execute_with_retry(
                 operation=execute_attempt,
-                is_retryable=is_retryable,
+                is_retryable=is_transient_error,
                 shutdown_event=ctx.shutdown_event,
                 renew_claim=self._heartbeat_active_claim,
             )
@@ -2637,7 +2624,7 @@ class RowProcessor:
                 retryable=False,
             )
         except PluginContractViolation as e:
-            # ``is_retryable`` rejects a contract violation, so tenacity
+            # ``is_transient_error`` rejects a contract violation, so tenacity
             # re-raises the ORIGINAL exception here rather than wrapping it in
             # MaxRetriesExceeded — this clause is the only conversion it meets.
             return self._convert_contract_violation_to_error_result(

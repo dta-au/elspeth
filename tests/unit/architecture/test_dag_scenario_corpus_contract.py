@@ -1121,7 +1121,10 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # The JSON sink source digest moves again (2026-12-24): an output that gives no
 # answer is asked again. It is the only difference in the full history of the
 # reopen-resume case (e354cd08... -> c40ca56f...). Previous registry pin 1d7fea41...
-EXPECTED_CASE_REGISTRY_SHA256 = "00a50bb60ebea19faf26e8c17377626f8b793a5f557e084570f42ce387d80a5b"
+# JSON source hint names snapshot_for_resume: its source digest moves in the one
+# node record of json-explode-parent-child. Putting the old digest back
+# reproduces the previous pin (00a50bb6...).
+EXPECTED_CASE_REGISTRY_SHA256 = "010f7661bb6f31980c1995c4bd1d55748a1a294f715888a5fed1204d78988457"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

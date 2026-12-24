@@ -29,6 +29,7 @@ from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.value_source import register_value_source_plugin
 from elspeth.core.landscape.plugin_audit_writer import PluginAuditWriterAdapter
 from elspeth.core.llm_profiles import require_lowered_llm_profile_alias
+from elspeth.engine.retry import RetryManager, is_transient_error
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.clients.base import CallTiming, TelemetryEmitCallback
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError, build_llm_call_request
@@ -125,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:803ae4c68154b715"
+    source_file_hash: str | None = "sha256:1899ea02c71c2b58"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -403,26 +404,38 @@ class LLMSource(BaseSource):
         if provider is None:
             raise FrameworkBugError("LLMSource provider disappeared after load admission")
         trace_parent = LLMAuditParent.for_operation(operation_id=operation_id, coordination_token=ctx.require_coordination_token())
-        timing = CallTiming()
-        try:
-            result = provider.execute_query(
-                messages,
-                model=self._model,
-                temperature=self._temperature,
-                max_tokens=self._max_tokens,
-                audit_parent=trace_parent,
-                response_format=response_format,
-                timing=timing,
-            )
-        except (LLMClientError, LimiterWaitExceeded) as exc:
-            self._trace_error(
-                parent=trace_parent,
-                prompt=provider_prompt,
-                error_message=str(exc),
-                model=self._model,
-                timing=timing,
-            )
-            raise
+
+        def execute_attempt() -> tuple[LLMQueryResult, CallTiming]:
+            timing = CallTiming()
+            try:
+                result = provider.execute_query(
+                    messages,
+                    model=self._model,
+                    temperature=self._temperature,
+                    max_tokens=self._max_tokens,
+                    audit_parent=trace_parent,
+                    response_format=response_format,
+                    timing=timing,
+                )
+            except (LLMClientError, LimiterWaitExceeded) as exc:
+                self._trace_error(
+                    parent=trace_parent,
+                    prompt=provider_prompt,
+                    error_message=str(exc),
+                    model=self._model,
+                    timing=timing,
+                )
+                raise
+            return result, timing
+
+        # A run cannot resume past an unfinished source, so one passing error
+        # here would discard the work already done for the other sources. Each
+        # attempt waits on the rate limiter and records its own calls.
+        result, timing = RetryManager(ctx.retry_config).execute_with_retry(
+            execute_attempt,
+            is_retryable=is_transient_error,
+            shutdown_event=ctx.shutdown_event,
+        )
         yield from self._validated_result_rows(
             result,
             ctx,

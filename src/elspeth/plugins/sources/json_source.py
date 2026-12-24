@@ -149,7 +149,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7fdc830dc43cdbc8"
+    source_file_hash: str | None = "sha256:51b2c70fae74586b"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -705,7 +705,11 @@ class JSONSource(BaseSource):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "JSONL is resumable, line-by-line; JSON-array is loaded into memory in one pass — pick JSONL for large inputs.",
+                        "JSONL is read line by line; a JSON array is loaded into memory in one pass — pick JSONL for large inputs.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Neither format alone lets a failed run resume unread rows: set 'snapshot_for_resume: true' (single-source pipelines, at most 64 MiB of rows).",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

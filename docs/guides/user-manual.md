@@ -173,12 +173,17 @@ jq -cR 'fromjson? | objects | select(has("event") and (has("level") | not))' run
 
 A failure found before the work starts, such as a missing settings file or an
 invalid setting, is still reported as text with a nonzero exit code and no
-error event.
+error event. So is `run --format json` without `--execute` or with
+`--dry-run`: it checks the configuration, runs nothing and exits with code 1.
 
-A write that finds the audit database locked waits for up to 80 seconds. The
-command logs that it is waiting: as a text line in console mode, and as a log
-record with `"level": "warning"` in JSON mode. See
-[Resume a failed run](../runbooks/resume-failed-run.md).
+Once a run has started, a write that finds the audit database locked waits for
+up to 80 seconds. The command logs that it is waiting: as a text line in
+console mode, and as a log record with `"level": "warning"` in JSON mode. See
+[Resume a failed run](../runbooks/resume-failed-run.md). The start of `run`
+waits a shorter time and logs nothing. If the database stays locked, the
+command exits with code 1 and a payload database error (the event
+`payload_error` in JSON mode). No row has been processed then; start the run
+again when the database is free.
 
 ### Exit Codes
 

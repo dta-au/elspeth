@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.call_data import CallPayload
     from elspeth.contracts.call_governance import LLMCallGovernance
     from elspeth.contracts.call_mode import CallModeSession
-    from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
+    from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig, RuntimeRetryConfig
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
     from elspeth.contracts.enums import RunMode
     from elspeth.contracts.errors import RejectedAttempt
@@ -116,6 +116,9 @@ class SourceContext(Protocol):
 
     @property
     def shutdown_event(self) -> threading.Event | None: ...
+
+    @property
+    def retry_config(self) -> RuntimeRetryConfig: ...
 
     def record_validation_error(
         self,

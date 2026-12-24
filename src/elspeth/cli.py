@@ -1395,8 +1395,9 @@ def run(
             typer.echo(f"  elspeth run -s {settings} --execute", err=True)
             raise typer.Exit(1)
     else:
-        # JSON mode: early exits without console output
+        # JSON mode keeps stdout for the event stream of an executed run.
         if dry_run or not execute:
+            typer.echo("Pipeline configuration valid. Nothing was run: --format json needs --execute and no --dry-run.", err=True)
             raise typer.Exit(1)
 
     # Executable admission: validate the projected pipeline sinks before any

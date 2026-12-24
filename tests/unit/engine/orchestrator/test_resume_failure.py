@@ -41,7 +41,7 @@ from elspeth.contracts.types import CoalesceName, SinkName
 from elspeth.core.canonical import canonical_json
 from elspeth.core.checkpoint.manager import CheckpointManager
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager
-from elspeth.core.config import AggregationSettings, ElspethSettings
+from elspeth.core.config import AggregationSettings, ElspethSettings, RetrySettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
@@ -535,7 +535,7 @@ class TestResumeFinalizesAsFailed:
         config = MagicMock(spec=PipelineConfig)
         graph = MagicMock(spec=ExecutionGraph)
         payload_store = MockPayloadStore()
-        settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None)
+        settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings())
 
         # Mock factory to capture finalize_run calls
         mock_factory = MagicMock(spec=RecorderFactory)
@@ -2284,7 +2284,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
 
         graph = MagicMock(spec=ExecutionGraph)
         graph.get_route_resolution_map.return_value = {}
-        settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None)
+        settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings())
         payload_store = MagicMock(spec=PayloadStore)
         mock_factory = MagicMock(spec=RecorderFactory, audited_sources=None)
 
@@ -2372,7 +2372,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 "test-run",
                 config,
                 graph,
-                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
+                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings()),
                 artifacts,
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
@@ -2429,7 +2429,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 "test-run",
                 config,
                 graph,
-                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
+                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings()),
                 artifacts,
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
@@ -2486,7 +2486,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 "test-run",
                 config,
                 graph,
-                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
+                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings()),
                 artifacts,
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
@@ -2548,7 +2548,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 "test-run",
                 config,
                 graph,
-                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
+                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings()),
                 artifacts,
                 MagicMock(spec=PayloadStore),
                 shutdown_event=shutdown,

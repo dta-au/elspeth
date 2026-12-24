@@ -3880,6 +3880,13 @@ requires the follower's settings to hash equal to the run's, so a transient
 failure is retried the same way whichever process claimed the row, and each
 attempt is recorded as its own node state.
 
+**The `llm` source.** These settings also cover the one provider call of an
+`llm` source. A rate limit (429), a server error (5xx) or a lost connection is
+tried again, and every attempt waits on the service's rate limit. The attempts
+are recorded in order as calls of the source's `source_load` operation. When
+the last attempt fails, the run fails, and `elspeth resume` refuses it because
+the source did not finish.
+
 **Retry time and the row's lease.** A row's attempts and backoff waits run
 inside one claim, whose lease lasts 300 seconds. The worker renews it at most
 once a minute: after each attempt, during a backoff wait and while it waits
