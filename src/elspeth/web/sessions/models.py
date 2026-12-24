@@ -80,7 +80,9 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # Epoch 83 records post-call hint requirements in retained Composer results.
 # Source and sink inventory rows no longer carry composer_hints.
 # Epoch 84 binds admitted Composer operations to tool calls and private evidence.
-SESSION_SCHEMA_EPOCH = 84
+# Epoch 85 records credential findings with detector version 3 and advisor
+# checkpoint passes without a count of removed e-mail addresses.
+SESSION_SCHEMA_EPOCH = 85
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"

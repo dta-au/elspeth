@@ -196,7 +196,6 @@ async def test_structured_reply_records_counts_before_any_terminal_publication(m
         "step_ids_kept": 1,
         "note_present": True,
         "url_redactions": 1,
-        "email_redactions": 1,
     }
     event = next(item for item in events if item["event"] == "composer.advisor_checkpoint_pass")
     for field, value in expected.items():
@@ -462,7 +461,7 @@ async def test_ordinary_input_uses_guarded_provider_verdict(make_service, simple
     assert record["step_ids_offered"] == (0 if clean else 3)
     assert record["step_ids_kept"] == (0 if clean else 1)
     assert record["note_present"] is (not clean)
-    assert record["url_redactions"] == record["email_redactions"] == (0 if clean else 1)
+    assert record["url_redactions"] == (0 if clean else 1)
     assert "TECHNICAL_CANARY" not in json.dumps(record)
     physical_advisor.coordinator.assert_completed()
 
@@ -479,7 +478,7 @@ async def test_rejected_attempt_does_not_contribute_final_counts(make_service, s
     assert record["first_attempt_schema_valid"] is True
     assert record["first_attempt_accepted"] is False
     assert record["note_present"] is False
-    for field in ("step_ids_offered", "step_ids_kept", "url_redactions", "email_redactions"):
+    for field in ("step_ids_offered", "step_ids_kept", "url_redactions"):
         assert record[field] == 0
 
 

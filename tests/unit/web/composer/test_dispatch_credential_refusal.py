@@ -39,7 +39,7 @@ def _text_response() -> Any:
 
 
 def _dispatch_refusal() -> CredentialMaterialRefused:
-    finding = find_credential_material({"value": "sk-" + "d" * 24}, purpose="admission")
+    finding = find_credential_material({"value": "sk-" + "d" * 24})
     assert finding is not None
     return CredentialMaterialRefused(surface="composer_tool_arguments", finding=finding)
 

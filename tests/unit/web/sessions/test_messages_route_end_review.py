@@ -68,7 +68,6 @@ def _end_record() -> AdvisorCheckpointPassRecord:
         step_ids_kept=1,
         note_present=True,
         url_redactions=2,
-        email_redactions=1,
         publication_verdict="WITHHOLD",
         publication_binding=stable_hash({"candidate": "synthetic", "evidence": "synthetic"}),
     )
@@ -89,7 +88,6 @@ def _early_record() -> AdvisorCheckpointPassRecord:
         step_ids_kept=0,
         note_present=False,
         url_redactions=0,
-        email_redactions=0,
         publication_verdict=None,
         publication_binding=None,
     )

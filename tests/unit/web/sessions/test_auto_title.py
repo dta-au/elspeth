@@ -234,9 +234,8 @@ async def test_auto_title_rejects_non_title_characters(monkeypatch, content: str
     "content",
     [
         "Fix AKIA1234567890ABCDEF Key Error",  # secret-scan: allow-this-line
-        "Fix 123-45-6789 Payroll Issue",
     ],
-    ids=["aws-access-key", "ssn"],
+    ids=["aws-access-key"],
 )
 async def test_auto_title_rejects_credential_shaped_titles(monkeypatch, content: str) -> None:
     """Credential shapes pass the character allowlist — the layered check

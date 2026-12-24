@@ -818,7 +818,6 @@ def test_all_evidence_fields_enforce_the_64_kib_canonical_json_bound() -> None:
         "https://user:password@example.test/object",
         "https://example.test/object?token=secret",
         "https://example.test/object#sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
-        "Password=super-secret;Server=db.example.test",
         "sk-abcdefghijklmnopqrstuvwxyz123456",
     ],
 )

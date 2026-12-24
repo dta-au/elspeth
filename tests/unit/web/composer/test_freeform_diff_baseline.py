@@ -493,7 +493,7 @@ async def test_accepted_baseline_is_not_rescanned_for_the_diff(
     poisoned_version = (await sessions.get_state(poisoned_id)).version
     clean, current_id = await save_working_state(clean)
     # Control: the accepted baseline really is credential-shaped.
-    assert find_credential_material(poisoned.to_dict(), purpose="admission") is not None
+    assert find_credential_material(poisoned.to_dict()) is not None
     events: list[ComposerProgressEvent] = []
 
     async def progress(event: ComposerProgressEvent) -> None:

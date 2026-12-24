@@ -1025,7 +1025,6 @@ def _assert_completed_trace_ledger(
                 "step_ids_kept": None,
                 "note_present": None,
                 "url_redactions": None,
-                "email_redactions": None,
                 "publication_verdict": None,
                 "publication_binding": None,
             },

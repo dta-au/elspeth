@@ -53,7 +53,7 @@ from elspeth.web.composer.provider_gateway import _apply_endpoint_kwargs
 from elspeth.web.composer.provider_quota import ProviderCallCustody, provider_call_scope, required_provider_audit_scope
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.required_work import RequiredWorkRole, RequiredWorkSource
-from elspeth.web.validation import _redact_sensitive_content, _warn_pii_shaped_content, reject_credential_shaped_content
+from elspeth.web.validation import _redact_sensitive_content, reject_credential_material
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import SessionServiceProtocol
@@ -171,7 +171,7 @@ def _record_auto_title_failure(exc: BaseException) -> None:
 def _build_auto_title_user_content(user_message: str) -> str:
     """Fence the user's first message as untrusted DATA for the naming call.
 
-    Redacts credential/PII-shaped substrings before the content leaves the
+    Redacts known credential formats before the content leaves the
     process (the advisor prompt path applies the same
     ``_redact_sensitive_content`` pass), truncates to the excerpt limit,
     and wraps the result in a sentinel fence whose framing forbids
@@ -256,17 +256,12 @@ def _admit_title_candidate(raw: str) -> str | _RejectedTitle:
     if title[-1] != ")" and unicodedata.category(title[-1])[0] not in ("L", "N"):
         return _RejectedTitle(rejection_class="edge_punctuation")
     try:
-        reject_credential_shaped_content(title)
+        reject_credential_material(title)
     except ValueError:
         # A credential can be title-shaped (letters/digits/hyphens), so
         # this layer is not redundant with the allowlist. The title
         # reaches document.title — browser history, window managers,
         # screen shares — so it must never carry a pasted secret.
-        return _RejectedTitle(rejection_class="credential")
-    if any(_warn_pii_shaped_content(title)):
-        # Title metadata has a narrower UI privacy policy than the shared
-        # credential detector. Keep PII handling separate from the product's
-        # credential-material claim.
         return _RejectedTitle(rejection_class="credential")
     return title
 

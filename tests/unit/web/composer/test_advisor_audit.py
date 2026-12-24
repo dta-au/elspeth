@@ -84,7 +84,6 @@ def _pass_record() -> AdvisorCheckpointPassRecord:
         step_ids_kept=1,
         note_present=True,
         url_redactions=2,
-        email_redactions=1,
         publication_verdict="WITHHOLD",
         publication_binding=stable_hash({"candidate": "synthetic", "evidence": "synthetic"}),
     )
@@ -153,7 +152,6 @@ class TestRecords:
             "step_ids_kept",
             "note_present",
             "url_redactions",
-            "email_redactions",
             "publication_verdict",
             "publication_binding",
         }
@@ -207,7 +205,6 @@ class TestRecords:
             "step_ids_kept",
             "note_present",
             "url_redactions",
-            "email_redactions",
         ],
     )
     def test_checkpoint_pass_constructor_requires_every_conformance_field(self, field: str) -> None:
@@ -216,7 +213,7 @@ class TestRecords:
         with pytest.raises(TypeError, match=field):
             AdvisorCheckpointPassRecord(**values)
 
-    @pytest.mark.parametrize("field", ["provider_attempts", "step_ids_offered", "step_ids_kept", "url_redactions", "email_redactions"])
+    @pytest.mark.parametrize("field", ["provider_attempts", "step_ids_offered", "step_ids_kept", "url_redactions"])
     @pytest.mark.parametrize("value", [True, -1, 1.0, "1"])
     def test_checkpoint_counts_require_nonnegative_exact_ints(self, field: str, value: object) -> None:
         with pytest.raises(AuditIntegrityError):
@@ -243,7 +240,6 @@ class TestRecords:
             {"note_present": False},
             {"note_present": None},
             {"url_redactions": None},
-            {"email_redactions": None},
             {"verdict": "clean"},
             {"verdict": "malformed"},
             {"source": "prescan"},
@@ -289,16 +285,13 @@ class TestRecords:
             step_ids_kept=1 if has_final else None,
             note_present=True if has_final else None,
             url_redactions=2 if has_final else None,
-            email_redactions=1 if has_final else None,
             publication_verdict="WITHHOLD" if has_final else None,
             publication_binding="a" * 64 if has_final else None,
         )
         assert record.to_dict()["provider_attempts"] == attempts
 
     def test_clean_record_requires_zero_counts_and_no_note(self) -> None:
-        record = replace(
-            _pass_record(), verdict="clean", step_ids_offered=0, step_ids_kept=0, note_present=False, url_redactions=0, email_redactions=0
-        )
+        record = replace(_pass_record(), verdict="clean", step_ids_offered=0, step_ids_kept=0, note_present=False, url_redactions=0)
         assert record.to_dict()["note_present"] is False
 
     @pytest.mark.parametrize("verdict", ["unavailable", "malformed"])
@@ -314,7 +307,6 @@ class TestRecords:
             step_ids_kept=None,
             note_present=None,
             url_redactions=None,
-            email_redactions=None,
             publication_verdict=None,
             publication_binding=None,
         )
@@ -332,7 +324,6 @@ class TestRecords:
             "step_ids_kept": None,
             "note_present": None,
             "url_redactions": None,
-            "email_redactions": None,
             "publication_verdict": None,
             "publication_binding": None,
         }
@@ -349,7 +340,6 @@ class TestRecords:
             {"step_ids_kept": 0},
             {"note_present": False},
             {"url_redactions": 0},
-            {"email_redactions": 0},
         ],
     )
     def test_undispatched_model_failure_rejects_invented_response_facts(self, changes: dict[str, Any]) -> None:
@@ -364,7 +354,6 @@ class TestRecords:
             step_ids_kept=None,
             note_present=None,
             url_redactions=None,
-            email_redactions=None,
             publication_verdict=None,
             publication_binding=None,
         )
@@ -416,7 +405,6 @@ class TestRecords:
                 "step_ids_kept": 1,
                 "note_present": True,
                 "url_redactions": 2,
-                "email_redactions": 1,
                 "publication_verdict": "WITHHOLD",
                 "publication_binding": stable_hash({"candidate": "synthetic", "evidence": "synthetic"}),
             },
@@ -635,7 +623,7 @@ def test_checkpoint_event_mirrors_exact_counts_without_unbounded_metric_dimensio
     logger = MagicMock(spec_set=FilteringBoundLogger)
     monkeypatch.setattr(telemetry, "_ADVISOR_CHECKPOINT_PASSES_COUNTER", counter)
     monkeypatch.setattr(telemetry, "slog", logger)
-    record = replace(_pass_record(), step_ids_offered=5001, url_redactions=3003, email_redactions=2002)
+    record = replace(_pass_record(), step_ids_offered=5001, url_redactions=3003)
     telemetry.record_advisor_checkpoint_pass(session_id="session-canary", **_telemetry_data(record))
     logger.info.assert_called_once_with("composer.advisor_checkpoint_pass", session_id="session-canary", **_telemetry_data(record))
     counter.add.assert_called_once_with(1, {"phase": "end", "verdict": "flagged", "source": "model"})
@@ -665,7 +653,6 @@ def test_rejected_audit_records_roundtrip_only_closed_evidence(code):
         step_ids_kept=None,
         note_present=None,
         url_redactions=None,
-        email_redactions=None,
         publication_verdict=None,
         publication_binding=None,
         request_rejection=details,
@@ -697,7 +684,6 @@ def test_historical_audit_absence_loads_but_new_rejected_producers_require_evide
         step_ids_kept=None,
         note_present=None,
         url_redactions=None,
-        email_redactions=None,
         publication_verdict=None,
         publication_binding=None,
     ).to_dict()
@@ -726,7 +712,6 @@ def test_historical_audit_absence_loads_but_new_rejected_producers_require_evide
             step_ids_kept=None,
             note_present=None,
             url_redactions=None,
-            email_redactions=None,
             publication_verdict=None,
             publication_binding=None,
         )
@@ -803,7 +788,6 @@ async def test_private_rejection_audit_precedes_unchanged_telemetry(monkeypatch)
         step_ids_kept=None,
         note_present=None,
         url_redactions=None,
-        email_redactions=None,
         publication_verdict=None,
         publication_binding=None,
         request_rejection=details,

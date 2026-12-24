@@ -106,7 +106,9 @@ See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
 actions.
 
 Before upgrading, use the earlier application to finish interrupted runs and
-export what you need, including pipeline YAML. Sessions epoch 84 records
+export what you need, including pipeline YAML. Sessions epoch 85 records
+the version of the credential check as 3 and stores advisor checkpoint records
+without `email_redactions`. Epoch 84 records
 the operation that every completed web Composer tool call was admitted as.
 Epoch 83 records the tools required by each post-call hint and omits hints
 from stored source and sink inventories.
@@ -115,8 +117,8 @@ their files and publication attempts. The current schema retains the Composer
 tool effect receipt table introduced in epoch 80 and the two indexed keys
 for replaying private Composer evidence introduced in epoch 81.
 ELSPETH refuses Sessions stores from earlier releases on open. It also
-refuses epoch-80, epoch-81, epoch-82 and epoch-83 stores from earlier 0.8.21 builds.
-Preserve the old store and provision a new epoch-84 Sessions store.
+refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds.
+Preserve the old store and provision a new epoch-85 Sessions store.
 There is no migration.
 
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.

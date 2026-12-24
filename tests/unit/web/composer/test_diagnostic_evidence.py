@@ -460,19 +460,12 @@ def test_stored_metadata_requires_exact_primitive_types(field: str) -> None:
         ComposerDiagnosticEvidence.from_dict(data)
 
 
-@pytest.mark.parametrize("version", ["1", "2"])
-def test_stored_evidence_from_either_detector_version_reads_back(version: str) -> None:
+@pytest.mark.parametrize("version", ["1", "2", "4"])
+def test_evidence_from_another_detector_version_is_refused(version: str) -> None:
     data = build({"prompt": "ordinary"}).to_dict()
+    assert data["detector_version"] == "3"
+
     data["detector_version"] = version
-
-    assert ComposerDiagnosticEvidence.from_dict(data).detector_version == version
-
-
-def test_new_evidence_carries_detector_version_two_and_unknown_versions_are_refused() -> None:
-    data = build({"prompt": "ordinary"}).to_dict()
-    assert data["detector_version"] == "2"
-
-    data["detector_version"] = "3"
     with pytest.raises(AuditIntegrityError):
         ComposerDiagnosticEvidence.from_dict(data)
 

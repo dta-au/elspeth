@@ -655,7 +655,7 @@ class ImportCustodyCases:
     def test_current_store_has_independent_custody_and_a_bounded_cleanup_index(self, sessions: Engine) -> None:
         schema = inspect(sessions)
         assert {"shared_imports", "shared_import_files", "shared_import_attempts"} <= set(schema.get_table_names())
-        assert SESSION_SCHEMA_EPOCH == 84
+        assert SESSION_SCHEMA_EPOCH == 85
         assert {fk["referred_table"] for fk in schema.get_foreign_keys("shared_imports")} == {"identities"}
         assert {fk["referred_table"] for fk in schema.get_foreign_keys("shared_import_files")} == {"shared_imports"}
         assert {fk["referred_table"] for fk in schema.get_foreign_keys("shared_import_attempts")} == {"shared_imports", "sessions"}

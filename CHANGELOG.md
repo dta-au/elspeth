@@ -17,7 +17,7 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge requires explicit enrollment. The session epoch moves to 84
+Payload purge requires explicit enrollment. The session epoch moves to 85
 and the Landscape epoch moves to 55. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
@@ -203,7 +203,9 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 84 and Landscape epoch 55.** Sessions epoch 84 records
+- **Sessions epoch 85 and Landscape epoch 55.** Sessions epoch 85 records the
+  version of the credential check as 3 and stores advisor checkpoint records
+  without `email_redactions`. Epoch 84 records
   the operation that every completed web Composer tool call was admitted as.
   Private tool records use `composer.private-tool-evidence.v2` and describe
   that operation in `admission`. Stored tool records, pipeline dispatch
@@ -228,11 +230,21 @@ or an image.
   (`composer_tool_effect_receipts`) introduced in epoch 80 and the two
   indexed keys for replaying private Composer evidence introduced in epoch 81.
   ELSPETH refuses Sessions stores from earlier releases on open. It also
-  refuses epoch-80, epoch-81, epoch-82 and epoch-83 stores from earlier
-  0.8.21 builds.
+  refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from
+  earlier 0.8.21 builds.
   Preserve the old store with the application that recorded it and provision
-  a new epoch-84 Sessions store. There is no migration. Start new conversations
+  a new epoch-85 Sessions store. There is no migration. Start new conversations
   in the new store.
+- **Text is no longer hidden for the words around it.** The credential check
+  looks for known credential formats, best effort: provider and cloud key
+  formats, private keys, credentials in URLs, and fields whose name is a
+  credential name. Text beside a word such as "password" or "token", e-mail
+  addresses, phone numbers and other shapes of personal data are no longer
+  hidden in stored records, in advisor requests or in advisor notes. A file,
+  table or column name of that kind can be written by an output. A password in
+  a connection string of `key=value` form is no longer recognised in text; use
+  a secret reference. The advisor checkpoint record and its log event no longer
+  carry `email_redactions`.
 - **Update Composer clients and custom plugins.** The `list_sources` and
   `list_sinks` tools omit `composer_hints`. Request hints for the chosen
   plugin with `get_plugin_schema` or `get_plugin_assistance`. Custom plugins

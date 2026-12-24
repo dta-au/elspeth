@@ -211,7 +211,7 @@ from elspeth.web.provider_config_policy import (
 from elspeth.web.sessions.protocol import InterpretationResolveError
 from elspeth.web.validation import (
     _validate_accepted_value_content,
-    reject_credential_shaped_content,
+    reject_credential_material,
 )
 
 ADVISOR_TRIGGER_PROACTIVE_SECURITY: Final = "proactive_security_safety"
@@ -344,7 +344,7 @@ def _validate_source_artifact_review_content(value: str) -> None:
         codepoint = ord(character)
         if codepoint == 0x7F or (codepoint < 0x20 and character not in "\t\n\r"):
             raise ValueError("source artifact review content must not contain non-printable control characters")
-    reject_credential_shaped_content(value)
+    reject_credential_material(value)
 
 
 def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None:
@@ -362,7 +362,7 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
     the accepted-value/source-artifact validators.
     """
     try:
-        reject_credential_shaped_content(draft)
+        reject_credential_material(draft)
     except ValueError as exc:
         raise ToolArgumentError(
             code="semantic_rule",
@@ -3769,12 +3769,12 @@ async def _handle_request_interpretation_review(
     if admission is not None:
         admit_intercepted(admission, parsed)
     # F-34 credential prefilter: Tier-3 boundary check before any DB write.
-    # ``reject_credential_shaped_content`` raises ``ValueError``; we wrap
+    # ``reject_credential_material`` raises ``ValueError``; we wrap
     # as ToolArgumentError so the compose loop's ARG_ERROR routing catches
     # it (a bare ValueError would land in the plugin-crash catch-all and
     # mis-classify the failure as a Tier-1 plugin bug).
     try:
-        reject_credential_shaped_content(parsed.user_term)
+        reject_credential_material(parsed.user_term)
     except ValueError as exc:
         raise ToolArgumentError(
             code="semantic_rule",

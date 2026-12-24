@@ -91,7 +91,7 @@ def scan_best_effort(
     traverse is not a match: the value goes through, and the skip is counted
     by surface and reason. Everything after a limit goes unscanned.
     """
-    finding = find_credential_material(value, policy, purpose="admission")
+    finding = find_credential_material(value, policy)
     if finding is None:
         return None
     if is_credential_match(finding):

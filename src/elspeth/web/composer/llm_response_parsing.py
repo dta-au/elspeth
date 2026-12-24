@@ -53,7 +53,7 @@ from elspeth.contracts.composer_llm_audit import (
 )
 from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
-from elspeth.contracts.credential_material import CONSERVATIVE_PATTERN_SPECS, find_credential_material
+from elspeth.contracts.credential_material import find_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import ReasonSource
 from elspeth.contracts.token_usage import TokenUsage
@@ -758,12 +758,8 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
     if not raw_message:
         return error_message
 
-    raw_finding = find_credential_material(raw_message, purpose="conservative")
-    redacted_message = raw_message
-    for name, pattern in CONSERVATIVE_PATTERN_SPECS:
-        redacted_message = pattern.sub(f"<redacted-sensitive:{name}>", redacted_message)
-    redacted_message = _LLM_ERROR_DOTTED_RE.sub(_redact_dotted_match, redacted_message)
-    redacted_message = _redact_sensitive_content(redacted_message, pii_shapes="email_ssn")
+    raw_finding = find_credential_material(raw_message)
+    redacted_message = _LLM_ERROR_DOTTED_RE.sub(_redact_dotted_match, _redact_sensitive_content(raw_message))
 
     if any(pattern.search(raw_message) for pattern in _LLM_ERROR_HIGH_RISK_FIELD_PATTERNS):
         return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)
@@ -774,7 +770,7 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
     # The HTTP fallback also preserves the old policy of redacting any URL.
     if (
         (raw_finding is not None and raw_finding.category != "token_shape")
-        or find_credential_material(redacted_message, purpose="conservative") is not None
+        or find_credential_material(redacted_message) is not None
         or _LLM_ERROR_URL_RE.search(raw_message) is not None
     ):
         return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)

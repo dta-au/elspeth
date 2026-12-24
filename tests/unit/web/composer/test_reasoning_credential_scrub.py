@@ -79,7 +79,7 @@ def test_reasoning_withhold_is_value_free_and_durable(surface: str, field: str) 
         {
             "surface": surface,
             "category": "token_shape",
-            "detector_version": "2",
+            "detector_version": "3",
             "field_class": field,
         }
     ]

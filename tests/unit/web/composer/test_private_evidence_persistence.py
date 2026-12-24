@@ -800,10 +800,6 @@ def _private_rows(messages):
     ]
 
 
-# A Luhn-valid test card exercises visible redaction while keeping the follow-up request recordable.
-_TEST_CARD = "4242 4242 4242 4242"
-
-
 async def _assert_private_requests(service, session_id, messages, *, expected_attempts, hidden, visible_canaries):
     """Check each provider checkpoint and return the tool rows and ordered requests separately."""
     tool_rows = []
@@ -845,11 +841,9 @@ async def _assert_private_requests(service, session_id, messages, *, expected_at
         assert row.parent_assistant_id in {assistant.id for assistant in assistants if assistant.tool_calls}
         # Authored tool arguments stay out of replayed provider dialogue and the assistant display projection
         # (assistant rows' tool_calls). The session owner's audit-grade recovery view may include
-        # them in the visible tool event, so we expect the canary here with credential-shaped values redacted.
+        # them in the visible tool event, so we expect the canary here.
         effective = json.loads(event.payload_json)["effective_arguments"]
         assert visible_canaries[event.tool_call_id] in effective
-        assert "<redacted-sensitive:credit_card>" in effective
-        assert _TEST_CARD not in json.dumps(deep_thaw((row.content, row.raw_content, row.tool_calls)))
 
     # The public call identifies the exact messages and tool definitions by hash.
     calls = {}
@@ -974,7 +968,9 @@ async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_rece
     pipeline["source"]["options"].pop("path")
     pipeline["source"]["inline_blob"] = {"filename": "original.csv", "mime_type": "text/csv", "content": inline_content}
     responses = [
-        _tool_batch_response(("prior-durable", "set_metadata", {"patch": {"name": "Prior durable mutation", "description": _TEST_CARD}})),
+        _tool_batch_response(
+            ("prior-durable", "set_metadata", {"patch": {"name": "Prior durable mutation", "description": "Synthetic description"}})
+        ),
         _tool_batch_response(("failed-inline", "set_pipeline", arguments), ("failed-preview", "preview_pipeline", {})),
     ]
     visible_canaries = {"prior-durable": "Prior durable mutation"}
@@ -1354,7 +1350,7 @@ async def test_normal_tool_turn_retains_private_authored_content(composer_servic
     monkeypatch.setattr(composer_service_with_real_sessions._advisor_checkpoint, "_run_advisor_checkpoint", _clean_advisor_checkpoint)
     replies = [
         _tool_batch_response(
-            ("call_sensitive", "create_blob", {"filename": "secret.txt", "mime_type": "text/plain", "content": f"top-secret {_TEST_CARD}"})
+            ("call_sensitive", "create_blob", {"filename": "secret.txt", "mime_type": "text/plain", "content": "top-secret"})
         ),
         _make_llm_response(content="Done."),
     ]

@@ -579,7 +579,6 @@ def test_configured_source_reference_preservation_is_positional_and_grants_no_tr
     assert message.count(reference) == 1
     assert "configured reference; existence and access not verified" in message
     assert "INTERNAL_FILE_CANARY" not in message
-    assert "redacted-sensitive:phone" in message
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == message
     assert all(part.trust is None for part in parts)

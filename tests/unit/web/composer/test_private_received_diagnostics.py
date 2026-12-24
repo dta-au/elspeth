@@ -435,7 +435,7 @@ def test_shared_retention_budget_includes_credential_projection_expansion():
 def test_failure_facts_filter_credentials_and_preserve_errno_topology():
     import errno
 
-    failure = ValueError("password=private-canary")
+    failure = ValueError("sk-private-canary-" + "a" * 24)
     failure.__cause__ = OSError(errno.ENOENT, "ordinary missing reference")
     facts = capture_failure_facts(failure)
     value = json.loads(facts.canonical)
@@ -485,7 +485,7 @@ def test_failure_graph_distinguishes_group_shared_nodes_from_cycles():
 
 @pytest.mark.parametrize("message", ["\x01" * 2048, "a" * 2048, "😀" * 512], ids=["escaped", "ascii", "nonbmp"])
 def test_failure_graph_survives_argument_serialization_bounds(message):
-    failure = ValueError(message, message, message, "password=graph-private-canary")
+    failure = ValueError(message, message, message, "sk-graph-private-canary-" + "a" * 24)
     failure.__cause__ = LookupError(message, message, message, "essential root cause")
     captured = capture_failure_facts(failure)
     facts = json.loads(captured.canonical)
@@ -798,7 +798,7 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
     if mode == "duplicate":
         response.choices[0].message.tool_calls[1].id = "call-1"
     if mode == "credential_metadata":
-        response.model = "password=metadata-private-canary"
+        response.model = "sk-metadata-private-canary-" + "a" * 24
     if mode == "malformed":
         response.choices[0].message.tool_calls[0].function.arguments = '{"pipeline":'
     if mode == "unsent_known":
