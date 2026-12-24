@@ -22,6 +22,7 @@ from elspeth.contracts.errors import TransformErrorReason
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.regex_worker import run_regex_worker
+from elspeth.plugins.infrastructure.row_time_limit import LIVE_ATTEMPT, SourceAttempt
 from elspeth.plugins.infrastructure.templates import RowProjection, SandboxedTemplate, TemplateError, TemplateRow
 
 
@@ -31,6 +32,8 @@ class QueryResult:
 
     query: str | None = None
     error: TransformErrorReason | None = None
+    # Whether ``error`` repeats a failure which replay or verify read from the source row.
+    repeated: bool = False
 
 
 class QueryBuilder:
@@ -77,8 +80,8 @@ class QueryBuilder:
             # bounds concurrent process count while amortizing spawn cost.
             self._regex_pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
 
-    def build(self, row: PipelineRow) -> QueryResult:
-        """Construct a search query from a row."""
+    def build(self, row: PipelineRow, source: SourceAttempt = LIVE_ATTEMPT) -> QueryResult:
+        """Construct a search query from a row. Replay and verify repeat a time limit or a lost worker of ``source``."""
         if self._query_field not in row:
             return QueryResult(
                 error=TransformErrorReason(
@@ -100,7 +103,7 @@ class QueryBuilder:
             )
 
         if self._compiled_template is not None:
-            return self._build_template(extracted, row)
+            return self._build_template(extracted, row, source)
 
         # The ONE type check for the modes that USE the value as the query.
         # Returned rather than raised: it is a fact about this row's data, like
@@ -112,7 +115,7 @@ class QueryBuilder:
         if type(extracted) is not str:
             return self._wrong_type(extracted)
         if self._compiled_pattern is not None:
-            return self._build_regex(extracted)
+            return self._build_regex(extracted, row, source)
         return self._validate_non_empty(extracted)
 
     def _wrong_type(self, extracted: Any) -> QueryResult:
@@ -134,13 +137,16 @@ class QueryBuilder:
             )
         )
 
-    def _build_template(self, extracted: Any, row: PipelineRow) -> QueryResult:
+    def _build_template(self, extracted: Any, row: PipelineRow, source: SourceAttempt) -> QueryResult:
         assert self._compiled_template is not None  # guaranteed by build() guard
         # No str check here, deliberately: `{{ query }}` is a template binding
         # like `{{ row.x }}`, and every ELSPETH template surface (LLM prompts
         # included) interpolates a row value of any type. Field-only and regex
         # modes USE the value as the query, so they require a str.
+        recorded = source.template_failure()
         try:
+            if recorded is not None:
+                raise recorded
             query = self._compiled_template.render(query=extracted, row=TemplateRow.project(row, self._row_projection))
         except TemplateError as e:
             # SandboxedTemplate's message is value-free by construction: a
@@ -151,17 +157,21 @@ class QueryBuilder:
                     reason="template_rendering_failed",
                     error=str(e),
                     field=self._query_field,
-                )
+                ),
+                repeated=recorded is not None,
             )
         return self._validate_non_empty(query)
 
-    def _build_regex(self, extracted: str) -> QueryResult:
+    def _build_regex(self, extracted: str, row: PipelineRow, source: SourceAttempt) -> QueryResult:
         assert self._compiled_pattern is not None  # guaranteed by build() guard
         assert self._regex_pool is not None  # created when pattern is compiled
 
+        if source.stopped_before_call("regex_timeout"):
+            return self._timed_out(self._compiled_pattern, repeated=True)
+        timeout = source.time_for(row, self._regex_timeout)
         future = self._regex_pool.submit(run_regex_worker, self._compiled_pattern, extracted)
         try:
-            match_result = future.result(timeout=self._regex_timeout)
+            match_result = future.result(timeout=timeout)
         except FuturesTimeoutError:
             future.cancel()
             # future.cancel() only prevents queued tasks from starting — it
@@ -177,14 +187,7 @@ class QueryBuilder:
                 if proc.is_alive():
                     proc.kill()
             self._regex_pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
-            return QueryResult(
-                error=TransformErrorReason(
-                    reason="regex_timeout",
-                    field=self._query_field,
-                    pattern=self._compiled_pattern.pattern,
-                    max_seconds=self._regex_timeout,
-                )
-            )
+            return self._timed_out(self._compiled_pattern, repeated=False)
         except Exception as exc:
             # _regex_worker is system-owned code — a crash is a code bug, not a data issue.
             raise RuntimeError(
@@ -215,6 +218,17 @@ class QueryBuilder:
             )
 
         return self._validate_non_empty(captured)
+
+    def _timed_out(self, pattern: re.Pattern[str], *, repeated: bool) -> QueryResult:
+        return QueryResult(
+            error=TransformErrorReason(
+                reason="regex_timeout",
+                field=self._query_field,
+                pattern=pattern.pattern,
+                max_seconds=self._regex_timeout,
+            ),
+            repeated=repeated,
+        )
 
     def _validate_non_empty(self, query: str) -> QueryResult:
         if not query.strip():

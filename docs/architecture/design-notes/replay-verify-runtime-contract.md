@@ -106,6 +106,20 @@ Otherwise the run stops, unless verify has already found that a call of this row
 differs: the row then counts as a mismatch. Verify still pauses between its
 requests, but the pause decides nothing.
 
+An `llm` row with several queries whose time runs out after a rejected answer
+gives the reason of that answer instead. Replay and verify apply the same rule
+to it.
+
+The search pattern and the template of a row run in worker processes with a time
+limit of their own, and make no call. If such a limit, or the loss of the
+template worker, is the recorded failure of an attempt which made no further
+call, replay and verify repeat it and do not run the pattern or the template. If
+the source row met the limit of its search pattern, the pattern has no time limit
+now, because the same work ended in the source run. In verify an earlier node can
+give the row another content; the limit then applies as in a live run. A template
+keeps its limits in each mode: if its worker is too slow or is lost now, and was
+not in the source run, the run stops.
+
 The run writes each call together with the publication of its payloads. Before
 the first row, replay and verify check that each published call is still
 recorded, so that a missing last call cannot look like the end of the row.

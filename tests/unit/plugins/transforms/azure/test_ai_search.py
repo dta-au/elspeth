@@ -138,6 +138,7 @@ def test_a_permanent_search_failure_is_a_row_error_labelled_with_this_plugin() -
     transform._on_start_called = True
     ctx = SimpleNamespace(
         state_id="state-1",
+        call_mode_session=None,
         token=SimpleNamespace(token_id="token-1"),
         require_member_token=lambda: "member",
         require_work_item=lambda: "work",

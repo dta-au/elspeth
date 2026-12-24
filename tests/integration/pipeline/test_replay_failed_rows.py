@@ -54,6 +54,7 @@ class _Pipeline:
     def __init__(self, tmp_path: Path, plugin: str, options: dict[str, object], rows: list[dict[str, object]]) -> None:
         self.db_url = f"sqlite:///{tmp_path / 'landscape.db'}"
         self.artifacts = (tmp_path / "output.json", tmp_path / "failed.json")
+        self.live_exit_code: int | None = None
         self._settings_path = tmp_path / "settings.yaml"
         source = tmp_path / "input.json"
         source.write_text(json.dumps(rows))
@@ -99,6 +100,7 @@ class _Pipeline:
             result = self.invoke()
         assert '"event": "fatal"' not in result.output, result.output
         run_id = _run_id(result)
+        self.live_exit_code = result.exit_code
         self.settings["replay_from"] = run_id
         return run_id
 
@@ -166,6 +168,7 @@ def _assert_mismatch(result: Result, *, rows: int) -> None:
 
 def _assert_same_run(pipeline: _Pipeline, live: str, result: Result) -> None:
     assert not any(event in result.output for event in ('"event": "fatal"', '"event": "verification_mismatch"')), result.output
+    assert result.exit_code == pipeline.live_exit_code, result.output
     run_id = _run_id(result)
     assert run_id != live
     assert pipeline.failures(run_id) == pipeline.failures(live)

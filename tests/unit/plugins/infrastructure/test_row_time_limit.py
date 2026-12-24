@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib
 import json
 import pkgutil
+import signal
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from multiprocessing.context import SpawnProcess as Process
 from typing import Any
 from unittest.mock import Mock
 
@@ -26,11 +28,12 @@ from elspeth.contracts.errors import (
     PluginRetryableError,
 )
 from elspeth.contracts.generation import LLMClientError
+from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.results import TransformResult
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
-from elspeth.plugins.infrastructure.row_time_limit import _RETRIED_ERRORS, RowTimeLimit
-from elspeth.plugins.infrastructure.templates import TemplateWorkerLostError
+from elspeth.plugins.infrastructure.row_time_limit import _RETRIED_ERRORS, _TEMPLATE_TIME_LIMITS, LIVE_ATTEMPT, RowTimeLimit, SourceAttempt
+from elspeth.plugins.infrastructure.templates import TemplateError, TemplateWorkerLostError, _render_timeout_error, _worker_death
 from elspeth.plugins.transforms.web_scrape_errors import WebScrapeError
 from elspeth.testing import make_pipeline_row
 
@@ -52,7 +55,7 @@ def _session(mode: RunMode, error: dict[str, Any] | None, *, further: bool = Fal
         "step_index": 1,
         "attempt": 0,
         "claim_first_attempt": 0,
-        "input_hash": "a" * 64,
+        "input_hash": stable_hash({"a": 1}),
         "started_at": _NOW,
         "completed_at": _NOW,
         "duration_ms": 1.0,
@@ -163,7 +166,7 @@ _OTHER_ENDINGS = {
     CapacityError: "A plugin retries it itself and gives a reason at its limit.",
     LimiterWaitExceeded: "The rate limiter refused a call. The refusal is itself a recorded call.",
     PayloadNotYetVisibleError: "Storage does not show a recorded file yet. The engine does not repeat the call, so the row ends there.",
-    TemplateWorkerLostError: "The process of a template ended.",
+    TemplateWorkerLostError: "The process of a template ended. ``SourceAttempt.template_failure`` repeats it.",
 }
 
 
@@ -190,6 +193,96 @@ def test_each_error_to_retry_is_known_to_the_limit_or_ends_a_row_otherwise() -> 
     found = {error for error in _errors_to_retry() if not issubclass(error, _FAILED_CALLS)}
     assert {error.__name__ for error in found - _OTHER_ENDINGS.keys()} == set(_RETRIED_ERRORS)
     assert found >= _OTHER_ENDINGS.keys()
+
+
+@_BOTH
+def test_a_plugin_can_name_other_reasons_for_its_limit(mode: RunMode) -> None:
+    recorded = {"reason": "json_parse_failed", "attempts": 1}
+    assert not _limit(_session(mode, recorded)).reached(0)
+    assert _limit(_session(mode, recorded), reasons=("json_parse_failed",)).reached(0)
+    assert not _limit(_session(mode, recorded, further=True), reasons=("json_parse_failed",)).reached(0)
+    assert _limit(_session(mode, _ENDED), reasons=("json_parse_failed",)).reached(0)
+
+
+# --- Work without a call ----------------------------------------------------
+
+_LOST = {"type": "TemplateWorkerLostError", "exception": "lost"}
+_SLOW_TEMPLATE = {"reason": "template_rendering_failed", "error": _TEMPLATE_TIME_LIMITS[0]}
+
+
+def _source(session: Mock) -> SourceAttempt:
+    return SourceAttempt(session=session, state_id="state", call_type=CallType.HTTP)
+
+
+def test_the_texts_of_the_template_limits_are_those_of_the_template_worker() -> None:
+    spent = Mock(spec=Process, exitcode=-signal.SIGXCPU)
+    errors = (_worker_death(spent, rendering=True), _render_timeout_error(cpu_used_seconds=100.0))
+    assert [type(error) for error in errors] == [TemplateError, TemplateError]
+    assert tuple(str(error) for error in errors) == _TEMPLATE_TIME_LIMITS
+
+
+def test_a_live_attempt_has_no_record() -> None:
+    assert not LIVE_ATTEMPT.stopped_before_call("regex_timeout")
+    assert LIVE_ATTEMPT.template_failure() is None
+    assert LIVE_ATTEMPT.time_for(make_pipeline_row({"a": 1}), 5.0) == 5.0
+
+
+@_BOTH
+def test_a_row_stops_before_its_first_call_only_for_the_recorded_reason(mode: RunMode) -> None:
+    recorded = {"reason": "regex_timeout"}
+    assert _source(_session(mode, recorded)).stopped_before_call("regex_timeout")
+    assert not _source(_session(mode, {"reason": "no_regex_match"})).stopped_before_call("regex_timeout")
+    assert not _source(_session(mode, None)).stopped_before_call("regex_timeout")
+    with pytest.raises(AuditIntegrityError, match="recorded calls"):
+        _source(_session(mode, recorded, further=True)).stopped_before_call("regex_timeout")
+
+
+@_BOTH
+def test_only_work_on_the_recorded_row_has_no_time_limit(mode: RunMode) -> None:
+    """The source attempt did the same work in time. It says nothing about other content, which an earlier node can give in verify."""
+    source = _source(_session(mode, None))
+    assert source.time_for(make_pipeline_row({"a": 1}), 5.0) is None
+    assert source.time_for(make_pipeline_row({"a": 2}), 5.0) == 5.0
+
+
+@_BOTH
+@pytest.mark.parametrize(
+    ("recorded", "error"),
+    [
+        (_LOST, TemplateWorkerLostError),
+        ({"reason": "retry_exhausted", "error_type": "TemplateWorkerLostError", "error": "lost"}, TemplateWorkerLostError),
+        *(({**_SLOW_TEMPLATE, "error": text}, TemplateError) for text in _TEMPLATE_TIME_LIMITS),
+    ],
+)
+def test_a_recorded_failure_of_the_template_worker_is_repeated(
+    mode: RunMode, recorded: dict[str, Any], error: type[TemplateError | TemplateWorkerLostError]
+) -> None:
+    failure = _source(_session(mode, recorded)).template_failure()
+    assert type(failure) is error
+    assert str(failure) in recorded.values()
+    assert _source(_session(mode, recorded, further=True)).template_failure() is None
+
+
+@_BOTH
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        None,
+        _ENDED,
+        {"type": "ValueError", "exception": "lost"},
+        {"reason": "template_rendering_failed", "error": "Undefined variable: 'x'"},
+    ],
+    ids=["completed", "other-reason", "other-error", "template-of-the-row"],
+)
+def test_no_other_failure_is_taken_for_one_of_the_template_worker(mode: RunMode, recorded: dict[str, Any] | None) -> None:
+    assert _source(_session(mode, recorded)).template_failure() is None
+
+
+@_BOTH
+@pytest.mark.parametrize("recorded", [{"type": "TemplateWorkerLostError"}, {**_LOST, "exception": 9}])
+def test_a_lost_template_worker_needs_its_text(mode: RunMode, recorded: dict[str, Any]) -> None:
+    with pytest.raises(AuditIntegrityError, match="has no text"):
+        _source(_session(mode, recorded)).template_failure()
 
 
 def test_only_verify_waits_and_only_before_another_call() -> None:
@@ -232,6 +325,17 @@ def test_the_recorded_time_must_be_a_number(elapsed: object) -> None:
     recorded = {"reason": "retry_timeout"} if elapsed is None else {"reason": "retry_timeout", "elapsed_seconds": elapsed}
     with pytest.raises(AuditIntegrityError, match="no valid elapsed time"):
         _limit(_session(RunMode.REPLAY, recorded)).spent()
+
+
+def test_another_ending_after_a_different_call_is_measured() -> None:
+    """The source row gave a reason without a time. Only a call which differs now can end the row with ``retry_timeout``."""
+    recorded = {"reason": "json_parse_failed", "attempts": 1}
+    changed = _session(RunMode.VERIFY, recorded, mismatch=True)
+    assert _limit(changed, lambda: 3.0, reasons=("json_parse_failed",)).spent() == 3.0
+    with pytest.raises(AuditIntegrityError, match="no valid elapsed time"):
+        _limit(_session(RunMode.VERIFY, recorded), reasons=("json_parse_failed",)).spent()
+    with pytest.raises(AuditIntegrityError, match="no valid elapsed time"):
+        _limit(_session(RunMode.VERIFY, {"reason": "retry_timeout"}, mismatch=True)).spent()
 
 
 def test_misuse_is_a_bug() -> None:

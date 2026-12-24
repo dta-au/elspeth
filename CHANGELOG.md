@@ -1279,6 +1279,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   never by their own clock. This holds for the Azure safety, Document Intelligence and Content Understanding
   transforms, the Bedrock guardrails, `llm` with several queries and `aws_textract_document_analysis`. If the calls
   and the reason do not agree, the run stops.
+- Replay and verify stopped with exit code 4 at an `llm` row with several queries whose retry time ran out after a
+  rejected answer. They now end that row with the recorded reason.
+- Replay and verify stopped with exit code 4 at a row whose search pattern (`azure_ai_search`) or prompt template (also
+  `llm`) took too long, or whose template worker was lost, in the source run. They now repeat the recorded failure, and
+  no longer apply the time limit of the search pattern to a row that met it.
 - Replay and verify stop if the source run published the payloads of a call that it no longer records.
 - A continued run finishes a row that takes another route than it took before the interruption and reaches, behind a
   batch, a step it had already begun. Such a run ended with a database integrity error, and in the Web it stayed

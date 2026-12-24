@@ -358,13 +358,20 @@ _PROVIDERS: dict[str, dict[str, object]] = {
 
 
 def _queries(
-    tmp_path: Path, router: respx.MockRouter, clock: _Clock, rows: list[dict[str, object]], provider: str = "openrouter"
+    tmp_path: Path,
+    router: respx.MockRouter,
+    clock: _Clock,
+    rows: list[dict[str, object]],
+    provider: str = "openrouter",
+    *,
+    slow: Answer = _capacity,
+    expires_at: int = 2,
 ) -> tuple[_Pipeline, _Service]:
     def accept(request: httpx.Request) -> httpx.Response:
         smoke = b"smoke test" in request.content
         return completion("ready" if smoke else '{"score": 1}')
 
-    service = _Service(clock, accept, _capacity, expires_at=2)
+    service = _Service(clock, accept, slow, expires_at=expires_at)
     router.post(url__regex=r".*").mock(side_effect=service)
     fields = [{"suffix": "score", "type": "integer"}]
     options = {
@@ -378,6 +385,120 @@ def _queries(
         "queries": {name: {"input_fields": {"item": name}, "output_fields": fields} for name in ("a", "b")},
     }
     return _pipeline(tmp_path, "llm", options, rows), service
+
+
+# What the model answers to each request for the marked row, None if it has no capacity, and the recorded reason.
+_REJECTED: dict[str, tuple[tuple[str | None, ...], str]] = {
+    "no-json": (("no JSON",), "json_parse_failed"),
+    "wrong-type": (('{"score": "high"}',), "field_type_mismatch"),
+    "twice": (("no JSON", '{"score": "high"}'), "field_type_mismatch"),
+    "then-capacity": (("no JSON", None), "json_parse_failed"),
+    "capacity-first": ((None, "no JSON"), "json_parse_failed"),
+}
+
+
+def _rejecting(
+    tmp_path: Path,
+    router: respx.MockRouter,
+    clock: _Clock,
+    answers: tuple[str | None, ...],
+    rows: list[dict[str, object]],
+    provider: str = "openrouter",
+) -> tuple[_Pipeline, _Service]:
+    """The limit of the marked row ends with its last answer. The engine allows more attempts than it makes."""
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        content = answers[service.requests - 1]
+        return _capacity(request) if content is None else completion(content)
+
+    pipeline, service = _queries(tmp_path, router, clock, rows, provider, slow=slow, expires_at=len(answers))
+    pipeline.settings["retry"]["max_attempts"] = 5
+    return pipeline, service
+
+
+def _without_call_ids(pipeline: _Pipeline, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each run names the call of a rejected answer by an identity of its own."""
+    failures = pipeline.failures
+
+    def comparable(run_id: str) -> list[tuple[int, str, dict[str, Any]]]:
+        found = failures(run_id)
+        for _index, _destination, reason in found:
+            for rejection in reason["rejected_attempts"]:
+                assert rejection.pop("call_id")
+        return found
+
+    monkeypatch.setattr(pipeline, "failures", comparable)
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "azure"])
+@pytest.mark.parametrize("rows", [_ROWS, _LATER_FIELD], ids=["first-query", "later-query"])
+@pytest.mark.parametrize("case", _REJECTED)
+def test_queries_out_of_time_after_a_rejected_answer_replay_and_verify(
+    tmp_path: Path,
+    router: respx.MockRouter,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[dict[str, object]],
+    provider: str,
+    case: str,
+) -> None:
+    answers, expected = _REJECTED[case]
+    pipeline, service = _rejecting(tmp_path, router, clock, answers, rows, provider)
+    _without_call_ids(pipeline, monkeypatch)
+    live, reason = _live(pipeline, service)
+    assert (reason["reason"], reason["attempts"], service.requests) == (expected, len(answers), len(answers))
+    assert len(reason["rejected_attempts"]) == len([answer for answer in answers if answer is not None])
+    _assert_repeats(pipeline, live, service)
+
+
+@_MODES
+@pytest.mark.parametrize(
+    "change",
+    [{"attempts": 2}, {"reason": "no_results"}, {"failed_query_name": "b"}, {"more": 1}],
+    ids=["attempts", "reason", "query", "extra"],
+)
+def test_time_limit_after_a_rejected_answer_must_agree_with_the_recorded_reason(
+    tmp_path: Path, router: respx.MockRouter, clock: _Clock, mode: str, change: dict[str, object]
+) -> None:
+    pipeline, service = _rejecting(tmp_path, router, clock, ("no JSON",), _ROWS)
+    live, _reason = _live(pipeline, service)
+    _change_reason(pipeline, live, **change)
+    service.start(measured=False)
+    _assert_stops(pipeline, mode, _NAMES)
+
+
+def test_queries_with_an_accepted_answer_after_a_rejected_one_go_on(tmp_path: Path, router: respx.MockRouter, clock: _Clock) -> None:
+    """The source row met its limit. A slow replay or verify does not end it after the rejected answer."""
+    pipeline, service = _rejecting(tmp_path, router, clock, ("no JSON", '{"score": 2}'), _LATER_FIELD)
+    service.start(measured=False)
+    live = pipeline.live(_NAMES)
+    assert pipeline.failures(live) == []
+    service.start(measured=True, expires_at=1)
+    _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
+    assert clock.added > _LIMIT
+    _assert_same_run(pipeline, live, pipeline.replay())
+
+
+@pytest.mark.parametrize(
+    "now",
+    [completion("still no JSON"), completion('{"score": "high"}'), completion('{"score": 1}'), httpx.Response(429)],
+    ids=["other-text", "other-reason", "accepted", "no-capacity"],
+)
+def test_verify_reports_another_answer_in_place_of_the_rejected_one(
+    tmp_path: Path, router: respx.MockRouter, clock: _Clock, now: httpx.Response
+) -> None:
+    pipeline, service = _rejecting(tmp_path, router, clock, ("no JSON",), _LATER_FIELD)
+    live, _reason = _live(pipeline, service)
+    router.post(url__regex=r".*").mock(
+        side_effect=lambda request: (
+            now if b"SLOW" in request.content else completion("ready" if b"smoke test" in request.content else '{"score": 1}')
+        )
+    )
+    result = pipeline.verify(_NAMES)
+    assert result.exit_code == 2, result.output
+    assert '"event": "verification_mismatch"' in result.output
+    run_id = pipeline.last_run()
+    assert [visit[0] for visit in pipeline.attempts(run_id)] == [visit[0] for visit in pipeline.attempts(live)]
 
 
 # --- AWS --------------------------------------------------------------------
