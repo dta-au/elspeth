@@ -337,9 +337,13 @@ or an image.
   Preserve it alongside its original databases and application. Move it
   aside before provisioning a new store, including when you use the default
   `.elspeth/payloads` path. A nonempty directory without a matching store
-  identity cannot be used. Restore matching components together from a
-  verified backup. Old share links stop working at upgrade and library
-  entries do not carry over.
+  identity cannot be used. A payload directory belongs to one Landscape
+  database. If several pipelines with separate databases run from one folder,
+  give each its own `payload_store.base_path`: with the default they would
+  share one directory, and every pipeline after the first is refused. If you
+  delete a database, delete its payload directory with it. Restore matching
+  components together from a verified backup. Old share links stop working at
+  upgrade and library entries do not carry over.
 - **Plan space for payloads on shared network storage.** On Amazon EFS and
   Azure Files neither `elspeth --managed purge` nor
   `elspeth --managed reconcile-payloads` removes a payload file in 0.8.21.
@@ -736,7 +740,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   because the deployment supplies its own payload folder. A section with any other key or backend is still refused, and the
   refusal names the key.
 - Each shipped example names its own payload folder under its `runs/` folder, so the examples run one after another from one
-  checkout. `examples/reset.sh` and the launchers delete a database together with its payload folder.
+  checkout. `examples/reset.sh` and the launchers delete a database together with its payload folder and its change journal.
 
 ### Removed
 

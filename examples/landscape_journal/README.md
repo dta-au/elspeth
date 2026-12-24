@@ -17,6 +17,9 @@ This is optional, redundant logging (disabled by default).
 - Change journal: `examples/landscape_journal/runs/audit.journal.jsonl`
 - Sink output: `examples/landscape_journal/output/output.jsonl`
 
+The journal belongs to this database. If you delete the database, delete its
+journal and its payload folder too; `./examples/reset.sh` does so.
+
 The journal file is safe to tail during execution:
 
 ```bash

@@ -3,7 +3,7 @@
 A Landscape database and its payload folder form a pair, and ELSPETH refuses a
 folder that belongs to another database. Examples share one checkout, so each
 config names its own folder, and whatever deletes a database deletes the folder
-of that database with it. Git ignores what a run writes and keeps the folders.
+and the change journal of that database with it. Git ignores what a run writes and keeps the folders.
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ class _Config:
     payloads: Path
     names_its_folder: bool
     outputs: tuple[Path, ...]
+    journals: tuple[Path, ...]
 
 
 def _in_tree(root: Path, example: str, path: Path) -> Path:
@@ -62,6 +63,15 @@ def _in_tree(root: Path, example: str, path: Path) -> Path:
         return directory / path.relative_to(_CONTAINER_MOUNTS[example])
     base = directory if example in _RUN_FROM_THEIR_OWN_DIRECTORY else root
     return Path(os.path.normpath(base / path))
+
+
+def _journal_files(landscape: dict[str, Any], database: Path) -> tuple[Path, ...]:
+    """The change journals beside ``database``; a derived name has one more for each joined worker."""
+    if not landscape.get("dump_to_jsonl", False):
+        return ()
+    if "dump_to_jsonl_path" in landscape:
+        return (database.parent / landscape["dump_to_jsonl_path"],)
+    return (database.with_suffix(".journal.jsonl"), database.with_suffix(".journal.0a1b.jsonl"))
 
 
 def _output_files(sinks: dict[str, Any]) -> list[Path]:
@@ -86,17 +96,19 @@ def _shipped_configs(root: Path) -> list[_Config]:
         example = path.parent.name
         database = make_url(settings["landscape"]["url"]).database
         assert database is not None, path
+        database_file = _in_tree(root, example, Path(database))
         store = settings.get("payload_store", {})
         configs.append(
             _Config(
                 name=f"{example}/{path.name}",
                 example=example,
-                database=_in_tree(root, example, Path(database)),
+                database=database_file,
                 payloads=_in_tree(root, example, Path(store["base_path"]))
                 if "base_path" in store
                 else root / PayloadStoreSettings().base_path,
                 names_its_folder="base_path" in store,
                 outputs=tuple(_in_tree(root, example, path) for path in _output_files(settings["sinks"])),
+                journals=_journal_files(settings["landscape"], database_file),
             )
         )
     return configs
@@ -158,6 +170,7 @@ def test_git_ignores_what_a_run_writes_and_keeps_its_folders() -> None:
                 config.payloads / ".elspeth-payload-identity",
                 config.payloads / "ab" / "content",
                 *config.outputs,
+                *config.journals,
             )
         }
     )
@@ -171,6 +184,14 @@ def test_git_ignores_what_a_run_writes_and_keeps_its_folders() -> None:
     assert sorted(str(folder) for folder in folders if f"{folder}/.gitkeep" not in tracked) == [], "folders without a tracked .gitkeep"
 
 
+def _deleted_databases(configs: list[_Config], output: str) -> set[str]:
+    """Configs whose database is gone, once each payload folder and journal shared its fate."""
+    for config in configs:
+        for owned in (config.payloads, *config.journals):
+            assert owned.exists() == config.database.exists(), f"{config.name}: {owned}\n{output}"
+    return {config.name for config in configs if not config.database.exists()}
+
+
 def _plant_runs(configs: list[_Config]) -> list[Path]:
     """Create each config's database and payload folder, and files that no reset owns."""
     bystanders = []
@@ -180,6 +201,8 @@ def _plant_runs(configs: list[_Config]) -> list[Path]:
         config.database.parent.mkdir(parents=True, exist_ok=True)
         for suffix in ("", "-wal", "-shm"):
             Path(f"{config.database}{suffix}").write_text("database", encoding="utf-8")
+        for journal in config.journals:
+            journal.write_text("journal", encoding="utf-8")
         runs = config.database.parent
         for bystander in (runs / ".gitkeep", runs / "payloads-of-mine" / "kept", runs.parent / "kept"):
             bystander.parent.mkdir(exist_ok=True)
@@ -196,9 +219,9 @@ def test_reset_deletes_each_database_with_its_payload_folder(tmp_path: Path) -> 
     result = subprocess.run(["bash", str(tmp_path / "examples" / "reset.sh")], capture_output=True, text=True, check=False)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    deleted = {config.name for config in configs if not config.database.exists()}
+    deleted = _deleted_databases(configs, result.stdout)
     assert {"threshold_gate/settings.yaml", "ab_llm_experiment/settings_models.yaml", "pdf_rasterize/settings.yaml"} <= deleted
-    assert {config.name for config in configs if not config.payloads.exists()} == deleted
+    assert {config.name for config in configs if config.journals} <= deleted
     assert all(path.exists() for path in bystanders)
 
 
@@ -234,8 +257,7 @@ def test_launchers_delete_each_database_with_its_payload_folder(tmp_path: Path) 
         )
 
         output = f"{name}\n{result.stdout}{result.stderr}"
-        gone = {config.name for config in configs if not config.database.exists()}
-        assert {config.name for config in configs if not config.payloads.exists()} == gone, output
+        gone = _deleted_databases(configs, output)
         assert all(path.exists() for path in bystanders), output
         if gone:
             deleting.add(name)

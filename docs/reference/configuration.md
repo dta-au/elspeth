@@ -3938,6 +3938,12 @@ Configure storage for large binary payloads. When upgrading to 0.8.21,
 provision a new payload directory with the [new Landscape
 database](#landscape-schema-epoch-55). Preserve the old pair together.
 
+A payload directory belongs to one Landscape database. ELSPETH refuses it with
+any other database, and refuses a new database on the directory of a deleted one.
+The default is relative to the working directory, so pipelines that run from the
+same folder with separate databases each need their own `base_path`. Pipelines
+that use the same database use the same `base_path`.
+
 ```yaml
 payload_store:
   backend: filesystem
@@ -3949,7 +3955,7 @@ payload_store:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `backend` | string | `filesystem` | Storage backend |
-| `base_path` | path | `.elspeth/payloads` | Base path for filesystem backend |
+| `base_path` | path | `.elspeth/payloads` | Base path for filesystem backend. One directory for each Landscape database |
 | `shared` | boolean | `false` | Set to `true` for a shared mount or if local visibility is uncertain. ELSPETH looks again for a missing payload file for up to a second. If a step reads a file that still does not show, [only that row fails](../runbooks/resume-failed-run.md#the-storage-has-not-shown-this-file-yet). The run still stops if the late file belongs to a `blob_rows` source, holds the run's own records, or is named by a recorded row that another worker or a resume takes over. This setting grants no deletion authority. |
 | `retention_days` | int | `90` | Positive whole days for explicit managed purge. Override with `--retention-days` for new work. |
 

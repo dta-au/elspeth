@@ -132,7 +132,7 @@ For another small complete example, see
 | `queues`, `coalesce`, `row_unions`, `collectors`, `scopes`, `aggregations` | Explicit fan-in, fork joins, expansion groups, and batching, described below. |
 | `sinks` | A mapping of destination names to output plugins, options, and required `on_write_failure` decisions. |
 | `landscape` | The audit database connection. |
-| `payload_store`, `checkpoint` | Retained row/blob payloads and recovery settings. Keep them with the audit store if you need resume. |
+| `payload_store`, `checkpoint` | Retained row/blob payloads and recovery settings. Keep them with the audit store if you need resume. A payload directory belongs to one audit database: if you run several pipelines with separate databases from one folder, give each its own `payload_store.base_path`. |
 | `concurrency`, `retry`, `rate_limit` | Scheduling, transient retry, and service rate controls. |
 | `depends_on`, `commencement_gates` | Other pipelines and readiness checks that run before row processing. `collection_probes` must be empty or absent: no probe provider ships since 0.8.18. |
 

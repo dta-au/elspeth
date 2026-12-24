@@ -85,7 +85,8 @@ ROOT_IDENTITY_CONFLICT_MESSAGE = (
 )
 ROOT_RECORD_OTHER_LANDSCAPE_MESSAGE = (
     "This payload directory belongs to another Landscape. "
-    "Use its matching Landscape, or choose an empty payload directory to provision a new store."
+    "Use its matching Landscape, or choose an empty payload directory to provision a new store. "
+    "Each audit database needs its own payload directory; in a pipeline settings file, payload_store.base_path sets it."
 )
 SYMLINK_ROOT_MESSAGE = "The payload root must not be a symbolic link."
 
