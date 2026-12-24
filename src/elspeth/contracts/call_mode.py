@@ -188,11 +188,12 @@ class CallModeSession(Protocol):
         """The number of calls of this type which the source row recorded."""
         ...
 
-    def source_has_further_call(self, *, call_type: CallType, current_state_id: str) -> bool:
-        """Whether the same attempt of the source row made a call of this type which this run has not repeated yet.
+    def source_call_ids(self, *, call_type: CallType, current_state_id: str) -> tuple[str, ...]:
+        """The calls of this type which the same attempt of the source row made. They do not change, so read them once per attempt."""
+        ...
 
-        An adapter whose live run compares the clock with a limit asks this instead.
-        """
+    def source_call_repeated(self, source_call_id: str) -> bool:
+        """Whether this run has repeated the source call. A repeated call stays repeated."""
         ...
 
     def row_has_mismatch(self, *, current_state_id: str) -> bool:

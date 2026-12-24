@@ -63,6 +63,7 @@ def test_replay_consumes_exact_source_call_and_fails_on_missing_occurrence() -> 
         current_call_index=0,
     )
     assert evidence.source_call_id == "source-call"
+    assert session.source_call_repeated("source-call")
     assert (evidence.latency_ms, evidence.limiter_wait_ms) == (12.0, 2500.0)
     session.assert_complete()
     with pytest.raises(AuditIntegrityError, match="already consumed"):
@@ -501,6 +502,8 @@ def test_managed_identity_preflight_counts_the_calls_of_a_row_without_the_reques
         session.preflight_verify_http_managed_identity(request_data=other, current_state_id="current-state", current_operation_id=None)
     assert unsent.value.recorded_calls == 1
     assert session.source_call_count(call_type=CallType.HTTP, current_state_id="current-state") == 1
+    assert session.source_call_ids(call_type=CallType.HTTP, current_state_id="current-state") == (call.call_id,)
+    assert not session.source_call_repeated(call.call_id)
 
 
 def test_a_row_mismatch_is_reported_at_the_end_of_a_verify_run() -> None:

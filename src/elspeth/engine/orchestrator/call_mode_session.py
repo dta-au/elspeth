@@ -610,11 +610,14 @@ class AuditedCallModeSession:
         )
         return len(calls)
 
-    def source_has_further_call(self, *, call_type: CallType, current_state_id: str) -> bool:
+    def source_call_ids(self, *, call_type: CallType, current_state_id: str) -> tuple[str, ...]:
         calls = self._factory.execution.list_source_calls_for_current_parent(
             source_run_id=self._source_run_id, call_type=call_type, current_state_id=current_state_id, current_operation_id=None
         )
-        return any(call.call_id not in self._consumed for call in calls)
+        return tuple(call.call_id for call in calls)
+
+    def source_call_repeated(self, source_call_id: str) -> bool:
+        return source_call_id in self._consumed
 
     def row_has_mismatch(self, *, current_state_id: str) -> bool:
         return current_state_id in self._differing_rows or current_state_id in self._row_mismatches

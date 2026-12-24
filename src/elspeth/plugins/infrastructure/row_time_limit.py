@@ -5,6 +5,7 @@ speed says nothing about the source run. The row ends where the source row made
 no further call, if a limit is its recorded reason.
 """
 
+from collections import deque
 from collections.abc import Callable
 
 from pydantic import JsonValue
@@ -48,6 +49,7 @@ class RowTimeLimit:
         self._call_type = call_type
         self._added_later = added_later
         self._recorded: dict[str, JsonValue] | None = None
+        self._open_calls: deque[str] | None = None
 
     def reached(self, seconds: float) -> bool:
         """Whether the limit ends the row here."""
@@ -111,4 +113,9 @@ class RowTimeLimit:
         return self._recorded
 
     def _source_ended(self, session: CallModeSession) -> bool:
-        return not session.source_has_further_call(call_type=self._call_type, current_state_id=self._state_id)
+        """Whether the source attempt made no further call. Its calls are read once, and each is dropped once it is repeated."""
+        if self._open_calls is None:
+            self._open_calls = deque(session.source_call_ids(call_type=self._call_type, current_state_id=self._state_id))
+        while self._open_calls and session.source_call_repeated(self._open_calls[0]):
+            self._open_calls.popleft()
+        return not self._open_calls

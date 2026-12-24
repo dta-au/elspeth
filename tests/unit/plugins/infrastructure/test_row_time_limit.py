@@ -61,7 +61,8 @@ def _session(mode: RunMode, error: dict[str, Any] | None, *, further: bool = Fal
         if error is None
         else NodeStateFailed(**state, status=NodeStateStatus.FAILED, error_json=json.dumps(error))
     )
-    session.source_has_further_call.return_value = further
+    session.source_call_ids.return_value = ("first", "last")
+    session.source_call_repeated.side_effect = lambda call_id: call_id == "first" or not further
     session.row_has_mismatch.return_value = mismatch
     return session
 
@@ -103,8 +104,25 @@ def test_a_row_ends_after_the_last_source_call(mode: RunMode, reason: str) -> No
     assert limit.reached(0)
     assert not limit.retryable(0)
     assert limit.spent() == 7.5
-    session.source_has_further_call.assert_called_with(call_type=CallType.HTTP, current_state_id="state")
+    session.source_call_ids.assert_called_once_with(call_type=CallType.HTTP, current_state_id="state")
     session.source_node_state.assert_called_once_with(current_state_id="state")
+
+
+@_BOTH
+def test_the_calls_of_the_source_row_are_read_once(mode: RunMode) -> None:
+    calls = [f"call-{index}" for index in range(100)]
+    repeated: set[str] = set()
+    session = _session(mode, _ENDED)
+    session.source_call_ids.return_value = tuple(calls)
+    session.source_call_repeated.side_effect = repeated.__contains__
+    limit = _limit(session)
+    for call in calls:
+        assert not limit.reached(0)
+        repeated.add(call)
+    assert limit.reached(0)
+    session.source_call_ids.assert_called_once_with(call_type=CallType.HTTP, current_state_id="state")
+    # One question per call and one per time the limit is asked.
+    assert session.source_call_repeated.call_count == 2 * len(calls)
 
 
 @_BOTH
