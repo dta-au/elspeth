@@ -10,6 +10,7 @@ import pytest
 from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.redaction import redact_tool_call_arguments, semantic_redacted_pipeline_arguments_hash
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
@@ -77,7 +78,7 @@ def test_actual_audit_projection_preserves_null_while_dispatch_binding_agrees() 
     operations = []
     for arguments in (omitted, explicit):
         invocation = finish_success(
-            begin_dispatch("same-call", "set_pipeline", arguments, version_before=1, actor="test"),
+            begin_dispatch("same-call", "set_pipeline", CustodySafeArguments.of_rewritten(arguments), version_before=1, actor="test"),
             result_payload=_dispatch_result(),
             version_after=2,
         )

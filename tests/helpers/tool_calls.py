@@ -87,16 +87,28 @@ def admitted_capture(operation: AdmittedOperation) -> AdmissionCapture:
 
 
 def begin_dispatch(
-    tool_call_id: str, tool_name: str, arguments: Mapping[str, Any] | str, *, version_before: int, actor: str, **options: Any
+    tool_call_id: str,
+    tool_name: str,
+    arguments: Mapping[str, Any] | CustodySafeArguments | str,
+    *,
+    version_before: int,
+    actor: str,
+    **options: Any,
 ) -> audit.DispatchAudit:
     """Open the audit envelope of a call that a dispatcher has already admitted.
 
-    Text stands for a call that was never decoded.
+    A mapping stands for a call as the model sent it, and text for a call that
+    was never decoded. The commit of a stored proposal passes the closed record.
     """
     if "admission" not in options:
         operation = stand_in_admission(tool_name, UUID(int=0))
         options["admission"] = admitted_capture(replace(operation, scope=replace(operation.scope, version=version_before)))
-    recorded = UndecodedCallText(arguments) if isinstance(arguments, str) else CustodySafeArguments.of_call(tool_name, arguments)
+    if isinstance(arguments, CustodySafeArguments):
+        recorded: CustodySafeArguments | UndecodedCallText = arguments
+    elif isinstance(arguments, str):
+        recorded = UndecodedCallText(arguments)
+    else:
+        recorded = CustodySafeArguments.of_call(tool_name, arguments)
     return audit.begin_dispatch(tool_call_id, tool_name, recorded, version_before=version_before, actor=actor, **options)
 
 

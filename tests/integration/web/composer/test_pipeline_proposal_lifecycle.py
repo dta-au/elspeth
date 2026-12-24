@@ -22,6 +22,7 @@ from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder, finish_plugin_crash, finish_success
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json, composer_authority_hash
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_commit import (
     PipelineCommitConfig,
     PipelineCommitError,
@@ -2602,7 +2603,9 @@ async def _create_sparse_presence_dispatch(service: SessionServiceImpl, *, expli
         composer_provider="provider",
     )
     invocation = finish_success(
-        begin_dispatch(plan.tool_call_id, "set_pipeline", pipeline, version_before=1, actor="user:alice"),
+        begin_dispatch(
+            plan.tool_call_id, "set_pipeline", CustodySafeArguments.of_rewritten(pipeline), version_before=1, actor="user:alice"
+        ),
         result_payload=_pipeline_dispatch_result(pipeline_content_hash=_state_content_hash(_state_data())),
         version_after=1,
     )
