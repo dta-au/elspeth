@@ -1250,23 +1250,31 @@ async def test_a_turn_whose_sessions_lease_record_is_damaged_under_it_fails_alon
     assert [entry["session_id"] for entry in logs if entry["event"] == "session_operation.lease_record_damaged"] == [str(first.session_id)]
 
 
-async def _a_started_turn(app, service, authority):
-    """A turn that has started under its session's lease, and that lease's context."""
+async def _a_started_turn(app, service, authority, *, another_server: ComposerAsyncOperationAuthority | None = None):
+    """A turn that has started under its session's lease, and that lease's context; claimed and started by ``another_server`` if given."""
     record = await _admit(app, service, authority, operation_id=str(uuid4()))
-    (claim,) = authority.claim_next(limit=1)
+    (claim,) = (another_server or authority).claim_next(limit=1)
     assert claim.operation_id == record.operation_id
     context = service.session_operation_authority.start_composer_async_operation(
         claim,
-        owner_instance_id=service.session_operation_owner_instance_id,
+        owner_instance_id=_ANOTHER_SERVER if another_server is not None else service.session_operation_owner_instance_id,
         lease_seconds=30,
         auth_provider_type=app.state.settings.auth_provider,
     )
     return record, context
 
 
-async def _a_started_turn_whose_lease_ran_out(app, service, engine, authority):
+_ANOTHER_SERVER = "another-server"
+
+
+async def _a_started_turn_whose_lease_ran_out(app, service, engine, authority, *, started_by_another_server: bool = False):
     """A turn that started under its session's lease in a process that has ended since: the lease ran out unreleased."""
-    record, _context = await _a_started_turn(app, service, authority)
+    another = (
+        ComposerAsyncOperationAuthority(engine, owner_instance_id=_ANOTHER_SERVER, claim_lease_seconds=30)
+        if started_by_another_server
+        else None
+    )
+    record, _context = await _a_started_turn(app, service, authority, another_server=another)
     with engine.begin() as connection:
         connection.execute(
             update(session_operation_fences_table)
@@ -1293,14 +1301,17 @@ def _damage_the_lease_row(engine: Engine, record, damage: str) -> None:
         )
 
 
-async def _damaged_started_turns_and_a_sound_one(tmp_path, damage: str, *, damaged_turns: int = 2):
+async def _damaged_started_turns_and_a_sound_one(tmp_path, damage: str, *, damaged_turns: int = 2, started_by_another_server: bool = False):
     """The damaged ones are the older. Two of them fill the reaper's whole scan."""
     app, service, engine, _composer = _file_app(tmp_path)
     authority = ComposerAsyncOperationAuthority(
         engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
     )
-    damaged = [await _a_started_turn_whose_lease_ran_out(app, service, engine, authority) for _ in range(damaged_turns)]
-    sound = await _a_started_turn_whose_lease_ran_out(app, service, engine, authority)
+    damaged = [
+        await _a_started_turn_whose_lease_ran_out(app, service, engine, authority, started_by_another_server=started_by_another_server)
+        for _ in range(damaged_turns)
+    ]
+    sound = await _a_started_turn_whose_lease_ran_out(app, service, engine, authority, started_by_another_server=started_by_another_server)
     for record in damaged:
         _damage_the_lease_row(engine, record, damage)
     return app, engine, authority, damaged, sound
@@ -1350,6 +1361,29 @@ async def test_the_reaper_leaves_a_turn_whose_sessions_lease_record_is_damaged_a
         assert _set_aside(logs) == _each_set_aside_once(damaged, "SessionOperationRecordDamagedError")
         watchdog = worker._process_recovery.watchdog
         assert watchdog.reasons == [] and watchdog.signals == []
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(_DAMAGED_LEASE_UNDER_A_STARTED_TURN))
+async def test_the_reaper_leaves_a_damaged_turn_that_another_server_started_and_settles_the_others(tmp_path, damage: str) -> None:
+    """None of this server's own settlements applies to such a turn. It is left where its session's lease is taken, and not in silence."""
+    app, engine, authority, damaged, sound = await _damaged_started_turns_and_a_sound_one(tmp_path, damage, started_by_another_server=True)
+    try:
+        assert {record.claim_owner_instance_id for record in (*damaged, sound)} == {None}
+        claimed_by = {
+            authority.get(session_id=record.session_id, operation_id=record.operation_id).claim_owner_instance_id
+            for record in (*damaged, sound)
+        }
+        assert claimed_by == {_ANOTHER_SERVER}
+        stored = [_stored_under(engine, record) for record in damaged]
+        worker = _worker(app, authority)
+        with capture_logs() as logs:
+            assert [await worker.reap_once() for _ in range(3)] == [0, 1, 0]
+        assert authority.get(session_id=sound.session_id, operation_id=sound.operation_id).status == "failed"
+        assert [_stored_under(engine, record) for record in damaged] == stored
+        assert _set_aside(logs) == _each_set_aside_once(damaged, "SessionOperationRecordDamagedError")
     finally:
         engine.dispose()
 
