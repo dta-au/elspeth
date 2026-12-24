@@ -722,6 +722,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   If one row was split into several that read the same file, and only some of
   them found it late, the run is right, but its replay ends with exit code 4
   and reports the difference.
+- `elspeth run --execute` names at its start the outputs that keep `elspeth resume` from continuing the run.
+- When the prompt guard blocks a request, the message says how to carry on. The blocked message
+  keeps its edit button.
 - With a prompt guard, a quote or line break in a chat message now counts as one character
   in later turns too. It counted as more there, which could stop every later message.
 - A run interrupted by the loss of its server continues when the next server
@@ -1212,6 +1215,28 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - If a run is cut after an output has planned a write and before the rows it
   refused are recorded, the resumed run records the hash of each reason instead
   of its text. This also holds when the output had not written anything yet.
+- A Web run that waits shows as "running", and its page does not say why. It
+  waits when a credential, a key or its stored files are missing, when its
+  user's account is inactive, or when a write to another system may or may not
+  have happened. The server log names the run. `run_recovery_deferred` gives the
+  `cause` of a run that the server tries again by itself.
+  `run_pipeline_recovery_required` names a run that stays until its user cancels
+  it; the reason is in the column `recovery_required_reason` of the table `runs`
+  in the session database. An inactive account can leave no log line, so check
+  the account as well.
+- A model call that is open when its run is stopped can be missing from the audit
+  record. The provider may still have processed and charged it.
+- If shared storage fails briefly while a run reads its input file, the run ends
+  as failed and must be started again. `snapshot_for_resume: true` does not
+  change this. With it, a CSV or JSON source, if it is the only source of the
+  run, reads and keeps its whole input (up to 64 MiB) before the first row is
+  processed. If a command line run fails or is interrupted after that,
+  `elspeth resume` can also process the rows that were still to come.
+- `elspeth resume` refuses a run that writes to a JSON array, a document, S3 or
+  Azure Blob Storage. `elspeth run` says so at its start, but not for a run that
+  it starts through `depends_on`. Web runs are not affected.
+- With a prompt guard, a pipeline that holds one text of about 10,000 characters
+  or more blocks the chat of its session. Keep long prompts in files.
 
 ### Dependencies
 

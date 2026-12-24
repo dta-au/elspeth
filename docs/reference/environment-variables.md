@@ -879,10 +879,12 @@ cannot arrive at review looking like a clean completion. The Composer call
 record carries no finish reason at all, so this protection does not extend to
 the Composer path.
 
-**Every call is recorded with request and response hashes.** Each audited
-call row carries a stable hash of the request payload and, on success, of the
-response payload, so a specific answer can be correlated back to the exact
-request that produced it. Composer calls hash the message history and the
+**Each finished call is recorded with request and response hashes.** A call is
+recorded when it ends. A call that is open when its run is stopped can be
+missing from the record, although the provider may have processed and charged
+it. Each audited call row carries a stable hash of the request payload and, on
+success, of the response payload, so a specific answer can be correlated back
+to the exact request that produced it. Composer calls hash the message history and the
 tool specification on the same basis.
 
 #### What ELSPETH does not detect
