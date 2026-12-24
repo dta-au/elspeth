@@ -719,9 +719,17 @@ class BlobServiceProtocol(Protocol):
         ...
 
     def run_output_write_admission(
-        self, run_id: UUID, *, session_operation_context: SessionOperationContext
+        self,
+        run_id: UUID,
+        *,
+        session_operation_context: SessionOperationContext,
+        until_answered: Callable[[Callable[[], None]], None],
     ) -> AbstractContextManager[None]:
-        """Bind every local output write to durable, pre-write capacity."""
+        """Bind every local output write to durable, pre-write capacity.
+
+        ``until_answered`` runs each of its store statements and decides how
+        long one that gets no answer is tried again.
+        """
         ...
 
     async def finalize_run_output_blobs(

@@ -3719,6 +3719,7 @@ class BlobServiceImpl:
         run_id: UUID,
         *,
         session_operation_context: SessionOperationContext,
+        until_answered: Callable[[Callable[[], None]], None],
     ) -> Iterator[None]:
         """Bind physical output writes to durable capacity under the run fence.
 
@@ -3726,6 +3727,10 @@ class BlobServiceImpl:
         implicit context propagation. Existing reservations survive process
         death; fresh-process recovery measures the retained target and staging
         files before allowing another byte.
+
+        ``until_answered`` is the run's own wait for a store that does not
+        answer. Each statement here sets a target's size and adds nothing to
+        it, so one whose reply was lost can be sent again.
         """
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_admission
         from elspeth.web.paths import allowed_sink_directories
@@ -3738,22 +3743,24 @@ class BlobServiceImpl:
             canonical = target.resolve(strict=False)
             if canonical != target or not any(canonical.is_relative_to(root) for root in roots):
                 raise AuditIntegrityError("output storage target escaped session custody")
-            self._session_operation_authority.mutate(
-                context,
-                lambda transaction: transaction.blobs.reserve_run_output_storage(
-                    run_id=run_id,
-                    target_path=str(canonical),
-                    size_bytes=size_bytes,
-                    max_storage_per_session=self._max_storage_per_session,
-                ),
+            until_answered(
+                lambda: self._session_operation_authority.mutate(
+                    context,
+                    lambda transaction: transaction.blobs.reserve_run_output_storage(
+                        run_id=run_id,
+                        target_path=str(canonical),
+                        size_bytes=size_bytes,
+                        max_storage_per_session=self._max_storage_per_session,
+                    ),
+                )
             )
 
         with local_file_storage_admission(roots, _admit):
-            self._reconcile_run_output_storage(run_id, context=context)
+            until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
             try:
                 yield
             finally:
-                self._reconcile_run_output_storage(run_id, context=context)
+                until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
 
     def _reconcile_run_output_storage(self, run_id: UUID, *, context: SessionOperationContext) -> None:
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_bytes

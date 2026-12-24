@@ -5454,7 +5454,11 @@ class ExecutionServiceImpl:
 
             session_operation_lease.guard_external_effect()
             output_admission = (
-                self._blob_service.run_output_write_admission(run_uuid, session_operation_context=session_operation_context)
+                self._blob_service.run_output_write_admission(
+                    run_uuid,
+                    session_operation_context=session_operation_context,
+                    until_answered=session_operation_lease.until_answered,
+                )
                 if self._blob_service is not None
                 else nullcontext()
             )
