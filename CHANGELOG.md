@@ -1332,6 +1332,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `examples/reset.sh` also clears the run folders of examples that have one folder for each variant (`runs_<variant>`).
 - The Key Vault example loads and runs from the repository root. Its settings named no schema and no rule for invalid
   rows.
+- A CSV sink in append mode finds the header of an existing file below blank lines, as the CSV source does. It took the
+  blank line for the header. A file that holds only blank lines gets a header.
 
 ### Known limits
 

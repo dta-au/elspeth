@@ -250,6 +250,38 @@ def test_append_widens_an_earlier_file_and_keeps_its_records(
 
 
 @pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE, _FIXED], ids=["observed", "flexible", "fixed"])
+@pytest.mark.parametrize(
+    ("blank", "header"),
+    [("\n", "id,name\n1,a\n"), ("\r\n\r\n", "id,name\r\n1,a\r\n"), ("\n\n", "")],
+    ids=["one_blank_line", "two_blank_lines", "blank_lines_only"],
+)
+def test_append_finds_the_header_below_blank_lines(tmp_path: Path, schema: dict[str, Any], blank: str, header: str) -> None:
+    """The CSV source reads such a file, so an output that appends to it reads its header the same way."""
+    path = tmp_path / "out.csv"
+    path.write_bytes((blank + header).encode())
+    file = _File(path, mode="append", schema=schema)
+    assert CSVSink(file.options).validate_output_target().valid
+
+    assert file.write({"id": "2", "name": "b"}) == []
+    # A file with a record keeps its text to the byte; blank lines alone are no record.
+    assert path.read_bytes().decode() == (f"{blank}{header}2,b\r\n" if header else "id,name\r\n2,b\r\n")
+
+    assert file.write(_fallback(id="3", other="x")) == []
+    text = path.read_bytes().decode()
+    assert text.startswith(blank) == bool(header)
+    rows = list(csv.DictReader(io.StringIO(text.lstrip("\r\n"), newline=""), strict=True))
+    earlier = [_full(id="1", name="a", other="")] if header else []
+    assert rows == [*earlier, _full(id="2", name="b", other=""), _full(id="3", other="x", **_WHY_TEXT)]
+
+
+def test_a_fixed_schema_refuses_another_header_below_a_blank_line(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    path.write_bytes(b"\nid,city\n1,a\n")
+
+    assert not CSVSink({"path": str(path), "schema": _FIXED, "mode": "append"}).validate_output_target().valid
+
+
+@pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE, _FIXED], ids=["observed", "flexible", "fixed"])
 def test_the_next_run_appends_direct_rows_to_a_widened_file(tmp_path: Path, schema: dict[str, Any]) -> None:
     path = tmp_path / "out.csv"
     first_run = _File(path, mode="append", schema=schema)

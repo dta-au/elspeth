@@ -122,6 +122,12 @@ def _unmapped_column_name(field: str, display_map: Mapping[str, str]) -> str:
     return f"{field}__fallback" if field in display_map.values() else field
 
 
+def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]:
+    """Return the first record that is not blank, as the CSV source finds its header; empty if the file has none."""
+    with target.open(encoding=encoding, newline="") as stream:
+        return next((record for record in csv.reader(stream, delimiter=delimiter) if record), [])
+
+
 def _widened_records(target: Path, *, encoding: str, delimiter: str, added: Sequence[str]) -> Iterator[str]:
     """Yield the file's text with ``added`` columns at the right: named in the header, empty in every record.
 
@@ -159,13 +165,14 @@ def _widened_records(target: Path, *, encoding: str, delimiter: str, added: Sequ
                 raise ValueError("Existing CSV output ends inside a quoted cell; it cannot get further columns")
             text = "".join(consumed)
             consumed.clear()
-            body = text.rstrip("\r\n") if record else ""
+            if not record:
+                yield text
+                continue
+            body = text.rstrip("\r\n")
             ending = text[len(body) :] or "\r\n"
             if header_width is None:
                 header_width = len(record)
-                yield body + (delimiter if record else "") + names.getvalue() + ending
-            elif not record:
-                yield text
+                yield body + delimiter + names.getvalue() + ending
             elif len(record) > header_width:
                 raise ValueError("Existing CSV output has a record with more cells than its header; it cannot get further columns")
             else:
@@ -297,7 +304,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ecfe4ba79fb12d59"
+    source_file_hash: str | None = "sha256:83d8ec2aa4915c0b"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -430,12 +437,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         if not self._path.exists():
             return OutputValidationResult.success()
 
-        # Read existing headers
-        with open(self._path, encoding=self._encoding, newline="") as f:
-            reader = csv.DictReader(f, delimiter=self._delimiter)
-            existing = list(reader.fieldnames or [])
+        existing = _header_in_file(self._path, encoding=self._encoding, delimiter=self._delimiter)
 
-        # Empty file = valid (will write headers on first write)
+        # File without a record = valid (will write headers on first write)
         if not existing:
             return OutputValidationResult.success()
 
@@ -589,7 +593,11 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             current_member_effect_ids=current_by_effect_id.keys(),
             target_snapshot_members=target_snapshot_members,
         )
-        baseline_nonempty = include_baseline and target.exists() and target.stat().st_size > 0
+        existing_headers: list[str] = []
+        if include_baseline and target.exists():
+            existing_headers = _header_in_file(target, encoding=self._encoding, delimiter=self._delimiter)
+        # A file that holds blank lines only has no record to keep: it gets a header, like an empty file.
+        baseline_nonempty = bool(existing_headers)
         if self._include_audit_context:
             rows = []
             for member in emitted_members:
@@ -627,8 +635,6 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             validation = self.validate_output_target()
             if not validation.valid:
                 raise ValueError(f"Existing CSV output is incompatible: {validation.error_message}")
-            with target.open(encoding=self._encoding, newline="") as stream:
-                existing_headers = list(csv.DictReader(stream, delimiter=self._delimiter).fieldnames or ())
             columns = self._append_columns(
                 existing_headers,
                 emitted_members=emitted_members,
