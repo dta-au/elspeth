@@ -620,6 +620,10 @@ jobs:
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
+      - name: Prepare the folder for test files
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+        run: python3 scripts/cicd/prepare_test_files.py "$RUNNER_TEMP/test-files"
+
       - name: Run tests with coverage
         if: matrix.coverage
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
@@ -642,6 +646,11 @@ jobs:
           # never readable. The JUnit report is the complete record.
           # Partition only after pytest's normal marker selection. Independent
           # jobs bound each worker's accumulated state and preserve every ID.
+          #
+          # --basetemp: a managed payload store refuses the container's own
+          # overlay layer. RUNNER_TEMP is a directory of the host, mounted into
+          # the container, and lies outside the checkout, so a test never finds
+          # the checkout's Git repository or pytest settings above its folder.
           uv run python -m pytest tests/ -p scripts.ci_test_shards \
             --ci-partition=ordinary \
             --ci-shard-count=8 --ci-shard-index=${{ matrix.shard }} \
@@ -651,7 +660,13 @@ jobs:
             --cov-fail-under=0 \
             -n "$PYTEST_WORKERS" \
             -q -rfE \
+            --basetemp="$RUNNER_TEMP/test-files/run" \
             --junitxml=pytest-junit.xml
+
+      - name: Remove the test files
+        if: always()
+        # The container writes as root, so the runner's own user cannot delete it.
+        run: rm -rf "$RUNNER_TEMP/test-files"
 
       - name: Upload JUnit report
         if: always()
@@ -768,6 +783,10 @@ jobs:
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
+      - name: Prepare the folder for test files
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+        run: python3 scripts/cicd/prepare_test_files.py "$RUNNER_TEMP/test-files"
+
       - name: Run timing-sensitive tests with coverage
         if: matrix.coverage
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
@@ -778,7 +797,12 @@ jobs:
             --ci-shard-report=shard-manifest.json \
             -m "not slow and not stress and not performance and not testcontainer and not live_provider and timing_sensitive" \
             --cov=src/elspeth --cov-report= --cov-fail-under=0 \
-            -n 0 -q -rfE --junitxml=pytest-junit.xml
+            -n 0 -q -rfE --basetemp="$RUNNER_TEMP/test-files/run" --junitxml=pytest-junit.xml
+
+      - name: Remove the test files
+        if: always()
+        # The container writes as root, so the runner's own user cannot delete it.
+        run: rm -rf "$RUNNER_TEMP/test-files"
 
       - name: Upload JUnit report
         if: always()
@@ -987,13 +1011,23 @@ jobs:
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
+      - name: Prepare the folder for test files
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+        run: python3 scripts/cicd/prepare_test_files.py "$RUNNER_TEMP/test-files"
+
       - name: Run integration tests
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           # Use the default markers and exclude the engine sweeps run by the Test shards.
           # Run without provider credentials.
           # Every nonzero pytest exit fails the job, including exit 5 (empty selection).
-          uv run python -m pytest tests/integration/ -n 2 -v -p scripts.ci_test_shards --ci-exclude-engine-long-run
+          # --basetemp: see the Test job.
+          uv run python -m pytest tests/integration/ -n 2 -v -p scripts.ci_test_shards --ci-exclude-engine-long-run \
+            --basetemp="$RUNNER_TEMP/test-files/run"
+
+      - name: Remove the test files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/test-files"
 
   # ===========================================================================
   # Stage 5b: Testcontainer proofs (real PostgreSQL contention via Docker)
@@ -1007,9 +1041,9 @@ jobs:
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     # Run PostgreSQL proofs even if static analysis fails. CI Success requires both.
     # The limit only ends a run that stands still: the full required serial
-    # suite must finish and report its result. Run 49926606301 took 64 minutes
-    # for 1,224 ids; 3,303 ids are estimated at 135 minutes.
-    timeout-minutes: 240
+    # suite must finish and report its result. Run 51581246158 took 235 minutes
+    # for 3,295 ids while the machine was busy with other tests.
+    timeout-minutes: 360
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-testcontainer
       UV_PYTHON: "3.14"
@@ -1052,6 +1086,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
+      - name: Prepare the folder for test files
+        run: python3 scripts/cicd/prepare_test_files.py "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files"
+
       - name: Run testcontainer suite
         # The whole tree, not tests/testcontainer/: four files under
         # tests/integration/web/ carry per-test testcontainer marks, and the
@@ -1070,7 +1107,7 @@ jobs:
             -v \
             -m testcontainer \
             -n 0 \
-            --basetemp="$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.pytest-tmp" \
+            --basetemp="$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files/run" \
             --junitxml=testcontainer-junit.xml
 
       - name: Upload testcontainer junit report
@@ -1083,11 +1120,12 @@ jobs:
 
   host-runner-unit:
     name: Host-runner unit (docker CLI, non-root filesystem)
-    # Two unit files need what a container job cannot give: a docker CLI
+    # Three unit files need what a container job cannot give: a docker CLI
     # (tests/unit/deployment/test_compose_bundle.py renders the compose bundle
     # with `docker compose config`) and a non-root uid (tests/unit/web/
-    # aws_ecs_acceptance/test_error_projection.py proves chmod-based
-    # unreadable/unwritable projections, which uid 0 ignores). In the `test`
+    # aws_ecs_acceptance/test_error_projection.py and tests/unit/engine/
+    # test_sink_effect_unreachable_target.py prove what a file mode that
+    # denies access leads to, and uid 0 ignores file modes). In the `test`
     # container job those ids skip with a reason; here the ELSPETH_CI_*_REQUIRED
     # variables turn the skips into failures, so the ids are proven on every
     # push rather than silently absent (elspeth-bc97e06221 B1, B3).
@@ -1145,6 +1183,7 @@ jobs:
           uv run pytest \
             tests/unit/deployment/test_compose_bundle.py \
             tests/unit/web/aws_ecs_acceptance/test_error_projection.py \
+            tests/unit/engine/test_sink_effect_unreachable_target.py \
             -v \
             -n 0
 

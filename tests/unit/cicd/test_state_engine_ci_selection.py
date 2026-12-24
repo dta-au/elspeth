@@ -272,8 +272,9 @@ def test_test_job_has_full_history_and_the_tools_its_ids_shell_out_to() -> None:
 def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push() -> None:
     """The ids that skip in the root container job are REQUIRED on a host runner.
 
-    test_compose_bundle.py needs a docker CLI and test_error_projection.py a
-    non-root uid; in the container `test` job both skip with a reason. This
+    test_compose_bundle.py needs a docker CLI, and test_error_projection.py
+    and test_sink_effect_unreachable_target.py a non-root uid; in the
+    container `test` job those ids skip with a reason. This
     job runs exactly those files on a host runner with the ELSPETH_CI_*_REQUIRED
     variables set, which turns the skips into failures, and ci-success
     requires it, so the ids are proven rather than silently absent
@@ -285,8 +286,6 @@ def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push()
     run = next(step for step in job["steps"] if "pytest" in str(step.get("run", "")))
     assert run["env"] == {"ELSPETH_CI_DOCKER_REQUIRED": "1", "ELSPETH_CI_NON_ROOT_REQUIRED": "1"}
     tokens = run["run"].replace("\\\n", " ").split()
-    assert "tests/unit/deployment/test_compose_bundle.py" in tokens
-    assert "tests/unit/web/aws_ecs_acceptance/test_error_projection.py" in tokens
     assert "-n" in tokens and tokens[tokens.index("-n") + 1] == "0"
     ci_success = _job("ci-success")
     assert "host-runner-unit" in ci_success["needs"]
@@ -294,7 +293,9 @@ def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push()
     for path, variable in (
         ("tests/unit/deployment/test_compose_bundle.py", "ELSPETH_CI_DOCKER_REQUIRED"),
         ("tests/unit/web/aws_ecs_acceptance/test_error_projection.py", "ELSPETH_CI_NON_ROOT_REQUIRED"),
+        ("tests/unit/engine/test_sink_effect_unreachable_target.py", "ELSPETH_CI_NON_ROOT_REQUIRED"),
     ):
+        assert path in tokens
         source = (REPO_ROOT / path).read_text(encoding="utf-8")
         assert variable in source and "pytest.fail(" in source and "pytest.skip(" in source, path
 

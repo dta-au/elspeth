@@ -230,7 +230,7 @@ def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
         ]
         if covered:
             expected.extend(["--cov=src/elspeth", "--cov-report=", "--cov-fail-under=0"])
-        expected.extend(["-n", "0", "-q", "-rfE", "--junitxml=pytest-junit.xml"])
+        expected.extend(["-n", "0", "-q", "-rfE", "--basetemp=$RUNNER_TEMP/test-files/run", "--junitxml=pytest-junit.xml"])
         assert shlex.split(step["run"].replace("\\\n", " ")) == expected
     junit = _step(job, "Upload JUnit report")
     assert junit["if"] == "always()"
@@ -386,7 +386,7 @@ def test_integration_lane_fails_closed_on_real_test_failures() -> None:
     for status in range(6):
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", f"{stub}\n{run}"],
-            env={**os.environ, "PYTEST_STATUS": str(status)},
+            env={**os.environ, "PYTEST_STATUS": str(status), "RUNNER_TEMP": "unused"},
             capture_output=True,
             text=True,
             check=False,
@@ -627,6 +627,79 @@ def test_pytest_container_jobs_raise_the_open_file_limit(job_name: str) -> None:
     job = _ci_workflow()["jobs"][job_name]
 
     assert "--ulimit nofile=65536:524288" in job["container"]["options"]
+
+
+_HOST_FOLDER = "$RUNNER_TEMP/test-files"
+_CHECKOUT_FOLDER = "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files"
+
+
+def _assert_test_files_folder(job: dict[str, Any], folder: str) -> None:
+    """The step before pytest prepares the folder, and pytest makes its own folder inside it."""
+    names = [index for index, step in enumerate(job["steps"]) if "pytest tests/" in step.get("run", "")]
+    assert len(names) == 1
+    before, step = job["steps"][names[0] - 1 : names[0] + 1]
+    args = _pytest_args(step["run"])
+    # Pytest deletes --basetemp and makes it anew, so the prepared folder is the one above it.
+    assert [arg for arg in args if arg.startswith("--basetemp")] == [f"--basetemp={folder}/run"]
+    assert before["run"] == f'python3 scripts/cicd/prepare_test_files.py "{folder}"'
+    assert "if" not in before and "continue-on-error" not in before
+
+
+def _assert_container_test_files(job: dict[str, Any]) -> None:
+    """A managed payload store refuses overlay storage, and pytest's default folder is on the container's own layer."""
+    # RUNNER_TEMP names the mounted folder inside the container. The runner.temp expression is the path on the host.
+    _assert_test_files_folder(job, _HOST_FOLDER)
+    # Root writes the folder, so only the container can delete it, also after a failure.
+    assert [step["if"] for step in job["steps"] if step.get("run") == f'rm -rf "{_HOST_FOLDER}"'] == ["always()"]
+
+
+# Container jobs whose tests open no managed payload store.
+_NO_MANAGED_STORE = {
+    "proof": "--ci-partition=proof",  # one scan of the source tree
+    "supply-chain-audit": "tests/e2e/external/test_blob_source.py",  # the Azurite blob tests
+}
+
+
+def test_every_job_prepares_the_folder_of_its_test_files() -> None:
+    jobs = {**_ci_workflow()["jobs"], **_workflow(PROOF_WORKFLOW)["jobs"]}
+    containers = {name: job for name, job in jobs.items() if "container" in job}
+    running = {name for name, job in containers.items() if any("-m pytest" in step.get("run", "") for step in job["steps"])}
+    assert running == {"test", "timing-sensitive", "integration", *_NO_MANAGED_STORE}
+    for name in running:
+        if name in _NO_MANAGED_STORE:
+            assert any(_NO_MANAGED_STORE[name] in step.get("run", "") for step in containers[name]["steps"]), name
+        else:
+            _assert_container_test_files(containers[name])
+    # The PostgreSQL job runs on the host and gives files to Docker by their path.
+    _assert_test_files_folder(jobs["testcontainer"], _CHECKOUT_FOLDER)
+    named = {name for name, job in jobs.items() if any("--basetemp" in step.get("run", "") for step in job.get("steps", []))}
+    assert named == {"test", "timing-sensitive", "integration", "testcontainer"}
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (' --basetemp="$RUNNER_TEMP/test-files/run"', ""),
+        ("$RUNNER_TEMP/test-files", "/tmp/test-files"),
+        ("$RUNNER_TEMP/test-files", "${{ runner.temp }}/test-files"),
+        ("/test-files/run", "/test-files"),
+        ("prepare_test_files.py", "other.py"),
+        ("rm -rf", "echo"),
+    ],
+    ids=["default folder", "container layer", "host path", "prepared folder itself", "not prepared", "not deleted"],
+)
+@pytest.mark.parametrize("job_name", ["test", "timing-sensitive", "integration"])
+def test_test_files_in_an_unfit_folder_or_left_behind_are_caught(job_name: str, before: str, after: str) -> None:
+    job = copy.deepcopy(_ci_workflow()["jobs"][job_name])
+    _assert_container_test_files(job)
+    changed = 0
+    for step in job["steps"]:
+        if before in step.get("run", ""):
+            step["run"] = step["run"].replace(before, after)
+            changed += 1
+    assert changed
+    with pytest.raises(AssertionError):
+        _assert_container_test_files(job)
 
 
 def test_test_job_reports_through_junit_not_verbose_log() -> None:
