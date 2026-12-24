@@ -2,9 +2,24 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+
+from elspeth.contracts import NodeState, NodeStateFailed, RoutingEvent, RoutingMode
+from elspeth.core.landscape.factory import RecorderFactory
+
+
+def _refusal_on_record(factory: RecorderFactory, states: list[NodeState], *, edge_id: str) -> list[RoutingEvent]:
+    """The refusing output's one state is closed with its own reason and the one route to the fallback, which is returned."""
+    (state,) = states
+    assert type(state) is NodeStateFailed and state.error_json is not None
+    error = json.loads(state.error_json)
+    assert (error["type"], error["exception"]) == ("SinkDiversion", "injected diversion")
+    events = factory.query.get_routing_events(state.state_id)
+    assert [(event.edge_id, event.mode) for event in events] == [(edge_id, RoutingMode.DIVERT)]
+    return events
 
 
 def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) -> None:
@@ -208,7 +223,7 @@ def test_primary_boundary_fails_open_nonmember_interrupted_before_reservation(tm
         db.close()
 
 
-def test_primary_boundary_preserves_diverted_member_with_open_anchor(tmp_path: Path) -> None:
+def test_primary_boundary_preserves_diverted_member_before_its_fallback_write(tmp_path: Path) -> None:
     from collections.abc import Callable
 
     from elspeth.contracts import NodeStateStatus, SinkEffectRole, TokenInfo
@@ -257,13 +272,15 @@ def test_primary_boundary_preserves_diverted_member_with_open_anchor(tmp_path: P
         with pytest.raises(SinkEffectInjectedFault):
             write(tokens[:1], interrupt_failsink)
         a_anchor = [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == primary_id]
-        assert len(a_anchor) == 1 and a_anchor[0].status is NodeStateStatus.OPEN
+        # The refusal is on record before the fallback writes the row.
+        a_route = _refusal_on_record(factory, a_anchor, edge_id=edge_id)
         assert factory.execution.sink_effects.get_members_for_tokens(
             run_id=run_id, sink_node_id=primary_id, role=SinkEffectRole.PRIMARY, token_ids=(tokens[0].token_id,)
         )
         with pytest.raises(SinkRequiredFieldsViolation, match="must_exist"):
             write(tokens)
         assert [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == primary_id] == a_anchor
+        assert _refusal_on_record(factory, a_anchor, edge_id=edge_id) == a_route
         assert factory.data_flow.get_token_outcome(tokens[0].token_id) is None
         b_anchor = [state for state in factory.query.get_node_states_for_token(tokens[1].token_id) if state.node_id == primary_id]
         assert len(b_anchor) == 1 and b_anchor[0].status is NodeStateStatus.FAILED
@@ -400,7 +417,8 @@ def test_failsink_boundary_preserves_published_interrupted_member(tmp_path: Path
         a_failsink_before = [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == failsink_id]
         a_primary_before = [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == primary_id]
         assert len(a_failsink_before) == 1 and a_failsink_before[0].status is NodeStateStatus.OPEN
-        assert len(a_primary_before) == 1 and a_primary_before[0].status is NodeStateStatus.OPEN
+        # The refusal is on record before the fallback writes the row.
+        a_route = _refusal_on_record(factory, a_primary_before, edge_id=edge_id)
         assert factory.data_flow.get_token_outcome(tokens[0].token_id) is None
         before_operations = factory.execution.get_operations_for_run(run_id)
 
@@ -423,6 +441,7 @@ def test_failsink_boundary_preserves_published_interrupted_member(tmp_path: Path
         assert [
             state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == primary_id
         ] == a_primary_before
+        assert _refusal_on_record(factory, a_primary_before, edge_id=edge_id) == a_route
         assert factory.data_flow.get_token_outcome(tokens[0].token_id) is None
         before_ids = {operation.operation_id for operation in before_operations}
         added = [operation for operation in factory.execution.get_operations_for_run(run_id) if operation.operation_id not in before_ids]
@@ -433,7 +452,8 @@ def test_failsink_boundary_preserves_published_interrupted_member(tmp_path: Path
         a_failsink_after = [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == failsink_id]
         a_primary_after = [state for state in factory.query.get_node_states_for_token(tokens[0].token_id) if state.node_id == primary_id]
         assert len(a_failsink_after) == 1 and a_failsink_after[0].status is NodeStateStatus.COMPLETED
-        assert len(a_primary_after) == 1 and a_primary_after[0].status is NodeStateStatus.FAILED
+        assert a_primary_after == a_primary_before
+        assert _refusal_on_record(factory, a_primary_after, edge_id=edge_id) == a_route
         a_outcome = factory.data_flow.get_token_outcome(tokens[0].token_id)
         assert a_outcome is not None and a_outcome.outcome is TerminalOutcome.TRANSIENT
         assert a_outcome.path is TerminalPath.SINK_FALLBACK_TO_FAILSINK
