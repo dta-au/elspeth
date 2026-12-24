@@ -6586,7 +6586,7 @@ _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "ee051ff50c4d7f6d1f54bb22d28b162d04d4730b2a4cb89ea4016e701a01d468",
-    "src/elspeth/web/sessions/composer_async_worker.py": "717833ec498ae0fb9879042b132250bdde76df4ab7cca3d3f986743e492ed2cc",
+    "src/elspeth/web/sessions/composer_async_worker.py": "f9df82606e0046c73cff90bb4f43c5b09df2c6bc430239f693a3043556182db9",
 }
 
 

@@ -1000,6 +1000,16 @@ class ComposerAsyncOperationAuthority:
                     exc_class=type(exc).__name__,
                 )
 
+    def set_aside(self, record: ComposerOperationRecord, damage: Exception) -> None:
+        """Leave one operation whose settlement met damaged stored state, as a scan leaves a row it cannot decode.
+
+        The damage is that operation's or its session's alone. It is reported
+        once, nothing stored is changed, and the scans pass the operation over
+        until it is time to look at it again. A statement that got no answer
+        is no damage and never comes here.
+        """
+        self._report_damaged([((str(record.session_id), record.operation_id), damage)])
+
     def list_expired_queued(self, *, limit: int) -> tuple[ComposerOperationRecord, ...]:
         _bounded(limit)
         damaged: _DamagedRows = []
@@ -1141,7 +1151,7 @@ class ComposerAsyncOperationAuthority:
             now = database_now(conn)
             if row is None or row.status != "running":
                 raise ComposerOperationFenceLost(session_id=session_id, operation_id=operation_id)
-            fence = conn.execute(select(fences).where(fences.c.session_id == str(session_id)).with_for_update()).one_or_none()
+            fence = _lease_row(conn, str(session_id), for_update=True)
             session = conn.execute(select(sessions_table.c.archived_at).where(sessions_table.c.id == str(session_id))).one_or_none()
             exact_old = (
                 fence is not None
@@ -1360,6 +1370,14 @@ def require_composer_operation_mutation_on_connection(conn: Connection, context:
         )
 
 
+def _lease_row(conn: Connection, session_id: str, *, for_update: bool = False) -> Row[Any] | None:
+    """The session's lease row, read as the lease's own statements read it: a damaged stored value is that record's typed damage."""
+    # The lease's module imports this one.
+    from elspeth.web.coordination.repository import read_lease_row
+
+    return read_lease_row(conn, session_id, for_update=for_update)
+
+
 def _proposal_composer_binding(
     conn: Connection,
     context: SessionOperationContext,
@@ -1385,7 +1403,7 @@ def _proposal_composer_binding(
         if running is not None:
             raise AuditIntegrityError("durable proposal binding has no job")
         return None
-    lease = conn.execute(select(fences).where(fences.c.session_id == fence.session_id).limit(1)).one_or_none()
+    lease = _lease_row(conn, fence.session_id)
     now = database_now(conn)
     if (
         row.status != "running"

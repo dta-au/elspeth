@@ -6,6 +6,7 @@ import asyncio
 import threading
 import time
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from uuid import UUID, uuid4
 
@@ -19,9 +20,13 @@ from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.progress import ComposerProgressRegistry
-from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
+from elspeth.web.coordination.composer_operation_authority import (
+    ComposerAsyncOperationAuthority,
+    derive_proposal_composer_binding_on_connection,
+)
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.database_clock import database_now
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.coordination.upkeep_engine import lease_upkeep_authority
 from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.process_watchdog_codec import RecoveryReason
@@ -29,7 +34,7 @@ from elspeth.web.required_work import RequiredWorkSource, required_failure_leave
 from elspeth.web.sessions import composer_async_worker as worker_module
 from elspeth.web.sessions.composer_async_worker import _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES, ComposerAsyncWorker
 from elspeth.web.sessions.composer_operations import ComposerOperationError, ComposerTurnDeadlineExpired, composer_operation_request_hash
-from elspeth.web.sessions.models import composer_async_operations_table
+from elspeth.web.sessions.models import composer_async_operations_table, session_operation_fences_table
 from elspeth.web.sessions.schemas import SendMessageRequest
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.sqlite_driver_errors import sqlite_driver_error
@@ -1201,7 +1206,6 @@ async def test_a_queued_turn_in_a_session_whose_lease_record_cannot_be_read_ends
 @pytest.mark.asyncio
 async def test_a_turn_whose_sessions_lease_record_is_damaged_under_it_fails_alone_and_the_worker_goes_on(tmp_path) -> None:
     """The damage comes after the turn's start: that turn fails as with any other error, and neither the worker nor the server ends."""
-    from elspeth.web.coordination.repository import SessionOperationRecordDamagedError
     from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
 
     app, service, engine, _composer = _file_app(tmp_path)
@@ -1244,6 +1248,279 @@ async def test_a_turn_whose_sessions_lease_record_is_damaged_under_it_fails_alon
         (str(first.session_id), SessionOperationRecordDamagedError.__name__)
     ]
     assert [entry["session_id"] for entry in logs if entry["event"] == "session_operation.lease_record_damaged"] == [str(first.session_id)]
+
+
+async def _a_started_turn(app, service, authority):
+    """A turn that has started under its session's lease, and that lease's context."""
+    record = await _admit(app, service, authority, operation_id=str(uuid4()))
+    (claim,) = authority.claim_next(limit=1)
+    assert claim.operation_id == record.operation_id
+    context = service.session_operation_authority.start_composer_async_operation(
+        claim,
+        owner_instance_id=service.session_operation_owner_instance_id,
+        lease_seconds=30,
+        auth_provider_type=app.state.settings.auth_provider,
+    )
+    return record, context
+
+
+async def _a_started_turn_whose_lease_ran_out(app, service, engine, authority):
+    """A turn that started under its session's lease in a process that has ended since: the lease ran out unreleased."""
+    record, _context = await _a_started_turn(app, service, authority)
+    with engine.begin() as connection:
+        connection.execute(
+            update(session_operation_fences_table)
+            .where(session_operation_fences_table.c.session_id == str(record.session_id))
+            .values(lease_expires_at=datetime.now(UTC) - timedelta(hours=1))
+        )
+    return record
+
+
+# What is stored in the lease row of one started turn's session. The reaper meets it when it takes that session's lease
+# to settle the turn.
+_DAMAGED_LEASE_UNDER_A_STARTED_TURN = {
+    "a deadline that is a number": "lease_expires_at = 5",
+    "a token that is no UTF-8": "lease_token = CAST(X'fd' AS TEXT)",
+    "an epoch that is a text": "operation_epoch = 'seven'",
+}
+
+
+def _damage_the_lease_row(engine: Engine, record, damage: str) -> None:
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            f"UPDATE session_operation_fences SET {_DAMAGED_LEASE_UNDER_A_STARTED_TURN[damage]} WHERE session_id = ?",
+            (str(record.session_id),),
+        )
+
+
+async def _damaged_started_turns_and_a_sound_one(tmp_path, damage: str, *, damaged_turns: int = 2):
+    """The damaged ones are the older. Two of them fill the reaper's whole scan."""
+    app, service, engine, _composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    damaged = [await _a_started_turn_whose_lease_ran_out(app, service, engine, authority) for _ in range(damaged_turns)]
+    sound = await _a_started_turn_whose_lease_ran_out(app, service, engine, authority)
+    for record in damaged:
+        _damage_the_lease_row(engine, record, damage)
+    return app, engine, authority, damaged, sound
+
+
+def _stored_under(engine: Engine, record) -> tuple[object, ...]:
+    """The turn's status and its session's lease row, each value by its storage class and bytes."""
+    lease = ("operation_id", "lease_token", "operation_kind", "owner_instance_id", "operation_epoch", "lease_expires_at", "released_at")
+    as_stored = ", ".join(f"typeof({column}), hex(CAST({column} AS BLOB))" for column in lease)
+    with engine.connect() as connection:
+        job = connection.exec_driver_sql(
+            "SELECT status, settled_at FROM composer_async_operations WHERE session_id = ? AND operation_id = ?",
+            (str(record.session_id), record.operation_id),
+        ).one()
+        row = connection.exec_driver_sql(
+            f"SELECT {as_stored} FROM session_operation_fences WHERE session_id = ?", (str(record.session_id),)
+        ).one()
+    return (*job, *row)
+
+
+def _set_aside(logs: list[dict[str, object]]) -> list[tuple[object, object, object, object]]:
+    return sorted(
+        (entry["log_level"], entry["session_id"], entry["operation_id"], entry["exc_class"])
+        for entry in logs
+        if entry["event"] == "composer_operation.stored_row_set_aside"
+    )
+
+
+def _each_set_aside_once(damaged: list, cause: str) -> list[tuple[object, object, object, object]]:
+    return sorted(("error", str(record.session_id), record.operation_id, cause) for record in damaged)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(_DAMAGED_LEASE_UNDER_A_STARTED_TURN))
+async def test_the_reaper_leaves_a_turn_whose_sessions_lease_record_is_damaged_and_settles_the_others(tmp_path, damage: str) -> None:
+    """The server calls the reaper once before it serves: one session's damage must not keep it from starting."""
+    app, engine, authority, damaged, sound = await _damaged_started_turns_and_a_sound_one(tmp_path, damage)
+    try:
+        stored = [_stored_under(engine, record) for record in damaged]
+        worker = _worker(app, authority)
+        with capture_logs() as logs:
+            # The two damaged turns fill the first scan; the sound one is reached by the next, and then nothing is left to do.
+            assert [await worker.reap_once() for _ in range(3)] == [0, 1, 0]
+        settled = authority.get(session_id=sound.session_id, operation_id=sound.operation_id)
+        assert settled is not None and settled.status == "failed"
+        assert [_stored_under(engine, record) for record in damaged] == stored
+        assert _set_aside(logs) == _each_set_aside_once(damaged, "SessionOperationRecordDamagedError")
+        watchdog = worker._process_recovery.watchdog
+        assert watchdog.reasons == [] and watchdog.signals == []
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_more_damaged_turns_than_one_scan_takes_do_not_keep_the_reaper_from_a_sound_one(tmp_path) -> None:
+    """Five damaged turns, all older, against a scan of two: each scan sets aside what it met, so the third reaches the sound turn."""
+    app, engine, authority, damaged, sound = await _damaged_started_turns_and_a_sound_one(
+        tmp_path, "an epoch that is a text", damaged_turns=5
+    )
+    try:
+        worker = _worker(app, authority)
+        assert worker._concurrency == 2
+        with capture_logs() as logs:
+            assert [await worker.reap_once() for _ in range(4)] == [0, 0, 1, 0]
+        assert authority.get(session_id=sound.session_id, operation_id=sound.operation_id).status == "failed"
+        assert _set_aside(logs) == _each_set_aside_once(damaged, "SessionOperationRecordDamagedError")
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(_DAMAGED_LEASE_UNDER_A_STARTED_TURN))
+async def test_the_poll_loop_goes_on_past_a_turn_whose_sessions_lease_record_is_damaged(tmp_path, damage: str) -> None:
+    """A later pass of the running server: the damaged turns are left, every other turn is settled or served, nothing asks for a stop."""
+    app, engine, authority, damaged, sound = await _damaged_started_turns_and_a_sound_one(tmp_path, damage)
+    service = app.state.session_service
+    worker = _worker(app, authority)
+    watchdog = worker._process_recovery.watchdog
+
+    def status(record) -> str:
+        return authority.get(session_id=record.session_id, operation_id=record.operation_id).status
+
+    with capture_logs() as logs:
+        worker.start()
+        try:
+            assert await _until(lambda: status(sound) == "failed" or worker._loop_task.done())
+            assert not worker._loop_task.done(), f"one damaged turn ended the poll loop: {worker._loop_task.exception()!r}"
+            new = await _admit(app, service, authority, operation_id=str(uuid4()))
+            assert await _until(lambda: status(new) == "completed" or worker._loop_task.done())
+            assert not worker._loop_task.done() and watchdog.reasons == [] and watchdog.signals == []
+            assert [status(record) for record in damaged] == ["running", "running"]
+        finally:
+            await _stop_poll_loop(worker, engine)
+    assert _set_aside(logs) == _each_set_aside_once(damaged, "SessionOperationRecordDamagedError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("met", ["damage", "a damaged lease record", "no answer"])
+@pytest.mark.parametrize("settlement", ["settle_unstarted", "settle_lost", "settle_own_lapsed", "settle_lost_inactive_session"])
+async def test_the_reaper_leaves_a_turn_whose_settlement_finds_damage_and_no_other(
+    tmp_path, monkeypatch, settlement: str, met: str
+) -> None:
+    """Each of the reaper's four settlements; the error is planted, because on SQLite no stored state reaches these lines.
+
+    Damage of the turn's own state, or of its session's lease record, is left
+    with its turn and the pass goes on. A statement that got no answer says
+    nothing about the turn: it ends the pass as before, and nothing is set
+    aside.
+    """
+    app, service, engine, _composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    try:
+        if settlement == "settle_unstarted":
+            damaged = await _admit(app, service, authority, operation_id=str(uuid4()), deadline_seconds=0.01)
+            sound = await _admit(app, service, authority, operation_id=str(uuid4()), deadline_seconds=0.01)
+            for _ in range(50):
+                _current, now = authority.get_with_database_now(session_id=sound.session_id, operation_id=sound.operation_id)
+                if now >= sound.deadline_at:
+                    break
+                await asyncio.sleep(0.05)
+        else:
+            damaged = await _a_started_turn_whose_lease_ran_out(app, service, engine, authority)
+            sound = await _a_started_turn_whose_lease_ran_out(app, service, engine, authority)
+        planted = {
+            "damage": AuditIntegrityError("planted: this turn's stored state is damaged"),
+            "a damaged lease record": SessionOperationRecordDamagedError(session_id=str(damaged.session_id), error_type="TypeError"),
+            "no answer": _transient_claim_error(),
+        }[met]
+        actual = {
+            "settle_unstarted": authority.settle_unstarted,
+            "settle_lost": authority.settle_lost,
+            "settle_own_lapsed": authority.settle_own_lapsed,
+            "settle_lost_inactive_session": authority.settle_lost_inactive_session,
+        }[settlement]
+
+        def settle(*given, operation_id, **named):
+            if operation_id == damaged.operation_id:
+                raise planted
+            return actual(*given, operation_id=operation_id, **named)
+
+        monkeypatch.setattr(authority, settlement, settle)
+        lease_authority = service.session_operation_authority
+        acquire = lease_authority.acquire
+
+        def refused_for_the_damaged_turn(**given):
+            # The way into the two settlements that follow a refused lease.
+            if given["session_id"] == damaged.session_id:
+                if settlement == "settle_own_lapsed":
+                    raise SessionOperationConflictError()
+                raise SessionOperationFenceLost(FenceLossReason.OWNER_INACTIVE)
+            return acquire(**given)
+
+        if settlement in ("settle_own_lapsed", "settle_lost_inactive_session"):
+            monkeypatch.setattr(lease_authority, "acquire", refused_for_the_damaged_turn)
+        worker = _worker(app, authority)
+
+        def status(record) -> str:
+            return authority.get(session_id=record.session_id, operation_id=record.operation_id).status
+
+        left_as = "queued" if settlement == "settle_unstarted" else "running"
+        with capture_logs() as logs:
+            if met != "no answer":
+                assert [await worker.reap_once() for _ in range(2)] == [1, 0]
+                assert (status(sound), status(damaged)) == ("failed", left_as)
+                assert _set_aside(logs) == _each_set_aside_once([damaged], type(planted).__name__)
+            else:
+                with pytest.raises((OperationalError, worker_module.ComposerReapCustodyUnknown)) as raised:
+                    await worker.reap_once()
+                assert planted in (raised.value, raised.value.__cause__)
+                assert status(damaged) == left_as
+                assert _set_aside(logs) == []
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(_DAMAGED_LEASE_UNDER_A_STARTED_TURN))
+async def test_a_recovery_settlement_reads_a_damaged_lease_record_as_that_records_damage(tmp_path, damage: str) -> None:
+    """The settlement's own read of the lease row, with no acquire before it: typed as the lease's own read types it."""
+    from elspeth.web.sessions.composer_operation_errors import worker_lost_error
+
+    app, service, engine, _composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    try:
+        record = await _a_started_turn_whose_lease_ran_out(app, service, engine, authority)
+        _damage_the_lease_row(engine, record, damage)
+        stored = _stored_under(engine, record)
+        with pytest.raises(SessionOperationRecordDamagedError) as raised:
+            authority.settle_own_lapsed(
+                session_id=record.session_id,
+                operation_id=record.operation_id,
+                owner_instance_id=service.session_operation_owner_instance_id,
+                failure=worker_lost_error(request_id=None),
+                release_lapsed_fence=True,
+            )
+        assert raised.value.session_id == str(record.session_id)
+        assert _stored_under(engine, record) == stored
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", sorted(_DAMAGED_LEASE_UNDER_A_STARTED_TURN))
+async def test_a_turns_proposal_binding_reads_a_damaged_lease_record_as_that_records_damage(tmp_path, damage: str) -> None:
+    app, service, engine, _composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    try:
+        record, context = await _a_started_turn(app, service, authority)
+        _damage_the_lease_row(engine, record, damage)
+        with engine.connect() as connection, pytest.raises(SessionOperationRecordDamagedError) as raised:
+            derive_proposal_composer_binding_on_connection(connection, context, user_message_id=None, actor="composer-web:user:alice")
+        assert raised.value.session_id == str(record.session_id)
+    finally:
+        engine.dispose()
 
 
 async def _poll_loop_reaping_one_lease(tmp_path, monkeypatch, *, fault: str, error: Exception | None = None):

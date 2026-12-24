@@ -463,6 +463,13 @@ _DAMAGED_RECORDS_REMEMBERED = 10_000
 _DAMAGED_RECORDS_LOCK = Lock()
 
 
+def read_lease_row(conn: Connection, session_id: str, *, for_update: bool = False) -> Row[Any] | None:
+    """One session's lease row for a reader outside the lease's own statements, through the same typed read."""
+    statement = select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
+    with _lease_row_read(conn, session_id):
+        return _lease_row_as_written(conn.execute(statement.with_for_update() if for_update else statement).one_or_none())
+
+
 def _report_damaged_record(session_id: str, error_type: str) -> None:
     """Say once in this process, for each session and cause, that the session's lease record cannot be read.
 
