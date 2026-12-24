@@ -614,6 +614,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   request to stop at a safe boundary. Removals
   are recorded in the audit as purge removals are. See
   [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
+- `elspeth --managed purge` and `elspeth --managed reconcile-payloads --delete`
+  also work in a container, whose image has no `/etc/machine-id`. The payload
+  folder must be on a mounted local ext4, XFS or Btrfs volume. If the kernel
+  does not show the process its own identity, the command stops before it
+  retires or reserves anything, so no run has to wait for it.
 
 ### Changed
 

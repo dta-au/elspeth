@@ -106,7 +106,6 @@ class _Child:
     descriptor: int
     pid: int
     start_ticks: int
-    machine_id: str
     boot_id: str
     pid_namespace: int
 
@@ -125,7 +124,6 @@ class _Child:
                 descriptor,
                 pid,
                 int(fields[19]),
-                Path("/etc/machine-id").read_text(encoding="ascii").strip(),
                 Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
                 (proc / "ns/pid").stat().st_ino,
             )
@@ -230,7 +228,6 @@ class LocalSupervisor:
                 epoch,
                 "linux-pidfd",
                 uuid4().hex,
-                machine_id=child.machine_id,
                 boot_id=child.boot_id,
                 pid_namespace=child.pid_namespace,
                 pid=child.pid,

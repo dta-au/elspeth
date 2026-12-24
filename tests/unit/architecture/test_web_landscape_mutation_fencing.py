@@ -30274,10 +30274,10 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     The executor groups by holder, acquires the observed terminal subject,
     binds the exact scoped fence, confirms on a fresh reader and releases on
     both the success and failure paths. The qualification step reads the
-    server's settings and can only refuse. The clean-up step releases pins
-    and staged reservations that reached their end and marks no run. The
-    alternative opener takes the holder lock before the namespace and cannot
-    mark a RUN without a token.
+    server's settings and this process's own identity and can only refuse.
+    The clean-up step releases pins and staged reservations that reached
+    their end and marks no run. The alternative opener takes the holder lock
+    before the namespace and cannot mark a RUN without a token.
     """
     required = {_PAYLOAD_EXECUTOR_PATH, _PAYLOAD_RETIREMENT_PATH, _RUN_COORDINATION_PATH}
     selected = [unit for unit in units if unit.path in required]
@@ -30285,7 +30285,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "6dab6e7fd041cfa902fe4188cf690a9f435ae469e51c2af0c8ffd9277bc16227"
+        "a34b544c01a361b1df1c0a6825f1c917ff36be94dab4fb2e68a85e6b5e6c33ec"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):

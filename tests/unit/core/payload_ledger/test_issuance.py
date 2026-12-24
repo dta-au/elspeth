@@ -268,7 +268,6 @@ def _holder(db: LandscapeDB, binding: PayloadBinding) -> PayloadAuthority:
 
 def _local_identity(*, start_ticks: int = 895, pid_namespace: int = 402692) -> str:
     return effects.local_executor_id(
-        machine_id="a" * 32,
         boot_id="b" * 32,
         pid_namespace=pid_namespace,
         pid=3333,
@@ -282,7 +281,6 @@ def _death(epoch: issuance.PurgeEpoch, *, start_ticks: int = 895, pid_namespace:
         epoch,
         "host-verifier",
         "exit",
-        machine_id="a" * 32,
         boot_id="b" * 32,
         pid_namespace=pid_namespace,
         pid=3333,
@@ -567,7 +565,7 @@ class IssuanceCases:
                 assert stored.encode() == json.dumps(expected, sort_keys=True).encode()
                 proof_record = json.loads(stored)
                 assert (proof_record["issuance_id"], proof_record["executor_id"]) == ("lost", _local_identity())
-                assert {"machine_id", "boot_id", "pid", "start_ticks", "pid_namespace", "nonce"}.isdisjoint(proof_record)
+                assert {"boot_id", "pid", "start_ticks", "pid_namespace", "nonce"}.isdisjoint(proof_record)
                 assert (proof_record["exit_receipt_id"], proof_record["drain_receipt_id"]) == ("exit", "drain")
             joined = owner.join()
             with scope.transaction() as conn:

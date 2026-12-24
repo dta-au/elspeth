@@ -7,6 +7,7 @@ import json
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -198,6 +199,32 @@ def _assert_previews(case: PublicPurgeDeployment, tmp_path: Path, other: Path) -
         assert f"Dry run. {count} eligible associations" in result.output
         assert tree_listing(tmp_path) == tree
         assert snapshot() == rows
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["no host files", "no process identity"])
+def test_purge_needs_no_host_file_and_is_refused_before_any_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known: bool) -> None:
+    """An image without /etc/machine-id can purge. A process that cannot be identified changes nothing, so no run waits for it."""
+    read = Path.read_text
+
+    def without(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path.is_relative_to("/etc") or (not known and path == Path("/proc/sys/kernel/random/boot_id")):
+            raise FileNotFoundError(path)
+        return read(path, *args, **kwargs)
+
+    with enrolled_deployment(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path) as case:
+        case.published_run("expired", b"old", grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=90)
+        before = _database_rows(case.db)
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, "read_text", without)
+            result = runner.invoke(app, ["--managed", "purge", "--settings", str(case.settings), "--yes"], env=case.env)
+        if known:
+            assert result.exit_code == 0 and "Physical removals 1" in result.output, (result.output, result.exception)
+            assert not case.store.exists(hashlib.sha256(b"old").hexdigest())
+        else:
+            assert result.exit_code == 1 and "Cannot establish local payload executor identity" in result.output, result.output
+            # Only the short preference that a purge takes before its window is recorded.
+            assert {**_database_rows(case.db), "payload_purge_intents": []} == before
+            assert case.store.retrieve(hashlib.sha256(b"old").hexdigest()) == b"old"
 
 
 def test_managed_purge_sqlite(tmp_path: Path) -> None:

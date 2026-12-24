@@ -111,6 +111,8 @@ class PurgeQualification:
         local = effects.LocalQualification(scope=scope, mount=self.mount)
         with effects._root(scope.binding) as fd:
             effects._require_local(scope, fd, local)
+        # The executor is registered only after work was frozen, and a run waits for frozen content.
+        effects._current_local_executor(uuid4().hex)
         return local
 
 

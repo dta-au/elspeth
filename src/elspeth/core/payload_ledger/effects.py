@@ -576,14 +576,14 @@ def _require_local(scope: ArbitrationScope, root_fd: int, local: LocalQualificat
         raise PayloadBindingError("Expected explicit local qualification for this exact mount and scope")
 
 
-def local_executor_id(*, machine_id: str, boot_id: str, pid_namespace: int, pid: int, start_ticks: int, nonce: str) -> str:
+def local_executor_id(*, boot_id: str, pid_namespace: int, pid: int, start_ticks: int, nonce: str) -> str:
     """Bind a unique local issuer to its process incarnation without storing host IDs.
 
+    The kernel draws the boot ID at random at every start, so it names both the host and the boot.
     This matching key provides no process-exit or request-drain evidence.
     """
-    for identity in (machine_id, nonce):
-        if type(identity) is not str or re.fullmatch(r"[0-9a-f]{32}", identity) is None or identity == "0" * 32:
-            raise PayloadLedgerError("Invalid local payload executor identity")
+    if type(nonce) is not str or re.fullmatch(r"[0-9a-f]{32}", nonce) is None or nonce == "0" * 32:
+        raise PayloadLedgerError("Invalid local payload executor identity")
     if type(boot_id) is not str or len(boot_id) not in (32, 36):
         raise PayloadLedgerError("Invalid local payload executor boot identity")
     try:
@@ -595,14 +595,16 @@ def local_executor_id(*, machine_id: str, boot_id: str, pid_namespace: int, pid:
     for value in (pid_namespace, pid, start_ticks):
         if type(value) is not int or not 1 <= value < 2**64:
             raise PayloadLedgerError("Invalid local payload executor process identity")
-    key = f"payload-executor/{machine_id}/{boot.hex}/{pid_namespace}/{pid}/{start_ticks}/{nonce}"
+    key = f"payload-executor/{boot.hex}/{pid_namespace}/{pid}/{start_ticks}/{nonce}"
     return f"local-{nonce}-{hashlib.sha256(key.encode('ascii')).hexdigest()}"
 
 
-def _host_identity() -> tuple[str, str, int]:
-    """This host, its boot and the process namespace in which its process numbers count."""
+def _host_identity() -> tuple[str, int]:
+    """This boot of this host and the process namespace in which its process numbers count.
+
+    Only the kernel is asked. A container image has no file that identifies a host.
+    """
     return (
-        Path("/etc/machine-id").read_text(encoding="ascii").strip(),
         Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
         Path("/proc/self/ns/pid").stat().st_ino,
     )
@@ -618,10 +620,8 @@ def _current_local_executor(nonce: str) -> str:
         pid = os.getpid()
         if not separator or identity.partition(b" (")[0] != str(pid).encode("ascii") or len(fields) < 20:
             raise PayloadLedgerError("Missing local payload process identity")
-        machine_id, boot_id, pid_namespace = _host_identity()
-        return local_executor_id(
-            machine_id=machine_id, boot_id=boot_id, pid_namespace=pid_namespace, pid=pid, start_ticks=int(fields[19]), nonce=nonce
-        )
+        boot_id, pid_namespace = _host_identity()
+        return local_executor_id(boot_id=boot_id, pid_namespace=pid_namespace, pid=pid, start_ticks=int(fields[19]), nonce=nonce)
     except (OSError, ValueError):
         raise PayloadLedgerError("Cannot establish local payload executor identity") from None
 
@@ -635,7 +635,7 @@ def local_executor_lives(executor_id: str) -> bool:
     if recorded is None:
         return False
     try:
-        machine_id, boot_id, pid_namespace = _host_identity()
+        boot_id, pid_namespace = _host_identity()
         processes = [int(name) for name in os.listdir("/proc") if name.isdecimal()]
     except OSError:
         return False
@@ -649,7 +649,6 @@ def local_executor_lives(executor_id: str) -> bool:
         if len(fields) < 20 or fields[0] in (b"Z", b"X") or int(fields[19]) < 1:
             continue
         if executor_id == local_executor_id(
-            machine_id=machine_id,
             boot_id=boot_id,
             pid_namespace=pid_namespace,
             pid=pid,
