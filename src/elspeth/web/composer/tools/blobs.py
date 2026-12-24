@@ -34,7 +34,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import Engine, func, select, true
+from sqlalchemy import Connection, Engine, func, select, true
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobCreator, BlobStatus, names_same_blob
 from elspeth.contracts.blobs_inline import (
@@ -76,6 +76,7 @@ from elspeth.web.blobs.service import (
     sanitize_filename,
 )
 from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT
+from elspeth.web.composer._state_json import project_composition_json_object
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
@@ -369,7 +370,7 @@ def _encode_blob_metadata_response(value: _BlobMetadataResponse) -> JsonValue:
 
 
 def _encode_blob_content_response(value: _BlobContentResponse) -> JsonValue:
-    payload: dict[str, JsonValue] = {
+    payload: BlobContentPayload = {
         "blob_id": value.blob_id,
         "filename": value.filename,
         "mime_type": value.mime_type,
@@ -386,7 +387,7 @@ def _encode_blob_content_response(value: _BlobContentResponse) -> JsonValue:
     }
     if value.read_attachment_suggestion is not None:
         payload["read_attachment_suggestion"] = value.read_attachment_suggestion
-    return payload
+    return project_composition_json_object(payload, "blob content")
 
 
 def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> JsonValue:
@@ -1831,7 +1832,7 @@ class _PreparedBlobCreate:
     content_bytes: bytes = field(repr=False)
     content_hash: str
     storage_path: Path
-    description: Any | None
+    description: str | None
     creation_modality: CreationModality
     created_from_message_id: str | None
     creating_model_identifier: str | None
@@ -2017,7 +2018,7 @@ def _blob_storage_path(data_dir: str, session_id: str, blob_id: str, filename: s
 
 
 def _check_blob_quota(
-    conn: Any,
+    conn: Connection,
     session_id: str,
     additional_bytes: int,
     *,
@@ -2033,7 +2034,7 @@ def _check_blob_quota(
         _lock_session_for_blob_quota(conn, session_id)
     current_total = conn.execute(
         select(func.coalesce(func.sum(blobs_table.c.size_bytes), 0)).where(blobs_table.c.session_id == session_id)
-    ).scalar()
+    ).scalar_one()
     current_total = int(current_total)
     resolved_quota = _resolve_blob_quota_bytes(quota_bytes)
     if current_total + additional_bytes > resolved_quota:

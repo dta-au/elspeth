@@ -90,6 +90,7 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
+    AuthoredReviewRow,
     EarlierReleasePlannerContractError,
     PromptInterpretationRefPart,
     PromptTextPart,
@@ -201,14 +202,6 @@ class _ExemplarSource(TypedDict, total=False):
     on_validation_failure: Required[str]
     inline_blob: dict[str, str]
     blob_id: str
-
-
-class _ExemplarReviewRow(TypedDict):
-    """The part of a review row that the planner writes; the server fills in the rest."""
-
-    kind: str
-    user_term: str
-    draft: str
 
 
 class _ExemplarNode(TypedDict, total=False):
@@ -2393,7 +2386,7 @@ def fork_coalesce_exemplar_args(
         question: str,
         *,
         prompt_template_parts: list[PromptTextPart | PromptInterpretationRefPart] | None = None,
-        interpretation_requirements: list[_ExemplarReviewRow] | None = None,
+        interpretation_requirements: list[AuthoredReviewRow] | None = None,
     ) -> _ExemplarNode:
         options: dict[str, Any] = {
             "profile": profile_alias,

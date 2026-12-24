@@ -285,6 +285,15 @@ class InterpretationRequirement(TypedDict):
     display_title: NotRequired[str]
 
 
+class AuthoredReviewRow(TypedDict):
+    """The part of a review row that its author writes; the server fills in the rest."""
+
+    kind: str
+    user_term: str
+    draft: str | None
+    display_title: NotRequired[str]
+
+
 ResolvedReviewEvidenceField = Literal[
     "accepted_artifact_hash",
     "resolved_prompt_template_hash",

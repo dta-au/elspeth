@@ -40,6 +40,7 @@ from elspeth.contracts.composer_effect_receipts import (
     ToolEffectBinding,
 )
 from elspeth.contracts.composer_llm_audit import (
+    AdmittedThinkingArtifact,
     ComposerContextBudgetRecord,
     ComposerLLMCall,
     ComposerLLMCallStatus,
@@ -2243,7 +2244,7 @@ def _replayability_refusal(calls: tuple[_ParsedToolCall, ...], *, has_native_thi
 
 
 def _assistant_tool_calls_message(
-    message: AssistantMessage, calls: tuple[_ParsedToolCall, ...], *, thinking_blocks: object = None
+    message: AssistantMessage, calls: tuple[_ParsedToolCall, ...], *, thinking_blocks: AdmittedThinkingArtifact = None
 ) -> AssistantMessage:
     from elspeth.web.composer.provider_thinking import attach_provider_thinking
 
@@ -2938,8 +2939,8 @@ def _validate_terminal_payload(payload: dict[str, Any]) -> _PlannerFeedbackWire 
         return _canonical_schema_feedback(violations, violations_withheld=violations_withheld)
 
 
-def _project_planner_plugin_contract(data: object) -> tuple[PlannerPluginContract | None, bool]:
-    """Parse unowned schema data into one owned planner contract outcome."""
+def _project_planner_plugin_contract(data: PluginSchemaInfo) -> tuple[PlannerPluginContract | None, bool]:
+    """Project one catalog schema into one planner contract outcome."""
     if type(data) is not PluginSchemaInfo:
         return None, False
     try:
@@ -3003,13 +3004,13 @@ def _feedback_content_parts(feedback: _PlannerFeedbackWire) -> tuple[PromptGuard
     )
 
 
-async def _await_custody_settlement(awaitable: Awaitable[Any]) -> Any:
+async def _await_custody_settlement[T](awaitable: Awaitable[T]) -> T:
     """Finish idempotent custody after cancellation, then preserve cancellation."""
 
-    async def settle() -> Any:
+    async def settle() -> T:
         return await awaitable
 
-    task: asyncio.Task[Any] = asyncio.create_task(settle())
+    task: asyncio.Task[T] = asyncio.create_task(settle())
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError as cancellation:
@@ -3064,6 +3065,12 @@ def _attach_planner_evidence(
     exc_with_evidence.planner_attempts = recorder.planner_attempts[planner_attempt_start:]
 
 
+class _PlannerSyncRunner(Protocol):
+    """Run one synchronous planner step off the loop, inside the planner's deadline."""
+
+    async def __call__[**P, T](self, func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T: ...
+
+
 async def _build_valid_pipeline_plan(
     *,
     pipeline: ReceivedToolArguments,
@@ -3079,7 +3086,7 @@ async def _build_valid_pipeline_plan(
     candidate_evidence_id: str,
     custody_config: PlannerCustodyConfig,
     originating_message: PlannerOriginatingMessage,
-    run_sync: Callable[..., Awaitable[Any]],
+    run_sync: _PlannerSyncRunner,
     model_identifier: str,
     model_version: str,
     provider: str,
@@ -3756,12 +3763,12 @@ async def _plan_pipeline_inner(
     if request_deadline is not None:
         deadline = min(deadline, request_deadline)
 
-    async def run_planner_sync(func: Callable[..., Any], *args: Any) -> Any:
+    async def run_planner_sync[**P, T](func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         remaining = deadline - _planner_deadline_time()
         if remaining <= 0:
             raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT)
         try:
-            return await asyncio.wait_for(run_sync_in_worker(func, *args), timeout=remaining)
+            return await asyncio.wait_for(run_sync_in_worker(func, *args, **kwargs), timeout=remaining)
         except TimeoutError as exc:
             raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT) from exc
 
@@ -4772,7 +4779,7 @@ async def _plan_pipeline_inner(
         parsed_calls: tuple[_ParsedToolCall, ...],
         terminal_call: _ParsedToolCall,
         feedback: _PlannerFeedbackWire | ArgumentErrorResponse,
-        thinking_blocks: object,
+        thinking_blocks: AdmittedThinkingArtifact,
     ) -> None:
         # A rejected terminal proposal was evaluated and its safe result is
         # known, so retain the exact provider-authored tool call together with
@@ -5521,15 +5528,12 @@ async def _plan_pipeline_inner(
             async def execute_discovery(call_to_execute: _ParsedToolCall = call) -> _AuditedDiscoveryResult:
                 if call_to_execute.wire_error is not None:
                     raise call_to_execute.wire_error
-                result = cast(
-                    ToolResult,
-                    await run_planner_sync(
-                        partial(execute_discovery_tool_with_context, admission=capture),
-                        call_to_execute.name,
-                        call_to_execute.arguments,
-                        current_state,
-                        discovery_context,
-                    ),
+                result = await run_planner_sync(
+                    partial(execute_discovery_tool_with_context, admission=capture),
+                    call_to_execute.name,
+                    call_to_execute.arguments,
+                    current_state,
+                    discovery_context,
                 )
                 if result.updated_state != current_state:
                     raise AuditIntegrityError("read-only planner discovery changed composition state")
@@ -5563,8 +5567,7 @@ async def _plan_pipeline_inner(
                     raise
                 retry = _rejected_argument_retry_hash(call) if call.wire_error is not None else dispatch.retry_hash
                 return call, rejection, retry, None
-            carrier = cast(_AuditedDiscoveryResult, audited.result)
-            return call, carrier.admitted, dispatch.retry_hash, capture.admitted_arguments
+            return call, audited.result.admitted, dispatch.retry_hash, capture.admitted_arguments
 
         discovery_tasks = [asyncio.create_task(execute_one_discovery(call)) for call in calls]
         try:

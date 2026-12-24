@@ -50,7 +50,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeIs, assert_never
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeIs, assert_never
 from uuid import UUID
 
 import rfc8785
@@ -84,7 +84,9 @@ from elspeth.web.composer.withheld_replies import WithheldReply, WithheldReplyOr
 from elspeth.web.credential_guard import CredentialMaterialRefused
 
 if TYPE_CHECKING:
+    from elspeth.web.composer.discovery_response import AdmittedDiscoveryPayload
     from elspeth.web.composer.provider_quota import ProviderCallCustody
+    from elspeth.web.composer.tools._common import ToolResultPayload
 
 
 __all__ = [
@@ -1200,8 +1202,14 @@ def finish_plugin_crash(
 # ---------------------------------------------------------------------------
 
 
+class AuditedDispatchResult(Protocol):
+    """What a dispatched handler returns: a result that states its own audit payload."""
+
+    def to_dict(self) -> ToolResultPayload | AdmittedDiscoveryPayload: ...
+
+
 @dataclass(frozen=True, slots=True)
-class DispatchOutcome:
+class DispatchOutcome[ResultT: AuditedDispatchResult]:
     """Outcome of a completed dispatch, including a domain refusal.
 
     The helper :func:`dispatch_with_audit` returns this when
@@ -1213,12 +1221,11 @@ class DispatchOutcome:
     the caller catches those in narrowed except blocks (just like
     today, but the audit record is already written).
 
-    ``result`` is intentionally typed ``Any`` because the helper is
-    generic over tool-handler return types; the caller knows the
-    concrete shape (a ``ToolResult`` for ``execute_tool``).
+    ``result`` has the type ``do_dispatch`` returns (a ``ToolResult`` for
+    ``execute_tool``), so the caller reads it without a cast.
     """
 
-    result: Any
+    result: ResultT
     version_after: int
 
 
@@ -1227,14 +1234,14 @@ class DispatchOutcome:
 CREDENTIAL_REFUSAL_ERROR_MESSAGE: Final[str] = "credential_material_rejected"
 
 
-async def dispatch_with_audit(
+async def dispatch_with_audit[ResultT: AuditedDispatchResult](
     *,
     recorder: ComposerToolRecorder,
     audit: DispatchAudit,
-    do_dispatch: Callable[[], Awaitable[Any]],
-    version_after_provider: Callable[[Any], int],
+    do_dispatch: Callable[[], Awaitable[ResultT]],
+    version_after_provider: Callable[[ResultT], int],
     arg_error_payload_factory: Callable[[ToolArgumentError], Mapping[str, Any]],
-) -> DispatchOutcome:
+) -> DispatchOutcome[ResultT]:
     """Run a tool dispatch under the audit envelope.
 
     Structural guarantee: this helper performs **exactly one**
@@ -1345,7 +1352,7 @@ async def dispatch_with_audit(
     # If neither branch has a disposition on finally entry, recover the
     # propagating exception via ``sys.exc_info``.
     status: ComposerToolStatus | None = None
-    completed: DispatchOutcome | None = None
+    completed: DispatchOutcome[ResultT] | None = None
     arg_error_exc: ToolArgumentError | None = None
     arg_error_payload: Mapping[str, Any] | None = None
     credential_refusal: CredentialMaterialRefused | None = None
@@ -1455,7 +1462,7 @@ async def dispatch_with_audit(
             recorder.record(finish_plugin_crash(audit, exc=crash_exc))
 
 
-def _result_to_audit_payload(result: Any) -> Mapping[str, Any]:
+def _result_to_audit_payload(result: AuditedDispatchResult) -> Mapping[str, Any]:
     """Coerce a handler result into the canonicalizable audit payload.
 
     The compose-loop's tool handler returns a ``ToolResult`` dataclass

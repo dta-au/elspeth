@@ -570,10 +570,10 @@ class ComposerPreflight:
                 return await run_sync_in_worker(cast(Callable[..., ValidationResult], preflight), *args)
             unbracketed = cast(Callable[..., ValidationResult], preflight)
 
-            def bracketed(*call_args: object) -> ValidationResult:
+            def bracketed() -> ValidationResult:
                 before = self._read_preflight_evidence(state, blob_operation_context, user_id, session_id)
                 observed = BlobReadLog()
-                result = unbracketed(*call_args, blob_reads=observed)
+                result = unbracketed(*args, blob_reads=observed)
                 bracketing.append(
                     _judge_bracket(
                         before,
@@ -585,7 +585,7 @@ class ComposerPreflight:
                 )
                 return result
 
-            return await run_sync_in_worker(bracketed, *args)
+            return await run_sync_in_worker(bracketed)
 
         # The deadline belongs to this awaiter. The coordinator retains its
         # worker after a timeout so another caller joins the same work.

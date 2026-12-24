@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
 from pydantic import JsonValue, ValidationError
 
-from elspeth.contracts.composer_llm_audit import ReasoningWithhold
+from elspeth.contracts.composer_llm_audit import AdmittedThinkingArtifact, ReasoningWithhold
 from elspeth.contracts.credential_material import (
     CREDENTIAL_REFUSAL_DETAIL as CREDENTIAL_REFUSAL_DETAIL,
 )
@@ -165,7 +165,7 @@ class ReasoningScrubOutcome:
 
     reasoning_content: str | None
     reasoning_details: Any | None
-    thinking_blocks: Any | None
+    thinking_blocks: AdmittedThinkingArtifact
     withholds: tuple[ReasoningWithhold, ...]
 
     def apply(self, metadata: _AdmittedLLMProviderMetadata) -> _AdmittedLLMProviderMetadata:
@@ -196,7 +196,7 @@ def require_no_credential_material_in_llm_metadata(
     tool_calls: Sequence[tuple[str, str]],
     reasoning_content: str | None,
     reasoning_details: Any | None,
-    thinking_blocks: Any | None,
+    thinking_blocks: AdmittedThinkingArtifact,
     model_returned: str | None,
     provider_request_id: str | None,
     finish_reason: str | None,

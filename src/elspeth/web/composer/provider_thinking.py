@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import cast
 
+from elspeth.contracts.composer_llm_audit import AdmittedThinkingArtifact
 from elspeth.contracts.composer_messages import AssistantMessage, ProviderThinking
 from elspeth.contracts.prompt_guard import (
     PromptGuardContentPart,
@@ -59,7 +60,7 @@ def native_thinking_blocks(value: object) -> list[dict[str, str]]:
     return blocks
 
 
-def attach_provider_thinking(message: AssistantMessage, value: object) -> AssistantMessage:
+def attach_provider_thinking(message: AssistantMessage, value: AdmittedThinkingArtifact) -> AssistantMessage:
     """Attach exact blocks and owned untrusted inspection evidence to a tool turn."""
     if value is None:
         return message

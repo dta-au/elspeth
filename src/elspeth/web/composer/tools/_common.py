@@ -122,6 +122,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
+    AuthoredReviewRow,
     InterpretationRequirement,
     UnknownInterpretationRequirementError,
     composer_pipeline_decision_user_term_error,
@@ -360,7 +361,7 @@ def _trusted_requirement_id_for_kind(
 def _options_with_pending_requirement(
     options: Mapping[str, Any],
     *,
-    requirement: Mapping[str, Any],
+    requirement: InterpretationRequirement,
     replace_kind: InterpretationKind | None = None,
     current_field_value: str | None = None,
     existing_options: Mapping[str, Any] | None = None,
@@ -389,9 +390,9 @@ def _options_with_pending_requirement(
             stored_requirements = None if existing_options is None else parse_interpretation_requirements(existing_options)
             stored_position = [stored["id"] for stored in stored_requirements or ()].index(trusted_id)
 
-    requirements: list[Any] = list(requirements_value or ())
+    requirements: list[object] = list(requirements_value or ())
     if replace_kind is not None:
-        next_requirements: list[Any] = []
+        next_requirements: list[object] = []
         replaced = False
         for existing in requirements:
             if not isinstance(existing, Mapping) or existing.get("kind", InterpretationKind.VAGUE_TERM.value) != replace_kind.value:
@@ -3011,7 +3012,7 @@ def _normalize_echoed_interpretation_requirements(
         shells_by_echo_hash[stable_hash(project_planner_context_interpretation_requirement(stored))] = shell
     if not shells_by_echo_hash:
         return options, False
-    normalized_rows: list[Any] = []
+    normalized_rows: list[object] = []
     normalized_any = False
     for supplied in supplied_rows:
         if isinstance(supplied, Mapping):
@@ -4172,27 +4173,26 @@ def _serialize_authoring_options(options: Mapping[str, Any]) -> CompositionJsonO
     row gives the model nothing to act on. A step without parts keeps the row.
     Stored state is never built from this projection.
     """
-    serialized = project_composition_json_object(serialize_authoring_review_options(options), "authoring options")
+    serialized = serialize_authoring_review_options(options)
     if INTERPRETATION_REQUIREMENTS_KEY in serialized:
-        requirements = serialized[INTERPRETATION_REQUIREMENTS_KEY]
-        if type(requirements) is not list:
+        requirements = parse_interpretation_requirements(options)
+        if requirements is None:
             raise TypeError("Authoring interpretation requirements must be an array")
         server_derives_prompt = "prompt_template_parts" in serialized and serialized["prompt_template_parts"] is not None
-        shells: list[JsonValue] = []
+        shells: list[AuthoredReviewRow] = []
         for requirement in requirements:
-            if type(requirement) is not dict:
-                raise TypeError("An authoring interpretation requirement must be an object")
-            if not (server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value):
-                shells.append(
-                    {
-                        "kind": requirement["kind"],
-                        "user_term": requirement["user_term"],
-                        "draft": requirement["draft"],
-                        **({"display_title": requirement["display_title"]} if "display_title" in requirement else {}),
-                    }
-                )
+            if server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value:
+                continue
+            shell: AuthoredReviewRow = {
+                "kind": requirement["kind"],
+                "user_term": requirement["user_term"],
+                "draft": requirement["draft"],
+            }
+            if "display_title" in requirement:
+                shell["display_title"] = requirement["display_title"]
+            shells.append(shell)
         serialized[INTERPRETATION_REQUIREMENTS_KEY] = shells
-    return serialized
+    return project_composition_json_object(serialized, "authoring options")
 
 
 def _serialize_set_pipeline_node(node: NodeSpec) -> _SetPipelineNodePayload:

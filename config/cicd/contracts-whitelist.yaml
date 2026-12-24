@@ -888,8 +888,6 @@ allowed_dict_patterns:
   # session, call, parent and payload bindings; these mappings only serialize,
   # redact or enrich that evidence and never confer dispatch authority.
   - "src/elspeth/web/composer/advisor_transcript.py:_json_object:return"
-  - "src/elspeth/web/composer/advisor_transcript.py:_redacted_events:events (list)"
-  - "src/elspeth/web/composer/advisor_transcript.py:_recover_read_bodies:events (list)"
   - "src/elspeth/web/composer/visible_tool_event.py:VisibleToolEvent.to_envelope:return"
   - "src/elspeth/web/composer/visible_tool_event.py:visible_response_gap:return"
 

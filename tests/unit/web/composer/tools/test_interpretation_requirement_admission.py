@@ -327,37 +327,20 @@ def _canonical_pending_requirement(
     }
 
 
-def test_authoring_serializer_fails_loudly_on_owned_requirement_contract_violation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The owned serializer's impossible item shape must not be passed through."""
-
-    def _malformed_owned_serialization(_options: Any) -> dict[str, Any]:
-        return {INTERPRETATION_REQUIREMENTS_KEY: [None]}
-
-    monkeypatch.setattr(
-        common_tools,
-        "serialize_authoring_review_options",
-        _malformed_owned_serialization,
-    )
-
-    with pytest.raises(TypeError):
-        common_tools._serialize_authoring_options({})
-
-
-@pytest.mark.parametrize("malformed", [None, 7, {"unexpected": "row"}, "not an array"])
-def test_authoring_serializer_refuses_non_array_owned_requirements(
-    monkeypatch: pytest.MonkeyPatch,
-    malformed: object,
-) -> None:
-    monkeypatch.setattr(
-        common_tools,
-        "serialize_authoring_review_options",
-        lambda _options: {INTERPRETATION_REQUIREMENTS_KEY: malformed},
-    )
-
-    with pytest.raises(TypeError, match="Authoring interpretation requirements must be an array"):
-        common_tools._serialize_authoring_options({})
+@pytest.mark.parametrize(
+    ("malformed", "refusal"),
+    [
+        (None, "Authoring interpretation requirements must be an array"),
+        (7, "interpretation_requirements must be a list"),
+        ({"unexpected": "row"}, "interpretation_requirements must be a list"),
+        ("not an array", "interpretation_requirements must be a list"),
+        ([None], "interpretation requirement entries must be mappings"),
+    ],
+)
+def test_authoring_serializer_refuses_malformed_stored_requirements(malformed: object, refusal: str) -> None:
+    """A stored value that is not a list of rows is refused, never passed on to the author."""
+    with pytest.raises(TypeError, match=refusal):
+        common_tools._serialize_authoring_options({INTERPRETATION_REQUIREMENTS_KEY: malformed})
 
 
 _MALFORMED_PRESENT_VALUES: Final[tuple[Any, ...]] = (

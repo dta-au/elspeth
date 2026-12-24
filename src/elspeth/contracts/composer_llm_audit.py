@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, Self, get_args
 
 from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
@@ -26,6 +27,9 @@ from elspeth.contracts.credential_material import CredentialCategory
 from elspeth.contracts.freeze import deep_thaw, freeze_fields, require_int
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.provider_rejection import ReasonSource
+
+type AdmittedThinkingArtifact = tuple[MappingProxyType[str, str], ...] | str | None
+"""The native thinking blocks of one response, the fixed text for blocks that could not be read, or none."""
 
 # The composer call a context-budget decision was made for: a compose-loop
 # call, the reply stage's call, a planner call, or an escape-hatch call.
@@ -572,7 +576,7 @@ class ComposerLLMCall:
     reasoning_tokens: int | None = None
     reasoning_content: str | None = None
     reasoning_details: Any | None = None
-    thinking_blocks: Any | None = None
+    thinking_blocks: AdmittedThinkingArtifact = None
     reasoning_withholds: tuple[ReasoningWithhold, ...] = field(default=(), kw_only=True)
     provider_cost: float | None = None
     # Catalog identity configured for fallback pricing, independent of routing.

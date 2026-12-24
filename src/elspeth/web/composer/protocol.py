@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, final
 from uuid import UUID
@@ -1703,7 +1704,7 @@ class ComposerSettings(Protocol):
     def secret_wiring_allowlist(self) -> tuple[SecretWiringRuleSettings, ...]: ...
 
     @property
-    def data_dir(self) -> Any: ...
+    def data_dir(self) -> Path: ...
 
 
 class ComposerService(Protocol):
