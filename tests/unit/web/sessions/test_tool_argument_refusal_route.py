@@ -134,7 +134,9 @@ async def test_the_model_is_told_the_rule_and_can_repair_the_call(tmp_path: Path
         "error_class": "ValueError",
     }
     assert json.loads(answer["content"]) == {
-        "error": "Invalid JSON in arguments: set_metadata arguments repeat a member name in one object"
+        "success": False,
+        "error_code": "wire_json_invalid",
+        "error": "Invalid JSON in arguments: set_metadata arguments repeat a member name in one object",
     }
     assert _VALUE not in "".join(requests)
     # The received text is evidence of the turn: the control for the two searches of the next test.
