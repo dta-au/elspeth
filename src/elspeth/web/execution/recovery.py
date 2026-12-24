@@ -215,7 +215,7 @@ def _interruption_entry_point(db: LandscapeDB, run_id: str) -> str | None:
     leadership older than that is not found. Leadership event contexts are our
     own audit data, so a malformed one is an integrity failure, not a default.
     """
-    with db.engine.connect() as conn:
+    with db.read_only_connection() as conn:
         rows = conn.execute(
             select(run_coordination_events_table.c.context_json)
             .where(
@@ -408,7 +408,7 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
             if needs_leadership:
                 # Found here, before any step that would take the seat.
                 repositories.run_coordination.require_seat(run_id=run_id)
-            with db.engine.connect() as conn:
+            with db.read_only_connection() as conn:
                 rows_written = run.status == RunStatus.INTERRUPTED and _rows_reached_an_output(conn, run_id)
             accounting = None if run.status == RunStatus.RUNNING else load_run_accounting_from_db(db, landscape_run_id=run_id)
         # Reads the store's clock, so its failure is not the run's.
