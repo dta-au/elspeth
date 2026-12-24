@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import pytest
 import structlog
 from sqlalchemy import Engine, select, update
+from sqlalchemy.exc import DataError
 from structlog.testing import capture_logs
 from tests.fixtures.identities import ensure_test_identity
 
@@ -20,7 +21,12 @@ from elspeth.web.coordination.membership_authority import (
     WebInstanceIdentity,
     current_compatibility_key,
 )
-from elspeth.web.coordination.repository import OperationIdentity, SessionOperationConflictError
+from elspeth.web.coordination.repository import (
+    OperationIdentity,
+    SessionOperationConflictError,
+    SessionOperationRecordDamagedError,
+    _lease_row_read,
+)
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import session_operation_fences_table, web_instances_table
 from elspeth.web.sessions.protocol import CompositionStateData, RunRecord
@@ -286,6 +292,127 @@ async def test_a_sound_lease_row_is_read_as_it_is_while_held_and_after_its_relea
             if held:
                 authority.release(context)
     assert [entry for entry in logs if entry["event"] == "session_operation.lease_record_damaged"] == []
+
+
+# The times a PostgreSQL column takes and its driver cannot hand over. Every other damaged form of a lease row that
+# SQLite keeps is refused by the PostgreSQL column itself: a number or a text in a time, a text in the epoch, a text that
+# is no UTF-8.
+_TIMES_THE_DRIVER_CANNOT_READ = {
+    "a deadline before every time": "lease_expires_at = '-infinity'",
+    "a deadline without end": "lease_expires_at = 'infinity'",
+    "a deadline before year 1": "lease_expires_at = '0044-03-15 12:00:00+00 BC'",
+    "a deadline after year 9999": "lease_expires_at = '10000-01-01 00:00:00+00'",
+    "a release before every time": "released_at = '-infinity'",
+}
+
+
+def _lease_times_as_stored(engine: Engine, session_id: UUID) -> tuple[str, str | None]:
+    with engine.connect() as conn:
+        row = conn.exec_driver_sql(
+            "SELECT lease_expires_at::text, released_at::text FROM session_operation_fences WHERE session_id = %s", (str(session_id),)
+        ).one()
+    return row[0], row[1]
+
+
+async def _a_session_under_a_run_lease(service: SessionServiceImpl, engine: Engine) -> tuple[UUID, SessionOperationContext]:
+    owner_id = str(uuid4())
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id=owner_id)
+    session = await service.create_session(owner_id, "Pipeline", "local")
+    context = service.session_operation_authority.acquire(
+        session_id=session.id,
+        operation_kind=SessionOperationKind.EXECUTE,
+        owner_instance_id=service.session_operation_owner_instance_id,
+        lease_seconds=service.session_operation_lease_seconds,
+    )
+    return UUID(str(session.id)), context
+
+
+def _store_in_the_lease_row(engine: Engine, session_id: UUID, values: str) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"UPDATE session_operation_fences SET {values} WHERE session_id = %s", (str(session_id),))
+
+
+_A_SOUND_ENDED_LEASE = "lease_expires_at = clock_timestamp() - interval '1 second', released_at = clock_timestamp()"
+
+
+def _damage_lines(logs: list[dict[str, Any]]) -> list[tuple[Any, Any, Any]]:
+    return [
+        (entry["log_level"], entry["session_id"], entry["error_type"])
+        for entry in logs
+        if entry["event"] == "session_operation.lease_record_damaged"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", sorted(_TIMES_THE_DRIVER_CANNOT_READ))
+async def test_a_lease_time_the_driver_cannot_read_is_that_records_damage_and_no_other_sessions(deployment, stored: str) -> None:
+    """The read of that one row says so with the record's own typed error, once; the row stays as stored, and another session is served."""
+    engine, _, service, _ = deployment
+    damaged, _context = await _a_session_under_a_run_lease(service, engine)
+    sound, sound_context = await _a_session_under_a_run_lease(service, engine)
+    authority = service.session_operation_authority
+    authority.release(sound_context)
+    _store_in_the_lease_row(engine, damaged, _TIMES_THE_DRIVER_CANNOT_READ[stored])
+    try:
+        as_stored = _lease_times_as_stored(engine, damaged)
+        with capture_logs() as logs:
+            for _ in range(2):
+                with pytest.raises(SessionOperationRecordDamagedError) as raised:
+                    authority.acquire(
+                        session_id=damaged,
+                        operation_kind=SessionOperationKind.COMPOSE,
+                        owner_instance_id=service.session_operation_owner_instance_id,
+                        lease_seconds=service.session_operation_lease_seconds,
+                    )
+                assert (raised.value.session_id, raised.value.error_type) == (str(damaged), "DataError")
+            authority.release(
+                authority.acquire(
+                    session_id=sound,
+                    operation_kind=SessionOperationKind.COMPOSE,
+                    owner_instance_id=service.session_operation_owner_instance_id,
+                    lease_seconds=service.session_operation_lease_seconds,
+                )
+            )
+        assert _damage_lines(logs) == [("warning", str(damaged), "DataError")]
+        assert _lease_times_as_stored(engine, damaged) == as_stored
+    finally:
+        # The database is shared with the other cases of this run.
+        _store_in_the_lease_row(engine, damaged, _A_SOUND_ENDED_LEASE)
+
+
+def test_a_data_error_the_server_answers_with_is_no_damage_of_a_record(deployment) -> None:
+    """The server refused the statement and sent no row: that keeps its own class, and nothing is said about a record."""
+    engine, _, _, _ = deployment
+    with capture_logs() as logs, engine.connect() as conn, pytest.raises(DataError) as raised, _lease_row_read(conn, str(uuid4())):
+        conn.exec_driver_sql("SELECT 'no time'::timestamptz")
+    assert raised.value.orig.diag.sqlstate == "22007"
+    assert _damage_lines(logs) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["a deadline before every time", "a deadline before year 1"])
+async def test_the_pass_leaves_a_run_lease_whose_time_the_driver_cannot_read_and_releases_the_others(deployment, stored: str) -> None:
+    engine, _, service, _ = deployment
+    _register_live_instance(engine, service.session_operation_owner_instance_id)
+    damaged, _context = await _a_session_under_a_run_lease(service, engine)
+    sound, _sound_context = await _a_session_under_a_run_lease(service, engine)
+    _expire_fence(engine, sound)
+    _store_in_the_lease_row(engine, damaged, _TIMES_THE_DRIVER_CANNOT_READ[stored])
+    try:
+        as_stored = _lease_times_as_stored(engine, damaged)
+        left: list[tuple[str, type[BaseException]]] = []
+
+        def row_is_left(session_id: str, error: BaseException) -> bool:
+            left.append((session_id, type(error)))
+            return True
+
+        assert [_released_by_the_pass_of(service, row_is_left=row_is_left) for _ in range(2)] == [1, 0]
+        assert left == [(str(damaged), SessionOperationRecordDamagedError)] * 2
+        assert _lease_row(engine, sound)["released_at"] is not None
+        assert _lease_times_as_stored(engine, damaged) == as_stored
+    finally:
+        _store_in_the_lease_row(engine, damaged, _A_SOUND_ENDED_LEASE)
 
 
 def _what_an_acquisition_meets(service: SessionServiceImpl, session_id: UUID, kind: SessionOperationKind) -> str:

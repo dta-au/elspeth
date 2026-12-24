@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Connection, DateTime, Engine, event, insert, literal, null, select, update
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 from structlog.testing import capture_logs
 from tests.helpers.session_fences import seed_session_operation_fence
 from tests.unit.web.conftest import _make_session
@@ -30,6 +30,7 @@ from elspeth.web.coordination.repository import (
     SessionOperationConflictError,
     SessionOperationRecordDamagedError,
     _lease_row_as_written,
+    _stored_value_is_undecodable,
 )
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.models import composition_states_table, runs_table, session_operation_fences_table
@@ -581,6 +582,12 @@ def test_the_read_refuses_each_value_of_another_type_than_this_release_writes(en
     assert type(row._mapping[column]) is type(stored)
     with pytest.raises(TypeError, match="another type than this release writes"):
         _lease_row_as_written(row)
+
+
+def test_a_data_error_of_this_store_is_no_damage_of_a_record(engine: Engine) -> None:
+    """Only a PostgreSQL driver reports a stored time it cannot hand over in this class; here it keeps its own way."""
+    error = DataError("SELECT 1", {}, sqlite3.DataError("planted"))
+    assert _stored_value_is_undecodable(error, engine.dialect) is None
 
 
 def test_the_read_hands_on_a_row_whose_values_are_as_written(engine: Engine) -> None:

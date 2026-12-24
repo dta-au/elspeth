@@ -21,8 +21,8 @@ from uuid import UUID, uuid4
 import structlog
 from pydantic import JsonValue
 from sqlalchemy import ColumnElement, Connection, Engine, Row, and_, case, delete, func, insert, select, update
-from sqlalchemy.engine import RowMapping
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.engine import Dialect, RowMapping
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.blobs import (
@@ -391,24 +391,32 @@ class SessionOperationRecordDamagedError(SessionOperationConflictError):
         self.error_type = error_type
 
 
-def _stored_value_is_undecodable(error: Exception) -> BaseException | None:
+def _stored_value_is_undecodable(error: Exception, dialect: Dialect) -> BaseException | None:
     """The decoding error of a read of lease rows, or ``None`` for any other error of that read.
 
     SQLite's driver reports a stored text that is no UTF-8 as an
     ``OperationalError`` without a result code of the library: that is an
-    answer about a row, and no statement that got none.
+    answer about a row, and no statement that got none. A PostgreSQL driver
+    reports a stored time it cannot hand over as a data error of its own,
+    without a code of the server: the server sent the row and no error.
     """
     if isinstance(error, (ValueError, TypeError)):
         return error
-    if isinstance(error, OperationalError):
-        cause = error.orig
-        if isinstance(cause, sqlite3.Error) and sqlite_result_code(cause) == sqlite3.SQLITE_OK:
-            return cause
+    cause = error.orig if isinstance(error, (OperationalError, DataError)) else None
+    if isinstance(error, OperationalError) and isinstance(cause, sqlite3.Error) and sqlite_result_code(cause) == sqlite3.SQLITE_OK:
+        return cause
+    if (
+        isinstance(error, DataError)
+        and dialect.name == "postgresql"
+        and isinstance(cause, dialect.loaded_dbapi.DataError)
+        and cause.diag.sqlstate is None
+    ):
+        return error.orig
     return None
 
 
 @contextmanager
-def _lease_row_read(session_id: str) -> Iterator[None]:
+def _lease_row_read(conn: Connection, session_id: str) -> Iterator[None]:
     """Around the read of one session's lease row: a stored value that cannot be decoded is that record's damage, and is typed here.
 
     Nothing but that one read and the look at what it returned goes inside: a
@@ -418,7 +426,7 @@ def _lease_row_read(session_id: str) -> Iterator[None]:
     try:
         yield
     except Exception as error:
-        damage = _stored_value_is_undecodable(error)
+        damage = _stored_value_is_undecodable(error, conn.dialect)
         if damage is None:
             raise
         _report_damaged_record(session_id, type(damage).__name__)
@@ -5392,7 +5400,7 @@ class _SessionOperationAuthorityRepository:
         raise NotImplementedError(f"{type(self).__name__} must provide a locked same-session transaction")
 
     def _select_fence(self, conn: Connection, *, session_id: str) -> Row[Any] | None:
-        with _lease_row_read(session_id):
+        with _lease_row_read(conn, session_id):
             return _lease_row_as_written(
                 conn.execute(
                     select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
@@ -5635,7 +5643,7 @@ class _SessionOperationAuthorityRepository:
                     for row in conn.execute(select(fences.c.session_id, fences.c.operation_id, fences.c.lease_token).where(*ended)).all()
                 ]
         except Exception as error:
-            if _stored_value_is_undecodable(error) is None:
+            if _stored_value_is_undecodable(error, self._engine.dialect) is None:
                 raise
             with self._engine.connect() as conn:
                 found = [(session_id, None) for session_id in conn.execute(select(fences.c.session_id).where(*ended)).scalars()]
@@ -6881,7 +6889,7 @@ class PostgresSessionOperationRepository(_SessionOperationAuthorityRepository):
             yield conn
 
     def _select_fence(self, conn: Connection, *, session_id: str) -> Row[Any] | None:
-        with _lease_row_read(session_id):
+        with _lease_row_read(conn, session_id):
             return _lease_row_as_written(
                 conn.execute(
                     select(session_operation_fences_table)
