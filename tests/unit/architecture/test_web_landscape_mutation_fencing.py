@@ -886,7 +886,11 @@ _EXPECTED_DML_COUNT = 270
 # The three inserts of node_states also write claim_first_attempt: begin_node_state,
 # _insert_completed_on and record_failed_source_quarantine_state_on. Measured by the gate's
 # scanner on the merged tree: 270 before and after, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "2b869faf5de9135785f1788f1fd6bcd0332bba275689cef8241dc04b8c314099"
+# The page updates of seal_on (one) and end_attempt_protection_on (two) take their rows as a
+# list that SQLite 3.40 can look up: d919031632e71b8f -> 52fdb3a363ae599e, 46b9ea3c0f87f7bb ->
+# c8d95379679977c6 and b700da82cbb90b0a -> bfbb35bc6a423823. Measured by the gate's scanner
+# against the base tree: three moved, 270 remain, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "283ff0cd7815a644d1215bcad44d23dc8dc8dc7ac0ec8b7f465cdabc3572126f"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -11143,7 +11147,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
-    "SinkEffectReservation": "a76c00a26b80e5cf1ca3865fc994016b8b99c94ec65578e30017eaeae0877fcd",
+    # The read of the open states finds them by token ID and only checks the run.
+    "SinkEffectReservation": "9221fcba6e9a6f2e904f463e57abcb04a38584c377b40a4a4e6100638c7bec65",
     # Reviewed: _check_wait_interruptions asks the caller's authority before it reads the stop, and _prepare and
     # _plan_and_execute end the lease renewal through stop_at_the_end_of_its_work. No member, receiver or reserve call
     # changed.
@@ -15924,7 +15929,7 @@ def _payload_mismatch_read(node: ast.Call, resolver: _Resolver) -> bool:
     if (
         ast.unparse(node) != "conn.execute(self.query.add_columns(*columns).limit(1))"
         or hashlib.sha256(_registry_executable_ast(unit.source).encode()).hexdigest()
-        != "99d3eb269e8f7351420a6c1d2622d2e0a8ba7a5ac89c62aa40b7bca1e300fcb8"
+        != "d85251c07c3ab33ea81a919fcf7302ef3a7bc919559c3fd0eca36af7943b450a"
         or stable_ast_dump(unit.tree) != stable_ast_dump(ast.parse(unit.source))
     ):
         return False
@@ -19465,8 +19470,8 @@ def _deadline_lock_scope_preserves_transaction(scope, resolver, proof, parameter
 # rather than assuming loops or an arbitrary callback preserve a transaction.
 _PENDING_CLAIM_READS = {
     f"{_LANDSCAPE_PREFIX}scheduler/pending_decisions.py": "58c54fd56d55ac8c1e28942d56f325efa24bf82a29f6f849920327258796aa79",
-    f"{_LANDSCAPE_PREFIX}scheduler/pending_transform.py": "fbb633789a03bc79814905940f73f8a639706f8c8cb33db83147eff5d47e8a14",
-    f"{_LANDSCAPE_PREFIX}scheduler/pending_routing.py": "8abdbe7bef63564fc21b2e9c51f47983bf12c9b83ddc36f01171700a4fb1b00c",
+    f"{_LANDSCAPE_PREFIX}scheduler/pending_transform.py": "d656ab5144958f38a347d2268a0f086577bf0048ebeba728f3935d1990d34bb4",
+    f"{_LANDSCAPE_PREFIX}scheduler/pending_routing.py": "0d5e779e1933aa426449137ec8f73a5f6e5162849deb0f8c582376c6a2ac7689",
 }
 
 
@@ -22308,7 +22313,7 @@ def _transition_with_ready_children(self, *, work_item_id: str, emitted_ready: S
             inserted_ids = insert_work_items_idempotent(conn, values=[values for values, _event in children], operation=f'atomic child enqueue for parent work_item_id={work_item_id!r}')
             events_by_id = {event.work_item_id: event for _values, event in children}
             self._events.record_many(conn, records=[event for identity, event in events_by_id.items() if identity in inserted_ids])
-            persisted_children = [row for chunk in bind_budget_chunks(tuple(events_by_id)) for row in conn.execute(select(token_work_items_table).where(token_work_items_table.c.run_id == member_token.run_id, token_work_items_table.c.work_item_id.in_(chunk))).mappings().all()]
+            persisted_children = [row for chunk in bind_budget_chunks(tuple(events_by_id)) for row in conn.execute(select(token_work_items_table).where(checked_only(token_work_items_table.c.run_id == member_token.run_id), token_work_items_table.c.work_item_id.in_(chunk))).mappings().all()]
             rows_by_id = {row['work_item_id']: row for row in persisted_children}
             child_rows = tuple((rows_by_id[event.work_item_id] for _values, event in children))
             for prepared, child in zip(prepared_children, child_rows, strict=True):
@@ -22509,6 +22514,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.freeze', names=[alias(name='freeze_fields')], level=0)",
         "ImportFrom(module='elspeth.contracts.hashing', names=[alias(name='canonical_json')], level=0)",
         "ImportFrom(module='elspeth.contracts.sink_effects', names=[alias(name='SINK_EFFECT_PROTOCOL_VERSION'), alias(name='AuditExportSignedManifestInput'), alias(name='AuditExportSigningMode'), alias(name='SinkEffectInputKind'), alias(name='SinkEffectMember'), alias(name='SinkEffectReservationRequest'), alias(name='SinkEffectState')], level=0)",
+        "ImportFrom(module='elspeth.core.index_use', names=[alias(name='checked_only')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='LandscapeDB')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
@@ -22577,6 +22583,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.pending_decision', names=[alias(name='PendingDecisionRef'), alias(name='PendingParkContext'), alias(name='pending_decision_columns'), alias(name='pending_decision_context')], level=0)",
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='FollowerResultFact'), alias(name='GroupLossSpec'), alias(name='SchedulerEventType'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.core.canonical', names=[alias(name='canonical_json')], level=0)",
+        "ImportFrom(module='elspeth.core.index_use', names=[alias(name='checked_only')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='Tier1Engine'), alias(name='_maybe_serialize_shared_connection')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
