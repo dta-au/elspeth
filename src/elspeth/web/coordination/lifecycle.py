@@ -171,7 +171,10 @@ class SessionStoreWaitEnded(Exception):
 def leaves_the_lease_unproved(error: BaseException) -> bool:
     """Whether a failed sessions-store statement got no answer, so it proves neither that a lease is held nor that it is lost.
 
-    Every ``OperationalError`` counts, a full disk or a missing table included: whoever tries one again bounds it by the lease's length.
+    Every ``OperationalError`` counts. Some are answers, as from a full disk
+    or for a missing table, but they say as little about the lease. This is
+    the rule only of a caller whose tries the lease's length bounds. Any
+    other caller asks :func:`store_gave_no_answer`.
     """
     return isinstance(error, _UNANSWERED_STATEMENT_ERRORS) or (isinstance(error, DBAPIError) and error.connection_invalidated)
 
@@ -485,8 +488,9 @@ async def release_ended_run_leases(
 
     A store that gives no answer ends the pass as it ends any other pass; the
     next one tries again. A row that cannot be read, and a row whose lock or
-    release the store answers with an error, is that session's damage alone:
-    the row is left, the others are released, and the pass goes on. Such a
+    release the store answers with an error, is left, the others are
+    released, and the pass goes on. A store that answers every write with a
+    refusal leaves every row that way, and the server stays up. Such a
     session is logged once for each cause and remembered, so its user is told
     of the damage, until a pass finds the row released or no run lease of
     this server any more. An error of this process's own code ends the pass
@@ -503,7 +507,8 @@ async def release_ended_run_leases(
             left[session_id] = error.error_type
             return True
         # An answer of the store, or the release that changed nothing. Anything else is this process's own fault.
-        if leaves_the_lease_unproved(error) or not isinstance(error, (SQLAlchemyError, contract_errors.AuditIntegrityError)):
+        # No answer is told by the rule by which the pass itself is tried again.
+        if store_gave_no_answer(error, authority._engine) or not isinstance(error, (SQLAlchemyError, contract_errors.AuditIntegrityError)):
             return False
         left[session_id] = type(error).__name__
         return True

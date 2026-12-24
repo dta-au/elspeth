@@ -692,6 +692,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Dataverse output refuses only the row that cannot be sent, with a recorded reason, and the row follows the output's
   `on_write_failure`: a row whose alternate key is missing, empty or not text, a row without a mapped field, a row with
   an invalid lookup value, and each later row of one write with the same alternate key. The first row with a key is sent.
+- **A web run continues after its server was stopped.** The next server of the same build continues it, and until then the run's page
+  says that it is running. Finished rows are written to the output before the server ends, unless many are waiting: then the next server
+  writes them. A run that was still reading an input that was not kept is ended; its page says why and asks its user to run it again.
+  When the server is updated, a run that was in progress cannot continue. If many of its finished rows were still waiting, they are not
+  in its output, and a new run does all of its work again. Let long runs end before you update the server.
+- A web run that its server stopped and that cannot continue says what its output holds: rows that were already written stay there and a
+  new run writes them again, or no rows were written.
 
 ### Removed
 
@@ -749,7 +756,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A web server no longer stops because the session database or the shared folder
   gives no answer for several recovery passes. It logs each failed pass with the
   count, from the fifth on as `periodic_orphan_cleanup_escalating`, and goes on
-  when the store is back.
+  when the store is back. A session database that refuses writes, as with a full
+  disk, does not stop a running server either.
 - Files that a deleted session left behind hold up nothing else. When one such
   leftover is damaged or cannot be removed, the server starts and runs, cleans up
   after the other sessions and logs that one (`session_archive_leftover_kept`).
