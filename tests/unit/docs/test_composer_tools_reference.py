@@ -1,9 +1,12 @@
 """Contracts for the user-facing Composer tool reference."""
 
+import re
 from pathlib import Path
 from typing import Any
 
+from elspeth.web.composer.intercepted_tools import INTERCEPTED_TOOLS
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REFERENCE = REPO_ROOT / "docs/reference/composer-tools.md"
@@ -28,6 +31,12 @@ def _list_item(section: str, code_name: str) -> str:
 
 def _tool_schema(name: str) -> dict[str, Any]:
     return next(definition["parameters"] for definition in get_tool_definitions() if definition["name"] == name)
+
+
+def test_reference_has_one_heading_for_each_tool() -> None:
+    documented = re.findall(r"^### `([a-z_]+)`$", _reference(), flags=re.MULTILINE)
+
+    assert sorted(documented) == sorted({*_DECLARATIONS_BY_NAME, *INTERCEPTED_TOOLS})
 
 
 def test_plugin_inventories_direct_readers_to_single_plugin_hints() -> None:
