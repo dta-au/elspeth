@@ -908,7 +908,9 @@ jobs:
   # ===========================================================================
   integration:
     name: Integration Tests
-    timeout-minutes: 60
+    # The limit only ends a run that stands still. Run 49926606301 took 28
+    # minutes for 303 test files; 426 files are estimated at 90 minutes.
+    timeout-minutes: 180
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
@@ -1004,10 +1006,10 @@ jobs:
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     # Run PostgreSQL proofs even if static analysis fails. CI Success requires both.
-    # PR #212 selected 651 ids on a hosted runner and reached 53% when the
-    # previous 30-minute limit cancelled the job. Allow the full required
-    # serial suite to finish and report its result.
-    timeout-minutes: 90
+    # The limit only ends a run that stands still: the full required serial
+    # suite must finish and report its result. Run 49926606301 took 64 minutes
+    # for 1,224 ids; 3,303 ids are estimated at 135 minutes.
+    timeout-minutes: 240
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-testcontainer
       UV_PYTHON: "3.14"
