@@ -327,7 +327,8 @@ async def test_no_answer_under_the_held_seat_reaches_the_pass_and_is_no_failure_
     if asked_for == "payload-root":
         unread = PayloadBindingError("the payload root's record could not be read")
         unread.__cause__ = OSError(errno.ESTALE, "stale file handle")
-        monkeypatch.setattr(world.execution, "recovery_payload_binding", Mock(side_effect=unread))
+        refusing = Mock(spec=ExecutionServiceImpl.recovery_payload_binding, side_effect=unread)
+        monkeypatch.setattr(world.execution, "recovery_payload_binding", refusing)
     run = await world.sessions.get_run(world.run_id)
     with world.engine.begin() as conn:
         conn.execute(

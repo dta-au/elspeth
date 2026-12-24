@@ -20,7 +20,7 @@ from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.repository import _SessionOperationAuthorityRepository
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.sessions.models import runs_table, session_operation_fences_table
-from tests.helpers.recovered_run_app import ended, kill_before_the_first_effect, pass_often, recovery_app, request
+from tests.helpers.recovered_run_app import kill_before_the_first_effect, pass_often, recovery_app, request
 
 # A stop that takes longer has not ended: without the trouble it takes well under a second.
 _STOP_SECONDS = 20.0
@@ -128,6 +128,17 @@ def _fence(app: FastAPI, session_id: Any) -> Any:
         ).one()
 
 
+async def _final_status(app: FastAPI, run_id: Any) -> str:
+    """Asks the store itself: the session service needs a worker, and one trouble is that none is free."""
+    async with asyncio.timeout(60):
+        while True:
+            with app.state.session_engine.connect() as conn:
+                status: str = conn.execute(select(runs_table.c.status).where(runs_table.c.id == str(run_id))).scalar_one()
+            if status not in {"pending", "running"}:
+                return status
+            await asyncio.sleep(0.05)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "trouble",
@@ -174,7 +185,7 @@ async def test_trouble_with_one_statement_of_a_run_lease_ends_neither_the_server
         async with second.router.lifespan_context(second):
             seen["registry"] = second.state.execution_lease_release_registry
             try:
-                seen["final"] = (await ended(second, run)).status
+                seen["final"] = await _final_status(second, run.id)
                 # The run has its final status before its lease is released, and a statement without an answer is sent again.
                 async with asyncio.timeout(60):
                     while _fence(second, run.session_id).released_at is None or seen["registry"].has_pending_physical_owners():

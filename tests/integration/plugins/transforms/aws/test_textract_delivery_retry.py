@@ -26,6 +26,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.batch_adapter import RowWaiter, SharedBatchAdapter
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
+from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.aws.textract_document_analysis import AWSTextractDocumentAnalysis
 
 
@@ -248,21 +249,44 @@ def test_delivery_decision_must_be_in_the_failed_attempt_context(delivery_pipeli
 
 
 @pytest.mark.parametrize("delivery_pipeline", [True], indirect=True)
-@pytest.mark.parametrize("missing", [True, False], ids=["missing-final-poll", "extra-poll"])
-def test_replay_requires_exact_call_history_for_delivery_timeout(delivery_pipeline, missing):
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    [
+        ("no-final-poll", "published payloads for 1 calls which it does not record"),
+        ("final-poll-at-the-other-attempt", "The recorded time limit does not agree with the recorded calls"),
+        ("extra-poll", "1 unconsumed source calls"),
+    ],
+)
+def test_replay_requires_exact_call_history_for_delivery_timeout(delivery_pipeline, damage, message):
     run, _retry, db = delivery_pipeline
-    source, (failed, _completed), calls, _ = run(RunMode.LIVE)
+    source, (failed, completed), calls, _ = run(RunMode.LIVE)
     final_poll = calls[4]
     assert final_poll.state_id == failed.state_id and final_poll.call_index == 4
     with db.engine.begin() as connection:
-        if missing:
+        if damage == "no-final-poll":
             assert connection.execute(delete(calls_table).where(calls_table.c.call_id == final_poll.call_id)).rowcount == 1
+        elif damage == "final-poll-at-the-other-attempt":
+            behind = max(call.call_index for call in calls if call.state_id == completed.state_id) + 1
+            moved = update(calls_table).where(calls_table.c.call_id == final_poll.call_id)
+            assert connection.execute(moved.values(state_id=completed.state_id, call_index=behind)).rowcount == 1
         else:
             # Rotate the initial IN_PROGRESS poll behind the two complete pages.
             # All payloads retain their original call ownership and publications.
             for poll, index in ((calls[2], 5), (calls[3], 2), (final_poll, 3), (calls[2], 4)):
                 result = connection.execute(update(calls_table).where(calls_table.c.call_id == poll.call_id).values(call_index=index))
                 assert result.rowcount == 1
-    message = "Replay delivery timeout requires a successful worker" if missing else "1 unconsumed source calls"
     with pytest.raises(AuditIntegrityError, match=message):
+        run(RunMode.REPLAY, source)
+
+
+@pytest.mark.parametrize("delivery_pipeline", [True], indirect=True)
+def test_replay_refuses_a_delivery_timeout_whose_worker_does_not_succeed(delivery_pipeline, monkeypatch):
+    run, _retry, _db = delivery_pipeline
+    source, _states, _calls, _ = run(RunMode.LIVE)
+
+    def failed(*_args, **_kwargs):
+        return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
+
+    monkeypatch.setattr(AWSTextractDocumentAnalysis, "_process_verified_document", failed)
+    with pytest.raises(AuditIntegrityError, match="Replay delivery timeout requires a successful worker"):
         run(RunMode.REPLAY, source)
