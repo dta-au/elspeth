@@ -1325,6 +1325,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An import refuses, with status 400 and the name of the component, a pipeline decision review whose term is not
   registered, and a review block on a sink. Such a pipeline was saved, and the session then refused to load or to
   change it.
+- An upload whose file name holds a NUL character is refused with the answer for an invalid file name. It ended as a
+  server error.
 
 ### Known limits
 
