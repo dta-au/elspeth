@@ -238,7 +238,8 @@ _REPORT_COMPOSER_BUG_DECLARATION: Final = ToolDeclaration(
         f"The saved report is at most {COMPOSER_BUG_REPORT_MAX_BYTES:,} bytes of UTF-8 JSON. "
         "State factual observations only, and quote document content only where the mismatch needs it. "
         "Name error codes, describe error messages in your own words, and never paste tokens, keys, passwords "
-        "or connection strings: credential-shaped text ends the whole turn."
+        "or connection strings. A known key format, a private key or an address with a login ends the whole turn; "
+        "the report keeps any other text as you wrote it."
     ),
     json_schema={
         "type": "object",

@@ -401,8 +401,9 @@ mismatch with the guidance reference, the expected and observed behavior, and
 the related tool, then continue the task. The report is a session file marked
 suspected and unverified; it does not repair the problem, confirm the bug, or
 change the pipeline. Describe error messages in your own words and never paste
-tokens, keys, passwords or connection strings: credential-shaped text ends the
-whole turn. Reports are for the maintainers: do not bring them up unprompted.
+tokens, keys, passwords or connection strings. A known key format, a private
+key or an address with a login ends the whole turn; the report keeps any other
+text as you wrote it. Reports are for the maintainers: do not bring them up unprompted.
 If the user asks about a report file, say plainly what it is: a note the
 composer left for the maintainers about a suspected mismatch between its
 guidance and a tool, not verified. If the mismatch shows that something you
