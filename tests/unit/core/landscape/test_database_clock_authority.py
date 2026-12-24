@@ -4647,6 +4647,7 @@ def _finalize_follower_admission_on(conn, *, run_id, worker_id, window_seconds):
     if renewed.rowcount != 1:
         raise AuditIntegrityError(f"Newly admitted follower {worker_id!r} has no active same-run membership")
     record_issued_deadline(conn, key=_worker_deadline_key(run_id=run_id, worker_id=worker_id), expires_at=expires, window_seconds=window_seconds)
+    return expires
 """
 
 
@@ -5465,10 +5466,12 @@ def test_paired_registration_finalizer_returns_the_last_registered_expiry() -> N
     owner = _function(ast.parse(source), "_finalize_leader_registration_on")
     assert ast.unparse(owner.body[-1]) == "return expires"
     assert not _leader_registration_contract_violations(source)
-    control = _split_fence_source()
-    assert control.count("return expires") == 1
+    leader, follower, rest = _split_fence_source().split("return expires")
     for changed in ("return database_now", "return expires + timedelta(seconds=1)", "return None", "pass"):
-        assert _leader_registration_contract_violations(control.replace("return expires", changed)), changed
+        assert _leader_registration_contract_violations(leader + changed + follower + "return expires" + rest), changed
+        admission = leader + "return expires" + follower + changed + rest
+        assert not _leader_registration_contract_violations(admission), changed
+        assert "unproven-follower-admission-finalizer" in _follower_admission_contract_violations(admission), changed
 
 
 def test_follower_admission_finalizer_and_combined_source_proof_positive_control() -> None:

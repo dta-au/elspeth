@@ -5,12 +5,15 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
+import psycopg2
 import pytest
 import yaml
-from sqlalchemy import create_engine, make_url, select
+from sqlalchemy import create_engine, func, make_url, select
 from tests.helpers.postgres_target import postgres_test_target
 from tests.helpers.run_coordination import make_worker_settings
 from tests.integration.pipeline.test_run_waits_for_held_locks import write_settings
@@ -32,11 +35,13 @@ from tests.unit.engine.orchestrator.test_join_run_admission import (
 )
 from tests.unit.engine.orchestrator.test_join_run_admission import _registered_graph_baseline as _registered_graph_baseline
 
+from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape import held_locks
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import metadata, runs_table
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.engine.orchestrator import join_admission
 from elspeth.engine.orchestrator.core import Orchestrator
 
@@ -211,6 +216,54 @@ def test_a_join_waits_for_the_seat_that_another_session_has_locked(database_url:
         finally:
             holder.end()
         assert [row["status"] for row in _worker_rows(db) if row["role"] == "follower"] == ["active"]
+
+
+@pytest.mark.usefixtures("_registered_graph_baseline")
+@pytest.mark.parametrize("committed", [True, False], ids=["committed", "not-committed"])
+def test_a_join_whose_commit_has_no_answer_is_not_asked_again(database_url: str, monkeypatch: pytest.MonkeyPatch, committed: bool) -> None:
+    monkeypatch.setattr(join_admission, "resolve_config", lambda settings: {})
+    monkeypatch.setattr(join_admission, "stable_hash", lambda config: _SENTINEL_HASH)
+    asked: list[bool] = []
+    lost: list[BaseException] = []
+    admit = RunCoordinationRepository.admit_follower
+
+    def counted(self: RunCoordinationRepository, **request: Any) -> WorkerMembershipToken:
+        asked.append(True)
+        return admit(self, **request)
+
+    with LandscapeDB.from_url(database_url) as db:
+        _begin_run_with_leader(db)
+        commit = db.engine.dialect.do_commit
+
+        def without_an_answer(raw: Any) -> None:
+            if not asked or lost:
+                commit(raw)
+                return
+            pid = raw.driver_connection.info.backend_pid
+            if committed:
+                commit(raw)
+            admin = create_engine(database_url)
+            try:
+                with admin.begin() as conn:
+                    assert conn.scalar(select(func.pg_terminate_backend(pid, 5000))) is True
+            finally:
+                admin.dispose()
+            # The driver itself finds the closed connection and raises its own error.
+            try:
+                raw.cursor().execute("SELECT 1")
+            except BaseException as exc:
+                lost.append(exc)
+                raise
+
+        monkeypatch.setattr(db.engine.dialect, "do_commit", without_an_answer)
+        monkeypatch.setattr(RunCoordinationRepository, "admit_follower", counted)
+        with nullcontext() if committed else pytest.raises(PayloadCommitUnknown):
+            Orchestrator(db).join_run(run_id=RUN_ID, settings=make_worker_settings(), **_JOIN_INPUTS)
+        assert asked == [True]
+        # The server's own last message, or only the closed connection where that message did not arrive.
+        assert len(lost) == 1 and isinstance(lost[0], psycopg2.OperationalError)
+        followers = [row["status"] for row in _worker_rows(db) if row["role"] == "follower"]
+        assert followers == (["active"] if committed else [])
 
 
 def test_a_start_waits_for_a_lock_that_is_held_longer_than_the_shipped_limits(

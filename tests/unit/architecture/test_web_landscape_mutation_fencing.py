@@ -20354,7 +20354,12 @@ def _acquire_terminal_leadership_on(self, conn: Connection, *, run_id: str, work
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"): """
 def admit_follower(self, *, run_id: str, worker_id: str, config_hash: str, window_seconds: float, rate_limit_policy: RateLimitPolicy=NO_RATE_LIMIT_REGISTRY, payload_binding: PayloadBinding | None=None) -> WorkerMembershipToken:
-    with begin_write(self._engine) as conn:
+
+    def confirm(conn: Connection) -> bool:
+        worker = run_workers_table.c
+        admitted = select(worker.worker_id).where(worker.run_id == run_id, worker.worker_id == worker_id, worker.role == 'follower', worker.heartbeat_expires_at == expires)
+        return conn.scalar(admitted) == worker_id
+    with durable_engine_transaction(self._engine, confirm=confirm) as conn:
         bound_server_waits(conn)
         conn.execute(select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == run_id).with_for_update()).one_or_none()
         database_now = read_landscape_decision_time(conn)
@@ -20385,7 +20390,7 @@ def admit_follower(self, *, run_id: str, worker_id: str, config_hash: str, windo
                 raise JoinRefusedError(run_id, 'the execution and its payload store do not match') from exc
         self._insert_worker_row(conn, run_id=run_id, worker_id=worker_id, role='follower', window_seconds=window_seconds, entry_point='join', database_now=database_now)
         record_coordination_event(conn, run_id=run_id, event_type='worker_register', worker_id=worker_id, leader_epoch=None, recorded_at=database_now, context={'role': 'follower', 'entry_point': 'join'})
-        self._finalize_follower_admission_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds)
+        expires = self._finalize_follower_admission_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds)
     return WorkerMembershipToken(run_id=run_id, worker_id=worker_id)
 """,
     ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository._coordination_repo"): """
@@ -20591,7 +20596,7 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
         "NO_RATE_LIMIT_REGISTRY": "elspeth.contracts.rate_limit.NO_RATE_LIMIT_REGISTRY",
         "check_stored_rate_limit_policy": "elspeth.contracts.checkpoint.check_stored_rate_limit_policy",
         "bound_server_waits": "elspeth.core.landscape.held_locks.bound_server_waits",
-        "begin_write": "elspeth.core.landscape.database.begin_write",
+        "durable_engine_transaction": "elspeth.core.payload_ledger.durability.durable_engine_transaction",
         "read_landscape_decision_time": "elspeth.core.landscape.database_clock.read_landscape_decision_time",
         "record_coordination_event": "elspeth.core.landscape.run_coordination_repository.record_coordination_event",
         "JoinRefusedError": "elspeth.contracts.errors.JoinRefusedError",
@@ -32763,6 +32768,15 @@ def test_finalization_graph_actual_missing_finalizer_calls_are_rejected(method):
                 if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == method:
                     removed += 1
                     return ast.copy_location(ast.Pass(), node)
+                return self.generic_visit(node)
+
+            def visit_Assign(self, node):
+                # A caller that keeps the deadline which the finalizer returns.
+                nonlocal removed
+                if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == method:
+                    removed += 1
+                    node.value = ast.copy_location(ast.Constant(value=None), node.value)
+                    return node
                 return self.generic_visit(node)
 
         tree = RemoveFinalizer().visit(tree)

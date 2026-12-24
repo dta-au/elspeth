@@ -2121,7 +2121,19 @@ class RunCoordinationRepository:
         follower threads it by value into its heartbeat and departure verbs
         and, in wave 2, its claim verbs. A caller never constructs one.
         """
-        with begin_write(self._engine) as conn:
+
+        def confirm(conn: Connection) -> bool:
+            # Whatever its status: the run may have ended since the commit and departed its workers.
+            worker = run_workers_table.c
+            admitted = select(worker.worker_id).where(
+                worker.run_id == run_id,
+                worker.worker_id == worker_id,
+                worker.role == "follower",
+                worker.heartbeat_expires_at == expires,
+            )
+            return conn.scalar(admitted) == worker_id
+
+        with durable_engine_transaction(self._engine, confirm=confirm) as conn:
             bound_server_waits(conn)
             # Serialize admission with takeover and finalization before reading
             # their predicates. In particular, a finalizer locks its follower
@@ -2199,12 +2211,12 @@ class RunCoordinationRepository:
                 recorded_at=database_now,
                 context={"role": "follower", "entry_point": "join"},
             )
-            self._finalize_follower_admission_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds)
+            expires = self._finalize_follower_admission_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds)
         return WorkerMembershipToken(run_id=run_id, worker_id=worker_id)
 
     @staticmethod
-    def _finalize_follower_admission_on(conn: Connection, *, run_id: str, worker_id: str, window_seconds: float) -> None:
-        """Renew the new member only while the already-locked foreign seat is live."""
+    def _finalize_follower_admission_on(conn: Connection, *, run_id: str, worker_id: str, window_seconds: float) -> datetime:
+        """Renew the new member only while the already-locked foreign seat is live, and return its deadline."""
         database_now = read_landscape_decision_time(conn)
         live_seat = conn.execute(
             select(run_coordination_table.c.run_id).where(
@@ -2231,6 +2243,7 @@ class RunCoordinationRepository:
         record_issued_deadline(
             conn, key=_worker_deadline_key(run_id=run_id, worker_id=worker_id), expires_at=expires, window_seconds=window_seconds
         )
+        return expires
 
     def depart_worker(self, *, member_token: WorkerMembershipToken) -> None:
         """Member-fenced ``active → departed`` + ``worker_depart`` event. Idempotent.
