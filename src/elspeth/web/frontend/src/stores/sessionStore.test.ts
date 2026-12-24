@@ -1419,6 +1419,25 @@ describe("sessionStore", () => {
       expect(state.composerFailureOutcomes[0].failure_code).toBe("http_error");
     });
 
+    it("marks a message the content check blocked and shows the text of the server", async () => {
+      const { sendMessage: mockSendMessage } = await import("@/api/client");
+      (mockSendMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce({
+        status: 422,
+        detail: "The content check blocked this request.",
+        error_type: "prompt_guard_blocked",
+      });
+
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: "20000000-0000-4000-8000-000000000001" });
+      await useSessionStore.getState().sendMessage("hello");
+
+      const state = useSessionStore.getState();
+      expect(state.messages[0]).toMatchObject({
+        local_status: "failed",
+        local_failure_code: "prompt_guard_blocked",
+        local_error: "The content check blocked this request.",
+      });
+    });
+
     it("leaves local_failure_code unset when the send failure carries no failure_code (S1)", async () => {
       const { sendMessage: mockSendMessage } = await import("@/api/client");
       (mockSendMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce({

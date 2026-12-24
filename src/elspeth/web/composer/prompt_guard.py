@@ -179,7 +179,8 @@ class PromptGuardRefused(Exception):
         return {
             "error_type": "prompt_guard_blocked" if blocked else "prompt_guard_unavailable",
             "detail": (
-                "The configured prompt guard blocked this authoring request. Review the input before resubmitting."
+                "The content check blocked this request. To carry on in the chat, change your last message with its pencil button "
+                "('Edit and fork from this message'), which continues in a new branch. If the chat stays blocked, start a new session."
                 if blocked
                 else "The configured prompt guard could not check this authoring request. Contact the deployment operator."
             ),

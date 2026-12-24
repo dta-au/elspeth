@@ -260,8 +260,11 @@ export function MessageBubble({
           )
         )}
 
-        {/* Edit/fork button — user messages only, not pending/failed */}
-        {isUser && !isEditing && !message.local_status && onFork && (
+        {/* Edit/fork button — user messages only, not pending/failed. The text of
+            a content check block names this button, so a stored message that was
+            blocked keeps it. */}
+        {isUser && !isEditing && onFork && (!message.local_status ||
+          (message.local_failure_code === "prompt_guard_blocked" && !message.id.startsWith("local-"))) && (
           <Button
             variant="bare"
             onClick={handleEditStart}

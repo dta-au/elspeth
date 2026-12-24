@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -24,8 +25,19 @@ from tests.unit.web.sessions.test_run_composer_turn import _seed_output_only_dra
 _VALUE = "plain-words-of-one-call"
 
 
+def _allow_every_text(request: Request) -> Response:
+    documents = [{"attackDetected": False} for _document in json.loads(request.content)["documents"]]
+    return Response(200, json={"userPromptAnalysis": {"attackDetected": False}, "documentsAnalysis": documents})
+
+
 def _app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: str, refused_calls: int, *, tool: str = "set_metadata"
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: str,
+    refused_calls: int,
+    *,
+    tool: str = "set_metadata",
+    shield: Callable[[Request], Response] = _allow_every_text,
 ) -> tuple[FastAPI, list[str]]:
     """An app whose model sends ``arguments`` for its first calls and then replies."""
     app, service = _make_app(tmp_path)
@@ -53,10 +65,6 @@ def _app(
             choices=[{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls else "stop"}],
             usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         )
-
-    def shield(request: Request) -> Response:
-        documents = [{"attackDetected": False} for _document in json.loads(request.content)["documents"]]
-        return Response(200, json={"userPromptAnalysis": {"attackDetected": False}, "documentsAnalysis": documents})
 
     def mount(settings: PromptGuardSettings) -> PromptGuardMount:
         return PromptGuardMount(AzurePromptGuardClient(settings, http_transport=MockTransport(shield)))
