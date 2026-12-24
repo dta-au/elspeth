@@ -59,6 +59,7 @@ class Pipeline:
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.url = f"sqlite:///{root / 'audit.db'}"
         self.output = root / "output.jsonl"
+        self.output_is_an_array = False
         self.signal: signal.Signals | None = None
         # The row that is in work when the signal arrives, and which of its calls: the second is its second step in a new run.
         self.row_in_work = _ROW_IN_WORK
@@ -120,13 +121,21 @@ class Pipeline:
 
         monkeypatch.setattr(PassThrough, "process", signal_and_process)
 
+    def write_a_json_array(self) -> None:
+        settings = yaml.safe_load(self.settings.read_text())
+        settings["sinks"]["output"]["options"]["format"] = "json"
+        self.output_is_an_array = True
+        self.settings.write_text(yaml.dump(settings))
+
     def command(self, *arguments: str) -> Ended:
         result = CliRunner().invoke(app, ["--no-dotenv", *arguments, "--settings", str(self.settings)])
         with LandscapeDB.from_url(self.url, create_tables=False) as db, db.engine.connect() as conn:
             status = RunStatus(conn.execute(select(runs_table.c.status)).scalar_one())
             row_errors = len(conn.execute(select(transform_errors_table.c.error_id)).all())
             outcomes = len(conn.execute(select(token_outcomes_table.c.outcome_id).where(token_outcomes_table.c.completed == 1)).all())
-        written = [json.loads(line)["id"] for line in self.output.read_text().splitlines()] if self.output.exists() else []
+        text = self.output.read_text() if self.output.exists() else ""
+        rows = json.loads(text) if self.output_is_an_array else [json.loads(line) for line in text.splitlines()]
+        written = [row["id"] for row in rows]
         return Ended(
             exit_code=result.exit_code, stdout=result.stdout, status=status, written=written, row_errors=row_errors, outcomes=outcomes
         )
@@ -248,6 +257,25 @@ def test_a_row_that_fails_when_resume_drives_it_again_is_listed_as_not_completed
     assert pipeline.states_of_the_row_in_work() == [(0, 0, "completed"), (1, 0, "completed"), (1, 1, "failed"), (2, 0, "completed")]
     assert "Rows not completed (showing 1 of 1 transform failure)" in finished.stdout
     assert f"Source row index {_ROW_IN_WORK - 1} (" in finished.stdout
+
+
+def test_no_resume_is_promised_for_an_output_that_resume_refuses(pipeline: Pipeline) -> None:
+    """The report and the dry run say what ``resume --execute`` does with a JSON array."""
+    pipeline.write_a_json_array()
+    pipeline.signal = signal.SIGINT
+
+    stopped = pipeline.command("run", "--execute")
+
+    assert (stopped.exit_code, stopped.status) == (3, RunStatus.INTERRUPTED), stopped.stdout
+    assert "Rows in work when the run stopped: 1" in stopped.stdout
+    assert (
+        "This run cannot be resumed: elspeth resume cannot continue a run with output 'output' (json). Start a fresh run." in stopped.stdout
+    )
+    assert "Resume with" not in stopped.stdout
+    for arguments in ([], ["--execute"]):
+        refused = pipeline.command("resume", pipeline.run_id(), *arguments)
+        assert (refused.exit_code, refused.status) == (1, RunStatus.INTERRUPTED), arguments
+        assert "can be resumed" not in refused.stdout
 
 
 @pytest.mark.parametrize("sent", _SIGNALS)

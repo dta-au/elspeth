@@ -1158,11 +1158,18 @@ def _preflight_execution_sinks(
     return sinks, modes, admission
 
 
+def _outputs_without_resume(execution_sinks: Mapping[str, SinkProtocol]) -> str | None:
+    """Name the outputs that keep ``elspeth resume`` from continuing a run, or None when there is none."""
+    names = [f"'{name}' ({sink.name})" for name, sink in execution_sinks.items() if not sink.supports_resume]
+    if not names:
+        return None
+    return f"output {names[0]}" if len(names) == 1 else f"outputs {', '.join(names)}"
+
+
 def _warn_of_outputs_without_resume(execution_sinks: Mapping[str, SinkProtocol], output_format: Literal["console", "json"]) -> None:
     """Say before a run starts which outputs keep ``elspeth resume`` from continuing it."""
-    names = [f"'{name}' ({sink.name})" for name, sink in execution_sinks.items() if not sink.supports_resume]
-    if names:
-        outputs = f"output {names[0]}" if len(names) == 1 else f"outputs {', '.join(names)}"
+    outputs = _outputs_without_resume(execution_sinks)
+    if outputs is not None:
         message = f"elspeth resume cannot continue a run with {outputs}. If this run is interrupted, start it again."
         if output_format == "json":
             import structlog
@@ -1508,7 +1515,9 @@ def run(
         _emit_payload_error(e, output_format)
         raise typer.Exit(1) from None
     except GracefulShutdownError as e:
-        _emit_interrupted_from_url(config.landscape.url, passphrase, e, output_format)
+        _emit_interrupted_from_url(
+            config.landscape.url, passphrase, e, output_format, outputs_without_resume=_outputs_without_resume(execution_sinks)
+        )
         raise typer.Exit(3)  # noqa: B904 -- distinct exit code: 0=success, 1=error, 3=interrupted
     except RunWorkerEvictedError as e:
         _emit_worker_evicted_event(e, output_format)
@@ -2167,8 +2176,13 @@ def _emit_interrupted(
     output_format: Literal["console", "json"],
     *,
     command: Literal["Pipeline", "Resume"],
+    outputs_without_resume: str | None = None,
 ) -> None:
     """Report an interrupted run: the rows whose transform failed, and how many rows in work wait for a resume.
+
+    ``outputs_without_resume`` names the run's outputs that ``elspeth resume``
+    refuses. A resume was refused for them before it started, so only a new
+    run has any.
 
     Never raises: exit code 3 must survive a report that cannot be read, so
     the output says that instead.
@@ -2188,11 +2202,16 @@ def _emit_interrupted(
         rows_waiting = None
     _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
     if output_format == "console":
-        _emit_interrupted_resume_guidance(db, exc.run_id, rows_in_work=rows_waiting)
+        _emit_interrupted_resume_guidance(db, exc.run_id, rows_in_work=rows_waiting, outputs_without_resume=outputs_without_resume)
 
 
 def _emit_interrupted_from_url(
-    db_url: str, passphrase: str | None, exc: GracefulShutdownError, output_format: Literal["console", "json"]
+    db_url: str,
+    passphrase: str | None,
+    exc: GracefulShutdownError,
+    output_format: Literal["console", "json"],
+    *,
+    outputs_without_resume: str | None = None,
 ) -> None:
     """Report an interrupted ``run``, whose shutdown handler has no open audit database. Never raises."""
     from elspeth.core.landscape import LandscapeDB
@@ -2205,7 +2224,7 @@ def _emit_interrupted_from_url(
             typer.echo(f"Resumability check failed ({type(open_error).__name__}: {open_error}); probe with: elspeth resume {exc.run_id}")
         return
     try:
-        _emit_interrupted(db, exc, output_format, command="Pipeline")
+        _emit_interrupted(db, exc, output_format, command="Pipeline", outputs_without_resume=outputs_without_resume)
     finally:
         _close_landscape_db(db, pending_exc=None)
 
@@ -3605,7 +3624,7 @@ def _build_resume_graph(
     return graph
 
 
-def _interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> tuple[bool, str]:
+def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_without_resume: str | None = None) -> tuple[bool, str]:
     """Whether ``elspeth resume`` can succeed after an interrupt, and the line that says so.
 
     elspeth-1f5b83cd28 (observation elspeth-obs-d8958eb450): a graceful
@@ -3613,8 +3632,8 @@ def _interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> tuple[bool, st
     and both the advisory gate and ``resume()`` refuse such runs — an
     unconditional "Resume with: ... --execute" here is a false promise.
     Check run status and mode, canonical version, engine release, source
-    lifecycle, resume baseline and recorded work. Print the refusal reason
-    when a check rules out resuming the run.
+    lifecycle, resume baseline, recorded work and the outputs. Print the
+    refusal reason when a check rules out resuming the run.
     Graph-dependent checks (topology, contract integrity) stay with the
     resume pre-flight: they need the rebuilt validation graph, and
     evaluating them here could refuse falsely.
@@ -3650,18 +3669,25 @@ def _interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> tuple[bool, st
         work_check = check_recorded_work_resumable(run_id, gate.lifecycle_by_source)
         if not work_check.can_resume:
             return False, f"This run cannot be resumed: {work_check.reason}"
+        if outputs_without_resume is not None:
+            return (
+                False,
+                f"This run cannot be resumed: elspeth resume cannot continue a run with {outputs_without_resume}. Start a fresh run.",
+            )
     except Exception as exc:  # guidance must not mask the interrupted exit (see docstring)
         return False, f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}"
     return True, f"Resume with: elspeth resume {run_id} --execute"
 
 
-def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, rows_in_work: int | None = None) -> None:
+def _emit_interrupted_resume_guidance(
+    db: LandscapeDB, run_id: str, *, rows_in_work: int | None = None, outputs_without_resume: str | None = None
+) -> None:
     """Print the resume guidance, and above it how many rows were in work when a count is given.
 
     The rows wait for a resume only when the run can be resumed; the line
     does not promise one that the next line refuses.
     """
-    can_resume, guidance = _interrupted_resume_guidance(db, run_id)
+    can_resume, guidance = _interrupted_resume_guidance(db, run_id, outputs_without_resume=outputs_without_resume)
     if rows_in_work is not None:
         waiting = "Rows in work, waiting for resume" if can_resume else "Rows in work when the run stopped"
         typer.echo(f"{waiting}: {rows_in_work}")
@@ -4079,6 +4105,11 @@ def resume(
         if not check.can_resume:
             assert check.reason is not None and check.cause is not None
             raise NonResumableRunError(run_id, check.reason, cause=check.cause)
+
+        if not execute:
+            # --execute refused these sinks above. The dry run must not report
+            # a run as resumable that --execute refuses.
+            _configure_execution_sinks_for_resume(_execution_sinks_for_graph(settings_config, plugins.sinks))
 
         # Get resume point information
         resume_point = recovery_manager.get_resume_point(run_id, execution_graph)

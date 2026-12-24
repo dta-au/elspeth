@@ -1305,6 +1305,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   run was continued. The tree of `elspeth explain` shows the row and its outcome; it was missing there. The Web's
   discard summary counts a row that a gate error discarded once, at that gate; it could count the row at two gates. A
   failed run's message and event no longer name a step whose failed attempt the same row later replaced.
+- The report of an interrupted run, and `elspeth resume` without `--execute`, say that a run with an output that
+  `elspeth resume` refuses (a JSON array, a document, S3 or Azure Blob Storage) cannot be resumed. They offered the
+  resume, and `elspeth resume --execute` then refused it.
 - A stop signal is taken at every moment of a run. A signal that arrived in the instant in which the run itself was
   waiting on its stop signal, or a second signal in the instant of the first, could leave the process unable to answer
   any signal: the run stayed `running` until the process was killed. No row was lost by it.
