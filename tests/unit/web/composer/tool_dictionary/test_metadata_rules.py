@@ -33,7 +33,7 @@ _CLAIMS: dict[str, tuple[str, ...]] = {
     "metadata_receipt": tuple(EDITS),
     "metadata_decides": tuple(EDITS),
     "metadata_never_fills": _SINGLE,
-    "no_runtime_check_outside_the_web": _SINGLE,
+    "no_runtime_check_without_an_applied_web_edit": _SINGLE,
     "carried_unchanged": ("rename",),
     "recorded": ("rename", "extra", "blank-name"),
     "repeated_edit": ("repeat",),

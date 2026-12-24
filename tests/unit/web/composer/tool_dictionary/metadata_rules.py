@@ -192,9 +192,9 @@ def staged_receipt_says_unchanged(run: Run, cell: ProofCell, ground: Ground) -> 
     return Facet.SHOWN if wanted and any("changed_fields" in item for item in data) else None
 
 
-def no_runtime_check_outside_the_web(run: Run, cell: ProofCell, ground: Ground) -> Shown:
-    """Only a Web turn checks a draft at runtime after an edit. No other path can fill the key."""
-    if run.surface.member.path is EntryPath.WEB:
+def no_runtime_check_without_an_applied_web_edit(run: Run, cell: ProofCell, ground: Ground) -> Shown:
+    """Only a Web turn checks the draft at runtime, and only after it applied an edit. Nowhere else can the key be filled."""
+    if run.surface.member.path is EntryPath.WEB and not _staged(run):
         return None
     return never_filled("runtime_preflight")(run, cell, ground)
 
@@ -379,7 +379,7 @@ METADATA_RULES: Mapping[str, ClaimRule] = MappingProxyType(
         "metadata_decides": ClaimRule(RequirementKind.RESULT, decided(_new_version_and_nothing_else)),
         "metadata_never_fills": ClaimRule(RequirementKind.RESULT, metadata_never_fills),
         "staged_receipt_says_unchanged": ClaimRule(RequirementKind.RESULT, staged_receipt_says_unchanged),
-        "no_runtime_check_outside_the_web": ClaimRule(RequirementKind.RESULT, no_runtime_check_outside_the_web),
+        "no_runtime_check_without_an_applied_web_edit": ClaimRule(RequirementKind.RESULT, no_runtime_check_without_an_applied_web_edit),
         "repeated_edit": ClaimRule(RequirementKind.IDENTITY, repeated_edit),
         "omitted_field_stays": ClaimRule(RequirementKind.WIDENING, omitted_field_stays),
         "refused_outside_writes": ClaimRule(RequirementKind.REACH, refused_outside_writes),
