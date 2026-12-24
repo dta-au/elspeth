@@ -1492,13 +1492,14 @@ class TestRunSchemaCompatibility:
             result = runner.invoke(app, ["run", "--settings", str(settings_path), "--execute", "--format", "json"])
 
         assert result.exit_code == 1
-        event_lines = [line for line in result.output.splitlines() if '"event"' in line]
-        assert event_lines, f"Expected a JSON event line.\nOutput:\n{result.output}"
-        event = json.loads(event_lines[0])
+        # User manual, "Errors in JSON Mode": an error event has no level, a log record has one.
+        events = [json.loads(line) for line in result.output.splitlines() if '"event"' in line]
+        (event,) = [entry for entry in events if "level" not in entry]
         assert event == {
             "event": "schema_compatibility_error",
             "error_type": "SchemaCompatibilityError",
             "message": str(stale_schema),
         }
+        assert all({"event", "level", "timestamp"} <= entry.keys() for entry in events if entry is not event)
         assert "traceback" not in event
         assert "Traceback" not in result.output, f"Must not emit a traceback.\nOutput:\n{result.output}"
