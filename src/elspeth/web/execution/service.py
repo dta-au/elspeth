@@ -238,7 +238,7 @@ from elspeth.web.execution.secret_guard import (
     evaluate_execution_secret_guard,
 )
 from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
-from elspeth.web.execution.settlement import WAITS_FOR_ITS_REPAIR, select_recovery_settlement, stored_recovery_settlement
+from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement, waits_for_its_repair
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.interpretation_state import (
@@ -6374,7 +6374,7 @@ class ExecutionServiceImpl:
 
     def _waits_for_its_repair(self, error: BaseException) -> bool:
         """Whether a worker ended for a reason that says nothing about how its run would go on."""
-        if isinstance(error, (*WAITS_FOR_ITS_REPAIR, SessionStoreWaitEnded)):
+        if waits_for_its_repair(error) or isinstance(error, SessionStoreWaitEnded):
             return True
         return self._audit_engine is not None and audit_store_did_not_answer(error, self._audit_engine)
 

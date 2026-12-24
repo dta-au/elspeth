@@ -448,8 +448,9 @@ def test_stop_site_gate_goes_red_when_a_real_site_stops_reporting(relative: str,
 
 # A stop in the orchestrator can end the run as interrupted, so it is a user's
 # stop only after the caller's authority was asked. ``user_stop_requested``
-# does both. The three reads here follow a call of the same latch in their function.
+# does both. The reads here follow a call of the same latch in their function.
 _LATCH_ASKED_BY_HAND = {
+    ("orchestrator/leader_follower_drain.py", "_raise_if_the_leader_must_end"): 1,
     ("orchestrator/source_iteration.py", "source_shutdown_requested"): 1,
     ("orchestrator/source_iteration.py", "run_main_processing_loop"): 2,
 }

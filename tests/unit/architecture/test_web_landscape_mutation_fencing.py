@@ -1218,7 +1218,7 @@ _EXPECTED_CALL_COUNT = 273
 # _return_claim_undecided; its one mark_failed call is the same. 273 with both.
 # update_node_output_contract moves within TransformExecutor from _prepare_success_completion to
 # _record_output_contract with the same member token. Still 273 with both.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "e3899b620ffa7be421185b046a210f03bc9378b499f3a81b5235081b74e93df1"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "bf7850f889af43d8296b844b4a89b5b807f49871a25d6f31fdac1b0c296d45fb"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1346,7 +1346,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 274
 # require_leader_fence_on, which calls verify_and_extend_leader_fence unless fenced_leader_transaction
 # holds it: 81ddac04… -> 29cfb50f…, 258 -> 259. Measured by scripts/fencing_inventory.py against an
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "fb881f9a5d1defe091446d4c7dc320aff56c114a6672b8269dc1dbf9d24e2fa9"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "feb2e327e443c2d41ab91a98cddddf761c5897a7f556125540a8033c64a17338"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -16319,7 +16319,7 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # One stream per output changes two required schema names, and four index names join them.
     # Locked EMPTY admission, occupancy and stamping are unchanged.
     # A node state requires the column of the attempt its claim began with. No admission or stamp change.
-    "src/elspeth/core/landscape/database.py": "76a7b98b0425c8e42f24b644264722ea5fbb0ebbd96e7958f54ca9583d7f4e7c",
+    "src/elspeth/core/landscape/database.py": "24f5be924abbe838803e6530b23c25f3bfc4b7a1f1869b114d0190fe4a76d88f",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18441,7 +18441,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # losses that no leader replayed.
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
     # node_states.claim_first_attempt joins _REQUIRED_COLUMNS. That one entry is the whole difference.
-    "src/elspeth/core/landscape/database.py": "66445f15f6fa49f74c4f8c7861040a2f5988952149daeec3507bbd599a48d00a",
+    "src/elspeth/core/landscape/database.py": "0032c96fbd6ba9dd11b450cd7127b4da5e26a79df78e0e8647cf2ef9ef919d06",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

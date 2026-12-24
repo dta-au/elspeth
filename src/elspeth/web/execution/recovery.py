@@ -141,7 +141,7 @@ _ADVANCED_WORK_STATES = (TokenWorkStatus.BLOCKED.value, TokenWorkStatus.PENDING_
 # A continuation whose worker fails before it reaches the engine takes no
 # leadership, so the epoch does not move and the ceiling above never sees it.
 # This bounds those: hand-overs in a row at one leader epoch, but not one that
-# met what waits for its repair (``WAITS_FOR_ITS_REPAIR``) or a store that gave
+# met what waits for its repair (``waits_for_its_repair``) or a store that gave
 # no answer. Three, because one retry outlives a short fault, a second covers a
 # fault that spans a periodic pass (300 s by default), and a setup that has
 # failed three times with nothing changed in the audit record will fail again. Counted in this

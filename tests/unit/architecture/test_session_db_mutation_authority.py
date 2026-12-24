@@ -2051,7 +2051,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="reconcile_inline_custody_publications",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="c29cebfe705db1ba",
+        fingerprint="b70c4a5a06f6871d",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
@@ -5646,15 +5646,16 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
-    # Discovery locks each candidate's session and reads its rows; the second
-    # look reads one run's row and its start permit without a lock. None of
-    # them writes: claiming a run takes a fresh EXECUTE lease.
+    # Discovery reads the candidates' ids on a connection of its own, and each
+    # row under its session's lock. The second look reads one run's row and its
+    # start permit without a lock. None of them writes: claiming a run takes a
+    # fresh EXECUTE lease.
     WriterIdentity(
         path="src/elspeth/web/coordination/run_recovery_authority.py",
-        symbol="RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
+        symbol="RepositoryGlobalRunRecoveryAuthority._candidates",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="84518f8bd1a1dab5",
+        fingerprint="f1a79eb716b09494",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5664,7 +5665,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1755d9120a356216",
+        fingerprint="50e925a7f9fb507b",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5674,7 +5675,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="ff44a02955964c22",
+        fingerprint="d9e316c4531b1677",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -14563,12 +14564,12 @@ def test_global_run_recovery_writer_is_exact_contained_and_replaces_direct_servi
     ("symbol", "read"),
     [
         (
-            "RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
-            "select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())",
+            "RepositoryGlobalRunRecoveryAuthority._candidates",
+            "select(*ids).where(_recoverable_run_predicate())",
         ),
         (
             "RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
-            "select(runs_table)\n                    .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
+            "select(runs_table)\n                .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
         ),
         (
             "RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
@@ -22835,22 +22836,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "uncontained_connection",
-        "src/elspeth/web/execution/recovery.py",
-        "_interruption_entry_point",
-        "<non-session-write-connection>",
-        "write_connection",
-        1,
-    ),
-    KnownDrift(
-        "uncontained_connection",
-        "src/elspeth/web/execution/recovery.py",
-        "observe_run",
-        "<non-session-write-connection>",
-        "write_connection",
-        1,
-    ),
-    KnownDrift(
-        "uncontained_connection",
         "src/elspeth/web/external_state_startup.py",
         "_probe_with_connection_budget",
         "<sessions-write-connection>",
@@ -23269,17 +23254,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     ),
     KnownDrift(
         "unexpected_writer", "src/elspeth/web/doctor.py", "_inspect_via_engine", "<sessions-write-connection>", "write_connection", 1
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/web/execution/recovery.py",
-        "_interruption_entry_point",
-        "<non-session-write-connection>",
-        "write_connection",
-        1,
-    ),
-    KnownDrift(
-        "unexpected_writer", "src/elspeth/web/execution/recovery.py", "observe_run", "<non-session-write-connection>", "write_connection", 1
     ),
     KnownDrift(
         "unexpected_writer",

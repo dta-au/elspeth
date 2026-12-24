@@ -2,15 +2,18 @@
 
 Limits: a green gate does not mean every owner loop is covered.
 
-- It finds a retry handler only by the bare names in ``_DB_RETRY_NAMES``. A
-  dotted name, an import alias, a new tuple constant or a broader class
-  (``SQLAlchemyError``, ``Exception``) is not seen.
+- It finds a retry handler only by the bare names in ``_DB_RETRY_NAMES``, or by
+  ``if not is_retryable_recovery_failure(...): raise`` as the handler's first
+  statement. A dotted name, an import alias, a new tuple constant or a broader
+  class (``SQLAlchemyError``, ``Exception``) without that check is not seen.
 - It scans only ``try`` statements inside a ``while`` loop of an async
   function. A ``for`` loop, or a ``while`` loop that delegates its ``try`` to a
   helper coroutine, is not seen.
 - "Guarded" means the admission name appears in a handler of the same ``try``.
   It checks presence, not behaviour: a handler that names the constant and
-  re-raises at once passes.
+  re-raises at once passes. A handler that asks the recovery classification
+  counts as guarded; that the classification retries a refused admission is
+  tested in ``tests/unit/web/execution/test_recovery_coordinator.py``.
 """
 
 from __future__ import annotations
@@ -18,12 +21,15 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 from tests.helpers.tree_gate import iter_gate_files
 
 _ROOT = Path(__file__).resolve().parents[3]
 _WEB = _ROOT / "src" / "elspeth" / "web"
 _DB_RETRY_NAMES = frozenset({"OperationalError", "_LOSS_WATCHER_TRANSIENT_DB_ERRORS", "_SCAN_STORE_ERRORS"})
 _ADMISSION_NAME = "WORKER_ADMISSION_REFUSED"
+_RECOVERY_CLASSIFICATION = "is_retryable_recovery_failure"
 
 _REVIEWED: dict[tuple[str, str], str] = {
     (
@@ -47,6 +53,7 @@ _REQUIRED = frozenset(
     {
         ("src/elspeth/web/execution/service.py", "ExecutionServiceImpl._signal_shutdown_on_operation_loss"),
         ("src/elspeth/web/app.py", "_periodic_orphan_cleanup"),
+        ("src/elspeth/web/app.py", "_early_recovery_passes_until"),
         ("src/elspeth/web/sessions/composer_async_worker.py", "ComposerAsyncWorker._loop"),
         ("src/elspeth/web/coordination/membership_lifecycle.py", "RegisteredWebInstanceMembership._heartbeat_loop"),
     }
@@ -57,6 +64,22 @@ def _names(expression: ast.expr | None) -> frozenset[str]:
     if expression is None:
         return frozenset()
     return frozenset(node.id for node in ast.walk(expression) if isinstance(node, ast.Name))
+
+
+def _asks_the_recovery_classification(handler: ast.ExceptHandler) -> bool:
+    """Whether the handler first re-raises everything that the recovery classification does not retry."""
+    first = handler.body[0]
+    return (
+        isinstance(first, ast.If)
+        and isinstance(first.test, ast.UnaryOp)
+        and isinstance(first.test.op, ast.Not)
+        and isinstance(first.test.operand, ast.Call)
+        and isinstance(first.test.operand.func, ast.Name)
+        and first.test.operand.func.id == _RECOVERY_CLASSIFICATION
+        and len(first.body) == 1
+        and isinstance(first.body[0], ast.Raise)
+        and first.body[0].exc is None
+    )
 
 
 class _LoopRetryScanner(ast.NodeVisitor):
@@ -96,7 +119,9 @@ class _LoopRetryScanner(ast.NodeVisitor):
         if self.async_owner is not None and self.while_depth:
             guarded = any(_ADMISSION_NAME in _names(handler.type) for handler in node.handlers)
             for handler in node.handlers:
-                if _names(handler.type) & _DB_RETRY_NAMES:
+                if _asks_the_recovery_classification(handler):
+                    self.hits.append((self.path, self.async_owner, handler.lineno, True))
+                elif _names(handler.type) & _DB_RETRY_NAMES:
                     self.hits.append((self.path, self.async_owner, handler.lineno, guarded))
         self.generic_visit(node)
 
@@ -227,12 +252,25 @@ def test_heartbeat_bare_name_mutant_is_rejected() -> None:
     _reject_mutant(path, "RegisteredWebInstanceMembership._heartbeat_loop", source.replace(original, "except ValueError as exc:"))
 
 
-def test_sweep_tuple_mutant_is_rejected() -> None:
+@pytest.mark.parametrize(
+    ("function", "failure"),
+    [("_periodic_orphan_cleanup", "cleanup_exc"), ("_early_recovery_passes_until", "failure")],
+)
+@pytest.mark.parametrize("narrower", ["isinstance({failure}, OperationalError)", "store_said_no({failure})"])
+def test_recovery_pass_without_the_shared_classification_is_rejected(function: str, failure: str, narrower: str) -> None:
     path = "src/elspeth/web/app.py"
     source = (_ROOT / path).read_text(encoding="utf-8")
-    original = "except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as cleanup_exc:"
+    original = f"if not is_retryable_recovery_failure({failure}, session_engine):"
     assert source.count(original) == 1
-    _reject_mutant(path, "_periodic_orphan_cleanup", source.replace(original, "except (OperationalError, ExceptionGroup) as cleanup_exc:"))
+    _reject_mutant(path, function, source.replace(original, f"if not {narrower.format(failure=failure)}:"))
+
+
+def test_recovery_pass_that_keeps_every_failure_is_rejected() -> None:
+    path = "src/elspeth/web/app.py"
+    source = (_ROOT / path).read_text(encoding="utf-8")
+    original = "if not is_retryable_recovery_failure(cleanup_exc, session_engine):\n                raise\n"
+    assert source.count(original) == 1
+    _reject_mutant(path, "_periodic_orphan_cleanup", source.replace(original, original.replace("raise", "pass")))
 
 
 def test_composer_handler_mutant_is_rejected() -> None:

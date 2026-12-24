@@ -22,34 +22,42 @@ from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.retained_inputs import RetainedInputStoreAway
 
-# What a continuation can meet that a person or a little time puts right. It
-# does not use up the run's continuations, however long it lasts. Content that
-# is truly gone (``MissingPayloadError``) is not here, and neither is any other
-# refusal of the payload ledger: those are counted, so that the run ends.
-# Any ``AuditIntegrityError`` waits, whatever it says: a run with a damaged
-# record is set aside until its user cancels it or an administrator abandons it.
-WAITS_FOR_ITS_REPAIR: tuple[type[Exception], ...] = (
-    # The run's own record is damaged, or the audit store's write lock is held.
-    AuditIntegrityError,
-    WriteLockHeldError,
-    # The payload folder is away, cannot be used, or is not the one of this audit store.
-    PayloadBindingError,
-    PayloadIdentityCorruptError,
-    PayloadProvisioningError,
-    PayloadRootPopulatedError,
-    PayloadRootUnreadableError,
-    # The payload store is busy: a lock, or a removal that is under way.
-    PayloadContentionError,
-    PayloadDeadlineError,
-    PayloadFrozenError,
-    PayloadRegistrationRace,
-    PayloadUnderRemovalError,
-    # The payload store gave no answer.
-    PayloadCommitUnknown,
-    PayloadUnavailableError,
-    # The store of the kept inputs gave no answer.
-    RetainedInputStoreAway,
-)
+
+def waits_for_its_repair(error: BaseException) -> bool:
+    """Whether a continuation met what a person or a little time puts right.
+
+    It does not use up the run's continuations, however long it lasts. Content
+    that is truly gone (``MissingPayloadError``) is not here, and neither is
+    any other refusal of the payload ledger: those are counted, so that the run
+    ends. Any ``AuditIntegrityError`` waits, whatever it says: a run with a
+    damaged record is set aside until its user cancels it or an administrator
+    abandons it.
+    """
+    return isinstance(
+        error,
+        (
+            # The run's own record is damaged, or the audit store's write lock is held.
+            AuditIntegrityError,
+            WriteLockHeldError,
+            # The payload folder is away, cannot be used, or is not the one of this audit store.
+            PayloadBindingError,
+            PayloadIdentityCorruptError,
+            PayloadProvisioningError,
+            PayloadRootPopulatedError,
+            PayloadRootUnreadableError,
+            # The payload store is busy: a lock, or a removal that is under way.
+            PayloadContentionError,
+            PayloadDeadlineError,
+            PayloadFrozenError,
+            PayloadRegistrationRace,
+            PayloadUnderRemovalError,
+            # The payload store gave no answer.
+            PayloadCommitUnknown,
+            PayloadUnavailableError,
+            # The store of the kept inputs gave no answer.
+            RetainedInputStoreAway,
+        ),
+    )
 
 
 class RecoveryDeferralCause(StrEnum):

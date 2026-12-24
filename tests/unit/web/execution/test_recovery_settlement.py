@@ -28,12 +28,12 @@ from elspeth.web.execution.settlement import (
     RUNTIME_CHANGED,
     SECRET_CHANGED,
     SETTINGS_CHANGED,
-    WAITS_FOR_ITS_REPAIR,
     RecoverySettlement,
     RecoverySettlementKind,
     RecoveryWait,
     select_recovery_settlement,
     stored_recovery_settlement,
+    waits_for_its_repair,
 )
 
 
@@ -289,9 +289,13 @@ def _all_below(error: type[Exception]) -> set[type[Exception]]:
     return {error}.union(*(_all_below(below) for below in error.__subclasses__()))
 
 
+def _waits(error: type[Exception]) -> bool:
+    return waits_for_its_repair(error.__new__(error))
+
+
 def test_only_a_busy_an_unanswering_and_an_unusable_payload_store_wait_for_their_repair() -> None:
     """Every other refusal of the ledger, content that is gone and a refusal added later use up the run's continuations."""
-    waits = {error.__name__ for error in _all_below(PayloadLedgerError) if issubclass(error, WAITS_FOR_ITS_REPAIR)}
+    waits = {error.__name__ for error in _all_below(PayloadLedgerError) if _waits(error)}
     assert waits == {
         "PayloadBindingError",
         "PayloadCommitUnknown",
@@ -306,6 +310,9 @@ def test_only_a_busy_an_unanswering_and_an_unusable_payload_store_wait_for_their
         "PayloadUnavailableError",
         "PayloadUnderRemovalError",
     }
-    assert not issubclass(MissingPayloadError, WAITS_FOR_ITS_REPAIR)
-    others = {error for error in WAITS_FOR_ITS_REPAIR if not issubclass(error, PayloadLedgerError)}
-    assert others == {AuditIntegrityError, WriteLockHeldError, RetainedInputStoreAway}
+    assert not _waits(MissingPayloadError)
+    others = (AuditIntegrityError, WriteLockHeldError, RetainedInputStoreAway)
+    assert all(_waits(error) for error in others)
+    # None of them by a wider class.
+    assert not any(_waits(wider) for error in others for wider in error.__mro__[1:-2] if wider not in others)
+    assert not any(_waits(error) for error in (OSError, ValueError, RuntimeError))
