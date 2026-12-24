@@ -435,6 +435,10 @@ the run: Ctrl-C, or the cancel action of the web service. Nothing of the
 waiting write has run, and the run is recorded as interrupted when the
 database can be written.
 
+On PostgreSQL only a payload step and the start, takeover and join of a run
+report the wait and see a stop. Every other write of a run waits inside the
+server without a message, and a stop takes effect when the server answers.
+
 The start of a run, a resume and a join wait in the same way. If you stop
 one of these, the command does not wait for the lock. It says how far the
 start came and exits with code 3:
