@@ -25,9 +25,9 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
-from elspeth.contracts import Determinism, PipelineRow, RunStatus
+from elspeth.contracts import Determinism, PipelineRow, RoutingMode, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
@@ -682,3 +682,46 @@ def test_a_recorded_verdict_whose_members_are_held_twice_in_the_journal_is_refus
     audit = _audit(env["db"], run_id)
     assert audit["work_statuses"] == {"blocked"}, "refused before the disposition: every hold is still BLOCKED"
     assert audit["terminals"] == [], "and no member was handed on or given a terminal"
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("disagree", [True, False], ids=["disagreeing-divert-reason", "agreeing-control"])
+def test_resume_refuses_a_recorded_verdict_whose_divert_attests_another_reason(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, disagree: bool
+) -> None:
+    """The flush's DIVERT must attest the reason its members and FAILED state recorded.
+
+    The replacement hash and reference agree with each other and name a stored
+    payload, so only a comparison with the recorded verdict can refuse them.
+    """
+    transform = _FailOnceThenSumBatchTransform()
+    error_sink = CollectSink("quarantine")
+    env = _pipeline(tmp_path, transform, error_sink=error_sink)
+    _crash_sequence([(AggregationExecutor, "execute_flush", AggregationExecutor.execute_flush, True)], 1, monkeypatch)
+    with pytest.raises(RuntimeError, match="injected crash"):
+        env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
+    run_id = _run_id(env["db"])
+    with env["db"].write_connection() as conn:
+        event = conn.execute(select(routing_events_table).where(routing_events_table.c.run_id == run_id)).one()
+        assert event.mode == RoutingMode.DIVERT.value
+        assert event.reason_ref == event.reason_hash
+        if disagree:
+            other_reason = env["payload_store"].store(b'{"error":"different","reason":"batch_failed"}')
+            assert other_reason != event.reason_hash
+            conn.execute(
+                update(routing_events_table)
+                .where(routing_events_table.c.event_id == event.event_id)
+                .values(reason_hash=other_reason, reason_ref=other_reason)
+            )
+
+    if disagree:
+        with pytest.raises(AuditIntegrityError):
+            _resume(env, run_id)
+    else:
+        _resume(env, run_id)
+
+    audit = _audit(env["db"], run_id)
+    assert transform.batch_calls == 1, "the plugin is not re-invoked"
+    assert error_sink.results == ([] if disagree else _ROWS)
+    assert audit["work_statuses"] == ({"blocked"} if disagree else {"terminal"})
+    assert len(audit["terminals"]) == (0 if disagree else 3)
