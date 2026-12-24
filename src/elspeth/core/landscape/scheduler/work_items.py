@@ -100,9 +100,14 @@ def earlier_claim_lost_clause() -> ColumnElement[bool]:
     )
 
 
+# Built once: a claim reads it inside the write transaction, and building it
+# takes far longer there than running it.
+_EARLIER_CLAIM_COLUMNS = (earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),)
+
+
 def earlier_claim_columns(named: bool) -> tuple[ColumnElement[bool], ...]:
     """The one column a claim adds to its own row; its name is no column of the table."""
-    return (earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),) if named else ()
+    return _EARLIER_CLAIM_COLUMNS if named else ()
 
 
 def item_from_mapping(row: RowMapping, *, earlier_claim_lost: bool = False) -> TokenWorkItem:

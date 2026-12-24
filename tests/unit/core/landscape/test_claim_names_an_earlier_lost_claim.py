@@ -15,14 +15,18 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import event, insert
+import pytest
+from sqlalchemy import event, insert, select
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import Dialect
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.landscape.database import Tier1Engine
+from elspeth.core.landscape.scheduler.work_items import EARLIER_CLAIM_LOST_COLUMN, earlier_claim_columns, earlier_claim_lost_clause
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import nodes_table, rows_table, run_workers_table, tokens_table
+from elspeth.core.landscape.schema import nodes_table, rows_table, run_workers_table, token_work_items_table, tokens_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import expire_lease, landscape_database_now
 from tests.helpers.sqlite_steps import sqlite_steps
@@ -255,3 +259,16 @@ def test_the_fact_is_read_through_the_index_of_a_tokens_work_items() -> None:
 
     assert "SEARCH earlier_work USING" in plan and "(run_id=? AND token_id=?" in plan and "SCAN earlier_work" not in plan, plan
     assert "SCAN earlier_work" in control, control
+
+
+@pytest.mark.parametrize("dialect", [sqlite.dialect(), postgresql.dialect()], ids=lambda dialect: dialect.name)
+def test_every_claim_reads_the_note_through_the_same_column(dialect: Dialect) -> None:
+    """A claim holds the write lock, so it does not build the fixed clause again; its SQL stays that of a new clause."""
+    (column,) = earlier_claim_columns(True)
+    assert earlier_claim_columns(True)[0] is column
+    assert earlier_claim_columns(False) == ()
+
+    rebuilt = earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN)
+    read_back, expected = (str(select(token_work_items_table).add_columns(note).compile(dialect=dialect)) for note in (column, rebuilt))
+    assert read_back == expected
+    assert "earlier_work.attempt >" in read_back

@@ -31521,8 +31521,23 @@ def _claimed_non_none(name, use):
     return False
 
 
+def _module_constant(source, name):
+    """The value of a name that the module assigns exactly once, at its top level."""
+    names = [
+        part for part in ast.walk(source.unit.tree) if isinstance(part, ast.Name) and part.id == name and isinstance(part.ctx, ast.Store)
+    ]
+    assigned = next(_ancestors(names[0]), None) if len(names) == 1 else None
+    if not isinstance(assigned, ast.Assign) or assigned.targets != names or assigned not in source.unit.tree.body:
+        return None
+    return assigned.value
+
+
 def _claimed_row_note_is_proven(call, resolver, authority):
-    """``add_columns`` with the one reviewed column, under a name that hides no column of the row."""
+    """``add_columns`` with the one reviewed column, under a name that hides no column of the row.
+
+    The column is a module constant, so that a claim does not build it inside
+    the write transaction. Its value and its name are both proven here.
+    """
     if len(call.args) != 1 or call.keywords or not isinstance(call.args[0], ast.Starred) or not isinstance(call.args[0].value, ast.Call):
         return False
     columns = call.args[0].value
@@ -31532,21 +31547,18 @@ def _claimed_row_note_is_proven(call, resolver, authority):
     function, source = producer
     if source.unit.path != _NULL_WORK_ITEMS_PATH or function.decorator_list or len(function.args.args) != 1:
         return False
-    expected = ast.parse(
-        f"(earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),) if {function.args.args[0].arg} else ()", mode="eval"
-    ).body
+    expected = ast.parse(f"_EARLIER_CLAIM_COLUMNS if {function.args.args[0].arg} else ()", mode="eval").body
     returned = function.body[-1]
     if not isinstance(returned, ast.Return) or returned.value is None or stable_ast_dump(returned.value) != stable_ast_dump(expected):
         return False
     if len(function.body) != 2 or not isinstance(function.body[0], ast.Expr) or not isinstance(function.body[0].value, ast.Constant):
         return False
-    names = [
-        part
-        for part in ast.walk(source.unit.tree)
-        if isinstance(part, ast.Name) and part.id == "EARLIER_CLAIM_LOST_COLUMN" and isinstance(part.ctx, ast.Store)
-    ]
-    assigned = next(_ancestors(names[0]), None) if len(names) == 1 else None
-    return isinstance(assigned, ast.Assign) and isinstance(assigned.value, ast.Constant) and assigned.value.value == "_earlier_claim_lost"
+    columns = _module_constant(source, "_EARLIER_CLAIM_COLUMNS")
+    reviewed = ast.parse("(earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),)", mode="eval").body
+    if columns is None or stable_ast_dump(columns) != stable_ast_dump(reviewed):
+        return False
+    note_name = _module_constant(source, "EARLIER_CLAIM_LOST_COLUMN")
+    return isinstance(note_name, ast.Constant) and note_name.value == "_earlier_claim_lost"
 
 
 def _claimed_sql_row(node, resolver, connection, authority):
@@ -31773,6 +31785,10 @@ def _claimed_control_source_change(sources, path, function_name, before, after):
         ("note_shadows_a_column", False),
         ("note_name_assigned_twice", False),
         ("note_builder_forged", False),
+        ("note_column_forged", False),
+        ("note_second_column_in_constant", False),
+        ("note_column_assigned_twice", False),
+        ("note_column_rebound_in_function", False),
         ("note_replaced_in_codec", False),
         ("note_into_another_field", False),
         ("note_without_default", False),
@@ -31891,7 +31907,19 @@ def test_claimed_work_item_source_return_controls(fault, admitted):
     elif fault == "note_name_assigned_twice":
         sources[codec] += '\nEARLIER_CLAIM_LOST_COLUMN = "token_id"\n'
     elif fault == "note_builder_forged":
-        _claimed_control_source_change(sources, codec, "earlier_claim_columns", "earlier_claim_lost_clause()", "unknown()")
+        _claimed_control_source_change(sources, codec, "earlier_claim_columns", "_EARLIER_CLAIM_COLUMNS", "unknown()")
+    elif fault in {"note_column_forged", "note_second_column_in_constant"}:
+        reviewed = "_EARLIER_CLAIM_COLUMNS = (earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),)"
+        forged = {
+            "note_column_forged": "_EARLIER_CLAIM_COLUMNS = (unknown().label(EARLIER_CLAIM_LOST_COLUMN),)",
+            "note_second_column_in_constant": f"{reviewed[:-1]} unknown())",
+        }
+        assert sources[codec].count(reviewed) == 1
+        sources[codec] = sources[codec].replace(reviewed, forged[fault])
+    elif fault == "note_column_assigned_twice":
+        sources[codec] += "\n_EARLIER_CLAIM_COLUMNS = unknown()\n"
+    elif fault == "note_column_rebound_in_function":
+        sources[codec] += "\ndef rebind():\n    global _EARLIER_CLAIM_COLUMNS\n    _EARLIER_CLAIM_COLUMNS = unknown()\n"
     elif fault == "note_replaced_in_codec":
         _claimed_control_source_change(
             sources, codec, "item_from_mapping", "data = dict(row)", "data = dict(row)\n    earlier_claim_lost = unknown()"
