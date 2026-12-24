@@ -386,11 +386,13 @@ def test_a_removal_that_outlasts_the_budget_of_a_claim_does_not_end_the_run(ledg
     assert sealed.members[0].incarnation == 2 and (store.binding.root / ref[:2] / ref).read_bytes() == _DATA
 
 
-def test_a_removal_in_each_batch_of_a_publication_is_waited_for(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+@pytest.mark.parametrize("route", ["publication", "inherited"])
+def test_a_removal_in_each_batch_is_waited_for(ledger_db: LandscapeDB, tmp_path: Path, route: str) -> None:
     """The batches share no budget, and a wait for a command that works uses none up."""
     store, _ = _leader(ledger_db, tmp_path)
     store = replace(store, _policy=replace(store.policy, operation_seconds=_BUDGET))
-    size = store.policy.max_members
+    # A publication seals a batch at once. Content that a caller inherits is held one digest at a time.
+    size = store.policy.max_members if route == "publication" else 1
     refs = sorted(store.store(f"content {number}".encode()) for number in range(3 * size))
     # Recorded, as every payload is that a removal can choose. The seals of this process are gone, as in a run that was taken over.
     inline.settle_naming(store._ledger, refs, deadline=monotonic() + 20)
@@ -414,6 +416,10 @@ def test_a_removal_in_each_batch_of_a_publication_is_waited_for(ledger_db: Lands
 
     started = monotonic()
     with _after(0, work_on_them):
-        seals = store._prepare_seals(set(refs))
+        if route == "publication":
+            seals = store._prepare_seals(set(refs))
+        else:
+            store._hold_incarnations(dict.fromkeys(refs, (1, None)))
+            seals = [store._receipts.by_digest[ref] for ref in refs]
     assert monotonic() - started > 6 * _BUDGET
     assert [sorted(member.sha256 for member in seal.members) for seal in seals] == [refs[at : at + size] for at in range(0, 3 * size, size)]
