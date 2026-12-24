@@ -54,7 +54,7 @@
       "_restore_authoritative_pipeline_proposal",
       "_pipeline_public_metadata"
     ],
-    "sha256": "5d0148eb2f95eaee2341f21ffa39e6a48d01d9abac6e8a3b1e3c55f7f024c2b7"
+    "sha256": "4a5c5d19db3bf1707e871be12c741028595efe913f8e35e01ab661e8c228d6a3"
   },
   "src/elspeth/web/sessions/protocol.py": {
     "protected_exports": [],
