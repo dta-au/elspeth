@@ -304,8 +304,9 @@ elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --e
 
 Undecided tokens are recorded as `abandoned` (ADR-038), followers are
 departed, and the seat is vacated. Reprocess the source with a fresh run. If
-the dry run reports `Resumable: yes`, use `elspeth resume` instead, unless a
-web server started the run (see the next section).
+the dry run reports `Resumable: yes`, use `elspeth resume` instead. If it
+reports `Resumable: not while it is running`, a web server started the run (see
+the next section).
 
 ### "this run was started by the web service and is still running there"
 

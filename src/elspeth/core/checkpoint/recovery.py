@@ -64,6 +64,7 @@ from elspeth.core.landscape.schema import (
     group_records_table,
     node_states_table,
     run_sources_table,
+    run_start_admissions_table,
     runs_table,
     token_lineage_frames_table,
     token_outcomes_table,
@@ -98,6 +99,7 @@ __all__ = [
     "check_recorded_work_resumable",
     "check_run_canonical_version_resumable",
     "check_run_engine_version_resumable",
+    "check_run_open_to_command_line_resume",
     "check_run_status_resumable",
     "check_source_lifecycle_resumable",
     "group_binding_view_from_bindings",
@@ -237,6 +239,34 @@ def check_run_status_resumable(
     if rate_limit_policy is not None:
         return run_status, check_stored_rate_limit_policy(run.rate_limit_policy_json, rate_limit_policy)
     return run_status, ResumeCheck(can_resume=True)
+
+
+def check_run_open_to_command_line_resume(db: LandscapeDB, run_id: str) -> ResumeCheck:
+    """Whether a resume from outside the service that admitted the run may take it.
+
+    A run with a start permit belongs to the web service for as long as it is
+    RUNNING. ``acquire_run_leadership`` decides this under the seat lock; the
+    dry runs and the hints ask here, so that they announce the same answer
+    in the same words.
+    Not part of ``RecoveryManager.can_resume``: the service itself resumes
+    its own running runs through that.
+    """
+    with db.read_only_connection() as conn:
+        owned = conn.execute(
+            select(run_start_admissions_table.c.run_id)
+            .join(runs_table, runs_table.c.run_id == run_start_admissions_table.c.run_id)
+            .where(run_start_admissions_table.c.run_id == run_id, runs_table.c.status == RunStatus.RUNNING.value)
+        ).one_or_none()
+    if owned is None:
+        return ResumeCheck(can_resume=True)
+    return ResumeCheck(
+        can_resume=False,
+        reason=(
+            "this run was started by the web service and is still running there; the service continues it by itself. "
+            "To take it over from the command line, end it first with `elspeth abandon`."
+        ),
+        cause=ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE,
+    )
 
 
 def check_run_canonical_version_resumable(db: LandscapeDB, run_id: str) -> ResumeCheck:

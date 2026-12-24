@@ -608,9 +608,9 @@ elspeth resume <RUN_ID> --execute
 **Run started by a web server:** while it is `running`, the web service
 continues it by itself; start the web server again if none runs. `elspeth
 resume --execute` refuses such a run with the reason
-`run_owned_by_admitting_service` and writes nothing. The dry run and the hint
-that a follower prints do not check this. To take the run over from the
-command line, end it first:
+`run_owned_by_admitting_service` and writes nothing. The dry runs of `resume`
+and `abandon` and the hint that a follower prints say the same. To take the run
+over from the command line, end it first:
 
 ```bash
 elspeth abandon <RUN_ID> --execute   # Takes the expired seat; the run becomes interrupted
@@ -641,8 +641,9 @@ auto-promote** (ADR-030 D3). A follower that observes a dead seat finishes or
 abandons its current item, takes no new claims, departs cleanly, and exits
 with `FollowerSeatDeadError` (CLI exit code 2). The CLI then consults the
 shared resume gates and prints the verb that can succeed: `elspeth resume
-<run_id> --execute` when the run is resumable, otherwise the refuse reason and
-`elspeth abandon <run_id> --execute` (elspeth-5dd23f4df9 — a leader that dies
+<run_id> --execute` when the run is resumable, `elspeth abandon` and then
+`elspeth resume` for a run that a web server started, otherwise the refuse
+reason and `elspeth abandon <run_id> --execute` (elspeth-5dd23f4df9 — a leader that dies
 before its source is recorded `exhausted` leaves a run resume must refuse;
 `abandon` takes the dead seat and finalizes it INTERRUPTED, recording the
 undecided tokens ABANDONED per ADR-038). Takeover requires the full resume

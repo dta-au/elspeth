@@ -157,7 +157,10 @@ class _SeatDeadError(Exception):
     """Internal signal: no live leader seat; the follower rereads the run before choosing its exit."""
 
     def __init__(self, worker_id: str, run_id: str) -> None:
-        super().__init__(f"Follower {worker_id!r} detected no live leader for run {run_id!r}; run can be taken over via `elspeth resume`")
+        super().__init__(
+            f"Follower {worker_id!r} detected no live leader for run {run_id!r}; "
+            "the dry run of `elspeth resume` says whether the run can be taken over"
+        )
         self.worker_id = worker_id
         self.run_id = run_id
 

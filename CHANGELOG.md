@@ -1309,6 +1309,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The report of an interrupted run, and `elspeth resume` without `--execute`, say that a run with an output that
   `elspeth resume` refuses (a JSON array, a document, S3 or Azure Blob Storage) cannot be resumed. They offered the
   resume, and `elspeth resume --execute` then refused it.
+- The dry runs of `elspeth resume` and `elspeth abandon`, and the hint that a follower prints when its leader is gone,
+  say for a running run that a web server started what `elspeth resume --execute` does: it refuses the run, because a
+  web server continues it by itself. They name the way to take it over: `elspeth abandon --execute`, then `elspeth
+  resume --execute`. They recommended the resume alone.
 - A stop signal is taken at every moment of a run. A signal that arrived in the instant in which the run itself was
   waiting on its stop signal, or a second signal in the instant of the first, could leave the process unable to answer
   any signal: the run stayed `running` until the process was killed. No row was lost by it.

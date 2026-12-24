@@ -458,7 +458,7 @@ Resume mode:
 A run that a web server started and that is still `running` belongs to the web
 service: a web server continues it, also after a restart. `elspeth resume
 --execute` refuses it with the reason `run_owned_by_admitting_service` and
-writes nothing. The dry run does not check this. To take such a run over, end
+writes nothing; the dry run says so too. To take such a run over, end
 it first with [`elspeth abandon`](#leaderless-runs-abandon), then resume it. A
 web run that is already `failed` or `interrupted` can be resumed directly.
 
@@ -506,8 +506,9 @@ elspeth abandon run-abc123 --settings settings.yaml --database ./runs/audit.db -
 or is led by a live seat — a live-led run should be joined, not abandoned.
 When the dry run reports `Resumable: yes`, prefer `elspeth resume`; abandoning
 a resumable run finalizes it as `interrupted` without abandoning any token,
-and it stays resumable. A `running` run that a web server started is the
-exception: `elspeth resume` refuses it until it is abandoned.
+and it stays resumable. For a `running` run that a web server started, the dry
+run reports `Resumable: not while it is running`: a web server continues it by
+itself, and `elspeth resume` takes it only after `elspeth abandon --execute`.
 
 ---
 

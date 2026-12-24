@@ -50,7 +50,7 @@ from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
 from elspeth.contracts.transform_failures import TransformFailureSummary
 from elspeth.contracts.types import AggregationName
 from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
-from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.core.checkpoint.recovery import NonResumableRunError, check_run_open_to_command_line_resume
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.ids import generate_id
@@ -3754,6 +3754,11 @@ def _emit_leaderless_run_guidance(db: LandscapeDB, run_id: str) -> None:
         if preflight.resume_check.can_resume:
             typer.echo(f"Take over the run with: elspeth resume {run_id} --execute")
             return
+        if preflight.admissible and preflight.resume_check.cause is ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE:
+            typer.echo("The web service that started this run continues it by itself; start the web server again if none runs.")
+            typer.echo(f"To take it over here, end it first with: elspeth abandon {run_id} --execute")
+            typer.echo(f"Then resume it with: elspeth resume {run_id} --execute")
+            return
         typer.echo(f"This run cannot be resumed: {preflight.resume_check.reason}")
         if preflight.admissible:
             typer.echo(f"Finalize the leaderless run with: elspeth abandon {run_id} --execute")
@@ -4102,6 +4107,10 @@ def resume(
         # Check if run can be resumed (with topology validation)
         check = recovery_manager.can_resume(run_id, execution_graph)
 
+        if check.can_resume:
+            # The claim of the leader seat refuses a run that still belongs to
+            # the web service. The dry run has to say the same.
+            check = check_run_open_to_command_line_resume(db, run_id)
         if not check.can_resume:
             assert check.reason is not None and check.cause is not None
             raise NonResumableRunError(run_id, check.reason, cause=check.cause)
@@ -4817,6 +4826,12 @@ def abandon(
             typer.echo(f"  Undecided tokens: {preflight.undecided_tokens}")
             if preflight.resume_check.can_resume:
                 typer.echo(f"  Resumable: yes — prefer `elspeth resume {run_id} --execute`; abandon keeps its tokens pending")
+            elif preflight.resume_check.cause is ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE:
+                typer.echo(
+                    "  Resumable: not while it is running — the web service that started this run continues it by itself; "
+                    "start the web server again if none runs."
+                )
+                typer.echo(f"  To take it over here, end it with --execute, then use `elspeth resume {run_id} --execute`.")
             else:
                 typer.echo(f"  Resumable: no — this run cannot be resumed: {preflight.resume_check.reason}")
             if not execute:
