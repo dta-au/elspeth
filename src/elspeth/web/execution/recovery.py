@@ -141,10 +141,10 @@ _ADVANCED_WORK_STATES = (TokenWorkStatus.BLOCKED.value, TokenWorkStatus.PENDING_
 # A continuation whose worker fails before it reaches the engine takes no
 # leadership, so the epoch does not move and the ceiling above never sees it.
 # This bounds those: hand-overs in a row at one leader epoch, but not one that
-# met what waits for its repair (``WAITS_FOR_ITS_REPAIR``). Three, because
-# one retry outlives a short fault, a second covers a fault that spans a
-# periodic pass (300 s by default), and a setup that has failed three times
-# with nothing changed in the audit record will fail again. Counted in this
+# met what waits for its repair (``WAITS_FOR_ITS_REPAIR``) or a store that gave
+# no answer. Three, because one retry outlives a short fault, a second covers a
+# fault that spans a periodic pass (300 s by default), and a setup that has
+# failed three times with nothing changed in the audit record will fail again. Counted in this
 # process's memory only: a restart starts the count again, and a restart is
 # itself a reason to try once more.
 HANDOVERS_AT_ONE_EPOCH_LIMIT = 3
@@ -1005,10 +1005,12 @@ class RunRecoveryCoordinator:
     def takeover_got_no_answer(self, run_id: str) -> None:
         """Take one hand-over out of the count: a store or the run's record kept the engine from the run.
 
-        The audit store's write lock was held when the worker took the engine
-        seat, the payload store could not be used, or the run's own record is
-        damaged. Each of them can be put right, so none of them uses up the
-        run's continuations, however long it lasts. Called on the event loop.
+        A store gave the worker no answer before it had the engine seat, the
+        payload store could not be used, or the run's own record is damaged.
+        Each of them can be put right, so none of them uses up the run's
+        continuations, however long it lasts. A worker that had the seat
+        already moved the run to a new epoch, where the count starts again.
+        Called on the event loop.
         """
         if run_id in self._handed_over:
             at_epoch, count = self._handed_over[run_id]

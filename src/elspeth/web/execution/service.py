@@ -52,7 +52,7 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionDecision, ChargeableAdmissionRefused, ChargeableOperation
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
-from elspeth.contracts.coordination import StopCause
+from elspeth.contracts.coordination import StopCause, StoreUnansweredPolicy
 from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
@@ -5492,6 +5492,8 @@ class ExecutionServiceImpl:
                         ),
                         stop_cause=partial(self._stop_cause, run_id),
                         resumed_by_admitting_service=True,
+                        # This service continues its own runs: see RunRecoveryCoordinator.
+                        store_unanswered=StoreUnansweredPolicy.LEAVE,
                     )
                 else:
                     handed_to_engine = True
@@ -5527,6 +5529,7 @@ class ExecutionServiceImpl:
                         stop_cause=partial(self._stop_cause, run_id),
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         run_start_permit=run_start_permit,
+                        store_unanswered=StoreUnansweredPolicy.LEAVE,
                     )
 
             bridged_run.ended = True
@@ -6034,11 +6037,11 @@ class ExecutionServiceImpl:
                     # A failure before the engine waits for the periodic pass:
                     # asking at once would repeat the same setup at once.
                     self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
-                # A run whose payload store cannot be used, or whose own record
-                # is damaged, waits for the repair: it does not use up its
-                # continuations. Only hand-overs that never moved the engine
-                # seat are counted, so this needs no look at how far this one came.
-                if isinstance(exc, WAITS_FOR_ITS_REPAIR) and self._takeover_got_no_answer is not None:
+                # A run whose payload store cannot be used, whose own record is
+                # damaged, or that a store gave no answer, waits: it does not
+                # use up its continuations. Only hand-overs that never moved the
+                # engine seat are counted, so this needs no look at how far this one came.
+                if self._takeover_got_no_answer is not None and self._waits_for_its_repair(exc):
                     # Before the lease is released, so before a pass can take the run again.
                     self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id)
                 if exc_is_signal or exc is diagnosed_failure:
@@ -6368,6 +6371,12 @@ class ExecutionServiceImpl:
                         )
                     )
         return None
+
+    def _waits_for_its_repair(self, error: BaseException) -> bool:
+        """Whether a worker ended for a reason that says nothing about how its run would go on."""
+        if isinstance(error, (*WAITS_FOR_ITS_REPAIR, SessionStoreWaitEnded)):
+            return True
+        return self._audit_engine is not None and audit_store_did_not_answer(error, self._audit_engine)
 
     def _audit_record_allows_failed(self, run_id: str, landscape_db: LandscapeDB | None) -> bool:
         """Whether a worker that failed may record its run as failed in Sessions.

@@ -740,6 +740,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   other runs are recovered, and the log names the run and the error once
   (`run_recovery_candidate_failed`). A run whose payload folder is away waits
   for the folder, and a cancel that its user asked for takes effect then.
+- A web run is continued when the audit database gives no answer for a while, and
+  no longer ends as failed. It stays running, also on its page, until the server
+  continues it; at most the rows in work are processed again. This holds once its
+  whole input is recorded. A run that still reads its input ends as failed, as
+  before. A cancel that its user asked for meanwhile takes effect.
 - A web server goes on when it loses the session lease of a run that it is
   recovering, and recovers that run in a later pass. Before, the server could
   stop. If its recovery task ever ends by itself, the server now logs
