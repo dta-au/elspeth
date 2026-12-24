@@ -41,7 +41,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
         ("</x?cursor=x>; rel=prev", "CAPABILITY_QUERY"),
         ("</x?" + "&".join(["x=1"] * 257) + ">; rel=prev", "QUERY_FIELDS"),
         ("</x?=2>; rel=prev", "EMPTY_QUERY_KEY"),
-        ("</x?q=a%20b>; rel=prev", "REPLAY_UNSAFE"),
+        ("<//user@a.example/x>; rel=prev", "REPLAY_UNSAFE"),
     ],
     ids=lambda value: value if value.isupper() else "link",
 )
@@ -52,8 +52,10 @@ def test_per_value_retention(limited: str, limit: str) -> None:
     verdict, kept = assessment.evidence
     assert isinstance(verdict, fingerprinting.NotRetained) and verdict.limit.name == limit
     assert kept == fingerprinting.Retained(control)
-    assert not assessment.exact
-    assert filter_response_headers({"Link": raw}.items()) == {"Link": "<redacted-http-link>"}
+    ignored = {"LINK_RELATION": '</x>; rel="not-retained"', "LINK_PARAMETERS": '</x>; rel="prev"; not-retained'}
+    assert assessment.exact is (limit in ignored)
+    expected = f"{ignored[limit]}, {control}" if limit in ignored else "<redacted-http-link>"
+    assert filter_response_headers({"Link": raw}.items()) == {"Link": expected}
 
 
 @pytest.mark.parametrize(
@@ -61,11 +63,23 @@ def test_per_value_retention(limited: str, limit: str) -> None:
     [
         ("</n>; rel", "<redacted-http-link>"),
         ("</é>; rel=next", "<not-retained-non-ascii-header-value>"),
-        ('</n>; rel=next; title="é"', "<not-retained-non-ascii-header-value>"),
+        ('</n>; rel=next; title="é"', '</n>; rel="next"; not-retained'),
     ],
 )
 def test_link_marker(raw: str, marker: str) -> None:
     assert fingerprinting.safe_link_header_for_audit(raw) == marker
+
+
+@pytest.mark.parametrize("target", ["/n#part", "/n?a=x%20y#token=word", "#part", "https://a.example/#"])
+def test_fragment_of_a_link_is_left_out_of_the_record(target: str) -> None:
+    kept = target.partition("#")[0]
+    raw = f"</p>; rel=prev,  <{target}>; rel=next, </l>; rel=last, ,"
+    assessment = fingerprinting.assess_links(raw)
+    assert assessment.exact
+    assert assessment.evidence[1] == fingerprinting.Retained(f"<{kept}>; rel=next")
+    written = filter_response_headers({"Link": raw}.items())["Link"]
+    assert written == raw.replace(target, kept)
+    assert fingerprinting.assess_links(written).audited == written
 
 
 def test_assessment_is_shared_only_for_same_response_field_and_policy() -> None:
@@ -110,7 +124,7 @@ def test_link_development_mode(monkeypatch: pytest.MonkeyPatch, allow_raw: str, 
 
 @pytest.mark.parametrize(
     "target",
-    ["/n?page=2&page=3", "/n?q=a+b", "//[v1.z]/n?page=", "https://[2001:db8::1]:443/n?x=%2F"],
+    ["/n?page=2&page=3", "/n?q=a+b", "/n?q=a%20b", "/n?ids=1,2;3", "/n?last", "//[v1.z]/n?page=", "https://[2001:db8::1]:443/n?x=%2F"],
 )
 def test_link_uses_already_parsed_fields_and_preserves_audit_spelling(target: str) -> None:
     raw = f"<{target}>; rel=next"
@@ -356,9 +370,7 @@ class TestFilterResponseHeaders:
         "link",
         [
             '<https://example.test/search?token=RAW_SECRET>; rel="next"',
-            '<https://example.test/search?page=2>; rel="next"; title="RAW_SECRET"',
             '<https://user:RAW_SECRET@example.test/search?page=2>; rel="next"',
-            '<https://example.test/search?page=2#RAW_SECRET>; rel="next"',
             '<https://example.test/search?cursor=RAW_SECRET>; rel="next"',
         ],
     )
@@ -366,6 +378,12 @@ class TestFilterResponseHeaders:
         result = filter_response_headers({"Link": link}.items())
         assert result == {"Link": "<redacted-http-link>"}
         assert "RAW_SECRET" not in str(result)
+
+    @pytest.mark.parametrize("part", ['>; rel="next"; title="RAW_SECRET"', '>; rel="next raw-secret:x"', '#RAW_SECRET>; rel="next"'])
+    def test_link_header_leaves_out_what_a_reader_ignores(self, part: str) -> None:
+        result = filter_response_headers({"Link": "<https://example.test/search?page=2" + part}.items())["Link"]
+        assert result.startswith('<https://example.test/search?page=2>; rel="next')
+        assert "secret" not in result.casefold()
 
 
 class TestFingerprintQueryBounds:

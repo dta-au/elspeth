@@ -55,11 +55,11 @@ def _slow_after(clock: _Clock, *pages: str) -> Iterator[None]:
         yield
 
 
-def _pipeline(tmp_path: Path) -> _Pipeline:
+def _pipeline(tmp_path: Path, **limits: int) -> _Pipeline:
     options = {
         **_WEB_SCRAPE,
         "format": "raw",
-        "pagination": {"mode": "next_link_css", "next_link_selector": "a.next", "max_elapsed_seconds": _LIMIT},
+        "pagination": {"mode": "next_link_css", "next_link_selector": "a.next", "max_elapsed_seconds": _LIMIT, **limits},
         "http": {"abuse_contact": "audit@example.org", "scraping_reason": "Replay test", "allowed_origins": ["https://found.example"]},
     }
     return _Pipeline(tmp_path, "web_scrape", options, [{"url": f"https://found.example{page}"} for page in ("/last", "/one")])
@@ -107,6 +107,19 @@ def test_walk_stopped_by_the_clock_replays_and_verifies_at_the_same_page(
     _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
     assert _sent(pages) == _ALL[:sent]
     assert reason["cause"] == "elapsed_time"
+
+
+@pytest.mark.parametrize(("limit", "cause"), [("max_total_body_bytes", "body_size"), ("max_total_content_chars", "output_size")])
+def test_walk_stopped_by_a_size_limit_replays_and_verifies(tmp_path: Path, pages: respx.MockRouter, limit: str, cause: str) -> None:
+    pipeline = _pipeline(tmp_path, **{limit: 50})
+    live = pipeline.live(_NAMES)
+    assert _sent(pages) == _ALL[:3]
+    ((index, _destination, reason),) = pipeline.failures(live)
+    assert (index, reason["reason"], reason["cause"]) == (1, "pagination_limit_exceeded", cause)
+
+    _assert_same_run(pipeline, live, pipeline.replay())
+    _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
+    assert _sent(pages) == _ALL[:3]
 
 
 def _time_out(clock: _Clock) -> Callable[[httpx.Request], httpx.Response]:

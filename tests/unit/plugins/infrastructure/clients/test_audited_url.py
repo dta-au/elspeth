@@ -26,6 +26,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
     SENSITIVE_HEADERS_EXACT,
     SENSITIVE_QUERY_PARAM_WORDS,
     AuditedURL,
+    assess_links,
     audited_url,
     fingerprint_url,
     is_sensitive_query_param,
@@ -206,3 +207,19 @@ def test_the_value_of_a_sensitive_name_is_nowhere_in_the_answer(name: str, befor
         found = audited_url(f"https://a.example/p?{before}{name}={value}")
         assert found.hidden
         assert _VALUE not in unquote_plus(unquote_plus(found.value))
+
+
+@given(url=_urls(), relative=st.booleans())
+@settings(max_examples=1000, deadline=None)
+def test_a_retained_link_has_nothing_hidden(url: str, relative: bool) -> None:
+    target = url.removeprefix("https:") if relative else url
+    assessment = assess_links(f"<{target}>; rel=next")
+    if assessment.exact:
+        assert audited_url(target) == AuditedURL(target.partition("#")[0], withheld=False, rewritten=False)
+        assert assessment.audited == f"<{target.partition('#')[0]}>; rel=next"
+    # An ignored parameter does not make a refused target acceptable.
+    other = assess_links(f'<{target}>; rel="next x-y"; title="{_VALUE}"')
+    assert other.exact is assessment.exact
+    if other.exact:
+        assert _VALUE not in other.audited.removeprefix(f"<{target.partition('#')[0]}>")
+        assert assess_links(other.audited).evidence == other.evidence

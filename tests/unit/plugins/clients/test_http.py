@@ -1231,6 +1231,13 @@ def test_another_request_is_another_address(other):
     assert not _is_same_address(other, _GIVEN)
 
 
+@pytest.mark.parametrize("recorded", ["https://1.2.3.400/raw", "https://api.example.com/" + "a" * 70_000], ids=["host", "length"])
+def test_a_recorded_address_which_no_request_can_have_is_refused(recorded):
+    """The live run sent its request, so only a damaged record has such an address."""
+    with pytest.raises(AuditIntegrityError, match="Invalid retained request address"):
+        _is_same_address(recorded, _GIVEN)
+
+
 @pytest.mark.parametrize("damaged", ["request_url", "logical_url", "location"])
 def test_replay_refuses_a_recorded_address_with_a_hidden_part(mock_execution, mock_telemetry_emit, monkeypatch, damaged):
     """Live keeps no response for such an address, so only a damaged record has one."""

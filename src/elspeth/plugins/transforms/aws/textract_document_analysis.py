@@ -27,6 +27,7 @@ from elspeth.contracts.aws_textract import (
     textract_profiled_binding_fingerprint,
 )
 from elspeth.contracts.batch_runtime import BatchCompletionSink
+from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import AuditCharacteristic
@@ -58,6 +59,7 @@ from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputP
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.config_content import reject_duplicate_json_object_members
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, ReplayOnlySDK
 from elspeth.plugins.transforms.aws.textract_bucket_region import (
@@ -363,7 +365,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:c9492e3674b9d090"
+    source_file_hash: str | None = "sha256:0f9414a9114236bb"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -1096,7 +1098,9 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 )
                 return TransformResult.error({"reason": submit_reason, "error_type": "submit_response"}, retryable=False)
 
-            collected = self._poll_and_collect(client, receipt, started_at=started_at, waits=waits, replay=replay, s3_version=version)
+            collected = self._poll_and_collect(
+                client, receipt, started_at=started_at, waits=waits, replay=replay, session=session, state_id=state_id, s3_version=version
+            )
         if isinstance(collected, TransformResult):
             return collected
         return self._build_enriched_result(row, receipt, collected)
@@ -1163,6 +1167,8 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         started_at: float,
         waits: LimiterWaitClock,
         replay: _SourceRow | None,
+        session: CallModeSession | None,
+        state_id: str,
         s3_version: str | None,
     ) -> NormalizedTextractResult | TransformResult:
         """Poll the accepted job to a terminal status and collect every result page.
@@ -1187,12 +1193,17 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         replayed call sequence and outcome are the archived ones. A terminal
         page can itself return after the deadline. Its call still carries
         the semantic verdict, while the source node records ``poll_timeout``.
+        Verify asks the archive the same question (``RowTimeLimit``), because its
+        own speed says nothing about the source run.
         """
-
-        def poll_clock() -> float:
-            return time.monotonic() - waits.waited_seconds()
-
-        deadline = started_at + self._poll_timeout_seconds
+        limit = RowTimeLimit(
+            lambda: time.monotonic() - waits.waited_seconds() - started_at,
+            session=session,
+            state_id=state_id,
+            call_type=CallType.HTTP,
+            added_later=frozenset({"bucket_region_verification"}),
+        )
+        deadline = self._poll_timeout_seconds
         interval = self._poll_interval_seconds
         next_token: str | None = None
         poll = TextractPoll(
@@ -1209,12 +1220,12 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
             deadline_reached = (
                 not client.source_has_next_poll(job_id=receipt.job_id, next_token=next_token)
                 if replay is not None
-                else poll_clock() >= deadline
+                else limit.reached(deadline)
             )
             if deadline_reached:
                 if transient is not None:
                     raise self._transient_poll_escalation(transient)
-                return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
+                return limit.confirm(TransformResult.error({"reason": "poll_timeout"}, retryable=False))
             try:
                 page = client.get_document_analysis(job_id=receipt.job_id, next_token=next_token, poll=poll)
             except TextractIdempotencyInvariantError as error:
@@ -1231,10 +1242,9 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 transient = error
                 if replay is not None:
                     continue
-                now = poll_clock()
-                if now >= deadline:
+                if limit.retryable(deadline):
                     raise self._transient_poll_escalation(error) from error
-                sleep_seconds = min(interval, deadline - now)
+                sleep_seconds = limit.pause(interval, deadline)
                 if sleep_seconds > 0 and self._wait_for_shutdown(sleep_seconds):
                     return TransformResult.error({"reason": "shutdown_requested"}, retryable=False)
                 interval = min(interval * self._poll_backoff_multiplier, self._poll_max_interval_seconds)
@@ -1248,12 +1258,12 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 return TransformResult.error({"reason": "shutdown_requested"}, retryable=False)
             verdict = page.verdict
             if replay is None:
-                expired = poll_clock() >= deadline
+                expired = limit.reached(deadline)
             else:
                 # Only a terminal verdict would skip the next archive lookup.
                 expired = replay.poll_timed_out and (verdict.row_error is not None or verdict.normalized is not None)
             if expired:
-                return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
+                return limit.confirm(TransformResult.error({"reason": "poll_timeout"}, retryable=False))
 
             if verdict.row_error is not None:
                 return TransformResult.error(verdict.row_error, retryable=False)
@@ -1264,10 +1274,9 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 continue
             if replay is not None:
                 continue
-            now = poll_clock()
-            if now >= deadline:
-                return TransformResult.error({"reason": "poll_timeout"}, retryable=False)
-            sleep_seconds = min(interval, deadline - now)
+            if limit.reached(deadline):
+                return limit.confirm(TransformResult.error({"reason": "poll_timeout"}, retryable=False))
+            sleep_seconds = limit.pause(interval, deadline)
             if sleep_seconds > 0 and self._wait_for_shutdown(sleep_seconds):
                 return TransformResult.error({"reason": "shutdown_requested"}, retryable=False)
             interval = min(interval * self._poll_backoff_multiplier, self._poll_max_interval_seconds)

@@ -111,6 +111,12 @@ class NotRetained:
     request_side: bool = False
 
 
+# A reader ignores the parameters and relations that it does not know (RFC 8288).
+# ``retain_link`` gives these limits last, so nothing else is wrong with the link.
+IGNORED_LINK_LIMITS = frozenset({LinkRetention.LINK_PARAMETERS, LinkRetention.LINK_RELATION})
+_LEFT_OUT = "not-retained"
+
+
 @dataclass(frozen=True, slots=True)
 class LinkAssessment:
     raw: str
@@ -118,12 +124,24 @@ class LinkAssessment:
     evidence: tuple[Retained | NotRetained, ...]
 
     @property
+    def audited(self) -> str:
+        """The field for the audit record, which leads to the same evidence as the received one."""
+        if not isinstance(self.header, LinkHeader):
+            return self.raw
+        written, end = "", 0
+        for item in self.header.values:
+            start, stop = item.span
+            written += self.raw[end:start] + _audited_link(item)
+            end = stop
+        return written + self.raw[end:]
+
+    @property
     def exact(self) -> bool:
         return (
             isinstance(self.header, LinkHeader)
-            and len(self.raw) <= MAX_AUDIT_QUERY_CHARS
+            and len(self.audited) <= MAX_AUDIT_QUERY_CHARS
             and not self.header.has_tab
-            and all(isinstance(item, Retained) for item in self.evidence)
+            and all(isinstance(item, Retained) or item.limit in IGNORED_LINK_LIMITS for item in self.evidence)
         )
 
 
@@ -132,19 +150,42 @@ def is_capability_query_param(name: str) -> bool:
     return name.lower() in _CAPABILITY_QUERY_KEYS
 
 
-def retain_link(item: LinkValue) -> Retained | NotRetained:
-    """A navigable target must survive audit unchanged, in either client mode."""
+def _has_other_parameters(item: LinkValue) -> bool:
     # Only the first rel was screened. Never retain an ignored later parameter.
-    if len(item.params) != 1 or item.params[0].name != "rel" or not item.ascii_only:
-        return NotRetained(LinkRetention.LINK_PARAMETERS)
-    if any(not relation.name.isalpha() for relation in item.relations):
-        return NotRetained(LinkRetention.LINK_RELATION)
+    return len(item.params) != 1 or item.params[0].name != "rel" or not item.ascii_only
+
+
+def is_next_link(item: LinkValue) -> bool:
+    """Whether the link names the next page of this page; with ``anchor`` it belongs to another one."""
+    return not _is_anchored(item) and any(relation.name.casefold() == "next" for relation in item.relations)
+
+
+def _is_anchored(item: LinkValue) -> bool:
+    return any(param.name == "anchor" for param in item.params)
+
+
+def _audited_link(item: LinkValue) -> str:
+    """The link without its fragment, and with a marker for each parameter or relation left out."""
+    fragment = item.target.fragment
+    target = item.target.raw if fragment is None else item.target.raw[: -len(fragment) - 1]
+    relations = [relation.name if relation.name.isalpha() and not _is_anchored(item) else _LEFT_OUT for relation in item.relations]
+    if _has_other_parameters(item):
+        return f'<{target}>; rel="{" ".join(relations)}"; {_LEFT_OUT}'
+    if _LEFT_OUT in relations:
+        return f'<{target}>; rel="{" ".join(relations)}"'
+    # The value starts with "<" and its target.
+    return "<" + target + item.raw[1 + len(item.target.raw) :]
+
+
+def retain_link(item: LinkValue) -> Retained | NotRetained:
+    """A navigable target must survive audit without a hidden part, in either client mode."""
     if item.has_tab:
         return NotRetained(LinkRetention.LINK_WHITESPACE)
     uri = item.target
     if uri.host_kind == "scoped":
         return NotRetained(LinkRetention.REPLAY_UNSAFE)
-    if len(item.raw) > MAX_AUDIT_QUERY_CHARS:
+    audited = _audited_link(item)
+    if len(audited) > MAX_AUDIT_QUERY_CHARS:
         return NotRetained(LinkRetention.AUDIT_BOUND)
     if uri.field_count > MAX_AUDIT_QUERY_FIELDS:
         return NotRetained(LinkRetention.QUERY_FIELDS)
@@ -157,9 +198,14 @@ def retain_link(item: LinkValue) -> Retained | NotRetained:
         return NotRetained(LinkRetention.CAPABILITY_QUERY)
     if any(not key for key, _ in uri.fields):
         return NotRetained(LinkRetention.EMPTY_QUERY_KEY)
-    if uri.userinfo is not None or urlunsplit((uri.scheme.lower(), uri.authority or "", uri.path, urlencode(uri.fields), "")) != uri.raw:
-        return NotRetained(LinkRetention.REPLAY_UNSAFE, request_side=not uri.query_has_comma)
-    return Retained(item.raw)
+    # The last part that ``audited_url`` hides. The checks above cover the others.
+    if uri.userinfo is not None:
+        return NotRetained(LinkRetention.REPLAY_UNSAFE, request_side=True)
+    if _has_other_parameters(item):
+        return NotRetained(LinkRetention.LINK_PARAMETERS)
+    if any(not relation.name.isalpha() for relation in item.relations):
+        return NotRetained(LinkRetention.LINK_RELATION)
+    return Retained(audited)
 
 
 def assess_links(raw: str, response: httpx.Response | None = None, *, honor_development_mode: bool = True) -> LinkAssessment:
@@ -182,8 +228,9 @@ def assess_links(raw: str, response: httpx.Response | None = None, *, honor_deve
 
 
 def safe_link_header_for_audit(value: str, *, response: httpx.Response | None = None, honor_development_mode: bool = True) -> str:
-    if assess_links(value, response, honor_development_mode=honor_development_mode).exact:
-        return value
+    assessment = assess_links(value, response, honor_development_mode=honor_development_mode)
+    if assessment.exact:
+        return assessment.audited
     return "<redacted-http-link>" if value.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE
 
 

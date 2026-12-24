@@ -143,6 +143,14 @@ _REVIEWED = {
         "state.error_json",
         f"{_RECORDED}.read_node_error(state.error_json)",
     ),
+    "plugins/infrastructure/row_time_limit.py:RowTimeLimit.confirm": (
+        f"{_RECORDED}.read_node_error(record_transform_reason(result.reason).text)",
+    ),
+    "plugins/infrastructure/row_time_limit.py:RowTimeLimit._source_failure": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
+    ),
     "plugins/infrastructure/clients/retrieval/base.py:RetrievalNotSentError.from_source_row": (
         "state.error_json",
         "state.error_json",

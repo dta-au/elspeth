@@ -46,6 +46,7 @@ from elspeth.contracts.malformed_response import (
     MalformedResponseReason,
     ResponseReason,
     ResponseRefusedError,
+    ResponseRefusedReason,
     ServiceReportedFailureError,
     ServiceReportedFailureReason,
     response_error_type,
@@ -830,7 +831,7 @@ class HTTPRedirectReplayHop:
         if not isinstance(self.request, HTTPCallRequest):
             raise TypeError("HTTPRedirectReplayHop requires an HTTP request")
         if self.response is None and isinstance(self.error, HTTPCallError):
-            if self.error.status_code is not None or self.error.reason is not None:
+            if self.error.refused_body_size is None and (self.error.status_code is not None or self.error.reason is not None):
                 raise ValueError("HTTPRedirectReplayHop failure cannot describe a response")
         elif self.error is not None or not isinstance(self.response, HTTPCallResponse):
             raise TypeError("HTTPRedirectReplayHop requires exactly one HTTP response or failure")
@@ -853,6 +854,8 @@ class HTTPCallError:
     Network errors (timeout, connection refused) omit ``status_code``.
     HTTP errors (4xx/5xx) include ``status_code``.
     A refused redirect target includes ``url_refusal``, the check which refused it.
+    A body refused while it was read includes ``refused_body_size``, the bytes counted
+    until then, and ``body_limit`` if it exceeded a size limit.
     """
 
     type: str
@@ -865,6 +868,8 @@ class HTTPCallError:
     cause: str | None = None
     service: str | None = None
     url_refusal: SSRFRefusalKind | DNSFailureKind | None = None
+    refused_body_size: int | None = None
+    body_limit: int | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.type, "HTTPCallError.type")
@@ -894,6 +899,18 @@ class HTTPCallError:
             raise ValueError("invalid HTTP service cause")
         if self.url_refusal is not None and self.url_refusal not in _URL_REFUSAL_KINDS:
             raise ValueError("invalid HTTP URL refusal")
+        require_int(self.refused_body_size, "refused_body_size", optional=True, min_value=0)
+        require_int(self.body_limit, "body_limit", optional=True, min_value=1)
+        if self.refused_body_size is None:
+            if self.body_limit is not None:
+                raise ValueError("invalid HTTP body limit")
+        elif (
+            self.status_code is None
+            or self.reason not in HTTP_BODY_POLICY_CODES
+            or (self.body_limit is None) is (self.reason is ResponseRefusedReason.SIZE_LIMIT)
+            or (self.body_limit is not None and self.refused_body_size <= self.body_limit)
+        ):
+            raise ValueError("invalid HTTP body refusal")
         if self.type == "InterruptedError" and self.request_sent is False:
             if (
                 self.message != LimiterWaitInterrupted.message
@@ -966,6 +983,10 @@ class HTTPCallError:
             d["cause"] = self.cause
         if self.url_refusal is not None:
             d["url_refusal"] = self.url_refusal
+        if self.refused_body_size is not None:
+            d["refused_body_size"] = self.refused_body_size
+        if self.body_limit is not None:
+            d["body_limit"] = self.body_limit
         if self.refusal_category is not None:
             d["service"] = self.service
             d["refusal_category"] = self.refusal_category

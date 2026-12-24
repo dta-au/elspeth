@@ -35,6 +35,7 @@ from elspeth.contracts.chat_parts import ChatMessage, ContentPart, ImagePart, Te
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, RejectedAttempt, RuntimePreflightFailedError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import freeze_fields
@@ -54,6 +55,7 @@ from elspeth.plugins.infrastructure.batching.mixin import DEFAULT_BATCH_WAIT_TIM
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.llm import ContextLengthError, EmptyCompletionError, LLMClientError, MalformedGenerationError
 from elspeth.plugins.infrastructure.pooling import PooledExecutor, RowContext
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.infrastructure.templates import (
@@ -664,6 +666,7 @@ class MultiQueryStrategy:
             audit_parent=audit_parent,
             max_attempts=ctx.max_attempts,
             rejected=rejected,
+            call_mode_session=ctx.call_mode_session,
         )
         return _record_rejections(result, [attempt for query in rejected for attempt in query])
 
@@ -957,7 +960,7 @@ class MultiQueryStrategy:
         last_error: LLMClientError,
         query_idx: int,
         query_name: str,
-        started_at: float,
+        limit: RowTimeLimit,
         discarded_successful_queries: int,
     ) -> TransformResult:
         """Build the bounded-retry-exhausted row result for sequential mode.
@@ -966,18 +969,19 @@ class MultiQueryStrategy:
         downstream audit code see the same reason/elapsed_seconds/max_seconds
         fields regardless of provider.
         """
-        elapsed = time.monotonic() - started_at
-        return TransformResult.error(
-            {
-                "reason": "retry_timeout",
-                "failed_query_name": query_name,
-                "failed_query_index": query_idx,
-                "error": str(last_error),
-                "elapsed_seconds": elapsed,
-                "max_seconds": self.max_capacity_retry_seconds,
-                "discarded_successful_queries": discarded_successful_queries,
-            },
-            retryable=False,
+        return limit.confirm(
+            TransformResult.error(
+                {
+                    "reason": "retry_timeout",
+                    "failed_query_name": query_name,
+                    "failed_query_index": query_idx,
+                    "error": str(last_error),
+                    "elapsed_seconds": limit.spent(),
+                    "max_seconds": self.max_capacity_retry_seconds,
+                    "discarded_successful_queries": discarded_successful_queries,
+                },
+                retryable=False,
+            )
         )
 
     def _sequential_retry_shutdown_result(
@@ -1012,6 +1016,7 @@ class MultiQueryStrategy:
         audit_parent: LLMAuditParent,
         max_attempts: int,
         rejected: list[list[RejectedAttempt]],
+        call_mode_session: CallModeSession | None,
     ) -> TransformResult:
         """Execute queries sequentially (pool_size=1 fallback).
 
@@ -1025,6 +1030,14 @@ class MultiQueryStrategy:
         accumulated_audit: dict[str, object] = {}
 
         retry_budget_started_at = time.monotonic()
+        limit = RowTimeLimit(
+            lambda: time.monotonic() - retry_budget_started_at,
+            session=call_mode_session,
+            state_id=state_id,
+            # Each query has one such call, whether or not its provider records what it sent too.
+            call_type=CallType.LLM,
+            added_later=frozenset({"rejected_attempts"}),
+        )
 
         for query_idx, spec in enumerate(self.query_specs):
             retry_delay = _SEQUENTIAL_RETRY_INITIAL_DELAY_SECONDS
@@ -1096,10 +1109,11 @@ class MultiQueryStrategy:
 
                     # A generation rejection caps the query's total dispatches,
                     # even if a later retry encounters a capacity error.
-                    retry_deadline = retry_budget_started_at + self.max_capacity_retry_seconds
+                    retry_budget = self.max_capacity_retry_seconds
                     capped = generation_failure is not None and attempts >= max_attempts
                     if not capped and not isinstance(e, MalformedGenerationError):
-                        sleep_seconds = min(retry_delay, retry_deadline - time.monotonic())
+                        limit.reached(retry_budget)
+                        sleep_seconds = limit.pause(retry_delay, retry_budget)
                         if sleep_seconds > 0:
                             if isinstance(shutdown_event, threading.Event):
                                 if shutdown_event.wait(timeout=sleep_seconds):
@@ -1108,13 +1122,15 @@ class MultiQueryStrategy:
                                 time.sleep(sleep_seconds)
                         retry_delay = min(retry_delay * 2.0, _SEQUENTIAL_RETRY_MAX_DELAY_SECONDS)
 
-                    if capped or time.monotonic() >= retry_deadline:
+                    if capped or limit.reached(retry_budget):
                         if generation_failure is None:
-                            return self._sequential_retry_timeout_result(e, query_idx, spec.name, retry_budget_started_at, query_idx)
+                            return self._sequential_retry_timeout_result(e, query_idx, spec.name, limit, query_idx)
                         generation_failure["attempts"] = attempts
                         generation_failure["failed_query_name"] = spec.name
                         generation_failure["failed_query_index"] = query_idx
                         result = TransformResult.error(generation_failure, retryable=False)
+                        if not capped:
+                            limit.confirm(result)
                         break
 
             # Error from template/JSON/validation/non-retryable LLM
@@ -1187,6 +1203,7 @@ class MultiQueryStrategy:
         audit_parent: LLMAuditParent,
         max_attempts: int,
         rejected: list[list[RejectedAttempt]],
+        call_mode_session: CallModeSession | None,
     ) -> TransformResult:
         """Execute queries in parallel via PooledExecutor with AIMD retry.
 
@@ -1196,6 +1213,8 @@ class MultiQueryStrategy:
         """
         if self.executor is None:
             raise RuntimeError("_execute_parallel called without executor")
+        if call_mode_session is not None:
+            raise FrameworkBugError("Replay and verify admit several queries only with pool_size=1")
 
         # Side channel for audit metadata — _process_fn writes here, outer scope reads after pool.
         # Protected by lock: PooledExecutor runs _process_fn across ThreadPoolExecutor
@@ -1401,7 +1420,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c97f6a21503d6999"
+    source_file_hash: str | None = "sha256:b0399df75a11f5c3"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True

@@ -192,6 +192,25 @@ def require_call_payload(store: RunPayloadStore, source_run_id: str, call: Call,
         require_published_refs(store, source_run_id=source_run_id, owner_table="calls", refs=refs)
 
 
+def require_published_calls(store: RunPayloadStore, source_run_id: str, call_ids: Collection[str]) -> None:
+    """Require that each call whose payloads the source run published is still recorded.
+
+    The run writes a call and its publication together, and never removes a publication.
+    """
+    p = publications.c
+    owners = (
+        select(p.owner_key)
+        .where(
+            p.namespace == store.binding.namespace, p.kind == PayloadHolderKind.RUN, p.holder_id == source_run_id, p.owner_table == "calls"
+        )
+        .distinct()
+    )
+    with store.db.read_only_connection() as conn, conn.execute(owners.execution_options(yield_per=1000)) as rows:
+        missing = sum(1 for owner in rows.scalars() if owner not in call_ids)
+    if missing:
+        raise AuditIntegrityError(f"The source run published payloads for {missing} calls which it does not record")
+
+
 def _refused_by_source(
     store: RunPayloadStore,
     source_run_id: str,

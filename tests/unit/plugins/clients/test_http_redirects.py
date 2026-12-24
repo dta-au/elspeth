@@ -29,6 +29,7 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.security import web as web_security
@@ -547,6 +548,11 @@ def _without_kind(hop_error, copy, parent_error) -> None:
         del error["url_refusal"]
 
 
+def _limit_after_failed_hop(_hop_error, _copy, parent_error) -> None:
+    parent_error.clear()
+    parent_error.update(type="TooManyRedirects", message="Exceeded maximum redirects (1)")
+
+
 _EVERYWHERE = ("hop", "copy", "parent")
 
 
@@ -562,8 +568,9 @@ _EVERYWHERE = ("hop", "copy", "parent")
         (_changed(*_EVERYWHERE, type="ConnectError"), False),
         (_changed(*_EVERYWHERE, extra="field"), False),
         (_without_kind, False),
+        (_limit_after_failed_hop, False),
     ],
-    ids=["same", "hop", "copy", "parent", "unknown-kind", "kind-of-other-type", "other-type", "extra-field", "no-kind"],
+    ids=["same", "hop", "copy", "parent", "unknown-kind", "kind-of-other-type", "other-type", "extra-field", "no-kind", "limit"],
 )
 def test_refused_redirect_target_replays_only_from_a_consistent_record(http_client, ssrf_validator, monkeypatch, damage, replays):
     initial = _make_ssrf_request("https://example.com/start")
@@ -571,13 +578,13 @@ def test_refused_redirect_target_replays_only_from_a_consistent_record(http_clie
     refused = SSRFBlockedError("Blocked IP range", kind="blocked_range")
     ssrf_validator.queue(refused)
     with pytest.raises(SSRFBlockedError):
-        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True)
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True, max_redirects=1)
     originals = http_client._execution.calls
     assert [call["error"].to_dict()["url_refusal"] for call in originals] == ["blocked_range", "blocked_range"]
     replay = _replay_calls(http_client, monkeypatch, damage)
 
     with pytest.raises(SSRFBlockedError if replays else AuditIntegrityError) as caught:
-        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True)
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response, follow_redirects=True, max_redirects=1)
 
     assert len(ssrf_validator.calls) == 1
     if not replays:
@@ -587,6 +594,93 @@ def test_refused_redirect_target_replays_only_from_a_consistent_record(http_clie
     assert [(call["status"], call["error"].to_dict()) for call in replay.calls] == [
         (call["status"], call["error"].to_dict()) for call in originals
     ]
+
+
+def _refused_body() -> HTTPResponseBodyRefused:
+    payload = HTTPCallResponse(status_code=200, headers={}, body_size=6, body={"_truncated": True, "_reason": "response.size_limit"})
+    return HTTPResponseBodyRefused(reason=ResponseRefusedReason.SIZE_LIMIT, body_size=6, max_body_bytes=5, response_payload=payload)
+
+
+def _without_sizes(*errors) -> None:
+    for error in errors:
+        del error["refused_body_size"], error["body_limit"]
+
+
+@pytest.mark.parametrize(
+    ("damage", "replays"),
+    [
+        (lambda error, response: None, True),
+        (lambda error, response: _without_sizes(error), False),
+        (lambda error, response: error.pop("refused_body_size"), False),
+        (lambda error, response: error.pop("body_limit"), False),
+        (lambda error, response: error.update(refused_body_size=7), False),
+        (lambda error, response: error.update(refused_body_size=5), False),
+        (lambda error, response: error.update(body_limit=6), False),
+        (lambda error, response: error.update(reason="coding.invalid"), False),
+        (lambda error, response: error.update(reason="not_a_reason"), False),
+        (lambda error, response: error.update(status_code=404), False),
+        (lambda error, response: error.update(message="other"), False),
+        (lambda error, response: error.update(extra="field"), False),
+        (lambda error, response: response.update(body_size=7), False),
+        (lambda error, response: response.update(status_code=404), False),
+        (lambda error, response: response.update(extra="field"), False),
+        (lambda error, response: response.pop("body"), False),
+    ],
+    ids=[
+        "same",
+        "no-sizes",
+        "no-size",
+        "no-limit",
+        "other-size",
+        "size-in-limit",
+        "limit-over-size",
+        "other-reason",
+        "unknown-reason",
+        "error-status",
+        "message",
+        "extra-error",
+        "response-size",
+        "response-status",
+        "extra-response",
+        "no-body",
+    ],
+)
+def test_refused_body_replays_only_from_a_consistent_record(http_client, monkeypatch, damage, replays):
+    _replay_refused_body(http_client, monkeypatch, damage, replays=replays)
+
+
+def test_a_refused_body_is_never_a_recorded_success(http_client, monkeypatch):
+    _replay_refused_body(http_client, monkeypatch, lambda error, response: None, replays=False, status=CallStatus.SUCCESS)
+
+
+def _replay_refused_body(http_client, monkeypatch, damage, *, replays, status=CallStatus.ERROR) -> None:
+    initial = _make_ssrf_request("https://example.com/large")
+    http_client._test_ephemeral_client.queue_get(_refused_body())
+    with pytest.raises(HTTPResponseBodyRefused):
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response)
+    (source,) = http_client._execution.calls
+    error, response = source["error"].to_dict(), source["response_data"].to_dict()
+    damage(error, response)
+    assert source["status"] is CallStatus.ERROR
+    evidence = ReplayCallEvidence("source-1", status, response, error, source["latency_ms"], limiter_wait_ms=source["limiter_wait_ms"])
+    replay = FakeCallRecorder()
+    monkeypatch.setattr(http_client, "_execution", replay)
+    monkeypatch.setattr(http_client, "_call_mode_session", SimpleNamespace(mode=RunMode.REPLAY, replay_call=lambda **_kwargs: evidence))
+
+    with pytest.raises(HTTPResponseBodyRefused if replays else AuditIntegrityError) as caught:
+        http_client.get_ssrf_safe(initial, response_classifier=accept_http_response)
+
+    assert len(http_client._test_ephemeral_client.get_calls) == 1
+    if not replays:
+        assert replay.calls == []
+        return
+    assert (caught.value.reason, caught.value.body_size, caught.value.max_body_bytes) == (ResponseRefusedReason.SIZE_LIMIT, 6, 5)
+    (call,) = replay.calls
+    assert (call["error"].to_dict(), call["response_data"].to_dict()) == (error, response)
+    # The source run sent this request, so that the current headers must be sendable too.
+    with pytest.raises(InvalidHTTPHeaderValue):
+        http_client.get_ssrf_safe(initial, headers={"X-Key": "bad\nvalue"}, response_classifier=accept_http_response)
+    assert len(replay.calls) == 1
 
 
 @pytest.mark.parametrize("reason", ["dns_timeout", "connection"])

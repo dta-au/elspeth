@@ -36,6 +36,7 @@ from elspeth.core.replay_payload_store import (
     SOURCE_PAGE,
     published_call_refs,
     require_call_payload,
+    require_published_calls,
     require_published_ref,
     source_page,
 )
@@ -186,6 +187,7 @@ class AuditedCallModeSession:
         self._consumed: set[str] = set()
         self._failed_decisions: set[str] = set()
         self._row_mismatches: set[str] = set()
+        self._differing_rows: set[str] = set()
         self._verify_admissions: dict[tuple[CallType, str | None, str | None, int | None], str] = {}
         self._mi_verify_admissions: dict[tuple[CallType, str | None, str | None, int], str | None] = {}
         self._unsent_calls: dict[str, _RefusalKind] = {}
@@ -333,6 +335,9 @@ class AuditedCallModeSession:
         """Reject incomplete call archives before any plugin lifecycle hook."""
         calls = self._factory.query.get_all_calls_for_run(self._source_run_id)
         calls.extend(self._factory.execution.get_all_operation_calls_for_run(self._source_run_id))
+        store = self._factory.payload_store
+        if isinstance(store, RunPayloadStore):
+            require_published_calls(store, self._source_run_id, {call.call_id for call in calls})
         # Only the last claim at a node, and the last start's check of a service, did the work that this run repeats.
         superseded = self._factory.execution.superseded_call_ids(run_id=self._source_run_id)
         required: list[Call] = []
@@ -348,7 +353,6 @@ class AuditedCallModeSession:
                 ):
                     continue
             required.append(call)
-        store = self._factory.payload_store
         # Each call has at most two archives.
         for page in batched(required, SOURCE_PAGE // 2, strict=False):
             archives: dict[str, tuple[PublishedRef, ...]] = {}
@@ -605,6 +609,15 @@ class AuditedCallModeSession:
             source_run_id=self._source_run_id, call_type=call_type, current_state_id=current_state_id, current_operation_id=None
         )
         return len(calls)
+
+    def source_has_further_call(self, *, call_type: CallType, current_state_id: str) -> bool:
+        calls = self._factory.execution.list_source_calls_for_current_parent(
+            source_run_id=self._source_run_id, call_type=call_type, current_state_id=current_state_id, current_operation_id=None
+        )
+        return any(call.call_id not in self._consumed for call in calls)
+
+    def row_has_mismatch(self, *, current_state_id: str) -> bool:
+        return current_state_id in self._differing_rows or current_state_id in self._row_mismatches
 
     def record_row_mismatch(self, *, current_state_id: str) -> None:
         if self._mode is not RunMode.VERIFY:
@@ -1053,6 +1066,8 @@ class AuditedCallModeSession:
         )
         if is_match is not True:
             self._failed_decisions.add(current_call_id)
+            if current_state_id is not None:
+                self._differing_rows.add(current_state_id)
         return VerificationDecision(
             current_call_id=current_call_id,
             source_call_id=call.call_id,

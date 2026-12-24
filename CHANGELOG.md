@@ -449,6 +449,8 @@ or an image.
 - `change_substring` accepts only inline prompt targets. A stored or replayed call with a file target is refused at argument admission.
 - Accepting a pending proposal whose tool is never staged for approval returns HTTP 422 (`proposal_tool_not_eligible`) and rejects the proposal; a repeat accept returns 409.
 - Replay and verify refuse a run in which any quarantined source row needed a value replaced before it could be stored.
+- Replay refuses a run if the `Link` header of a response names a next address with a cursor or credential name. This
+  holds also for a row that succeeded and does not follow pages. Verify is not affected.
 - Replay may refuse an older run whose stored validation diagnostic contains a raw NUL character.
 - A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
 - Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
@@ -1120,6 +1122,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay goes on past an address in any valid spelling, for example `?q=a%20b`, `?t=10:30`, `?last`, an upper-case host or
   letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
   it used to write the query anew.
+- `web_scrape` follows a next page from a `Link` header with an address such as `?q=a%20b` or `?ids=1,2`. It used to fail
+  the row. It also ignores a further parameter such as `title="…"` and a relation that it does not know, as RFC 8288 asks.
 - A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
   Understanding whose `Operation-Location` names more than one address. A fragment in that address is not used.
 - When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
@@ -1172,6 +1176,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
   run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
   `elapsed_time`, `body_size` or `output_size`.
+- Replay goes on past a row whose response body was refused while it was read, for example because it was larger than
+  `max_body_bytes`, and gives the row the same failure. The recorded call error has the number of bytes in
+  `refused_body_size` and an exceeded size limit in `body_limit`; replay needs both.
+- Replay and verify of a run with a row that ended with `retry_timeout` or `poll_timeout` could stop, or record another
+  reason. They now end the row where the source run ended it, from the recorded calls and the recorded reason, and
+  never by their own clock. This holds for the Azure safety, Document Intelligence and Content Understanding
+  transforms, the Bedrock guardrails, `llm` with several queries and `aws_textract_document_analysis`. If the calls
+  and the reason do not agree, the run stops.
+- Replay and verify stop if the source run published the payloads of a call that it no longer records.
 - A continued run finishes a row that takes another route than it took before the interruption and reaches, behind a
   batch, a step it had already begun. Such a run ended with a database integrity error, and in the Web it stayed
   failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts

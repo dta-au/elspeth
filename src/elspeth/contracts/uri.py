@@ -49,7 +49,6 @@ class UriReference:
     fragment: str | None
     fields: tuple[tuple[str, str], ...]
     field_count: int
-    query_has_comma: bool
 
     def record_query_fields(self, max_fields: int) -> tuple[tuple[str, str], ...]:
         """Emitted links must also be safe on servers accepting ';' as a separator."""
@@ -119,7 +118,6 @@ def resolve_uri_reference(base: UriReference, reference: UriReference) -> UriRef
         fragment=None,
         fields=query_source.fields,
         field_count=query_source.field_count,
-        query_has_comma=query_source.query_has_comma,
     )
 
 
@@ -191,5 +189,4 @@ def parse_uri_reference(
         fragment if hash_mark else None,
         tuple(parse_qsl(query, keep_blank_values=True)),
         field_count,
-        "," in query,
     )

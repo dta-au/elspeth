@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -22,6 +23,7 @@ from elspeth.engine.executors.declared_output_types import verify_produced_outpu
 from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused, ResponseClassifier
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.transforms.azure.document_intelligence import (
     AzureDocumentIntelligence,
     AzureDocumentIntelligenceConfig,
@@ -385,6 +387,10 @@ def _run_with_fake(t: AzureDocumentIntelligence, fake: _FakeClient, row: Pipelin
             t._http_clients.pop("s1", None)
 
 
+def _live_limit(elapsed: Callable[[], float]) -> RowTimeLimit:
+    return RowTimeLimit(elapsed, session=None, state_id="s1", call_type=CallType.HTTP)
+
+
 def _poll_or_failure(t: AzureDocumentIntelligence, *args: Any, **kwargs: Any) -> Any:
     """Call ``_poll`` directly; a row failure it raises comes back as the error result."""
     try:
@@ -581,7 +587,7 @@ def test_poll_deadline_expired_before_get_does_not_accept_success() -> None:
             token_id=None,
             ctx=make_context(),
             retry_after=None,
-            elapsed=lambda: 2.0,
+            limit=_live_limit(lambda: 2.0),
         )
     finally:
         with t._http_clients_lock:
@@ -607,7 +613,7 @@ def test_poll_deadline_expired_during_get_does_not_accept_success(monkeypatch: p
     ctx = make_context()
     monkeypatch.setattr(analyze_lro_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     try:
-        result = _poll_or_failure(t, OP, "s1", token_id=None, ctx=ctx, retry_after=None, elapsed=lambda: clock[0])
+        result = _poll_or_failure(t, OP, "s1", token_id=None, ctx=ctx, retry_after=None, limit=_live_limit(lambda: clock[0]))
     finally:
         with t._http_clients_lock:
             t._http_clients.pop("s1", None)
@@ -636,7 +642,9 @@ def test_first_poll_waits_for_interval_or_retry_after(
     monkeypatch.setattr(analyze_lro_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(t._shutdown, "wait", wait)
     try:
-        result = _poll_or_failure(t, OP, "s1", token_id=None, ctx=make_context(), retry_after=retry_after, elapsed=lambda: clock[0])
+        result = _poll_or_failure(
+            t, OP, "s1", token_id=None, ctx=make_context(), retry_after=retry_after, limit=_live_limit(lambda: clock[0])
+        )
     finally:
         with t._http_clients_lock:
             t._http_clients.pop("s1", None)
@@ -769,8 +777,9 @@ def test_process_row_cleans_up_client() -> None:
     fake = _FakeClient(_post_202(), [_Resp(200, body={"status": "succeeded", "analyzeResult": {"content": "x"}})])
     with t._http_clients_lock:
         t._http_clients["state-9"] = fake
-    ctx = Mock(spec_set=["state_id", "token"])
+    ctx = Mock(spec_set=["state_id", "token", "call_mode_session"])
     ctx.state_id = "state-9"
+    ctx.call_mode_session = None
     ctx.token = None
     result = t._process_row(_row(), ctx)
     assert result.status == "success"

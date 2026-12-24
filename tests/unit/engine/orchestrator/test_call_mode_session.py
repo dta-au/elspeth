@@ -519,6 +519,16 @@ def test_a_row_mismatch_is_reported_at_the_end_of_a_verify_run() -> None:
         replay.record_row_mismatch(current_state_id="one")
 
 
+def test_a_missing_call_is_reported_before_a_row_mismatch() -> None:
+    factory, _call = _factory()
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=RunMode.VERIFY, coordination_token=_CURRENT_TOKEN
+    )
+    session.record_row_mismatch(current_state_id="one")
+    with pytest.raises(AuditIntegrityError, match="1 unconsumed source calls"):
+        session.assert_complete()
+
+
 def test_managed_identity_verify_refuses_missing_auth_and_ambiguous_parent() -> None:
     factory, call = _factory()
     archived = {

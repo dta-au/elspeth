@@ -85,12 +85,30 @@ If the address of a redirect contains user information or a query value which th
 audit replaces, the record has no exact copy of it. Replay refuses that call, also
 when the source row succeeded.
 
+A body can be refused while it is read, for example because it is too large. The
+call then records the reason, the bytes counted in `refused_body_size` and an
+exceeded limit in `body_limit`. Replay rebuilds the refusal from these fields and
+the recorded response, which must agree.
+
 A paginated row can stop because its pages took too long. That decision belongs
 to the clock of the source run. Replay and verify stop at the page where the
 source run stopped, and do not apply the limit themselves: their own speed says
 nothing about the recorded pages, and there is no later page to compare. In
 verify each request keeps its own time limit. If the last page differs now, the
 row still stops there and counts as a mismatch.
+
+Other rows end with `retry_timeout` or `poll_timeout`. Where the live run
+compares its clock with such a limit, replay and verify ask whether the same
+attempt of the source row made another call. If it did, they go on. If it did
+not, and one of these two reasons is recorded, the row ends there, and the
+reason which it gives, with the recorded elapsed time, must be the recorded one.
+Otherwise the run stops, unless verify has already found that a call of this row
+differs: the row then counts as a mismatch. Verify still pauses between its
+requests, but the pause decides nothing.
+
+The run writes each call together with the publication of its payloads. Before
+the first row, replay and verify check that each published call is still
+recorded, so that a missing last call cannot look like the end of the row.
 
 Verify makes its live call only after explicit mode admission, records the
 actual result, compares it with the corresponding source call, and durably
