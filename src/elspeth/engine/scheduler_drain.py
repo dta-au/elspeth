@@ -37,6 +37,8 @@ import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
+from sqlalchemy.exc import OperationalError
+
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
@@ -60,6 +62,8 @@ from elspeth.contracts.scheduler import (
     TokenWorkStatus,
 )
 from elspeth.core.landscape.data_flow.serialization import restore_recorded_reason
+from elspeth.core.landscape.database import SQLiteBeginBusy
+from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.engine._error_hash import compute_error_hash
@@ -78,6 +82,7 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+    from elspeth.engine.answered_beats import AnsweredBeats
     from elspeth.engine.barrier_coordination import _LiveBarrierHold
     from elspeth.engine.clock import Clock
     from elspeth.engine.scheduler_work_codec import SchedulerWorkCodec
@@ -387,6 +392,7 @@ class SchedulerDrainCoordinator:
         clock: Clock,
         span_factory: SpanFactory,
         run_coordination: RunCoordinationRepository | None,
+        answered_beats: AnsweredBeats | None,
         coordination_token: CoordinationToken | None,
         member_token: WorkerMembershipToken,
         scheduler_lease_owner: str,
@@ -414,7 +420,10 @@ class SchedulerDrainCoordinator:
         self._barrier_restore_reads = barrier_restore_reads
         self._clock = clock
         self._spans = span_factory
+        if (run_coordination is None) is not (answered_beats is None):
+            raise OrchestrationInvariantError("The sweep for dead workers needs the run's record of answered beats")
         self._run_coordination = run_coordination
+        self._answered_beats = answered_beats
         self._coordination_token = coordination_token
         self._member_token = member_token
         if member_token.run_id != run_id or member_token.worker_id != scheduler_lease_owner:
@@ -492,10 +501,14 @@ class SchedulerDrainCoordinator:
         # §C.2 path 1: leader evicts dead non-leader members before reaping.
         # Individual, not bulk — one evict_worker call per dead member (§B.4,
         # §C.2 :233). evict_worker is idempotent (benign skip on CAS miss).
-        if self._run_coordination is not None:
+        if self._run_coordination is not None and self._answered_beats is not None:
             from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 
             grace = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+            if not self._answered_beats.silence_proves_death(window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, grace_seconds=grace):
+                # Nobody's beats were answered, the leader's own included.
+                # The next pass sweeps, one grace period later at the latest.
+                return 0
             dead_members = self._run_coordination.dead_non_leader_workers(
                 run_id=self._run_id,
                 leader_worker_id=coordination_token.worker_id,
@@ -815,6 +828,15 @@ class SchedulerDrainCoordinator:
                         self._discard_claim_state(claimed)
                         self._return_claim_undecided(claimed)
                         return results
+                    except LockWaitStopped as stopped_exc:
+                        # The same for a stop that ended a wait for a lock. The
+                        # lock may still be held, so this write asks for it once.
+                        self._discard_claim_state(claimed)
+                        try:
+                            self._return_claim_undecided(claimed, one_try=True)
+                        except (OperationalError, SQLiteBeginBusy):
+                            stopped_exc.add_note("the lock is still held; the claim of this row ends with its lease")
+                        raise
                     except Exception as processing_exc:
                         # As after a process death, only what the claim committed
                         # stands. A member's own loss committed with its outcome.
@@ -1033,11 +1055,12 @@ class SchedulerDrainCoordinator:
             raise OrchestrationInvariantError("An unstarted scheduler claim cannot carry staged group losses")
         self._return_claim_undecided(claimed)
 
-    def _return_claim_undecided(self, claimed: TokenWorkItem) -> None:
+    def _return_claim_undecided(self, claimed: TokenWorkItem, *, one_try: bool = False) -> None:
         """Mark a claim FAILED without a token outcome, and record that the stop prevented its work.
 
         Resume requeues such an item and drives it again from the first node
         of its stretch, under attempt numbers above all that were used.
+        ``one_try`` asks once for a lock that is held.
         """
         try:
             self._scheduler.mark_failed(
@@ -1045,6 +1068,7 @@ class SchedulerDrainCoordinator:
                 expected_lease_owner=self._claimed_scheduler_lease_owner(claimed),
                 group_losses=(),
                 member_token=self._member_token,
+                one_try=one_try,
             )
         except SchedulerLeaseLostError as exc:
             # A verified rotation already left the replacement READY.

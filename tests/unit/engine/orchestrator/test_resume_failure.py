@@ -27,7 +27,7 @@ from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import CoordinationSnapshot, CoordinationToken
 from elspeth.contracts.enums import NodeType, RunMode, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, OrchestrationInvariantError
 from elspeth.contracts.events import RunSummary
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_store import PayloadStore
@@ -51,6 +51,7 @@ from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegistry
 from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts, flush_remaining_aggregation_buffers
@@ -311,18 +312,20 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
             heartbeat.return_value.start.side_effect = error
         elif failure_stage == "heartbeat-constructor":
             heartbeat.side_effect = error
-        with pytest.raises(type(error)) as raised:
+        # Ctrl-C is a stop: the run is interrupted, not failed.
+        stopped = isinstance(error, KeyboardInterrupt)
+        with pytest.raises(GracefulShutdownError if stopped else type(error)) as raised:
             orch.resume(
                 resume_point,
                 MagicMock(spec=PipelineConfig),
                 MagicMock(spec=ExecutionGraph),
                 payload_store=MockPayloadStore(),
             )
-        assert raised.value is error
+        assert (raised.value.__cause__ if stopped else raised.value) is error
 
     run = factory.run_lifecycle.get_run(run_id)
     assert run is not None
-    assert run.status == RunStatus.FAILED
+    assert run.status == (RunStatus.INTERRUPTED if stopped else RunStatus.FAILED)
     with db.engine.connect() as conn:
         seat = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one()
         worker = conn.execute(
@@ -1141,6 +1144,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-with-blocked-work", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -1200,6 +1204,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-resume-runtime-preflight-fails", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -1266,6 +1271,7 @@ class TestResumeFinalizesAsFailed:
                         payload_store=MagicMock(spec=PayloadStore),
                         shutdown_event=threading.Event(),
                         coordination_token=CoordinationToken(run_id="run-resume-clean-boundary", worker_id="worker:test", leader_epoch=1),
+                        answered_beats=AnsweredBeats(),
                         check_coordination_latch=None,
                         stop_cause=None,
                     )
@@ -1323,6 +1329,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-fresh-preflight-interrupt", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
             )
 
@@ -1809,6 +1816,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-stuck-scheduler", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
             )
 
@@ -2390,6 +2398,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 payload_store,
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -2451,6 +2460,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -2510,6 +2520,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -2569,6 +2580,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -2633,6 +2645,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=shutdown,
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )

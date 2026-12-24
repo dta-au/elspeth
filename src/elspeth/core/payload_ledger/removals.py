@@ -25,6 +25,8 @@ from elspeth.contracts.payload_identity import (
     PayloadAttemptError,
     PayloadBinding,
 )
+from elspeth.contracts.payload_policy import OperationDeadline
+from elspeth.core.landscape.held_locks import HeldLockWait
 from elspeth.core.landscape.schema import FROZEN_MEMBER_STATES, PayloadDigestState, PayloadPermitState, PayloadWorkKind
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_epochs_table as epochs
@@ -141,8 +143,11 @@ def wait_for_removal(store: LedgerStore, keys: tuple[str, ...], *, period: float
     delay = 0.05
     seen: _Removal | None = None
     sign = monotonic()
+    wait = HeldLockWait(store.db.engine, "the removal of content that this run stores")
     while True:
-        found = _look(store, keys, monotonic() + period)
+        # Nothing is held here, so a stop request ends the wait at once.
+        wait.may_repeat()
+        found = _look(store, keys, OperationDeadline(monotonic() + period))
         if found is None:
             return
         if seen is None:

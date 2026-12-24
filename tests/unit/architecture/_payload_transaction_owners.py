@@ -160,7 +160,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
 # confirmation in the same function. Pin only that executable function and
 # check the resolved imports and transferred connection separately.
 _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "arbitration._window": ("97c23850c0a8d4a9e0eb3b0b", ("arbitration._reserve_on", "arbitration._clear_on")),
+    "arbitration._window": ("9bad917845cc1d6509f5b527", ("arbitration._reserve_on", "arbitration._clear_on")),
     "cleanup.expire_source_pins": ("fab04347b9a94f446bb389f2", ("pins.expire_pin_on",)),
     "cleanup.expire_staging": ("9e0d1d8ae3c3131daa600637", ("authority.retire_staging_on",)),
     "cleanup.reap_invalidated": ("ed4471ed8f49b685390c8a20", ("attempts.reap_on",)),
@@ -198,20 +198,21 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     # authority, as one bounded repeat: the phase form of the store's three, proven by ``_phase_owner``.
     "inline._settle": ("9a67fb2bedfe17f0df1db887", ("inline._register_on",)),
     "inheritance.prepare_source_pin": (
-        "53acfebcc03a08625e7d7bfa",
+        "b819fa74e32180ce98b2ef40",
         ("pins.store_drafted_pin_on", "authority.renew_staging_on"),
     ),
-    "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
-    "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
-    "rejections.record_refused_references": ("47774d33e2bcde9464c1ade8", ("discrepancy._insert_event_on",)),
+    "inheritance.release_source_pin": ("92648fe48b60855e586b442f", ("pins.release_pin_on",)),
+    "rejections._save_refused": ("34cde7b9bcc2c7a078bb2fda", ("discrepancy._insert_event_on",)),
+    "rejections._save_rejection": ("4dee675751eade2d6eb2b93d", ("discrepancy._insert_event_on",)),
     "runtime.RunPayloadContext.retire_staging": ("f0a2cb9cea251ea7d5bfe321", ("authority.retire_staging_on",)),
     "runtime.RunPayloadContext.stage": ("919038bfcf5e8aaaa0d8e68a", ("authority.reserve_holder_on",)),
-    # The three phases of an acquisition are bounded repeats. Each hands a local
+    # The three phases of an acquisition, and the record of a refusal or of a
+    # lost payload, are repeats after a wait. Each hands a local
     # body to ``durable_phase``, which opens the durable transaction itself;
     # ``_phase_owner`` proves that form. Their routes are unchanged.
     "store.LedgerStore._abort": ("e810114645a616fce7b590bf", ("discrepancy.observe_on", "attempts.abort_on")),
     "store.LedgerStore._claim": ("f08d659ef047ed615eccd553", ("attempts.claim_on",)),
-    "store.LedgerStore._record_miss": ("11876e4a37c74131cb81e5d8", ("discrepancy.observe_on",)),
+    "store.LedgerStore._save_miss": ("26e8fd5db6fa588a6ca0c36f", ("discrepancy.observe_on",)),
     "store.LedgerStore._seal": ("4a2d36b4f848d40e35d46b4d", ("attempts.seal_on", "discrepancy.record_repair_on")),
 }
 
@@ -276,7 +277,8 @@ _CALLBACKS = {
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
     "attempts._member_evidence_on": "d7a2ce94a06d6b0933ecd40e",
-    "attempts._attempts_evidence_on": "370aa6bc558f7ce042cf3e52",
+    # 370aa6bc… -> the value below: one named member is asked for with two equalities, a page still with its pairs.
+    "attempts._attempts_evidence_on": "96943a89055255ea8875125b",
     "attempts.require_seals_on": "11b8410f9a454f6b5bd19da4",
     # The rows of a pin and of a run header, packed outside the transaction. The owner of each table inserts and counts them.
     "bulk_rows.pack_rows": "7d20d7a987d14f9f0e2ff142",
@@ -425,6 +427,7 @@ _FACTORIES = {
     "lock_run_admission_on": _PREFIX + "authority.lock_run_admission_on",
     "recheck_payload_binding": _PREFIX + "binding.recheck_payload_binding",
     "durable_transaction": _PREFIX + "durability.durable_transaction",
+    "start_transaction": _PREFIX + "arbitration.start_transaction",
     "durable_phase": _PREFIX + "durability.durable_phase",
     "durable_engine_transaction": _PREFIX + "durability.durable_engine_transaction",
     "_transaction": _PREFIX + "arbitration._transaction",
@@ -443,6 +446,7 @@ _ENDS_TRANSACTION = {
     "_transaction",
     "durable_transaction",
     "durable_phase",
+    "start_transaction",
     "write_connection",
     "read_only_connection",
 }
@@ -561,8 +565,8 @@ def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fe
     if symbol in _FORWARD or symbol in _OPERATIONS or symbol in _RENEWALS:
         return True
     if _phase_owner(call, resolver) is function:
-        # Only an acquisition of the store and the registration of a staged attempt repeat their phases.
-        return symbol.startswith("store.") or symbol == "inline._settle"
+        # Only an acquisition of the store, the record of a refusal and the registration of a staged attempt repeat their phases.
+        return symbol.startswith(("store.", "rejections.")) or symbol == "inline._settle"
     owners = [
         item.context_expr
         for ancestor in fence._ancestors(call)

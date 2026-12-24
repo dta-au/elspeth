@@ -60,6 +60,7 @@ _CLOCK_AUTHORITY_VERBS = frozenset(
         "heartbeat_lease",
         "live_leader",
         "seat_holder",
+        "leader_gone",
         "peer_active_leases",
         "recover_expired_leases",
         "register_run_leader_on",
@@ -196,9 +197,10 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # Export renewal, its live-seat predicate, fresh readback and the four
 # transaction callbacks that consume that readback.
 # Scheduler discovery and rotation preparation use their own decision clocks.
-# SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction: 68dc30ac… → the
-# value below, +1 identity. Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "173c8f2434dbcc24d7b3aad1d87d4bb4deaa95e8fd5959f00887ddfec290a934"
+# SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction, +1 identity.
+# RunCoordinationRepository.leader_gone reads its own decision time under the seat lock:
+# 173c8f24… → the value below. Re-derived by RUNNING the gate.
+_CLOCK_BOUNDARY_DIGEST = "39e8b3d36583fd8c6fbcdec6770bb120ae1932211e5724ebfcc9862481ab52b1"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -344,6 +346,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.dead_non_leader_workers"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.evict_worker"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.seat_holder"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.leader_gone"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.live_leader"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.register_run_leader_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.release_seat"),
@@ -443,6 +446,7 @@ _REQUIRED_AUTHORITY_PUBLIC_SURFACE = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.seat_holder"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.leader_gone"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.live_leader"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.renew_export_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.worker_heartbeat"),

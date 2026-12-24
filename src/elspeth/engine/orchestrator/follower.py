@@ -94,6 +94,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
@@ -108,12 +109,16 @@ from elspeth.contracts.coordination import (
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError, RunMembershipLostError, RunWorkerEvictedError
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.core.landscape.held_locks import RunLockWaits
 from elspeth.engine._tier_1_chain import tier_1_error_in_chain
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.orchestrator.run_finalization import settle_staged_payloads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from sqlalchemy.engine import Engine
 
     from elspeth.contracts import RowResult
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig, RuntimeRetryConfig
@@ -203,6 +208,9 @@ class FollowerProcessor:
     trace_started_at:
         Durable ``runs.started_at`` value used for joined-run trace identity.
         Optional only for direct no-telemetry test construction.
+    engine:
+        The Landscape engine on which this member waits for a held lock for as
+        long as it is held. Optional only for direct test construction.
     """
 
     def __init__(
@@ -218,11 +226,13 @@ class FollowerProcessor:
         wait_fn: Callable[[float], None] | None = None,
         span_factory: SpanFactory | None = None,
         trace_started_at: datetime | None = None,
+        engine: Engine | None = None,
     ) -> None:
         self._processor = processor
         self._token = member_token
         self._run_coordination = run_coordination
         self._factory = factory
+        self._engine = engine
         self._heartbeat_seconds = heartbeat_seconds
         self._window_seconds = window_seconds
         self._idle_poll_seconds = idle_poll_seconds
@@ -276,6 +286,8 @@ class FollowerProcessor:
             heartbeat = RunHeartbeatThread(
                 self._run_coordination,
                 member_token=self._token,
+                # A follower sweeps nobody, so nothing reads this record.
+                answered_beats=AnsweredBeats(),
                 heartbeat_seconds=self._heartbeat_seconds,
                 window_seconds=self._window_seconds,
             )
@@ -300,7 +312,13 @@ class FollowerProcessor:
         tier_1_links: tuple[BaseException | None, BaseException | None, bool] = (None, None, False)
         try:
             heartbeat.start()
-            self._drain_loop(ctx, heartbeat)
+            # Ctrl-C ends a wait as it ends the drain. The departure after it keeps ordinary limits.
+            with (
+                nullcontext()
+                if self._engine is None
+                else RunLockWaits(self._engine, stop=ctx.shutdown_event, check_authority=heartbeat.check_and_raise).at_work()
+            ):
+                self._drain_loop(ctx, heartbeat)
         except RunMembershipLostError as exc:
             # A drain pass can lose membership mid-pass when the leader's
             # complete_run departed our run_workers row in the SAME txn that
@@ -431,8 +449,7 @@ class FollowerProcessor:
             ):
                 return
             last_leader_check_monotonic = monotonic_now
-            seat = self._run_coordination.seat_holder(run_id=run_id)
-            if seat is None or not seat.seat_live:
+            if self._run_coordination.leader_gone(run_id=run_id):
                 raise _SeatDeadError(worker_id, run_id)
 
         def ensure_leader_live_before_claim() -> None:
@@ -695,6 +712,7 @@ def build_follower_processor(
         config_gate_id_map=graph.get_config_gate_id_map(),
         coalesce_id_map=graph.get_coalesce_id_map(),
         payload_store=payload_store,
+        answered_beats=None,  # follower: no sweep for dead workers
         span_factory=span_factory,
         clock=clock,
         max_workers=concurrency_config.max_workers if concurrency_config is not None else None,
@@ -717,4 +735,5 @@ def build_follower_processor(
         factory=factory,
         span_factory=span_factory,
         trace_started_at=durable_run.started_at,
+        engine=factory.run_coordination.engine,
     )

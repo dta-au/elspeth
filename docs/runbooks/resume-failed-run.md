@@ -375,10 +375,13 @@ can be replayed and verified.
 
 A payload ledger step that meets a lock wait, a time limit or a lost
 connection before its commit is repeated in a new transaction, for up to 30
-seconds per operation. The first wait of a step is logged once as a warning:
+seconds per operation. While a run is at work, the first eight attempts in a
+row that it loses to a deadlock or with its connection do not count towards
+the 30 seconds, however long they took; a server that accepts no connection
+always does. The first wait of a step is logged once as a warning:
 
 ```text
-The payload ledger is waiting for the Landscape database (<dialect> <host> <database>) in its <step> step: <reason>. It repeats the step within its time budget.
+The payload ledger is waiting for the Landscape database (<dialect> <host> <database>) in its <step> step: <reason>. It repeats the step within its limits.
 ```
 
 If the budget runs out, the run fails with the last database error, and a
@@ -409,10 +412,60 @@ reason before a run fails. The reason `removal` is a run that waits for
 content which `purge` or `reconcile-payloads` is removing; see
 [Interpret progress and retry](database-maintenance.md#interpret-progress-and-retry).
 
-On SQLite, every other write of a run to the Landscape database also waits
-when another connection holds the file's write lock: it asks for the lock
-again for up to the run liveness window (80 seconds). The first refusal is
-logged once as a warning:
+The time that a step itself needs does not use the budget up: to write, read
+and check its payload files, and to run and commit its transaction. On
+PostgreSQL a statement that reaches its time limit (6 seconds) is repeated,
+from the start of its step, with twice the limit, and a warning names the step
+and the new limit. That limit applies to this one operation. A stop request is
+noticed when the running statement ends. That is at most its current limit,
+which exceeds a minute only when a single statement has already used up 48
+seconds.
+
+A lock that another writer holds does not use the budget up while the run is
+at work. The step waits for as long as the lock is held, and so does every
+other write of the run on SQLite, where the file has one write lock. The wait
+is logged as a warning at its start and once a minute:
+
+```text
+The run is waiting for the SQLite write lock of the Landscape database, which another writer holds (0 s so far). It goes on when the lock is released. A stop request ends the wait.
+```
+
+If the holder does not finish, find it as in step 1. To end the wait, stop
+the run: Ctrl-C, or the cancel action of the web service. Nothing of the
+waiting write has run, and the run is recorded as interrupted when the
+database can be written.
+
+The start of a run, a resume and a join wait in the same way. If you stop
+one of these, the command does not wait for the lock. It says how far the
+start came and exits with code 3:
+
+- `Stopped before the run started; nothing was written`: there is no such run.
+  Start it again.
+- `Stopped while the run was starting, before its first row`: the run is
+  recorded as interrupted.
+- `Stopped before the run was taken over; nothing was changed`: run the same
+  `elspeth resume` again.
+- `Stopped before this worker joined run <run>`: run the same `elspeth join`
+  again.
+
+The web service records a run that was cancelled during its start at its next
+recovery pass. A stopped start can leave a reservation of stored payloads. It
+does not affect the next start. The first purge after 10 minutes removes it.
+
+A row whose lock wait you stopped goes back to the queue, and a resume begins
+it again at once. If the lock is still held at that moment, or if the row's
+decision was being written, the resume can wait up to 5 minutes for that row.
+
+On PostgreSQL the lock of a holder whose machine has
+disappeared is released after about 60 seconds, because both ends probe a
+silent connection (30 seconds idle, then 3 probes 10 seconds apart; the
+`keepalives_*` values of the database URL win, but payload enrolment refuses
+a URL that carries them), or after up to about 15 minutes if an answer of the
+server was on its way to that machine.
+
+Outside a run, and while the end of a stopped or failed run is written, a
+write on SQLite asks for the lock again for up to the run liveness window (80
+seconds) only. The first refusal is logged once as a warning:
 
 ```text
 A Landscape write is waiting for the SQLite write lock. It asks again for up to 80 s.

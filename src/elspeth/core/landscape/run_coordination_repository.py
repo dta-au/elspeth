@@ -105,6 +105,7 @@ from elspeth.core.landscape.database import (
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.fenced_proofs import open_fenced_proofs, proofs_on
+from elspeth.core.landscape.held_locks import bound_server_waits
 from elspeth.core.landscape.lease_deadlines import (
     DeadlineKey,
     DeadlineKind,
@@ -862,6 +863,7 @@ def fenced_member_transaction(
     *,
     member_token: WorkerMembershipToken,
     verb: str,
+    one_try: bool = False,
 ) -> Iterator[Connection]:
     """One membership-fenced ``BEGIN IMMEDIATE`` transaction, refusal-evented.
 
@@ -878,11 +880,16 @@ def fenced_member_transaction(
     and, in wave 2, the claim/enqueue verbs; item-scoped writes additionally
     keep their item-lease CAS (``expected_lease_owner``) as the payload's own
     WHERE — D4's third fence.
+
+    ``one_try`` asks once for a held lock, for some seconds. It is for a write
+    at a stop, which the stop does not depend on.
     """
     if not isinstance(member_token, WorkerMembershipToken):
         raise TypeError("membership fencing requires a WorkerMembershipToken")
     try:
-        with begin_write(engine) as conn:
+        with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine) if one_try else None) as conn:
+            if one_try:
+                bound_server_waits(conn)
             verify_membership_fence(conn, member_token=member_token, verb=verb)
             yield conn
     except RunMembershipLostError:
@@ -1039,6 +1046,11 @@ def _log_unrecorded_refused_call(
     )
 
 
+def _no_wait() -> int:
+    """The shortest SQLite lock wait, in milliseconds."""
+    return 1
+
+
 class RunCoordinationRepository:
     """Persistence boundary for the run-coordination substrate (ADR-030)."""
 
@@ -1048,6 +1060,10 @@ class RunCoordinationRepository:
         # engines skip this SQLite-only syntax.
         verify_sqlite_tier1_pragmas(engine, owner="RunCoordinationRepository")
         self._engine = engine
+
+    @property
+    def engine(self) -> Tier1Engine:
+        return self._engine
 
     # ── seat lifecycle ───────────────────────────────────────────────────
 
@@ -1254,6 +1270,7 @@ class RunCoordinationRepository:
 
         try:
             with durable_engine_transaction(self._engine, confirm=confirm) as conn:
+                bound_server_waits(conn)
                 token = self._acquire_run_leadership_on(
                     conn,
                     run_id=run_id,
@@ -1848,6 +1865,43 @@ class RunCoordinationRepository:
             seat_live=bool(seat.seat_live),
         )
 
+    def leader_gone(self, *, run_id: str) -> bool:
+        """Whether the run has no leader that could still be at work.
+
+        A lapsed deadline alone does not show that. The leader's own
+        transaction holds the seat until it commits, so neither its beats nor
+        its renewal can be read before then. A seat that somebody holds is
+        therefore not gone: ask again later. The seat is asked for without
+        waiting, and the deadline is read again under its lock.
+        """
+        holder = self.seat_holder(run_id=run_id)
+        if holder is None:
+            return True
+        if holder.seat_live:
+            return False
+        try:
+            with begin_write(self._engine, sqlite_busy_timeout_ms=_no_wait if self._engine.dialect.name == "sqlite" else None) as conn:
+                incumbent = conn.scalar(
+                    select(run_coordination_table.c.leader_worker_id)
+                    .where(run_coordination_table.c.run_id == run_id)
+                    .with_for_update(nowait=True)
+                )
+                if incumbent is None:
+                    return True
+                database_now = read_landscape_decision_time(conn)
+                live = conn.scalar(
+                    select(run_coordination_table.c.leader_heartbeat_expires_at >= database_now).where(
+                        run_coordination_table.c.run_id == run_id
+                    )
+                )
+                return not live
+        except SQLiteBeginBusy:
+            return False
+        except OperationalError as exc:
+            if transient_reason(exc, self._engine) != "lock":
+                raise
+            return False
+
     def require_seat(self, *, run_id: str) -> None:
         """Refuse a run without its coordination seat; every run is written with one.
 
@@ -2068,6 +2122,7 @@ class RunCoordinationRepository:
         and, in wave 2, its claim verbs. A caller never constructs one.
         """
         with begin_write(self._engine) as conn:
+            bound_server_waits(conn)
             # Serialize admission with takeover and finalization before reading
             # their predicates. In particular, a finalizer locks its follower
             # roster before token decisions; joining after that snapshot must

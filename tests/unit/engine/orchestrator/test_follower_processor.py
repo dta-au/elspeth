@@ -272,6 +272,10 @@ class _StubRunCoordRepo:
             seat_live=self._seat_live,
         )
 
+    def leader_gone(self, *, run_id: str) -> bool:
+        holder = self.seat_holder(run_id=run_id)
+        return holder is None or not holder.seat_live
+
     def depart_worker(self, *, member_token: WorkerMembershipToken) -> None:
         self.depart_calls.append({"worker_id": member_token.worker_id})
         if self._lifecycle_events is not None:

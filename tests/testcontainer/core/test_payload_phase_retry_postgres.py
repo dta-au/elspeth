@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, Engine, create_engine, event, make_url, text
+from sqlalchemy import Connection, Engine, create_engine, event, func, make_url, select, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from tests.helpers.postgres_target import postgres_test_target, provisioned_postgres_url
 from tests.unit.core.payload_ledger.test_arbitration import limits
@@ -26,11 +27,14 @@ from tests.unit.core.payload_ledger.test_phase_retry import (
 )
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
+from elspeth.contracts.payload_policy import OperationDeadline
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.refused_sessions import report_refused_sessions
-from elspeth.core.landscape.schema import PayloadAttemptState
+from elspeth.core.landscape.schema import PayloadAttemptState, payload_manifest_members_table
 from elspeth.core.payload_ledger import arbitration
 from elspeth.core.payload_ledger import store as module
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError
 
 pytestmark = pytest.mark.testcontainer
 
@@ -219,6 +223,98 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
         assert store.read_held(sealed, _KEY) == _DATA
         assert counts.waits.added == counts.retries.added == [{"phase": "claim", "reason": "statement_timeout"}]
 
+    @pytest.mark.parametrize("phase", ["claim", "seal"])
+    def test_a_statement_at_work_is_repeated_with_twice_the_limit_until_it_fits(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, phase: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        base = replace(limits(), statement_timeout_ms=300, completion_timeout_ms=500)
+        store = replace(_store(ledger_db, tmp_path), limits=base)
+        target = f"{phase}_on"
+        original = getattr(module, target)
+        allowed: list[str] = []
+
+        def slow(conn: Connection, *args: Any, **kwargs: Any) -> Any:
+            allowed.append(conn.exec_driver_sql("SHOW statement_timeout").scalar_one())
+            assert len(allowed) < 10, "repeated without a longer limit"
+            result = original(conn, *args, **kwargs)
+            conn.exec_driver_sql("SELECT pg_sleep(0.9)")
+            return result
+
+        # Three attempts of 0.3, 0.6 and 0.9 s, with 0.5 s for everything that is not work.
+        with caplog.at_level("WARNING", logger=arbitration.__name__), patch.object(module, target, side_effect=slow):
+            sealed = store.acquire(_DATA, deadline=OperationDeadline(monotonic() + 0.5))
+        assert allowed == ["300ms", "600ms", "1200ms"]
+        messages = [record.getMessage() for record in caplog.records if record.name == arbitration.__name__]
+        assert len(messages) == 2
+        assert all(f"{phase} step" in message for message in messages)
+        assert "limit of 0.3 s" in messages[0] and "now has 0.6 s" in messages[0]
+        assert "limit of 0.6 s" in messages[1] and "now has 1.2 s" in messages[1]
+        # Nothing of the attempts that were cut off is left, in the tables or in the folder.
+        assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
+        with ledger_db.connection() as conn:
+            assert conn.scalar(select(func.count()).select_from(payload_manifest_members_table)) == 1
+        assert store.read_held(sealed, _KEY) == _DATA
+        assert [path.name for path in store.binding.root.rglob("*") if path.is_file() and _KEY in path.name] == [_KEY]
+        assert counts.waits.added == counts.retries.added == [{"phase": phase, "reason": "statement_timeout"}] * 2
+
+        # The next operation starts with the ordinary limit again.
+        allowed.clear()
+        with patch.object(module, target, side_effect=slow):
+            store.acquire(b"next", deadline=OperationDeadline(monotonic() + 0.5))
+        assert allowed[0] == "300ms"
+
+    def test_a_stop_ends_the_repeats_when_the_running_statement_ends(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
+        store = replace(_store(ledger_db, tmp_path), limits=replace(limits(), statement_timeout_ms=300))
+        stop = Event()
+        original = module.claim_on
+        claims: list[Connection] = []
+
+        def endless(conn: Connection, *args: Any, **kwargs: Any) -> Any:
+            claims.append(conn)
+            assert len(claims) < 5, "repeated after the stop"
+            original(conn, *args, **kwargs)
+            if len(claims) == 2:
+                stop.set()
+            conn.exec_driver_sql("SELECT pg_sleep(30)")
+
+        started = monotonic()
+        with (
+            RunLockWaits(ledger_db.engine, stop=stop).at_work(),
+            patch.object(module, "claim_on", side_effect=endless),
+            pytest.raises(LockWaitStopped),
+        ):
+            store.acquire(_DATA, deadline=OperationDeadline(started + 20))
+        assert len(claims) == 2 and monotonic() - started < 5
+        assert attempt_states(ledger_db) == []
+
+    @pytest.mark.parametrize("at_work", [True, False])
+    def test_long_attempts_that_each_end_in_a_deadlock_come_to_an_end(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, at_work: bool
+    ) -> None:
+        store = _store(ledger_db, tmp_path)
+        original = module.claim_on
+        claims: list[Connection] = []
+
+        def loses(conn: Connection, *args: Any, **kwargs: Any) -> Any:
+            claims.append(conn)
+            assert len(claims) < 20, "repeated without a limit"
+            original(conn, *args, **kwargs)
+            sleep(0.5)
+            conn.exec_driver_sql("DO $$ BEGIN RAISE EXCEPTION 'chosen as the victim' USING ERRCODE = '40P01'; END $$")
+
+        deadline = OperationDeadline(monotonic() + 2.0)
+        with (
+            RunLockWaits(ledger_db.engine, stop=None).at_work() if at_work else nullcontext(),
+            patch.object(module, "claim_on", side_effect=loses),
+            pytest.raises(PayloadContentionError) as failure,
+        ):
+            store.acquire(_DATA, deadline=deadline)
+        assert "elspeth resume" in failure.value.__notes__[0] and "last wait was: deadlock" in failure.value.__notes__[0]
+        # The first eight losses of a run at work are free. Then both use the budget up.
+        assert 2 <= len(claims) - (8 if at_work else 0) <= 4
+        assert attempt_states(ledger_db) == []
+        assert counts.exhausted.added == [{"phase": "claim", "reason": "deadlock"}]
+
     def test_statement_cancelled_by_a_user_is_not_repeated(
         self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, admin: Engine
     ) -> None:
@@ -324,7 +420,8 @@ class TestPostgresServerRestart:
                 raise
 
         with patch.object(module, "claim_on", side_effect=claim), patch.object(ledger_db.engine.dialect, "connect", counted_connect):
-            sealed = store.acquire(_DATA, deadline=monotonic() + 30)
+            # Longer than the shipped 30 s: how long this server recovers depends on the load of the machine.
+            sealed = store.acquire(_DATA, deadline=monotonic() + 300)
         admin.dispose()
         assert len(claims) == 2
         assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]

@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from time import monotonic, sleep
+from time import sleep
 from uuid import uuid4
 
 from elspeth.contracts.errors import PayloadNotYetVisibleError
@@ -174,30 +174,29 @@ class _LookupMiss(Exception):
 
 
 class _ReopenBudget:
-    """Share one count and one deadline across both sides of a replace.
+    """Share one count of reopens and one sum of pauses across both sides of a replace.
 
-    The limits are for a name that keeps being replaced or stays invisible. The clock therefore
-    starts at the first repeat, so a slow first verification does not use it up.
+    The time that the reads themselves take is not limited: on slow storage a
+    large payload that is installed again meanwhile is still found.
     """
 
     def __init__(self, policy: ReopenPolicy) -> None:
         self.policy = policy
-        self.deadline: float | None = None
+        self.pauses = policy.budget_seconds
         self.reopens = 0
         self.visibility = policy.shared
 
     def retry(self, failure: OSError | PayloadUnavailableError) -> None:
-        if self.deadline is None:
-            self.deadline = monotonic() + self.policy.budget_seconds
-        remaining = self.deadline - monotonic()
-        if remaining <= 0:
+        if self.pauses <= 0:
             raise _LookupMiss(MissKind.VISIBILITY) from failure
         if self.reopens == self.policy.max_reopens:
             raise _LookupMiss(MissKind.VISIBILITY if self.visibility else MissKind.MISSING) from failure
         if self.policy.retry_seconds:
-            sleep(min(remaining, self.policy.retry_seconds))
-        if monotonic() >= self.deadline:
-            raise _LookupMiss(MissKind.VISIBILITY) from failure
+            pause = min(self.pauses, self.policy.retry_seconds)
+            sleep(pause)
+            self.pauses -= pause
+            if self.pauses <= 0:
+                raise _LookupMiss(MissKind.VISIBILITY) from failure
         self.reopens += 1
 
 

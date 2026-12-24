@@ -60,6 +60,7 @@ from elspeth.contracts.errors import (
     GracefulShutdownError,
     IncompleteSourceResumeError,
     RunMembershipLostError,
+    RunStartStoppedError,
     RunWorkerEvictedError,
 )
 from elspeth.contracts.freeze import deep_thaw
@@ -88,8 +89,10 @@ from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManag
 from elspeth.core.config import load_bounded_pipeline_yaml
 from elspeth.core.events import EventBus
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
+from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
 from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
@@ -799,6 +802,18 @@ def _state_has_secret_ref_sites(state: CompositionState, env_ref_names: frozense
 
 def _web_payload_policy(settings: WebSettings) -> RunPayloadPolicy:
     return RunPayloadPolicy.for_storage(shared=resolve_deployment_state_mode(settings) == "external-postgresql")
+
+
+@contextmanager
+def _waits_of_a_start(
+    db: LandscapeDB, run_id: str, *, stop: threading.Event, lease: SessionOperationLease, prepared: bool
+) -> Iterator[None]:
+    """Wait for a lock that is held as long as the start is wanted. The orchestrator does the same from its first step on."""
+    try:
+        with RunLockWaits(db.engine, stop=stop, check_authority=lease.guard_external_effect).at_work():
+            yield
+    except LockWaitStopped as stopped:
+        raise RunStartStoppedError(run_id, stage="activation" if prepared else "start") from stopped
 
 
 def _stage_web_payloads(
@@ -5358,14 +5373,19 @@ class ExecutionServiceImpl:
                 binding = require_ready_payload_root(landscape_db, root)
                 payload_store = FilesystemPayloadStore.open_existing(binding)
             else:
-                payload_context = _stage_web_payloads(
-                    landscape_db,
-                    root=root,
-                    run_id=run_id,
-                    permit=run_start_permit,
-                    expected_blobs=blob_roles,
-                    policy=payload_policy,
-                )
+                with _waits_of_a_start(landscape_db, run_id, stop=shutdown_event, lease=session_operation_lease, prepared=prepared_start):
+                    payload_context = repeat_while_held(
+                        landscape_db,
+                        lambda: _stage_web_payloads(
+                            landscape_db,
+                            root=root,
+                            run_id=run_id,
+                            permit=run_start_permit,
+                            expected_blobs=blob_roles,
+                            policy=payload_policy,
+                        ),
+                        policy=payload_policy,
+                    )
                 payload_store = payload_context.store
 
             # Recovery verified each existing seal or the exact committed
@@ -5386,7 +5406,10 @@ class ExecutionServiceImpl:
                             staging_blob_service.read_blob_content(staged_blob_id, session_operation_context=session_operation_context)
                         )
                     session_operation_lease.guard_external_effect()
-                    stored_ref = payload_context.store.store_as(staged_content, field_name=role.field_name, critical=role.critical)
+                    with _waits_of_a_start(
+                        landscape_db, run_id, stop=shutdown_event, lease=session_operation_lease, prepared=prepared_start
+                    ):
+                        stored_ref = payload_context.store.store_as(staged_content, field_name=role.field_name, critical=role.critical)
                     if stored_ref != expected_ref:
                         raise BlobIntegrityError(str(staged_blob_id), expected=expected_ref, actual=stored_ref)
 
@@ -5927,6 +5950,15 @@ class ExecutionServiceImpl:
                 # the way, this thread must not record an outcome for the run:
                 # recovery settles it from the audit store.
                 raise
+            if durable_admission and isinstance(gse, RunStartStoppedError):
+                # The lock that this start or takeover waited for may still be
+                # held, so the end is not written here. The next recovery pass
+                # records the user's cancel. Without one, after a server stop,
+                # it starts the admitted run again.
+                slog.warning(
+                    "run_start_stopped", run_id=run_id, stage=gse.stage, operator_action="none; the next recovery pass settles this run"
+                )
+                return None
             if self._stop_cause(run_id) is StopCause.HOST:
                 # The engine wrote the finished rows and ended the audit record
                 # in order. No user asked this run to stop, so its page is told

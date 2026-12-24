@@ -11,6 +11,7 @@ import sys
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -383,3 +384,36 @@ def test_a_removal_that_outlasts_the_budget_of_a_claim_does_not_end_the_run(ledg
     # The bytes were at hand, so they are stored again as a new incarnation, with a budget of their own.
     assert refused == waits == [1]
     assert sealed.members[0].incarnation == 2 and (store.binding.root / ref[:2] / ref).read_bytes() == _DATA
+
+
+def test_a_removal_in_each_batch_of_a_publication_is_waited_for(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    """The batches share no budget, and a wait for a command that works uses none up."""
+    store, _ = _leader(ledger_db, tmp_path)
+    store = replace(store, _policy=replace(store.policy, operation_seconds=_BUDGET))
+    size = store.policy.max_members
+    refs = sorted(store.store(f"content {number}".encode()) for number in range(3 * size))
+    # Recorded, as every payload is that a removal can choose. The seals of this process are gone, as in a run that was taken over.
+    inline.settle_naming(store._ledger, refs, deadline=monotonic() + 20)
+    store._receipts.by_digest.clear()
+    _drop_triggers(ledger_db, payload_members_table)
+    _drop_triggers(ledger_db, payload_work_table)
+    decided = [refs[batch * size] for batch in range(3)]
+    with ledger_db.write_connection() as conn:
+        for ref in decided:
+            _freeze(conn, store.binding, ref, 1)
+
+    def work_on_them() -> None:
+        for ref in decided:
+            for revision in range(2, 6):
+                sleep(_BUDGET / 2)
+                with ledger_db.write_connection() as conn:
+                    conn.execute(payload_work_table.update().where(payload_work_table.c.seed_sha256.in_(decided)).values(revision=revision))
+            with ledger_db.write_connection() as conn:
+                conn.execute(payload_members_table.delete().where(payload_members_table.c.sha256 == ref))
+                conn.execute(payload_work_table.delete().where(payload_work_table.c.seed_sha256 == ref))
+
+    started = monotonic()
+    with _after(0, work_on_them):
+        seals = store._prepare_seals(set(refs))
+    assert monotonic() - started > 6 * _BUDGET
+    assert [sorted(member.sha256 for member in seal.members) for seal in seals] == [refs[at : at + size] for at in range(0, 3 * size, size)]

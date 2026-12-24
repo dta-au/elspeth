@@ -60,6 +60,7 @@ from elspeth.contracts.payload_identity import (
     PayloadRunMode,
     PayloadUnderRemovalError,
 )
+from elspeth.contracts.payload_policy import OperationDeadline, deadline_end, own_work
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
@@ -767,7 +768,8 @@ def _verified(root_fd: int, key: str, *, durable: bool, deadline: float, refresh
     delay = 0.01
     while True:
         try:
-            return _existing(root_fd, key, durable=durable, refresh=refresh)
+            with own_work(deadline):
+                return _existing(root_fd, key, durable=durable, refresh=refresh)
         except _Replaced:
             delay = _pause(deadline, delay)
             if not delay:
@@ -892,7 +894,7 @@ def _current(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
 
 
 def _pause(deadline: float, delay: float) -> float:
-    remaining = deadline - monotonic()
+    remaining = deadline_end(deadline) - monotonic()
     if remaining <= 0:
         return 0.0
     sleep(min(remaining, delay * uniform(0.5, 1.0)))
@@ -926,7 +928,7 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
             break
         except PayloadRegistrationRace as race:
             delay = _pause(deadline, delay)
-            if monotonic() >= deadline:
+            if monotonic() >= deadline_end(deadline):
                 view = _outside(store, sorted(contents), [])
                 if view.removing or any(row.state == PayloadDigestState.DELETED for row in view.rows.values()):
                     # A removal got in between. The store waits for as long as it works, and starts again with a new budget.
@@ -1025,7 +1027,8 @@ def _place(
                 found = _verified(root_fd, key, durable=True, deadline=deadline, refresh=True)
                 unrecorded = unrecorded or found is not None or key in present
                 if found is None:
-                    found = _install(root_fd, key, content, temp_id, staging.shards, unsynced)
+                    with own_work(deadline):
+                        found = _install(root_fd, key, content, temp_id, staging.shards, unsynced)
                 staged.append(_Member(key, True, temp_id, True, found))
                 verified.append(VerifiedMember(key, 1, _first_receipt(key), attempt_id=attempt_id, quarantine_ids=()))
     except _Unrecognised:
@@ -1302,9 +1305,9 @@ def settle_held(store: LedgerStore, *, deadline: Callable[[], float]) -> tuple[i
     return registered, forgotten
 
 
-def _budget(store: LedgerStore) -> float:
+def _budget(store: LedgerStore) -> OperationDeadline:
     """The deadline for file work that a hold or a registration may need and that its caller did not bound."""
-    return monotonic() + store.limits.statement_timeout_ms / 1000
+    return OperationDeadline(monotonic() + store.limits.statement_timeout_ms / 1000)
 
 
 def _lost(sealed: SealedAttempt) -> PayloadAttemptError:

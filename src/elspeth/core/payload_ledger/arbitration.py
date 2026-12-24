@@ -24,9 +24,10 @@ from sqlalchemy import Connection, Engine, Insert, Update, select
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
-from elspeth.contracts.payload_policy import ArbitrationLimits
+from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, RunPayloadPolicy, deadline_end
 from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy, _shared_connection_lock, sqlite_busy_timeout, sqlite_result_code
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.held_locks import HeldLockWait, LockWaitStopped, bound_server_waits, run_is_registered, stop_is_asked
 from elspeth.core.landscape.journal import defer_journal_delivery
 from elspeth.core.landscape.refused_sessions import session_refused
 from elspeth.core.landscape.schema import payload_purge_intents_table as intents
@@ -55,7 +56,7 @@ class _StatementLimit(local):
 _statement_limit = _StatementLimit()
 
 
-def start_statement_limit(seconds: float) -> None:
+def start_statement_limit(seconds: float | None) -> None:
     """Note the statement limit that this thread's transaction is about to set. Call it just before the SET."""
     _statement_limit.seconds, _statement_limit.since = seconds, monotonic()
 
@@ -82,7 +83,7 @@ class PurgeTicket:
 
 
 def _remaining_ms(deadline: float) -> int:
-    remaining = int((deadline - monotonic()) * 1000)
+    remaining = int((deadline_end(deadline) - monotonic()) * 1000)
     if remaining < 1:
         raise PayloadDeadlineError("payload arbitration deadline reached")
     return remaining
@@ -98,11 +99,15 @@ def _set_local(conn: Connection, limits: ArbitrationLimits, deadline: float) -> 
     remaining = _remaining_ms(deadline)
     if remaining < 2:
         raise PayloadDeadlineError("insufficient time for separate lock and statement budgets")
-    statement = min(limits.statement_timeout_ms, remaining)
+    if isinstance(deadline, OperationDeadline):
+        # A statement at work is not cut short by what is left for waiting.
+        statement = limits.statement_timeout_ms * deadline.statement_factor
+    else:
+        statement = min(limits.statement_timeout_ms, remaining)
     # A lock wait must end as a lock wait. When the deadline shortens the
     # statement limit, keep the lock limit clear of it where there is room.
     gap = _LOCK_MARGIN_MS if statement > 2 * _LOCK_MARGIN_MS else 1
-    lock = min(limits.lock_timeout_ms, statement - gap)
+    lock = min(limits.lock_timeout_ms, statement - gap, remaining)
     idle = limits.idle_timeout_ms
     start_statement_limit(statement / 1000)
     conn.exec_driver_sql(f"SET LOCAL lock_timeout = '{lock}ms'")
@@ -152,7 +157,7 @@ def _contention(exc: DBAPIError, engine: Engine) -> bool:
 
 
 # "settle" is for a caller outside this package that settles an earlier entry in a transaction of its own.
-type Phase = Literal["claim", "seal", "abort", "settle", "confirmation"]
+type Phase = Literal["start", "claim", "seal", "abort", "settle", "check", "confirmation"]
 type _Reason = Literal["lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect", "connect"]
 
 # What is known about the ledger when a step's budget runs out. A write step
@@ -160,8 +165,10 @@ type _Reason = Literal["lock", "deadlock", "serialization", "statement_timeout",
 # an abort follows a claim that was confirmed. A confirmation read decides a
 # COMMIT that was sent: when the read runs out, the outcome is not known.
 _SAVED: dict[Phase, str] = {
+    "start": "This step saved nothing.",
     "claim": "This step saved nothing.",
     "settle": "This step saved nothing.",
+    "check": "This step only reads.",
     "seal": "This step saved nothing. The claim before it is saved; its attempt stays pending until a takeover or a resume settles it.",
     "abort": "This step saved nothing. The claim before it is saved; its attempt stays pending until a takeover or a resume settles it.",
     "confirmation": "It is not known whether the step that this read confirms was saved. A resume checks it.",
@@ -175,6 +182,12 @@ _BACKOFF_LONGEST_SECONDS = 1.0
 # its limits and keep the lock limit clear of the statement limit. With less
 # than this left, the rest of the budget is waited out and no attempt is started.
 _SHORTEST_ATTEMPT_SECONDS = 0.25
+# Losing is chance and not work, so a run at work is not ended by how long the
+# attempts took: this many in a row are free, then the budget counts. A server
+# that opens no session ("connect") is an outage and keeps the budget alone.
+_FREE_LOSSES = 8
+_LOSSES: frozenset[_Reason] = frozenset({"deadlock", "serialization", "idle_timeout", "disconnect"})
+_HELD = "a lock in the Landscape database that a payload step needs"
 
 # Operational counts only. The attributes come from the two closed sets above
 # and never name a run, session, operation, attempt or digest.
@@ -245,7 +258,18 @@ def _discard_after_transient(conn: Connection) -> Iterator[None]:
 
 @dataclass(slots=True)
 class PhaseWaits:
-    """The waits of one phase. After each failed attempt it decides whether another may start."""
+    """The waits of one phase. After each failed attempt it decides whether another may start.
+
+    A run that is at work waits for a held lock for as long as it is held.
+    That time is added to the operation's deadline. A statement that reached
+    its limit was at work, so the step is repeated with twice the limit for
+    this operation alone, and its time does not count either. The first eight
+    attempts in a row that such a run loses to a deadlock or with its session
+    do not count, however long each of them worked. Every other reason, and
+    every reason outside a run at work, uses the deadline up. Each attempt was
+    a transaction of its own and has been rolled back, so no database lock is
+    held between two attempts.
+    """
 
     db: LandscapeDB
     deadline: float
@@ -254,8 +278,14 @@ class PhaseWaits:
     _failure: PayloadContentionError | DBAPIError | None = None
     _reason: _Reason = "lock"
     _attempts: int = 0
+    _lost: int = 0
+    _told: bool = False
     _since: float = field(default_factory=lambda: monotonic())
     _attempt_since: float = field(default_factory=lambda: monotonic())
+    _held: HeldLockWait = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._held = HeldLockWait(self.db.engine, _HELD)
 
     def _exhausted(self, exc: PayloadDeadlineError | PayloadContentionError | DBAPIError) -> None:
         _PHASE_EXHAUSTED.add(1, {"phase": self.phase, "reason": self._reason})
@@ -263,6 +293,45 @@ class PhaseWaits:
             f"The payload ledger waited {monotonic() - self._since:.0f} s over {self._attempts} attempts for the Landscape database "
             f"({_database_label(self.db)}) in its {self.phase} step; the last wait was: {self._reason}. {_SAVED[self.phase]} "
             "Check the database for long-held locks or heavy load, then resume the run with `elspeth resume`."
+        )
+
+    def _lock_is_held(self) -> bool:
+        return self._reason == "lock" and self._held.goes_on()
+
+    def _work_was_cut_off(self, deadline: OperationDeadline) -> bool:
+        # A wait for one lock ends earlier, by the lock limit.
+        reached = _statement_limit.seconds
+        if self._reason != "statement_timeout" or reached is None:
+            return False
+        self._held.may_repeat()
+        deadline.statement_factor *= 2
+        logger.warning(
+            "A statement of the payload ledger's %s step in the Landscape database (%s) reached its time limit of %g s. "
+            "The step is repeated from its start, and each statement now has %g s. The database is slow or under heavy load.",
+            self.phase,
+            _database_label(self.db),
+            reached,
+            reached * 2,
+        )
+        return True
+
+    def _is_a_free_loss(self) -> bool:
+        if self._reason not in _LOSSES or self._lost == _FREE_LOSSES or not self._held.may_repeat():
+            return False
+        self._lost += 1
+        self._tell()
+        return True
+
+    def _tell(self) -> None:
+        """Say once for this step that it is repeated: a command line run exports no counters. No run or payload is named."""
+        if self._told:
+            return
+        self._told = True
+        logger.warning(
+            "The payload ledger is waiting for the Landscape database (%s) in its %s step: %s. It repeats the step within its limits.",
+            _database_label(self.db),
+            self.phase,
+            self._reason,
         )
 
     def absorb(self, exc: PayloadDeadlineError | PayloadContentionError | DBAPIError) -> None:
@@ -283,37 +352,79 @@ class PhaseWaits:
                 raise exc
             self._reason = found
         else:
-            self._reason = "lock"
+            # A deadlock ended with this transaction, so nobody holds that lock now.
+            cause = exc.__cause__
+            deadlock = isinstance(cause, DBAPIError) and transient_reason(cause, self.db.engine) == "deadlock"
+            self._reason = "deadlock" if deadlock else "lock"
         self._failure = exc
         self._attempts += 1
         labels = {"phase": self.phase, "reason": self._reason}
         _PHASE_WAITS.add(1, labels)
-        if self._attempts == 1:
-            # The audit store cannot be written at the moment, and a command
-            # line run exports no counters: say so once for this step, not
-            # once per attempt. No run, operation or payload is named.
-            logger.warning(
-                "The payload ledger is waiting for the Landscape database (%s) in its %s step: %s. It repeats the step within its time budget.",
-                _database_label(self.db),
-                self.phase,
-                self._reason,
-            )
+        wait = self._pause * uniform(0.5, 1.0)
+        self._pause = min(self._pause * 2, _BACKOFF_LONGEST_SECONDS)
+        if isinstance(self.deadline, OperationDeadline) and (
+            self._work_was_cut_off(self.deadline) or self._lock_is_held() or self._is_a_free_loss()
+        ):
+            sleep(wait)
+            now = monotonic()
+            self.deadline.extend(now - self._attempt_since)
+            self._attempt_since = now
+            _PHASE_RETRIES.add(1, labels)
+            return
+        self._tell()
         now = monotonic()
-        remaining = self.deadline - now
+        remaining = deadline_end(self.deadline) - now
         needed = _SHORTEST_ATTEMPT_SECONDS
         if self._reason == "connect":
             # The driver's connect limit is not cut to the budget. The next
             # connect may take as long as this one, and must still fit.
             needed = max(needed, now - self._attempt_since)
-        wait = self._pause * uniform(0.5, 1.0)
         if remaining > 0:
             sleep(wait if remaining - wait >= needed else remaining)
         self._attempt_since = monotonic()
-        if self.deadline - self._attempt_since < needed:
+        if deadline_end(self.deadline) - self._attempt_since < needed:
             self._exhausted(exc)
             raise exc
         _PHASE_RETRIES.add(1, labels)
-        self._pause = min(self._pause * 2, _BACKOFF_LONGEST_SECONDS)
+
+
+def repeat_while_held[T](db: LandscapeDB, step: Callable[[], T], *, policy: RunPayloadPolicy) -> T:
+    """Run one step of a run's start, and again from its beginning while somebody else holds a lock that it needs.
+
+    A step holds no lock between two attempts, and a failed one has saved
+    nothing. A commit without an answer is not repeated: it ends as
+    PayloadCommitUnknown. Outside a run the policy's time bounds the waits.
+    """
+    waits = PhaseWaits(db, policy.deadline(), "start")
+    while True:
+        try:
+            return step()
+        except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+            try:
+                waits.absorb(exc)
+            except (PayloadDeadlineError, PayloadContentionError, DBAPIError):
+                # A step that began after the stop has only its own limit.
+                if stop_is_asked(db.engine):
+                    raise LockWaitStopped("Stopped while the start of the run waited for a held lock") from exc
+                raise
+
+
+def is_repeated(engine: Engine, exc: DBAPIError) -> bool:
+    """Whether the start of a run repeats a step that failed like this, so the error must reach it as it is."""
+    return run_is_registered(engine) and transient_reason(exc, engine) is not None
+
+
+@contextmanager
+def start_transaction(db: LandscapeDB) -> Iterator[Connection]:
+    """A write transaction of a run's start. Each wait for a lock ends within its limit, so that a stop is noticed.
+
+    Its statements have no limit of the ledger, because some of them store the rows of all payloads.
+    """
+    with db.write_connection() as conn:
+        # This thread's transaction sets no statement limit of its own.
+        start_statement_limit(None)
+        bound_server_waits(conn)
+        yield conn
 
 
 _CONFIRMATION = "elspeth_payload_confirmation_budget"
@@ -337,7 +448,7 @@ class ConfirmationReader:
         # Start the budget at the first read, after the commit was sent.
         if self._end is None:
             budget = self.budget
-            self._end = max(budget.deadline, monotonic() + budget.limits.confirmation_timeout_ms / 1000)
+            self._end = OperationDeadline(max(deadline_end(budget.deadline), monotonic() + budget.limits.confirmation_timeout_ms / 1000))
         return self._end
 
     def __call__(self) -> AbstractContextManager[Connection]:
@@ -370,6 +481,10 @@ def _transaction(db: LandscapeDB, limits: ArbitrationLimits, deadline: float, *,
     if lock is not None and not lock.acquire(timeout=min(remaining, limits.lock_timeout_ms) / 1000):
         raise PayloadContentionError("payload shared connection busy")
     body_done = False
+    # From BEGIN to the end of COMMIT the operation works. The time of a
+    # transaction that failed counts, unless its caller decides otherwise.
+    clock: OperationDeadline | None = None
+    committed = False
     try:
         if read_only:
             context = db.read_only_connection()
@@ -384,6 +499,9 @@ def _transaction(db: LandscapeDB, limits: ArbitrationLimits, deadline: float, *,
             if read_only and conn.dialect.name == "sqlite"
             else nullcontext(),
         ):
+            if isinstance(deadline, OperationDeadline):
+                clock = deadline
+                clock.start_work()
             if conn.dialect.name == "postgresql":
                 _set_local(conn, limits, deadline)
             if not read_only:
@@ -393,6 +511,7 @@ def _transaction(db: LandscapeDB, limits: ArbitrationLimits, deadline: float, *,
             if read_only:
                 _remaining_ms(deadline)
             body_done = True
+        committed = True
     except SQLiteBeginBusy as exc:
         raise PayloadContentionError("payload SQLite lock contention") from exc
     except OperationalError as exc:
@@ -401,6 +520,8 @@ def _transaction(db: LandscapeDB, limits: ArbitrationLimits, deadline: float, *,
             raise
         raise PayloadContentionError("payload database lock contention") from exc
     finally:
+        if clock is not None:
+            clock.end_work(spent=committed)
         if lock is not None:
             lock.release()
 
@@ -511,7 +632,7 @@ class ArbitrationScope:
         recheck_payload_binding(conn, self.binding)
         _remaining_ms(deadline)
 
-    def completion_deadline(self) -> float:
+    def completion_deadline(self) -> OperationDeadline:
         """When the seal or abort of a claim that has just committed must end.
 
         A claim that committed late leaves an attempt that only its seal or
@@ -519,7 +640,8 @@ class ArbitrationScope:
         never ends later than that budget after the scope's own deadline.
         """
         budget = self.limits.completion_timeout_ms / 1000
-        return min(max(self.deadline, monotonic() + budget), self.deadline + budget)
+        end = deadline_end(self.deadline)
+        return OperationDeadline(min(max(end, monotonic() + budget), end + budget))
 
     @contextmanager
     def transaction(
@@ -532,9 +654,9 @@ class ArbitrationScope:
         self._require_active()
         deadline = self.deadline
         if completing is not None:
-            if type(completing) is not float or completing > deadline + self.limits.completion_timeout_ms / 1000:
+            if not isinstance(completing, float) or completing > deadline_end(deadline) + self.limits.completion_timeout_ms / 1000:
                 raise PayloadLedgerError("Expected a completion deadline of this arbitration")
-            deadline = max(deadline, completing)
+            deadline = max(deadline, completing, key=deadline_end)
         with _transaction(self.db, self.limits, deadline) as conn:
             if before_binding is not None:
                 before_binding(conn)
@@ -565,8 +687,8 @@ def arbitrate(
     require_arbitration_entry(db, binding)
     if not isinstance(limits, ArbitrationLimits) or not isinstance(mode, LockMode):
         raise PayloadLedgerError("invalid payload arbitration inputs")
-    if type(deadline) not in (float, int) or not math.isfinite(deadline):
-        raise PayloadDeadlineError("expected an absolute monotonic deadline")
+    if type(deadline) not in (OperationDeadline, float, int) or not math.isfinite(deadline):
+        raise PayloadLedgerError("expected an absolute monotonic deadline")
     if mode is LockMode.EXCLUSIVE:
         if type(owner_id) is not str or not 1 <= len(owner_id) <= 128 or "\x00" in owner_id:
             raise PayloadLedgerError("expected a purge preference owner")
@@ -592,7 +714,7 @@ def _window(
     start = monotonic()
     budget = limits.writer_advisory_seconds if mode is LockMode.SHARED else limits.purge_advisory_seconds
     # Preserve a DB lock window, even if the caller supplied a short deadline.
-    advisory_end = min(start + budget, deadline - limits.lock_timeout_ms / 1000)
+    advisory_end = min(start + budget, deadline_end(deadline) - limits.lock_timeout_ms / 1000)
     ticket = None
     _owner.active = object()
     try:

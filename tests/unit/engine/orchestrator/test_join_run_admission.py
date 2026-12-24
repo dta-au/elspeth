@@ -23,15 +23,19 @@ no process re-exec.
 
 from __future__ import annotations
 
+import _thread
 import dataclasses
 import os
+import sqlite3
+import threading
 import types
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import insert, select, update
+from sqlalchemy import Connection, event, insert, select, update
 
 from elspeth.contracts import ResumeCheck, RoutingMode
 from elspeth.contracts.audit import Edge
@@ -41,10 +45,12 @@ from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError, OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.routing import EdgeInfo
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import RateLimitSettings
+from elspeth.core.landscape import database
 from elspeth.core.landscape import run_coordination_repository as coordination_module
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
@@ -52,6 +58,7 @@ from elspeth.core.landscape.factory import DataFlowReadRepository, RunLifecycleR
 from elspeth.core.landscape.run_lifecycle_repository import RunSourceLifecycleRecord
 from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
 from elspeth.core.rate_limit import RateLimitRegistry
+from elspeth.engine.orchestrator import join_admission
 from elspeth.engine.orchestrator.core import Orchestrator
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import expire_leader_seat, make_landscape_db, make_recorder_with_run
@@ -698,3 +705,32 @@ class TestSeatLivenessBoundary:
         assert "no live leader" in str(exc_info.value).lower()
         assert len([w for w in _worker_rows(db) if w["role"] == "follower"]) == 1, "the refused join registered no second follower"
         assert capture_state_engine_image(db, run_id=RUN_ID) == before_refusal
+
+
+@pytest.mark.usefixtures("_registered_graph_baseline")
+class TestJoinWaitsForAHeldLock:
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_a_join_waits_as_long_as_the_lock_is_held_and_ctrl_c_ends_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+    ) -> None:
+        # In place of the shipped 80 s and 30 s, so that a hold of two seconds outlasts both.
+        monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.3)
+        monkeypatch.setattr(join_admission, "RunPayloadPolicy", lambda: RunPayloadPolicy(operation_seconds=0.3))
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
+            _begin_run_with_leader(db)
+            holder = sqlite3.connect(tmp_path / "landscape.db", isolation_level=None, check_same_thread=False)
+            holder.execute("BEGIN IMMEDIATE")
+            timer = threading.Timer(2.0, _thread.interrupt_main if interrupted else lambda: holder.execute("COMMIT"))
+
+            @event.listens_for(db.engine, "begin", insert=True)
+            def shorten(conn: Connection) -> None:
+                conn.exec_driver_sql("PRAGMA busy_timeout=100")
+
+            timer.start()
+            try:
+                with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL, pytest.raises(KeyboardInterrupt) if interrupted else nullcontext():
+                    _orchestrator(db).join_run(run_id=RUN_ID, settings=make_worker_settings(), **_JOIN_INPUTS)
+            finally:
+                timer.join()
+                holder.close()
+            assert len([row for row in _worker_rows(db) if row["role"] == "follower"]) == (0 if interrupted else 1)

@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     )
     from elspeth.core.config import AggregationSettings, ElspethSettings, ScopeSettings
     from elspeth.core.dag import ExecutionGraph
+    from elspeth.engine.answered_beats import AnsweredBeats
     from elspeth.engine.clock import Clock
     from elspeth.engine.coalesce_executor import CoalesceExecutor
     from elspeth.engine.executors.collector import CollectorExecutor
@@ -103,6 +104,7 @@ class ProcessorFactory:
         config_gate_id_map: dict[GateName, NodeID],
         coalesce_id_map: dict[CoalesceName, NodeID],
         payload_store: PayloadStore,
+        answered_beats: AnsweredBeats | None,
         barrier_restore: BarrierJournalRestoreContext | None = None,
         coordination_token: CoordinationToken | None = None,
         check_coordination_latch: Callable[[], None] | None,
@@ -131,6 +133,7 @@ class ProcessorFactory:
             config_gate_id_map=config_gate_id_map,
             coalesce_id_map=coalesce_id_map,
             payload_store=payload_store,
+            answered_beats=answered_beats,
             span_factory=self._span_factory,
             clock=self._clock,
             max_workers=self._concurrency_config.max_workers if self._concurrency_config else None,
@@ -156,6 +159,7 @@ def build_row_processor(
     config_gate_id_map: dict[GateName, NodeID],
     coalesce_id_map: dict[CoalesceName, NodeID],
     payload_store: PayloadStore,
+    answered_beats: AnsweredBeats | None,
     span_factory: SpanFactory,
     clock: Clock | None,
     max_workers: int | None,
@@ -513,6 +517,7 @@ def build_row_processor(
         # follower or tokenless direct construction; absence never selects
         # unfenced recovery, and production leader maintenance requires token.
         run_coordination=factory.run_coordination if coordination_token is not None else None,
+        answered_beats=answered_beats,
         follower_barrier_node_ids=follower_barrier_node_ids,
         mode=mode,
     )

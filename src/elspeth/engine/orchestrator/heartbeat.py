@@ -81,6 +81,7 @@ from elspeth.contracts.coordination import (
 from elspeth.contracts.errors import HeartbeatUnansweredError, RunWorkerEvictedError
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
+from elspeth.engine.answered_beats import AnsweredBeats
 
 __all__ = ["RunHeartbeatThread"]
 
@@ -107,7 +108,7 @@ class RunHeartbeatThread:
 
     Lifecycle::
 
-        thread = RunHeartbeatThread(repo, member_token=member_token, now_fn=..., ...)
+        thread = RunHeartbeatThread(repo, member_token=member_token, answered_beats=answered_beats, ...)
         thread.start()
         try:
             # run body — call thread.check_and_raise() at every boundary
@@ -128,6 +129,9 @@ class RunHeartbeatThread:
         derives its own from its coordination token
         (``CoordinationToken.membership``). Also used to detect seat
         deposition (snapshot ``leader_worker_id`` ≠ our ``worker_id``).
+    answered_beats:
+        The run's record of answered beats, made by its lifecycle. A leader's
+        sweep for dead workers reads the same object.
     heartbeat_seconds:
         Beat cadence; defaults to
         :data:`~elspeth.contracts.coordination.DEFAULT_RUN_HEARTBEAT_SECONDS`
@@ -159,6 +163,7 @@ class RunHeartbeatThread:
         repo: _HeartbeatRepository,
         *,
         member_token: WorkerMembershipToken,
+        answered_beats: AnsweredBeats,
         heartbeat_seconds: float = DEFAULT_RUN_HEARTBEAT_SECONDS,
         window_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
         now_fn: Callable[[], datetime] | None = None,
@@ -170,6 +175,7 @@ class RunHeartbeatThread:
             raise ValueError("stop_timeout_seconds must be finite and positive")
         self._repo = repo
         self._token = member_token
+        self._answered_beats = answered_beats
         self._heartbeat_seconds = heartbeat_seconds
         self._window_seconds = window_seconds
         self._now_fn: Callable[[], datetime] = now_fn if now_fn is not None else lambda: datetime.now(UTC)
@@ -419,6 +425,8 @@ class RunHeartbeatThread:
                     "heartbeat refused by the membership fence: our run_workers row is no longer 'active' (no seat state observed)"
                 )
                 return
+
+            self._answered_beats.note(window_seconds=self._window_seconds)
 
             # LATCH: deposed — seat taken by another process.
             # LEADER ONLY: a leader seeing a foreign leader_worker_id means it

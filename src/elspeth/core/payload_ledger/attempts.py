@@ -480,6 +480,9 @@ def _attempts_evidence_on(
 
     def in_page(attempt_id: ColumnElement[str], sha256: ColumnElement[str]) -> ColumnElement[bool]:
         if named is not None:
+            if len(named) == 1:
+                ((one_attempt, one_digest),) = named
+                return and_(attempt_id == one_attempt, sha256 == one_digest)
             return tuple_(attempt_id, sha256).in_(sorted(named))
         return attempt_id == handles[0].attempt_id if len(handles) == 1 else attempt_id.in_(tuple(by_attempt))
 

@@ -1036,8 +1036,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   reason where a metrics exporter is installed. A purge batch keeps its
   10-second budget.
 - A SQLite run no longer ends with `database is locked` after a short stall
-  of the Landscape database. A write that finds the file's write lock held
-  asks for it again for up to the run liveness window (80 seconds), where
+  of the Landscape database. Outside a run at work, a write that finds the
+  file's write lock held asks for it again for up to the run liveness window (80 seconds), where
   it used to fail after one 5-second wait. Nothing of the write has run
   while it waits, and a writer whose authority ended during the wait is
   still refused by its fence. The first refusal is logged once as a warning
@@ -1046,6 +1046,30 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   what to check before a resume. The heartbeat of a run, best-effort
   coordination events and the web sign-in audit keep the single 5-second
   wait. These writes are unchanged on PostgreSQL.
+- A run that is at work waits for a lock in the Landscape database for as long
+  as another writer holds it. This applies to every write on SQLite and to
+  payload ledger steps on both databases. The wait is logged as a warning at
+  its start and every minute, and a stop request ends it: the run is then
+  interrupted. The time that a payload step itself needs for its files and its
+  transactions is not limited either, so large payloads, slow storage and a
+  slow database do not end a run. Every other cause of a delay keeps its
+  limit, and so do web requests and purge.
+- The start of a run, a resume and a join wait in the same way, before the run
+  has its record or this process has its place in it. A stop or Ctrl-C ends
+  that wait without waiting for the lock. The command says how far the start
+  came and exits with code 3. A cancelled web run is recorded as cancelled by
+  the next recovery pass. What a stopped start had reserved does not affect
+  the next one; the first purge after 10 minutes removes it.
+- A stop that ends a lock wait inside a row gives the row back to the queue. A
+  resume begins it again at once and does not record the stop as a failure of
+  the row's step.
+- Both ends of a PostgreSQL connection to the Landscape database notice after
+  about a minute that the machine at the other end is gone. Keepalive values in
+  the database URL win.
+- A follower no longer leaves its run while a transaction holds the leader's
+  seat, and a leader no longer evicts a follower for beats that could not be
+  answered while the leader's own were not answered either. A follower that is
+  dead is then evicted one 80-second grace period later at the latest.
 - A run no longer ends because one heartbeat got no answer from the Landscape
   database. A held lock on an encrypted SQLite database, and on PostgreSQL the
   heartbeat's own 5-second statement limit, a lost connection, a server that

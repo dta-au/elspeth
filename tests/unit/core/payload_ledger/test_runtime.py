@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, timedelta
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
+from time import monotonic, sleep
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -15,7 +20,8 @@ from sqlalchemy import select
 
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import NodeType, RunMode, RunStatus
-from elspeth.contracts.payload_admission import PayloadAdmissionError
+from elspeth.contracts.payload_admission import PayloadAdmissionError, SealedAttempt
+from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyKind, DependencyManifest, DependencyRejection
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAuthorityError, PayloadLedgerError, PinMember
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import (
@@ -29,9 +35,16 @@ from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.held_locks import RunLockWaits
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
-from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, payload_holders_table, runs_table
+from elspeth.core.landscape.schema import (
+    PayloadAttemptState,
+    payload_attempts_table,
+    payload_audit_events_table,
+    payload_holders_table,
+    runs_table,
+)
 from elspeth.core.payload_ledger import files, inline, runtime
 from elspeth.core.payload_ledger.admission import admit_run_on, run_header_publication_keys
 from elspeth.core.payload_ledger.admission_check import check_admission
@@ -43,11 +56,14 @@ from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
 from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.core.payload_ledger.pins import release_pin_on, require_source_pin_page_on
 from elspeth.core.payload_ledger.publication import prepare_staging, publish_staging_on
+from elspeth.core.payload_ledger.rejections import record_refused_references, record_rejection
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadRequest, RunPayloadStore
+from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import leader_token_for, make_factory, register_test_node
 from tests.helpers.payload_pins import header_rows_on, issue_source_pin_on
 from tests.unit.core.payload_ledger.test_admission import _PERMIT, _RUN, _header, _seat
+from tests.unit.core.payload_ledger.test_phase_retry import hold_database
 
 _DATA = b"runtime payload"
 _KEY = sha256(_DATA).hexdigest()
@@ -361,6 +377,50 @@ class RuntimeCases:
         with pytest.raises(PayloadLedgerError):
             promoted(copy)
 
+    def test_a_run_of_many_inputs_has_a_budget_for_each_page(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        contents = [f"input {number}".encode() for number in range(10)]
+        budget, pause = 2.0, 0.9
+        source = staged(ledger_db, tmp_path)
+        for content in contents:
+            source.store.store_as(content, field_name="input_ref", critical=True)
+        promoted(source)
+        target = staged(ledger_db, tmp_path, run_id="target")
+        members = sorted(
+            (PinMember(member.sha256, member.incarnation, seal.attempt_id) for seal in source.admission.sealed for member in seal.members),
+            key=lambda member: member.sha256,
+        )
+        with ledger_db.write_connection() as conn:
+            pin = issue_source_pin_on(
+                conn,
+                source.store.binding,
+                source=source.store.authority.holder,
+                members=tuple(members),
+                pin_id="source-pin",
+                owner_id=target.store.authority.reservation_id,
+                duration=timedelta(minutes=5),
+            )
+        target = replace(target, store=replace(target.store, _policy=replace(target.store.policy, operation_seconds=budget)))
+        acquire = LedgerStore.acquire_many
+        pages: list[int] = []
+
+        def slow(self: LedgerStore, *, adopt: tuple[str, ...], **request: Any) -> SealedAttempt:
+            sleep(pause)
+            pages.append(len(adopt))
+            return acquire(self, adopt=adopt, **request)
+
+        with patch.object(LedgerStore, "acquire_many", slow):
+            copy = target.inherit(pin)
+            assert pages == [4, 4, 2]
+            assert pause * len(pages) > budget
+            assert [copy.store.retrieve(member.sha256) for member in members] == sorted(contents, key=lambda c: sha256(c).hexdigest())
+            # The leader takes each of them again, and so does a publication of all of them by a new leader.
+            active = copy.activate(token=promoted(copy))
+            # In the order of the seals, which have random names.
+            assert sorted(pages[3:]) == [2, 4, 4]
+            fresh = replace(active, _receipts=type(active._receipts)())
+            assert len(fresh._prepare_seals({member.sha256 for member in members})) == 3
+            assert pages[6:] == [4, 4, 2]
+
     def test_lost_ack_and_deadline_never_confer_permission(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         request = RunPayloadRequest.create(ledger_db, run_id=_RUN)
         with patch.object(RunPayloadRequest, "matches_on", return_value=False), pytest.raises(PayloadCommitUnknown):
@@ -458,6 +518,44 @@ class RuntimeCases:
                 store.for_operation("missing").store(b"unknown operation")
         with ledger_db.connection() as conn:
             assert conn.execute(select(payload_attempts_table.c.attempt_id)).scalars().all() == before
+
+    @pytest.mark.parametrize("record", ["refused reference", "refused manifest", "lost payload"])
+    def test_a_run_at_work_waits_to_record_a_refusal_or_a_loss(self, ledger_db: LandscapeDB, tmp_path: Path, record: str) -> None:
+        """The three steps of the ledger that record a finding wait for a held lock like the steps that store a payload."""
+        context = staged(ledger_db, tmp_path)
+        limits = replace(runtime._policy(ledger_db, None).limits, lock_timeout_ms=80, statement_timeout_ms=300)
+        ledger = replace(context.activate(token=promoted(context))._ledger, limits=limits)
+        sealed = ledger.acquire(_DATA, deadline=monotonic() + 20)
+        rejection = DependencyRejection("reader", "blob_ref", DependencyKind.SCALAR, DependencyFailure.UNREGISTERED_PAYLOAD)
+        owner = {"owner_table": "tokens", "owner_key": "token", "envelope_sha256": _ABSENT}
+        read_held = files.read_held
+        kinds = payload_audit_events_table.c.event_kind
+        with ledger_db.connection() as conn:
+            before = conn.scalars(select(kinds)).all()
+        with ExitStack() as stack, ThreadPoolExecutor(1) as pool, RunLockWaits(ledger_db.engine, stop=None).at_work():
+            release = Event()
+
+            def hold() -> None:
+                stack.enter_context(hold_database(ledger_db, release))
+                pool.submit(lambda: (sleep(1.5), release.set()))
+
+            def lose(*args: Any, **kwargs: Any) -> Any:
+                (ledger.binding.root / _KEY[:2] / _KEY).unlink()
+                hold()
+                return read_held(*args, **kwargs)
+
+            if record == "lost payload":
+                with patch.object(files, "read_held", side_effect=lose), pytest.raises(files.MissingPayloadError):
+                    ledger.read_held(sealed, _KEY)
+            elif record == "refused manifest":
+                hold()
+                record_rejection(ledger, DependencyManifest(rejections=(rejection,)), **owner)
+            else:
+                hold()
+                record_refused_references(ledger, row_id="row", unregistered={_ABSENT: (rejection,)}, **owner)
+            assert release.is_set()
+        with ledger_db.connection() as conn:
+            assert len(conn.scalars(select(kinds)).all()) == len(before) + 1
 
     def test_graph_plan_bound_to_activated_and_resumed_stores(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         context = staged(ledger_db, tmp_path)
