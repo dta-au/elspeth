@@ -182,7 +182,7 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
     assert owner.snapshot().binding != before
 
 
-def test_text_redaction_hides_a_key_and_keeps_an_ordinary_identity():
+def test_text_redaction_hides_a_key_under_any_name_and_keeps_an_ordinary_identity():
     from elspeth.web.composer.advisor_transcript import _redact_text
 
     assert "t" * 30 not in _redact_text(json.dumps({"api_key": "sk-" + "t" * 30}))
@@ -190,6 +190,7 @@ def test_text_redaction_hides_a_key_and_keeps_an_ordinary_identity():
     for key in ("blob_id", "ordinary_key"):
         value = json.dumps({key: digit_identity})
         assert _redact_text(value) == _redact_sensitive_content(value) == value
+        assert "t" * 30 not in _redact_text(json.dumps({key: "sk-" + "t" * 30}))
     ordinary = '{ "safe": "ordinary visible value" }'
     assert _redact_text(ordinary) == ordinary
 

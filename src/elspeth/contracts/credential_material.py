@@ -120,10 +120,12 @@ _HTTP_URL_CANDIDATE_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 # ``username is not None`` rule, applied to the raw text.
 _UNPARSED_URL_USERINFO_RE = re.compile(r"https?://[^\s/?#@]*@", re.IGNORECASE)
 # A database address with a password before the host. The scheme may name its
-# driver ("postgresql+psycopg"); a Redis address needs no user.
+# driver ("postgresql+psycopg"); a Redis address needs no user. Neither part
+# runs over a double quote, which an address writes as %22: in JSON text the
+# next field is not part of the address.
 _CREDENTIAL_URL_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
-    re.compile(r"(?:postgres(?:ql)?|mysql|mongodb|mssql|amqp)(?:\+[a-z0-9_]+)?://[^:/\s]+:[^@/\s]+@"),
-    re.compile(r"redis(?:\+[a-z0-9_]+)?://[^:/\s]*:[^@/\s]+@"),
+    re.compile(r'(?:postgres(?:ql)?|mysql|mariadb|mongodb|mssql|amqps?)(?:\+[a-z0-9_]+)?://[^:/\s"]+:[^@/\s"]+@', re.IGNORECASE),
+    re.compile(r'rediss?(?:\+[a-z0-9_]+)?://[^:/\s"]*:[^@/\s"]+@', re.IGNORECASE),
 )
 
 

@@ -42,12 +42,17 @@ DATABASE_ADDRESSES = (
     "postgresql+psycopg2",
     "mysql",
     "mysql+pymysql",
+    "mariadb",
     "mongodb",
     "mongodb+srv",
     "mssql",
     "mssql+pyodbc",
     "redis",
+    "rediss",
     "amqp",
+    "amqps",
+    "PostgreSQL",
+    "Redis",
 )
 ORDINARY = (
     *(f"The {word}: Hunter2xyz is what the field held" for word in _WORDS),
@@ -67,6 +72,8 @@ ORDINARY = (
     "Card 4111 1111 1111 1111 was declined",
     *(f"The step could not reach {scheme}://db.example.test:6379/0 at noon" for scheme in DATABASE_ADDRESSES),
     *(f"The step could not reach {scheme}://reader@db.example.test/0 at 10:15" for scheme in DATABASE_ADDRESSES),
+    *(f'{{"store":"{scheme}://cache:6379","owner":"ops@example.test"}}' for scheme in DATABASE_ADDRESSES),
+    *(f'{{"store":"{scheme}://cache","at":"10:15","owner":"ops@example.test"}}' for scheme in DATABASE_ADDRESSES),
     "The driver postgresql+psycopg: reader@example.test asked about it at 10:15",
     "redis: 6379, mail reader@example.test",
     str(uuid4()),
@@ -111,7 +118,7 @@ def test_an_address_with_a_password_stays_hidden_also_when_the_url_parser_reject
     assert password not in str(safe_failure_text(text, 2048))
 
 
-@pytest.mark.parametrize("address", [*(f"{scheme}://alice:" for scheme in DATABASE_ADDRESSES), "redis://:"])
+@pytest.mark.parametrize("address", [*(f"{scheme}://alice:" for scheme in DATABASE_ADDRESSES), "redis://:", "rediss://:"])
 def test_a_database_address_with_a_password_is_found_and_hidden(address: str) -> None:
     password = secrets.token_hex(8)
     text = f"The step could not reach {address}{password}@db.example.test:6379/0 at noon"
@@ -123,6 +130,17 @@ def test_a_database_address_with_a_password_is_found_and_hidden(address: str) ->
     assert _redact_sensitive_content(text) == "The step could not reach <redacted-sensitive:credential_url>db.example.test:6379/0 at noon"
     with pytest.raises(ValueError, match="credential-free"):
         _freeze_bounded_evidence({"target": text}, "evidence")
+
+
+@pytest.mark.parametrize("address", [*(f"{scheme}://alice:" for scheme in DATABASE_ADDRESSES), "redis://:", "rediss://:"])
+def test_a_password_in_an_address_inside_json_text_is_found(address: str) -> None:
+    password = secrets.token_hex(8)
+    text = f'{{"store":"{address}{password}@cache:6379","owner":"ops@example.test"}}'
+
+    finding = find_credential_material(text)
+
+    assert finding is not None and finding.category == "credential_url"
+    assert _redact_sensitive_content(text) == '{"store":"<redacted-sensitive:credential_url>cache:6379","owner":"ops@example.test"}'
 
 
 def test_an_address_without_a_credential_that_the_url_parser_rejects_is_hidden_in_stored_text_only() -> None:

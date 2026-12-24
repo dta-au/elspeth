@@ -465,6 +465,7 @@ _NON_HTTP_TEXT = {
     "elspeth/core/landscape/data_flow/serialization.py": {"reason": 2, "recorded": 1},
     "elspeth/core/landscape/scheduler/pending_transform.py": {"producer": 5, "self": 1},
     "elspeth/engine/token_traversal.py": {"recorded": 1},
+    "elspeth/plugins/infrastructure/row_time_limit.py": {"record_transform_reason(result.reason)": 1},
     "elspeth/plugins/sinks/csv_sink.py": {"routing.error_reason": 1, "routing.disposition_reason": 1},
     "elspeth/plugins/transforms/aws/textract_document_analysis.py": {"normalized": 1, "query": 1},
     "elspeth/plugins/transforms/aws/textract_inline_analysis.py": {"normalized": 1, "query": 1},

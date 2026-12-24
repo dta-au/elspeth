@@ -266,22 +266,22 @@ def _recorded_body_refusal(evidence: ReplayCallEvidence) -> HTTPResponseBodyRefu
     if evidence.status is not CallStatus.ERROR or error is None or response is None:
         raise AuditIntegrityError("Invalid HTTP body refusal")
     try:
-        reasons = [reason for reason in HTTP_BODY_POLICY_CODES if reason == error["reason"]]
+        (reason,) = [known for known in HTTP_BODY_POLICY_CODES if known == error["reason"]]
         recorded = HTTPCallError(
             type=error["type"],
             message=error["message"],
             status_code=error["status_code"],
-            reason=reasons[0],
+            reason=reason,
             refused_body_size=error["refused_body_size"],
             body_limit=error["body_limit"] if "body_limit" in error else None,
         )
         payload = HTTPCallResponse(
             status_code=response["status_code"], headers=response["headers"], body_size=response["body_size"], body=response["body"]
         )
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         raise AuditIntegrityError("Invalid HTTP body refusal") from exc
     refusal = HTTPResponseBodyRefused(
-        reason=reasons[0],
+        reason=reason,
         response_payload=payload,
         body_size=recorded.refused_body_size if recorded.body_limit is not None else None,
         max_body_bytes=recorded.body_limit,
