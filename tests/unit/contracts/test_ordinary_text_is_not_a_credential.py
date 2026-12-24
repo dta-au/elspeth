@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import secrets
 import string
-from uuid import uuid4
 
 import pytest
 
@@ -76,8 +75,8 @@ ORDINARY = (
     *(f'{{"store":"{scheme}://cache","at":"10:15","owner":"ops@example.test"}}' for scheme in DATABASE_ADDRESSES),
     "The driver postgresql+psycopg: reader@example.test asked about it at 10:15",
     "redis: 6379, mail reader@example.test",
-    str(uuid4()),
-    uuid4().hex,
+    "3f2b8c1e-7d46-4a90-b5e3-9c0d1f6a2e78",
+    "8d41c7e05b9a4f3692ec70b1da5f3846",
     *(hashlib.new(name, b"row").hexdigest() for name in ("md5", "sha1", "sha256", "sha512")),
 )
 
