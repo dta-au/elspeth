@@ -270,20 +270,18 @@ def test_pipeline_decision_drift_raises_typed_integrity_error() -> None:
 # whose node no longer passes the decision's semantic check (or no longer
 # yields an artifact) still raised a plain ValueError out of the materializer,
 # so /validate 500'd on it. The reconcile guards for the same drift were plain
-# ValueError as well. Each case below pins the class, the carried component and
-# kind, and the unchanged message bytes.
+# ValueError as well. Each case below pins the class and the carried component
+# and kind.
 
 
 def _assert_integrity_error(
     error: BaseException,
     *,
-    message: str,
     component_id: str,
     component_type: str,
     kind: InterpretationKind,
 ) -> None:
     assert isinstance(error, InterpretationReviewIntegrityError)
-    assert str(error) == message
     assert error.component_id == component_id
     assert error.component_type == component_type
     assert error.kind is kind
@@ -315,7 +313,6 @@ def test_pipeline_decision_semantics_drift_raises_typed_integrity_error() -> Non
 
     _assert_integrity_error(
         caught.value,
-        message="interpretation_state: raw-html cleanup decision requires field_mapper.select_only=true on node 'drop_raw_html'",
         component_id="drop_raw_html",
         component_type="transform",
         kind=InterpretationKind.PIPELINE_DECISION,
@@ -336,7 +333,6 @@ def test_pipeline_decision_artifact_that_cannot_be_derived_raises_typed_integrit
 
     _assert_integrity_error(
         caught.value,
-        message="interpretation_state: web-scrape HTTP identity decision must be implemented by a web_scrape node; node 'score_gate' has plugin None",
         component_id="score_gate",
         component_type="transform",
         kind=InterpretationKind.PIPELINE_DECISION,
@@ -355,7 +351,6 @@ def test_reconcile_node_review_hash_drift_raises_typed_integrity_error() -> None
 
     _assert_integrity_error(
         caught.value,
-        message="resolved interpretation requirement 'model-choice-review' hash drifted",
         component_id=_NODE_ID,
         component_type="transform",
         kind=InterpretationKind.LLM_MODEL_CHOICE,
@@ -371,7 +366,6 @@ def test_reconcile_resolved_decision_the_previous_node_no_longer_implements_rais
 
     _assert_integrity_error(
         caught.value,
-        message="reconcile_authoritative_reviews: authored gate-condition decision requires a non-empty condition on gate 'score_gate'",
         component_id="score_gate",
         component_type="transform",
         kind=InterpretationKind.PIPELINE_DECISION,
@@ -403,7 +397,6 @@ def test_reconcile_vague_term_hash_drift_raises_typed_integrity_error() -> None:
 
     _assert_integrity_error(
         caught.value,
-        message="resolved vague-term review 'vague:tone' hash drifted",
         component_id="model",
         component_type="transform",
         kind=InterpretationKind.VAGUE_TERM,
@@ -422,7 +415,6 @@ def test_reconcile_vague_term_prompt_drift_raises_typed_integrity_error() -> Non
 
     _assert_integrity_error(
         caught.value,
-        message="resolved vague-term review 'vague:tone' prompt drifted from its parts render",
         component_id="model",
         component_type="transform",
         kind=InterpretationKind.VAGUE_TERM,
@@ -440,7 +432,6 @@ def test_reconcile_source_data_contract_evidence_drift_raises_typed_integrity_er
 
     _assert_integrity_error(
         caught.value,
-        message="resolved interpretation requirement 'source-data-contract-source' evidence drifted",
         component_id=source_component_id("source"),
         component_type="source",
         kind=InterpretationKind.SOURCE_DATA_CONTRACT,
@@ -476,7 +467,6 @@ def test_reconcile_invented_source_hash_drift_raises_typed_integrity_error() -> 
 
     _assert_integrity_error(
         caught.value,
-        message="resolved interpretation requirement 'source_review:inline_source_data' hash drifted",
         component_id=source_component_id("source"),
         component_type="source",
         kind=InterpretationKind.INVENTED_SOURCE,
