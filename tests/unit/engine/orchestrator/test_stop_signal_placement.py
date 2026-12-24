@@ -90,6 +90,33 @@ with shutdown_handler_context() as (event, cause):
 """
 )
 
+_INTERRUPTED_WITH_THE_LOCK_OF_THE_EVENT_HELD = (
+    _PREAMBLE
+    + """
+main = threading.main_thread().ident
+
+def at_return(frame, what, arg):
+    # The main thread has just taken the event's lock and has not entered the block that lets go of it.
+    if what == "return" and frame.f_code is threading.Condition.__enter__.__code__ and frame.f_locals.get("self") is watched[0]._cond and not sent:
+        sent.append(1)
+        # The second signal arrives while the first one's handler waits for the event to be set.
+        threading.Timer(0.2, signal.pthread_kill, (main, signal.SIGINT)).start()
+        signal.raise_signal(signal.Signals[sys.argv[1]])
+
+watched = []
+interrupted = False
+try:
+    with shutdown_handler_context() as (event, cause):
+        watched.append(event)
+        sys.setprofile(at_return)
+        event.wait(timeout=20)
+except KeyboardInterrupt:
+    interrupted = True
+sys.setprofile(None)
+print(f"sent={bool(sent)} interrupted={interrupted}", flush=True)
+"""
+)
+
 _INSIDE_THE_HANDLER = (
     _PREAMBLE
     + """
@@ -135,6 +162,14 @@ def test_a_second_interrupt_while_the_event_is_being_set_interrupts_the_process(
     ended = _in_a_process_of_its_own(_INSIDE_THE_SETTING_OF_THE_EVENT, first, "SIGINT")
 
     assert (ended.returncode, ended.stdout.strip()) == (0, "sent=True stopped=True interrupted=True"), ended.stderr[-3000:]
+
+
+@pytest.mark.parametrize("first", ["SIGTERM", "SIGINT"])
+def test_a_second_interrupt_that_leaves_the_events_lock_held_still_ends_the_run(first: str) -> None:
+    """Nobody can set the event any more, so the end of the run must not wait for the thread that tries to."""
+    ended = _in_a_process_of_its_own(_INTERRUPTED_WITH_THE_LOCK_OF_THE_EVENT_HELD, first)
+
+    assert (ended.returncode, ended.stdout.strip()) == (0, "sent=True interrupted=True"), ended.stderr[-3000:]
 
 
 @pytest.mark.parametrize("first", ["SIGTERM", "SIGINT"])

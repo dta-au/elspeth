@@ -148,6 +148,9 @@ def shutdown_handler_context() -> Iterator[tuple[threading.Event, Callable[[], S
             signal.signal(signal.SIGTERM, original_sigterm)
         finally:
             # The thread takes one entry and ends: a signal's, or this one.
+            # It cannot end where a second signal interrupted the main thread
+            # with the event's lock held: nothing releases that lock any more.
+            # The run ends without it then, and it ends with the process.
             received.put(None)
             if relay.is_alive():
-                relay.join()
+                relay.join(timeout=_HANDLER_WAITS_SECONDS)
