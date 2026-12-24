@@ -50,6 +50,7 @@ from elspeth.core.dag.guarantees import (
 from elspeth.core.dag.models import (
     _NODE_ID_MAX_LENGTH,
     BranchInfo,
+    GraphErrorCode,
     GraphValidationError,
     _GateEntry,
     _suggest_similar,
@@ -166,6 +167,7 @@ def _refuse_shared_write_targets(sinks: Mapping[str, SinkProtocol]) -> None:
             f"rows of another or fail because of them. {', '.join(ways)}.",
             component_id=group[-1][0],
             component_type="sink",
+            code=GraphErrorCode.OUTPUTS_SHARE_WRITE_TARGET,
         )
 
 

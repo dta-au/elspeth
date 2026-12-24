@@ -1352,6 +1352,11 @@ _UNPROVEN_REASONS: Mapping[str, frozenset[str]] = {
             "source_options_file_mismatch",
         }
     ),
+    "The graph build of the run check produces it, not a proposal. Proven in test_shared_output_target.py.": frozenset(
+        {
+            "outputs_share_write_target",
+        }
+    ),
 }
 UNPROVEN: frozenset[str] = frozenset().union(*_UNPROVEN_REASONS.values())
 

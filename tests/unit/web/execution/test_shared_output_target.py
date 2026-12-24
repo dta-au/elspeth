@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -10,11 +9,13 @@ from typing import Any
 import pytest
 from pydantic import SecretBytes
 
+from elspeth.core.dag.models import GraphErrorCode
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools.generation import _VALIDATION_ERROR_PATTERNS
+from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.config import WebSettings
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
+from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 
 def _output(name: str, **options: Any) -> OutputSpec:
@@ -65,10 +66,26 @@ def test_web_refuses_one_path_for_two_outputs_and_each_named_repair_clears_it(tm
     assert error.component_type == "sink"
     assert "Outputs 'first', 'second' write to the same target" in error.message
 
-    explanation, fix = next((e, f) for pattern, e, f in _VALIDATION_ERROR_PATTERNS if re.search(pattern, error.message))
-    assert "same file or object" in explanation
-    assert "path" in fix
-
     first = taken if repair == "own path" else _REPAIRS[repair]
     repaired = replace(refused, outputs=(_output("first", **first), _output("second", **_REPAIRS[repair])))
     assert _validate(tmp_path, repaired).is_valid
+
+
+def test_the_refusal_carries_its_code_to_the_planner_and_the_code_gives_the_advice(tmp_path: Path) -> None:
+    taken = {"mode": "write", "collision_policy": "fail_if_exists"}
+    state = _state(tmp_path, _output("first", **taken), _output("second", **taken))
+    result = _validate(tmp_path, state)
+    code = GraphErrorCode.OUTPUTS_SHARE_WRITE_TARGET.value
+    assert [error.error_code for error in result.errors] == [code]
+
+    preview = execute_tool("preview_pipeline", {}, state, _mock_catalog(), runtime_preflight=lambda _state: result).to_dict()
+    assert [error["error_code"] for error in preview["runtime_preflight"]["errors"]] == [code]
+
+    advice = explain_validation_code(code)
+    assert advice is not None
+    explanation, fix = advice
+    assert "same file or object" in explanation
+    assert "its own options.path" in fix
+    assert "collision_policy='append_or_create'" in fix
+    explained = execute_tool("explain_validation_error", {"error_text": code}, state, _mock_catalog()).data
+    assert (explained["error_code"], explained["explanation"], explained["suggested_fix"]) == (code, explanation, fix)

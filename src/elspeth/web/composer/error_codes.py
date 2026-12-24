@@ -321,6 +321,8 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         # Materialization's bound on the resolved configuration's text
         # (web/execution/_rendered_pipeline_yaml.py).
         "resolved_pipeline_config_oversized",
+        # Graph build refusals (core/dag/models.py GraphErrorCode).
+        "outputs_share_write_target",
         # Plugin construction refusals (web/execution/_validation_runtime.py).
         "runtime_plugin_instantiation_failed",
         "runtime_plugin_placement_invalid",

@@ -393,7 +393,7 @@ Add or replace a pipeline output (sink).
 
 **File sink collision control:** For generated `csv` and `json` file sinks, include `options.collision_policy` explicitly. Use `fail_if_exists` when the requested filename must be free, `auto_increment` when repeated runs may create `name-1.ext`, or `append_or_create` with `mode: "append"`.
 
-Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. Validation refuses any other pair and names both outputs, the path and the repairs.
+Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. Validation refuses any other pair with the code `outputs_share_write_target` and names both outputs, the path and the repairs.
 
 ---
 

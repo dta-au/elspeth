@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from elspeth.contracts.data import CompatibilityResult
@@ -20,6 +21,12 @@ from elspeth.contracts.types import NODE_ID_MAX_LENGTH, CoalesceName, NodeID
 if TYPE_CHECKING:
     from elspeth.contracts import PluginSchema
     from elspeth.contracts.schema_contract import OutputFieldDeclaration
+
+
+class GraphErrorCode(StrEnum):
+    """Closed codes of the graph refusals that have repair advice of their own."""
+
+    OUTPUTS_SHARE_WRITE_TARGET = "outputs_share_write_target"
 
 
 class GraphValidationError(ValueError):
@@ -35,6 +42,8 @@ class GraphValidationError(ValueError):
                         ``'coalesce'``), or None for structural errors.
                         Set at the raise site where the type is known,
                         avoiding fragile string-splitting of component_id.
+        code: Names the refusal for a caller that has repair advice for it, or
+              None. Set at the raise site, never derived from the message.
     """
 
     def __init__(
@@ -43,10 +52,12 @@ class GraphValidationError(ValueError):
         *,
         component_id: str | None = None,
         component_type: str | None = None,
+        code: GraphErrorCode | None = None,
     ) -> None:
         super().__init__(message)
         self.component_id: str | None = component_id
         self.component_type: str | None = component_type
+        self.code: GraphErrorCode | None = code
 
 
 class EdgeContractError(GraphValidationError):

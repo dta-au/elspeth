@@ -516,7 +516,7 @@ def validate_graph_structure(
                     component_type=component_type,
                     message=str(exc),
                     suggestion=None,
-                    error_code=None,
+                    error_code=exc.code.value if exc.code is not None else None,
                 ),
             ),
             readiness=_blocked_readiness(
@@ -644,7 +644,7 @@ def validate_schema_compatibility(
             component_type=component_type,
             message=str(exc),
             suggestion=None,
-            error_code=None,
+            error_code=exc.code.value if exc.code is not None else None,
         )
         return PhaseFailure(
             passed_checks=(),

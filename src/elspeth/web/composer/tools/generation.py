@@ -1187,13 +1187,6 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         f"{_APPEND_POLICIES}, on every file-based outputs[] entry. A document sink or a JSON array file cannot append; for JSON use format='jsonl'.",
     ),
     (
-        r"write to the same target",
-        "Two outputs name the same file or object, and at least one of them would replace or refuse what the other wrote.",
-        "Give each output named in the message its own options.path (key for aws_s3, blob_path for azure_blob). If the user wants one "
-        "shared file, set options.mode='append' with collision_policy='append_or_create' on every one of them, where the message offers it. "
-        "Or merge them into one output that all steps route to.",
-    ),
-    (
         r"no_source_configured|No source configured",
         "The pipeline has no source; every pipeline reads rows from one source or from a map of named sources. "
         "set_pipeline is a full replacement, so source: null never means 'keep the existing source'.",
@@ -1996,6 +1989,13 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "The artifact changed while its source binding was being checked. The attempted binding was not applied.",
         "Re-read the intended artifact's current metadata and content evidence, then retry the binding against that "
         "version. Do not keep a stale hash or change unrelated graph structure.",
+    ),
+    DirectValidationGuidance(
+        "outputs_share_write_target",
+        "Two outputs name the same file or object, and at least one of them would replace or refuse what the other wrote.",
+        "Give each output named in the message its own options.path (key for aws_s3, blob_path for azure_blob). If the user wants one "
+        "shared file, set options.mode='append' with collision_policy='append_or_create' on every one of them, where the message offers it. "
+        "Or merge them into one output that all steps route to.",
     ),
     DirectValidationGuidance(
         "source_options_file_mismatch",

@@ -23,6 +23,7 @@ import pytest
 
 from elspeth.contracts import blobs_inline
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.core.dag.models import GraphErrorCode
 from elspeth.web.blobs.prompt_text_routes import PROMPT_SAVE_REFUSAL_CODES
 from elspeth.web.composer import error_codes
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
@@ -241,12 +242,20 @@ _REVIEWED_FORWARDERS = frozenset(_FORWARDER_SOURCES.keys() | _NON_EMITTERS)
 
 # These typed owners are reached through return values or nested record fields.
 # Their vocabularies come from the enum itself, including currently unused members.
+_GRAPH_CODE = "exc.code.value if exc.code is not None else None"
 _CLOSED_ENUM_SITES = {
     ("composer/tools/_common.py", "_plugin_policy_failure", "violation.error_code.value"): PluginUnavailableReason,
     ("composer/tools/_common.py", "_candidate_plugin_policy_failure", "violation.error_code.value"): PluginUnavailableReason,
     ("composer/tools/_common.py", "_saved_graph_plugin_policy_failure", "violation.error_code.value"): PluginUnavailableReason,
     ("composer/tools/_common.py", "_plugin_selection_violation", "reason"): PluginUnavailableReason,
     ("composer/tools/sources.py", "_resolve_source_blob", "plugin_error.error_code.value"): PluginUnavailableReason,
+    **dict.fromkeys(
+        (
+            ("execution/_validation_runtime.py", "validate_graph_structure", _GRAPH_CODE),
+            ("execution/_validation_runtime.py", "validate_schema_compatibility", _GRAPH_CODE),
+        ),
+        GraphErrorCode,
+    ),
     ("plugin_policy/validation.py", "validate_plugin_policy", "reason.value"): PluginUnavailableReason,
     ("sessions/routes/composer/state.py", "_reject_imported_plugin_policy", "reason.value"): PluginUnavailableReason,
 }

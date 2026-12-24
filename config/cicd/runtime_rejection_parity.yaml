@@ -2455,6 +2455,18 @@ sites:
     Abstains where the runtime walk reaches further: the composer does not recurse through fan-in (coalesce/queue/row_union)
     producers or collectors, so a branch whose type is only provable through one is not refused at Stage
     1 (under-refusal; the build still refuses).'
+- key: e9c3a4f307edbada
+  path: src/elspeth/core/dag/builder.py
+  qualname: _refuse_shared_write_targets
+  exception: GraphValidationError
+  message: 'Outputs {} write to the same target: {}. With these settings one of them would replace the
+    rows of another or fail because of them. {}.'
+  ordinal: 0
+  disposition: unmirrored
+  note: 'The composer can author two outputs with one file or object, and Stage 1 accepts them, because
+    the comparison needs constructed outputs. The web validation and the preview refuse them with the
+    code outputs_share_write_target. Recorded for 0.8.22: composer Stage 1 mirror of shared output targets;
+    ratchet back to 12 when it lands.'
 - key: 562c0a28d56a6581
   path: src/elspeth/core/dag/builder.py
   qualname: _validate_output_schema_contract
