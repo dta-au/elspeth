@@ -109,6 +109,53 @@ def _tool_row_contents(engine: Engine, tool_call_id: str) -> list[dict[str, Any]
     return [json.loads(content) for (content,) in rows]
 
 
+_PLAIN_VALUE = "PLAINVALUE12345"
+_NODE_WITH_A_VALUE = {
+    "id": "answer",
+    "node_type": "transform",
+    "plugin": "llm",
+    "input": "rows",
+    "on_success": "answers",
+    "options": {"api_key": _PLAIN_VALUE},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("upsert_node", _NODE_WITH_A_VALUE),
+        ("patch_node_options", {"node_id": "answer", "patch": {"password": _PLAIN_VALUE}}),
+        ("set_pipeline", {"pipeline": {"nodes": [_NODE_WITH_A_VALUE]}}),
+    ],
+)
+async def test_a_plain_value_in_a_field_named_for_a_credential_ends_the_turn_before_any_record(
+    composer_service_with_real_sessions: ComposerServiceImpl,
+    result_session_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    """The record of a tool call holds text, so the field name must be read before it, while the arguments are a mapping."""
+    kept = SimpleNamespace(id="kept", function=SimpleNamespace(name="set_metadata", arguments=json.dumps({"patch": {"name": _KEPT_NAME}})))
+    named = SimpleNamespace(id="named", function=SimpleNamespace(name=tool_name, arguments=json.dumps(arguments)))
+    response = _admit_composer_llm_completion(
+        SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[kept, named]))])
+    )
+
+    async def _fake_llm(_messages: Any, _tools: Any, **_kwargs: Any) -> Any:
+        return response
+
+    driver: Any = composer_service_with_real_sessions
+    engine = composer_service_with_real_sessions._sessions_service._engine
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        await driver._run_one_turn_for_test(llm=_fake_llm, session_id=result_session_id, current_state_id=None)
+
+    assert caught.value.surface == "composer_tool_wire"
+    # No call of the answer ran and no record of it exists.
+    assert _session_rows_containing(engine, _KEPT_NAME) == []
+    assert _session_rows_containing(engine, _PLAIN_VALUE) == []
+
+
 @pytest.mark.asyncio
 async def test_a_dispatch_refusal_keeps_the_batch_evidence_and_stores_no_refused_value(
     composer_service_with_real_sessions: ComposerServiceImpl,

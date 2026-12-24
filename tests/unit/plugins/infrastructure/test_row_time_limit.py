@@ -22,6 +22,7 @@ from elspeth.contracts.errors import (
     CapacityError,
     FrameworkBugError,
     LimiterWaitExceeded,
+    PayloadNotYetVisibleError,
     PluginRetryableError,
 )
 from elspeth.contracts.generation import LLMClientError
@@ -161,6 +162,7 @@ _OTHER_ENDINGS = {
     BucketRegionRetryableError: "The check before the document failed, so there was no polling.",
     CapacityError: "A plugin retries it itself and gives a reason at its limit.",
     LimiterWaitExceeded: "The rate limiter refused a call. The refusal is itself a recorded call.",
+    PayloadNotYetVisibleError: "Storage does not show a recorded file yet. The engine does not repeat the call, so the row ends there.",
     TemplateWorkerLostError: "The process of a template ended.",
 }
 
