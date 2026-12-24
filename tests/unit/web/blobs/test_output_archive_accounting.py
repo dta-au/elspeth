@@ -52,7 +52,7 @@ async def test_archived_run_retains_output_bytes_and_storage_charge_across_recov
     run_id, execute = await outputs._run(db_engine, compose_context)
     outputs._cap(db_engine, "test-user", 10)
     target = tmp_path / "outputs" / execute.fence.session_id / "result.txt"
-    with blob_service.run_output_write_admission(run_id, session_operation_context=execute):
+    with blob_service.run_output_write_admission(run_id, session_operation_context=execute, until_answered=outputs.at_once):
         prepared = outputs._prepare(target, (b"hello",))
         if committed:
             commit_local_effect(prepared)
