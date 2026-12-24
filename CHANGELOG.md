@@ -1285,6 +1285,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts
   above every attempt recorded for the row, so the highest attempt at such a step is the one that stands. A row that
   was never interrupted keeps its numbers and costs no further read.
+- A CSV sink with `include_error_reason` or `include_disposition_reason` writes a row whose error text the credential
+  check withholds, with `<redacted-secret>` in place of the text, and the run continues.
 
 ### Known limits
 

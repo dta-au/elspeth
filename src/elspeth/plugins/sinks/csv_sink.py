@@ -208,7 +208,8 @@ class CSVSinkConfig(SinkPathConfig):
         strict=True,
         description=(
             "Add a bounded readable error_reason backed by the exact durable source/transform failure handoff. "
-            "Requires include_audit_context=true. Missing, ambiguous, redacted or unsupported causes stop preparation; "
+            "Requires include_audit_context=true. A cause withheld by the credential scrub shows a fixed marker. "
+            "Missing, ambiguous or unsupported causes stop preparation; "
             "hash-only linked sink diversions are unsupported. Earlier publications are not rolled back."
         ),
     )
@@ -219,7 +220,8 @@ class CSVSinkConfig(SinkPathConfig):
             "Add disposition_kind and disposition_reason backed by an exact durable source/transform failure "
             "or a unique completed Boolean gate route to this sink. Requires include_audit_context=true; "
             "mutually exclusive with include_error_reason. Gate routing remains a successful decision, not an error. "
-            "Missing, ambiguous or redacted evidence and linked sink diversions stop preparation."
+            "A failure cause withheld by the credential scrub shows a fixed marker. "
+            "Missing or ambiguous evidence and linked sink diversions stop preparation."
         ),
     )
 
@@ -295,7 +297,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:cdf9054c23aae9c6"
+    source_file_hash: str | None = "sha256:ecfe4ba79fb12d59"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM

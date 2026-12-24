@@ -1477,8 +1477,8 @@ Its `error_hash` is an audit reference, not a readable explanation. If a readabl
 recorded cause is required, `include_error_reason: true` appends `error_reason`
 from the exact durable source-validation or routed-transform failure handoff.
 This option requires the audit envelope's observed schema, normalized headers
-and configured write mode. The cause is bounded and truncation is marked.
-Missing, ambiguous, redacted or unsupported causes stop explicitly; linked sink
+and configured write mode. The cause is bounded; truncation and redaction are marked.
+Missing, ambiguous or unsupported causes stop the run; linked sink
 diversions with hash-only recovery evidence are unsupported. Do not invent a
 reason or call the report complete after such a failure. Earlier publications
 are not rolled back. Ordinary business-gate explanations must be authored in
